@@ -11,13 +11,19 @@ pub mod login;
 mod profile;
 mod queries;
 
-use serde::{Deserialize, Serialize};
+use axum::{
+    extract::{FromRequestParts, Path},
+    http::{StatusCode, request::Parts},
+};
+use serde::Serialize;
 use utoipa::ToSchema;
+
+use crate::error::ApiError;
 
 pub use config::OauthClients;
 pub use gateway::Gateway;
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, ToSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     Google,
@@ -33,5 +39,23 @@ impl Provider {
             Self::Google => "google",
             Self::Github => "github",
         }
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|provider| provider.name() == name)
+    }
+}
+
+/// The `{provider}` of a path. Another name is an address that does not exist.
+impl<S: Send + Sync> FromRequestParts<S> for Provider {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        let name = Path::<String>::from_request_parts(parts, state).await;
+        name.ok()
+            .and_then(|Path(name)| Self::named(&name))
+            .ok_or_else(|| ApiError::from_status(StatusCode::NOT_FOUND))
     }
 }

@@ -273,6 +273,9 @@ async fn a_provider_without_a_client_is_off(db: PgPool) {
     );
     let answer = api.post("/api/v1/auth/oauth/github/start", json!({})).await;
     assert_eq!(error(answer).await, (404, "not_found".into()));
+    // As is a provider that does not exist.
+    let answer = api.post("/api/v1/auth/oauth/x/start", json!({})).await;
+    assert_eq!(error(answer).await, (404, "not_found".into()));
     assert_eq!(fake.token_requests(), 0);
 
     let none = Api::new(api.state.db.clone());

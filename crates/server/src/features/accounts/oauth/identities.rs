@@ -5,11 +5,7 @@
 
 use std::time::Duration;
 
-use axum::{
-    Extension, Json,
-    extract::{Path, State},
-    http::StatusCode,
-};
+use axum::{Extension, Json, extract::State, http::StatusCode};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use utoipa::ToSchema;
@@ -72,11 +68,8 @@ pub(in crate::features::accounts) async fn list_identities(
         .await?
         .into_iter()
         .filter_map(|row| {
-            let provider = Provider::ALL
-                .into_iter()
-                .find(|p| p.name() == row.provider)?;
             Some(Identity {
-                provider,
+                provider: Provider::named(&row.provider)?,
                 created_at: row.created_at,
             })
         })
@@ -99,7 +92,7 @@ pub(in crate::features::accounts) async fn link_provider(
     State(state): State<AppState>,
     Extension(visitor): Extension<ClientIp>,
     user: CurrentUser,
-    Path(provider): Path<Provider>,
+    provider: Provider,
     Json(body): Json<LinkRequest>,
 ) -> Result<(SetCookie, Json<Authorize>), ApiError> {
     confirm_person(&state, &user, visitor, body.password).await?;
@@ -118,7 +111,7 @@ pub(in crate::features::accounts) async fn unlink_provider(
     State(state): State<AppState>,
     Extension(visitor): Extension<ClientIp>,
     user: CurrentUser,
-    Path(provider): Path<Provider>,
+    provider: Provider,
     Json(body): Json<UnlinkRequest>,
 ) -> Result<StatusCode, ApiError> {
     confirm_person(&state, &user, visitor, body.password).await?;

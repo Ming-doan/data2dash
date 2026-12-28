@@ -2,7 +2,7 @@
 //! failure is a code of ours in `?error=`, never a text of the provider.
 
 use axum::{
-    extract::{Path, Query, State, rejection::QueryRejection},
+    extract::{Query, State, rejection::QueryRejection},
     http::{HeaderMap, header::SET_COOKIE},
     response::{AppendHeaders, IntoResponse, Redirect, Response},
 };
@@ -35,7 +35,7 @@ pub struct Returned {
 )]
 pub(in crate::features::accounts) async fn callback(
     State(state): State<AppState>,
-    Path(provider): Path<Provider>,
+    provider: Provider,
     headers: HeaderMap,
     returned: Result<Query<Returned>, QueryRejection>,
 ) -> Response {

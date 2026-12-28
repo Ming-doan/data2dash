@@ -1,9 +1,6 @@
 //! The providers that are on, and the start of a login.
 
-use axum::{
-    Json,
-    extract::{Path, State},
-};
+use axum::{Json, extract::State};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -52,7 +49,7 @@ pub(in crate::features::accounts) async fn list_providers(
 )]
 pub(in crate::features::accounts) async fn start_login(
     State(state): State<AppState>,
-    Path(provider): Path<Provider>,
+    provider: Provider,
     Json(body): Json<StartLogin>,
 ) -> Result<(SetCookie, Json<Authorize>), ApiError> {
     flow::begin(&state, provider, body.next, None).await
