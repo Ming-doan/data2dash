@@ -10,6 +10,9 @@
 //!   comments, unterminated tokens, `U&` Unicode-escaped identifiers/strings,
 //!   ambiguous backslash-quote sequences, and dialect-incompatible token forms
 //!   (such as `$$` in MySQL, `$1$` tags, `E'...'` in DuckDB, or non-hex `X'...'`).
+//! - Ends an operator where `--` or `/*` begins, as the databases do.
+//! - Rejects SQLite's `::` and `$name(...)` forms, which SQLite reads as one
+//!   variable, quotes and comment openers included.
 //! - Rejects NUL bytes everywhere, and outside literals/quoted names rejects
 //!   control characters (except `\t`, `\n`, `\r`), all non-ASCII whitespace, and
 //!   all non-ASCII characters.
@@ -385,6 +388,19 @@ impl<'a> Scanner<'a> {
                     self.prev_into_loc = None;
                     self.count_token(loc, false)?;
                     self.scan_double_quoted(loc)?;
+                }
+                ':' | '@' if self.dialect == Dialect::Sqlite => {
+                    self.prev_into_loc = None;
+                    self.count_token(loc, false)?;
+                    if self.rest().starts_with("::") {
+                        return Err(GuardError::at_location(
+                            ErrorCode::TokenizeError,
+                            loc,
+                            "'::' is not allowed in SQLite",
+                        ));
+                    }
+                    self.bump_emit();
+                    self.scan_sqlite_variable_name(loc)?;
                 }
                 '`' => {
                     self.prev_into_loc = None;
@@ -897,30 +913,7 @@ impl<'a> Scanner<'a> {
             )),
             Dialect::Sqlite => {
                 self.bump_emit(); // `$`
-                if self.peek() == Some('$') {
-                    return Err(GuardError::at_location(
-                        ErrorCode::TokenizeError,
-                        start_loc,
-                        "dollar-quoted strings are not allowed in SQLite",
-                    ));
-                }
-                let mut has_name = false;
-                while let Some(ch) = self.peek() {
-                    if ch.is_ascii_alphanumeric() || ch == '_' {
-                        has_name = true;
-                        self.bump_emit();
-                    } else {
-                        break;
-                    }
-                }
-                if self.peek() == Some('$') {
-                    return Err(GuardError::at_location(
-                        ErrorCode::TokenizeError,
-                        start_loc,
-                        "dollar-quoted strings are not allowed in SQLite",
-                    ));
-                }
-                if !has_name {
+                if !self.scan_sqlite_variable_name(start_loc)? {
                     return Err(GuardError::at_location(
                         ErrorCode::TokenizeError,
                         start_loc,
@@ -988,6 +981,34 @@ impl<'a> Scanner<'a> {
                 }
             }
         }
+    }
+
+    /// Consumes the name after `$`, `:` or `@` and reports whether there was one.
+    fn scan_sqlite_variable_name(&mut self, start_loc: Location) -> Result<bool, GuardError> {
+        let mut has_name = false;
+        while self
+            .peek()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            has_name = true;
+            self.bump_emit();
+        }
+        // `$` also continues the name, so `:a$(` and `$a$b$` are one variable.
+        if self.peek() == Some('$') {
+            return Err(GuardError::at_location(
+                ErrorCode::TokenizeError,
+                start_loc,
+                "dollar-quoted strings and '$' in parameter names are not allowed in SQLite",
+            ));
+        }
+        if has_name && self.peek() == Some('(') {
+            return Err(GuardError::at_location(
+                ErrorCode::TokenizeError,
+                start_loc,
+                "'(' directly after a SQLite parameter name is not allowed",
+            ));
+        }
+        Ok(has_name)
     }
 
     fn scan_dollar_quoted_body(
@@ -1304,7 +1325,17 @@ impl<'a> Scanner<'a> {
         } else {
             1
         };
-        for _ in 0..multi_len {
+        // A comment starts wherever `--` or `/*` does, even inside `#-` or `//`.
+        // SQLite has no operator with `@`, which starts a parameter there.
+        let len = (1..multi_len)
+            .find(|&i| {
+                let tail = &rest[i..];
+                tail.starts_with("--")
+                    || tail.starts_with("/*")
+                    || (self.dialect == Dialect::Sqlite && tail.starts_with('@'))
+            })
+            .unwrap_or(multi_len);
+        for _ in 0..len {
             self.bump_emit();
         }
         self.record_operator(loc)

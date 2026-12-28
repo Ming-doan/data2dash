@@ -74,7 +74,13 @@ fn rejects_over_limit_inputs_without_stack_overflow_on_512kb_stack() {
         let cast_chain = format!("SELECT 1{}", "::int".repeat(100));
         for dialect in ALL_DIALECTS {
             let err = check(&cast_chain, dialect).unwrap_err();
-            assert_eq!(err.code, ErrorCode::LimitExceeded, "{dialect:?}");
+            // SQLite has no `::`, so it is refused at the first one.
+            let expected = if dialect == Dialect::Sqlite {
+                ErrorCode::TokenizeError
+            } else {
+                ErrorCode::LimitExceeded
+            };
+            assert_eq!(err.code, expected, "{dialect:?}");
         }
 
         // 7. Long `UNION ALL` chain (C1: 5,000 branches took 6s+)
