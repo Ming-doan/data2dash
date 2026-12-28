@@ -114,21 +114,35 @@ impl Api {
         self.state.connections.reopen();
     }
 
-    pub async fn register(&self, email: &str, password: &str) {
-        let body = json!({ "email": email, "password": password });
+    pub async fn register(&self, email: &str) {
+        let body = json!({ "email": email });
         let answer = self.post("/api/v1/auth/register", body).await;
         assert_eq!(answer.status(), StatusCode::ACCEPTED);
         self.settled().await;
     }
 
-    /// Registers and follows the link in the email.
+    /// Follows the link of a confirmation email.
+    pub async fn verify(&self, token: &str, password: &str) -> Response<Body> {
+        let body = json!({ "token": token, "password": password });
+        self.post("/api/v1/auth/verify", body).await
+    }
+
+    /// The token of the newest confirmation link in the inbox.
+    pub async fn confirm_token(&self, email: &str) -> String {
+        mail::inbox(email).await[0].token("verify")
+    }
+
+    /// Makes a confirmed account and leaves it without a session.
     pub async fn account(&self, email: &str, password: &str) {
-        self.register(email, password).await;
-        let token = mail::inbox(email).await[0].token("verify");
-        let answer = self
-            .post("/api/v1/auth/verify", json!({ "token": token }))
+        self.register(email).await;
+        let token = self.confirm_token(email).await;
+        let answer = self.verify(&token, password).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let cookie = session_cookie(&answer);
+        let out = self
+            .request(Method::POST, "/api/v1/auth/logout", Some(&cookie), None)
             .await;
-        assert_eq!(answer.status(), StatusCode::NO_CONTENT);
+        assert_eq!(out.status(), StatusCode::NO_CONTENT);
     }
 
     pub async fn try_login(&self, email: &str, password: &str) -> Response<Body> {

@@ -36,14 +36,13 @@ async fn upgrade(
     State(state): State<AppState>,
     Extension(visitor): Extension<ClientIp>,
     headers: HeaderMap,
-    user: Result<CurrentUser, ApiError>,
+    user: CurrentUser,
     websocket: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     // Browsers send cookies with websockets from any site, so the origin must be ours.
     if !origin::is_ours(&headers, &state.config) {
         return Err(origin::refusal());
     }
-    let user = user?;
     // All are taken before the upgrade and dropped with the closure, however the connection
     // ends, also when the upgrade itself fails.
     let slot = state.app_sockets.take(visitor)?;

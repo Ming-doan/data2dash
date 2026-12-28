@@ -52,7 +52,7 @@ impl AppState {
             // Pairing (#15) puts the real check here.
             runners: Runners::new(RefuseAll),
             app_sockets_per_account: Limit::new(config.app_sockets_max_per_account),
-            accounts: Accounts::new(),
+            accounts: Accounts::new(config.password_hashes_max),
             mailer: Mailer::new(&config.mail),
             config: Arc::new(config),
             shutdown: CancellationToken::new(),

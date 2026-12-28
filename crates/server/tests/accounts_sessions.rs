@@ -232,6 +232,7 @@ async fn sessions_are_listed_and_ended(db: PgPool) {
         .request(Method::DELETE, &phone_session, Some(&laptop), None)
         .await;
     assert_eq!(answer.status(), StatusCode::NO_CONTENT);
+    assert!(!answer.headers().contains_key(header::SET_COOKIE));
     assert!(!api.is_logged_in(&phone).await);
     assert!(api.is_logged_in(&laptop).await);
 
@@ -243,6 +244,35 @@ async fn sessions_are_listed_and_ended(db: PgPool) {
     assert!(!api.is_logged_in(&phone).await);
     assert!(api.is_logged_in(&laptop).await);
     assert!(api.is_logged_in(&stranger).await);
+}
+
+#[sqlx::test]
+async fn ending_the_own_session_clears_the_cookie(db: PgPool) {
+    let (api, email) = with_account(db.clone()).await;
+    let cookie = api.login(&email, PASSWORD).await;
+    let id = sessions(&api, &cookie).await[0]["id"].clone();
+    let path = format!("/api/v1/auth/sessions/{}", id.as_str().unwrap());
+    // Due for renewal, so the answer could send the old cookie again.
+    sqlx::query("UPDATE sessions SET last_used_at = now() - interval '2 hours'")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let answer = api
+        .request(Method::DELETE, &path, Some(&cookie), None)
+        .await;
+
+    assert_eq!(answer.status(), StatusCode::NO_CONTENT);
+    let cookies: Vec<_> = answer
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .collect();
+    assert_eq!(cookies.len(), 1);
+    let cleared = cookies[0].to_str().unwrap();
+    assert!(cleared.starts_with("__Host-d2d_session=; "), "{cleared}");
+    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+    assert!(!api.is_logged_in(&cookie).await);
 }
 
 #[sqlx::test]

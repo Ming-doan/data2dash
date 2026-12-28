@@ -49,38 +49,21 @@ pub async fn create_account(db: &PgPool, email: &str) -> Result<Uuid, sqlx::Erro
     .await
 }
 
-/// The password of the newest registration of an unconfirmed account.
-pub async fn latest_registration(
-    db: &PgPool,
-    user_id: Uuid,
-) -> Result<Option<String>, sqlx::Error> {
-    let hash = sqlx::query_scalar!(
-        "SELECT password_hash FROM email_tokens WHERE user_id = $1 AND purpose = 'confirm'
-         ORDER BY created_at DESC LIMIT 1",
-        user_id
-    )
-    .fetch_optional(db)
-    .await?;
-    Ok(hash.flatten())
-}
-
 /// Also forgets the expired links of the account.
 pub async fn add_token(
     db: &PgPool,
     token_hash: &[u8],
     user_id: Uuid,
     purpose: Purpose,
-    password_hash: Option<&str>,
     lifetime_seconds: f64,
 ) -> Result<(), sqlx::Error> {
     sqlx::query!(
         "WITH expired AS (DELETE FROM email_tokens WHERE user_id = $2 AND expires_at <= now())
-         INSERT INTO email_tokens (token_hash, user_id, purpose, password_hash, expires_at)
-         VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))",
+         INSERT INTO email_tokens (token_hash, user_id, purpose, expires_at)
+         VALUES ($1, $2, $3, now() + make_interval(secs => $4))",
         token_hash,
         user_id,
         purpose.name(),
-        password_hash,
         lifetime_seconds
     )
     .execute(db)
@@ -103,26 +86,22 @@ pub async fn lock_token_owner(
     .await
 }
 
-pub struct UsedToken {
-    pub password_hash: Option<String>,
-}
-
-/// Deletes a link that is still good. Of two requests with one link, only one gets it.
+/// Deletes a link that is still good, and says whether it was. Of two requests with one link,
+/// only one gets it.
 pub async fn take_token(
     tx: &mut PgConnection,
     token_hash: &[u8],
     purpose: Purpose,
-) -> Result<Option<UsedToken>, sqlx::Error> {
-    sqlx::query_as!(
-        UsedToken,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query!(
         "DELETE FROM email_tokens
-         WHERE token_hash = $1 AND purpose = $2 AND expires_at > now()
-         RETURNING password_hash",
+         WHERE token_hash = $1 AND purpose = $2 AND expires_at > now()",
         token_hash,
         purpose.name()
     )
-    .fetch_optional(tx)
-    .await
+    .execute(tx)
+    .await?;
+    Ok(done.rows_affected() == 1)
 }
 
 pub async fn delete_tokens(tx: &mut PgConnection, user_id: Uuid) -> Result<(), sqlx::Error> {
@@ -132,21 +111,21 @@ pub async fn delete_tokens(tx: &mut PgConnection, user_id: Uuid) -> Result<(), s
     Ok(())
 }
 
-/// Whether the account was still unconfirmed.
+/// Returns the address of the account, if it was still unconfirmed.
 pub async fn confirm_account(
     tx: &mut PgConnection,
     user_id: Uuid,
     password_hash: &str,
-) -> Result<bool, sqlx::Error> {
-    let done = sqlx::query!(
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar!(
         "UPDATE users SET email_verified_at = now(), password_hash = $2
-         WHERE id = $1 AND email_verified_at IS NULL",
+         WHERE id = $1 AND email_verified_at IS NULL
+         RETURNING email",
         user_id,
         password_hash
     )
-    .execute(tx)
-    .await?;
-    Ok(done.rows_affected() == 1)
+    .fetch_optional(tx)
+    .await
 }
 
 pub async fn set_password(
@@ -200,7 +179,10 @@ pub struct NewSession<'a> {
 
 /// Creates a session unless the password changed since it was checked. The lock makes a running
 /// password change finish first, so that no session survives it. Also forgets expired sessions.
-pub async fn create_session(db: &PgPool, session: NewSession<'_>) -> Result<bool, sqlx::Error> {
+pub async fn create_session(
+    db: impl PgExecutor<'_>,
+    session: NewSession<'_>,
+) -> Result<bool, sqlx::Error> {
     let done = sqlx::query!(
         "WITH expired AS (DELETE FROM sessions WHERE user_id = $2 AND expires_at <= now())
          INSERT INTO sessions (id, user_id, token_hash, user_agent, expires_at)

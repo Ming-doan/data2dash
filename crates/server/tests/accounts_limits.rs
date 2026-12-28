@@ -82,7 +82,11 @@ async fn an_address_gets_only_a_few_emails(db: PgPool) {
     Api::new(db.clone()).account(&known, PASSWORD).await;
     let api = Api::new(db);
 
-    for path in ["/api/v1/auth/forgot-password", "/api/v1/auth/resend"] {
+    for path in [
+        "/api/v1/auth/register",
+        "/api/v1/auth/forgot-password",
+        "/api/v1/auth/resend",
+    ] {
         let mut answers = [Vec::new(), Vec::new()];
         for (email, answers) in [&known, &unknown].into_iter().zip(&mut answers) {
             for _ in 0..4 {
@@ -95,4 +99,21 @@ async fn an_address_gets_only_a_few_emails(db: PgPool) {
         assert_eq!(answers[0].last(), Some(&429), "{path}");
     }
     api.settled().await;
+}
+
+#[sqlx::test]
+async fn asking_for_a_link_again_cannot_stop_a_registration(db: PgPool) {
+    let api = Api::new(db);
+    let email = new_address();
+    let resend = || api.post("/api/v1/auth/resend", json!({ "email": email }));
+
+    for _ in 0..3 {
+        assert_eq!(resend().await.status(), 202);
+    }
+    assert_eq!(resend().await.status(), 429);
+    api.settled().await;
+
+    api.register(&email).await;
+    let token = api.confirm_token(&email).await;
+    assert_eq!(api.verify(&token, PASSWORD).await.status(), 200);
 }

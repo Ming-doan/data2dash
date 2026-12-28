@@ -32,7 +32,7 @@ async fn seen(response: Response<Body>) -> (u16, Vec<(String, String)>, String) 
 async fn three_addresses(api: &Api) -> [String; 3] {
     let [unknown, confirmed, unconfirmed] = [new_address(), new_address(), new_address()];
     api.account(&confirmed, PASSWORD).await;
-    api.register(&unconfirmed, PASSWORD).await;
+    api.register(&unconfirmed).await;
     [unknown, confirmed, unconfirmed]
 }
 
@@ -41,14 +41,14 @@ async fn register_forgot_and_resend_answer_alike(db: PgPool) {
     let api = Api::new(db);
     let addresses = three_addresses(&api).await;
 
-    for (path, password) in [
-        ("/api/v1/auth/register", Some(PASSWORD)),
-        ("/api/v1/auth/forgot-password", None),
-        ("/api/v1/auth/resend", None),
+    for path in [
+        "/api/v1/auth/register",
+        "/api/v1/auth/forgot-password",
+        "/api/v1/auth/resend",
     ] {
         let mut answers = Vec::new();
         for email in &addresses {
-            let body = json!({ "email": email, "password": password });
+            let body = json!({ "email": email });
             answers.push(seen(api.post(path, body).await).await);
         }
         api.settled().await;
@@ -70,7 +70,7 @@ async fn only_the_owner_of_an_address_learns_about_the_account(db: PgPool) {
     }
     // Emails that are sent at the same time arrive in any order.
     api.settled().await;
-    api.register(&confirmed, "a password of a stranger").await;
+    api.register(&confirmed).await;
 
     assert!(mail::inbox(&unknown).await.is_empty());
     let subjects: Vec<_> = mail::inbox(&confirmed)
@@ -80,7 +80,7 @@ async fn only_the_owner_of_an_address_learns_about_the_account(db: PgPool) {
         .collect();
     assert_eq!(subjects[0], "You already have an account");
     assert_eq!(subjects[1], "Set a new password");
-    // An unconfirmed account can only confirm its address.
+    // An unconfirmed account gets the link that confirms its address.
     let waiting = mail::inbox(&unconfirmed).await;
     assert_eq!(waiting.len(), 2);
     assert_eq!(waiting[0].subject, "Confirm your email address");
@@ -150,7 +150,7 @@ async fn no_answer_waits_for_the_email(db: PgPool) {
         "/api/v1/auth/resend",
     ] {
         for email in &addresses {
-            let body = json!({ "email": email, "password": PASSWORD });
+            let body = json!({ "email": email });
             let answer = tokio::time::timeout(Duration::from_secs(5), api.post(path, body));
 
             assert_eq!(
@@ -175,7 +175,7 @@ async fn a_closed_signup_answers_alike_and_creates_nothing(db: PgPool) {
     let (allowed, stranger) = (new_address(), new_address());
     let api = closed(db.clone(), &allowed.to_uppercase());
     let register = |email: &str| {
-        let body: Value = json!({ "email": email, "password": PASSWORD });
+        let body: Value = json!({ "email": email });
         api.post("/api/v1/auth/register", body)
     };
 
@@ -192,22 +192,4 @@ async fn a_closed_signup_answers_alike_and_creates_nothing(db: PgPool) {
         .await
         .unwrap();
     assert_eq!(accounts, [allowed]);
-}
-
-#[sqlx::test]
-async fn a_later_registration_does_not_change_the_password_of_a_link(db: PgPool) {
-    let api = Api::new(db);
-    let email = new_address();
-    api.register(&email, PASSWORD).await;
-    let own_link = mail::inbox(&email).await[0].token("verify");
-
-    api.register(&email, "a password of a stranger").await;
-    let confirmed = api
-        .post("/api/v1/auth/verify", json!({ "token": own_link }))
-        .await;
-
-    assert_eq!(confirmed.status(), 204);
-    let stranger = api.try_login(&email, "a password of a stranger").await;
-    assert_eq!(stranger.status(), 401);
-    api.login(&email, PASSWORD).await;
 }

@@ -27,7 +27,7 @@ const API_REPLENISH: Duration = Duration::from_millis(100);
 const DRAIN_LIMIT: Duration = Duration::from_secs(8);
 
 pub fn router(state: AppState) -> Router {
-    let (api, _) = features::routes().split_for_parts();
+    let api = features::api(&state);
     assemble(state, api)
 }
 

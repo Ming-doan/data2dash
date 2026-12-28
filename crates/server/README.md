@@ -26,6 +26,7 @@ All settings are environment variables.
 | `D2D_APP_SOCKETS_MAX_PER_ACCOUNT`    | no       | Open `/ws/app` websockets of one account, default `20`                                                 |
 | `D2D_RUNNER_SOCKETS_MAX`             | no       | Open `/ws/runner` websockets in total, default `1000`                                                  |
 | `D2D_RUNNER_SOCKETS_MAX_PER_ADDRESS` | no       | Open `/ws/runner` websockets from one address, default `20`                                            |
+| `D2D_PASSWORD_HASHES_MAX`            | no       | Passwords hashed at the same time, each with 19 MiB. Default: the cores, at most `4`                   |
 | `D2D_LOG`                            | no       | Log levels, default `info`. Libraries never log below `info`, because they would write secrets         |
 
 The server stops at start when a required value is missing or wrong. It applies the migrations before it listens.
@@ -34,25 +35,28 @@ The server stops at start when a required value is missing or wrong. It applies 
 
 All routes are under `/api/v1/auth`. The OpenAPI file has the exact bodies.
 
-| Route                   | What it does                                      |
-| ----------------------- | ------------------------------------------------- |
-| `POST /register`        | Creates an account and emails a confirmation link |
-| `POST /verify`          | Confirms the address with the token of the link   |
-| `POST /resend`          | Emails a new confirmation link                    |
-| `POST /login`           | Starts a session and sets its cookie              |
-| `POST /logout`          | Ends the session                                  |
-| `GET /me`               | The logged-in account                             |
-| `POST /forgot-password` | Emails a link for a new password                  |
-| `POST /reset-password`  | Sets the new password and ends all sessions       |
-| `POST /password`        | Changes the password and ends all other sessions  |
-| `GET /sessions`         | Lists the sessions                                |
-| `DELETE /sessions`      | Ends all other sessions                           |
-| `DELETE /sessions/{id}` | Ends one session                                  |
+| Route                   | Login | What it does                                                |
+| ----------------------- | ----- | ----------------------------------------------------------- |
+| `POST /register`        | no    | Takes an address and emails a confirmation link             |
+| `POST /verify`          | no    | Takes the token and a password, confirms and logs in        |
+| `POST /resend`          | no    | Emails a new confirmation link                              |
+| `POST /login`           | no    | Starts a session and sets its cookie                        |
+| `POST /logout`          | no    | Ends the session of the cookie and clears it                |
+| `POST /forgot-password` | no    | Emails a link for a new password, or to confirm the address |
+| `POST /reset-password`  | no    | Sets the new password and ends all sessions                 |
+| `GET /me`               | yes   | The logged-in account                                       |
+| `POST /password`        | yes   | Changes the password and ends all other sessions            |
+| `GET /sessions`         | yes   | Lists the sessions                                          |
+| `DELETE /sessions`      | yes   | Ends all other sessions                                     |
+| `DELETE /sessions/{id}` | yes   | Ends one session                                            |
 
-- A handler for logged-in users takes `CurrentUser` as an argument. A websocket also closes when `session_ended` returns, with code 1008.
+- An account has no password before its address is proven, so nobody can prepare an account for somebody else. A confirmation that succeeds ends every other open link of the account.
+- Addresses are compared in lower case. Before the `@` only ASCII is accepted. The domain is stored in its IDNA ASCII form.
+- Routes are private unless `features/mod.rs` puts them in `public_routes`. The router refuses a visitor on the private ones, and `tests/login_required.rs` lists every operation.
+- A handler takes `CurrentUser` as an argument to learn who is logged in. A websocket also closes when `session_ended` returns, with code 1008.
 - The email links are `<D2D_PUBLIC_URL>/verify#token=…` and `<D2D_PUBLIC_URL>/reset-password#token=…`. The part after `#` reaches no server log.
 - Email is in the language of `Accept-Language`, English or Vietnamese.
-- `register`, `resend` and `forgot-password` always answer `202`, also when they send nothing. So nobody learns which addresses have an account or may register.
+- `register`, `resend` and `forgot-password` answer a valid address with `202`, also when they send nothing. So nobody learns which addresses have an account or may register.
 - The session cookie is `Secure`. Browsers accept it over `https` and on `http://localhost`, so a server on another plain `http` address cannot keep anyone logged in.
 
 ## Requests that change data
@@ -77,7 +81,8 @@ The peer is what the server sees. With a proxy on the host and the server in Doc
 - API and websocket requests: 100 at once from one address, then 10 each second. An IPv6 address counts with its `/64` range.
 - Routes that take a password, a link token or an email address: 20 at once from one address, then one every 6 seconds.
 - Logins of one account: 10 at once from one network, then one every 90 seconds. After 100 attempts from all networks together, each network has 3, then one every 5 minutes. A network that has not tried yet can always log in.
-- Email to one address: 3 confirmation emails and 3 password emails at once, then one of each every 20 minutes.
+- Each of these limits for an account remembers 100,000 keys at most, and forgets idle ones each minute. A full limit forgets the keys that used the least, so a flood of new addresses locks nobody out.
+- Email to one address: `register`, `resend` and `forgot-password` each send 3 at once, then one every 20 minutes.
 - Passwords: 10 to 256 characters, and not on the list of common passwords. They are stored with argon2id.
 - `/ws/app`: at most 1000 open in total, 100 from one address and 20 of one account, all settings. One more is refused before the upgrade with `too_many_connections`: status 429 for the address or the account, 503 for the server. Raise the limit of one address for a large office behind one address, and check the limit of open files of the host when you raise the total.
 - `/ws/app`: messages from the browser up to 64 KiB, 64 messages or 1 MiB waiting for the browser. The server sends a ping and `{"type":"heartbeat"}` every 25 seconds, and drops a browser that is silent for 60 seconds.

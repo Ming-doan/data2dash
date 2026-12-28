@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use data2dash_server::{logging, state::AppState};
 use serde_json::json;
 use sqlx::PgPool;
-use support::accounts::{Api, PASSWORD, new_address};
+use support::accounts::{Api, PASSWORD, new_address, session_cookie};
 use tracing_subscriber::{EnvFilter, util::SubscriberInitExt};
 
 #[derive(Clone, Default)]
@@ -34,10 +34,9 @@ async fn account_secrets_never_reach_the_logs(db: PgPool) {
     let email = new_address();
     let new_password = "another long password";
 
-    api.register(&email, PASSWORD).await;
-    let confirm = support::mail::inbox(&email).await[0].token("verify");
-    api.post("/api/v1/auth/verify", json!({ "token": confirm }))
-        .await;
+    api.register(&email).await;
+    let confirm = api.confirm_token(&email).await;
+    let confirmed = session_cookie(&api.verify(&confirm, PASSWORD).await);
     let cookie = api.login(&email, PASSWORD).await;
     api.try_login(&email, "a wrong password").await;
     assert!(api.is_logged_in(&cookie).await);
@@ -54,12 +53,13 @@ async fn account_secrets_never_reach_the_logs(db: PgPool) {
     // A mail server that is down.
     let config = support::config(&[("D2D_SMTP_PORT", "1")]);
     let broken = Api::with(AppState::new(db, config));
-    broken.register(&new_address(), PASSWORD).await;
+    broken.register(&new_address()).await;
 
     let logs = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
     assert!(logs.contains(r#""route":"/api/v1/auth/login""#), "{logs}");
     assert!(logs.contains("could not send an email"), "{logs}");
-    let token = cookie.split_once('=').unwrap().1;
+    let token_of = |cookie: &str| cookie.split_once('=').unwrap().1.to_owned();
+    let (token, first_token) = (token_of(&cookie), token_of(&confirmed));
     for secret in [
         PASSWORD,
         new_password,
@@ -67,7 +67,8 @@ async fn account_secrets_never_reach_the_logs(db: PgPool) {
         "90210",
         confirm.as_str(),
         reset.as_str(),
-        token,
+        token.as_str(),
+        first_token.as_str(),
         "@example.com",
     ] {
         assert!(!logs.contains(secret), "{secret} is in the logs: {logs}");

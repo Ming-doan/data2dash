@@ -30,8 +30,7 @@ async fn main() -> ExitCode {
 }
 
 fn print_openapi() {
-    let (_, document) = features::routes().split_for_parts();
-    let json = document.to_pretty_json();
+    let json = features::openapi().to_pretty_json();
     println!(
         "{}",
         json.expect("the OpenAPI document can be written as JSON")

@@ -1,6 +1,7 @@
 //! Accounts with email and password, and their sessions. The server README lists the routes.
 
 mod address;
+mod capped_store;
 mod config;
 mod limits;
 mod login;
@@ -37,22 +38,18 @@ pub struct Accounts {
 }
 
 impl Accounts {
-    pub fn new() -> Self {
+    /// `password_hashes` is how many passwords are hashed at the same time.
+    pub fn new(password_hashes: usize) -> Self {
         Self {
-            passwords: Passwords::new(),
+            passwords: Passwords::new(password_hashes),
             limits: Limits::new(),
             session_ends: SessionEnds::new(),
         }
     }
 }
 
-impl Default for Accounts {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-pub fn routes() -> OpenApiRouter<AppState> {
+/// The routes of a visitor who is not logged in.
+pub fn public_routes() -> OpenApiRouter<AppState> {
     // These take a password, a link or an address, so a stranger could guess or send email.
     let guessable = OpenApiRouter::new()
         .routes(routes!(registration::register))
@@ -61,11 +58,21 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(login::login))
         .routes(routes!(recovery::forgot_password))
         .routes(routes!(recovery::reset_password))
+        .layer(rate_limit::per_client(REPLENISH, BURST));
+
+    // A logout without a session still clears the cookie.
+    OpenApiRouter::new()
+        .routes(routes!(login::logout))
+        .merge(guessable)
+}
+
+/// The routes that need a login.
+pub fn routes() -> OpenApiRouter<AppState> {
+    let guessable = OpenApiRouter::new()
         .routes(routes!(recovery::change_password))
         .layer(rate_limit::per_client(REPLENISH, BURST));
 
     OpenApiRouter::new()
-        .routes(routes!(login::logout))
         .routes(routes!(login::me))
         .routes(routes!(
             sessions::list_sessions,

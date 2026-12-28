@@ -55,12 +55,13 @@ async fn secrets_never_reach_the_logs(db: PgPool) {
         .unwrap();
 
     // The password has the wrong type, so the rejection of the body quotes it.
-    let (api, _) = features::routes().split_for_parts();
-    let api = api.route("/api/v1/sign-in/{token}", post(async |_: Json<SignIn>| ()));
+    let state = support::state(db.clone());
+    let api =
+        features::api(&state).route("/api/v1/sign-in/{token}", post(async |_: Json<SignIn>| ()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let sessions = db.clone();
-    let app = app::assemble(support::state(db), api);
+    let app = app::assemble(state, api);
     tokio::spawn(async move {
         axum::serve(
             listener,

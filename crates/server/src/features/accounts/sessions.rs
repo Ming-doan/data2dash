@@ -10,7 +10,10 @@ use time::OffsetDateTime;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{CurrentUser, queries};
+use super::{
+    CurrentUser, queries,
+    session::{self, SetCookie},
+};
 use crate::{
     error::{ApiError, ErrorBody},
     state::AppState,
@@ -79,10 +82,13 @@ pub(super) async fn end_session(
     State(state): State<AppState>,
     user: CurrentUser,
     Path(id): Path<Uuid>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(Option<SetCookie>, StatusCode), ApiError> {
     if !queries::delete_session(&state.db, user.id, id).await? {
         return Err(ApiError::from_status(StatusCode::NOT_FOUND));
     }
     state.accounts.session_ends.announce([id]);
-    Ok(StatusCode::NO_CONTENT)
+    // Ending the own session is a logout.
+    let cookie =
+        (id == user.session_id).then(|| session::with_cookie(session::clear_cookie(&state.config)));
+    Ok((cookie, StatusCode::NO_CONTENT))
 }

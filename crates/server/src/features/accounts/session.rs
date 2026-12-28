@@ -9,23 +9,29 @@ use axum::{
     extract::{FromRequestParts, Request},
     http::{
         HeaderMap, HeaderValue, StatusCode,
-        header::{COOKIE, SET_COOKIE},
+        header::{self, COOKIE, SET_COOKIE},
         request::Parts,
     },
     middleware::Next,
-    response::Response,
+    response::{AppendHeaders, Response},
 };
+use sqlx::PgExecutor;
 use tokio::{sync::broadcast, time::sleep};
 use uuid::Uuid;
 
-use super::{queries, token};
+use super::{
+    queries::{self, NewSession},
+    token,
+};
 use crate::{config::Config, error::ApiError, state::AppState};
 
-pub const LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// A session is renewed at most this often, to spare a write on every request.
 const RENEW_AFTER: Duration = Duration::from_secs(60 * 60);
 /// How often an open connection looks for an end that nobody announced.
 const RECHECK: Duration = Duration::from_secs(25);
+/// Enough to tell one browser from another in the list of sessions.
+const USER_AGENT_CHARACTERS: usize = 200;
 
 /// The logged-in user. A handler that takes it refuses everybody else with 401.
 #[derive(Clone)]
@@ -39,6 +45,10 @@ impl FromRequestParts<AppState> for CurrentUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        // The router has looked already, on every route behind the login.
+        if let Some(user) = parts.extensions.get::<Self>() {
+            return Ok(user.clone());
+        }
         let refuse = || ApiError::new(StatusCode::UNAUTHORIZED, "not_logged_in");
         let token = token_from(&parts.headers, &state.config).ok_or_else(refuse)?;
         let session =
@@ -53,11 +63,13 @@ impl FromRequestParts<AppState> for CurrentUser {
                 let _ = renewal.0.set(set_cookie(&state.config, token));
             }
         }
-        Ok(Self {
+        let user = Self {
             id: session.user_id,
             email: session.email,
             session_id: session.id,
-        })
+        };
+        parts.extensions.insert(user.clone());
+        Ok(user)
     }
 }
 
@@ -80,12 +92,47 @@ fn cookie(config: &Config, value: &str, max_age: u64) -> HeaderValue {
     cookie
 }
 
-pub fn set_cookie(config: &Config, token: &str) -> HeaderValue {
+fn set_cookie(config: &Config, token: &str) -> HeaderValue {
     cookie(config, token, LIFETIME.as_secs())
 }
 
 pub fn clear_cookie(config: &Config) -> HeaderValue {
     cookie(config, "", 0)
+}
+
+/// The part of an answer that sets or clears the cookie.
+pub type SetCookie = AppendHeaders<[(header::HeaderName, HeaderValue); 1]>;
+
+pub fn with_cookie(cookie: HeaderValue) -> SetCookie {
+    AppendHeaders([(header::SET_COOKIE, cookie)])
+}
+
+/// Starts a session and returns what sets its cookie, unless the password is no longer
+/// `password_hash`.
+pub async fn start(
+    db: impl PgExecutor<'_>,
+    config: &Config,
+    headers: &HeaderMap,
+    user_id: Uuid,
+    password_hash: &str,
+) -> Result<Option<SetCookie>, sqlx::Error> {
+    let token = token::generate();
+    let user_agent: String = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .chars()
+        .take(USER_AGENT_CHARACTERS)
+        .collect();
+    let new_session = NewSession {
+        user_id,
+        password_hash,
+        token_hash: &token::hash(&token),
+        user_agent: &user_agent,
+        lifetime_seconds: LIFETIME.as_secs_f64(),
+    };
+    let started = queries::create_session(db, new_session).await?;
+    Ok(started.then(|| with_cookie(set_cookie(config, &token))))
 }
 
 pub fn token_from<'a>(headers: &'a HeaderMap, config: &Config) -> Option<&'a str> {

@@ -51,18 +51,21 @@ fn confirm(language: Language) -> Words {
     match language {
         Language::En => Words {
             subject: "Confirm your email address",
-            intro: "Open this link to confirm your email address and finish your Data2Dash \
-                    account.",
-            action: "Confirm email address",
-            note: "The link works once, for 24 hours. If you did not register, ignore this email.",
+            intro: "Someone, probably you, asked for a Data2Dash account with this email \
+                    address. Open this link and choose a password to finish.",
+            action: "Choose a password",
+            note: "The link works once, for 24 hours. If it was not you, ignore this email. \
+                   Nothing happens: nobody can use an account with your address without this \
+                   link.",
         },
         Language::Vi => Words {
             subject: "Xác nhận địa chỉ email của bạn",
-            intro: "Mở liên kết này để xác nhận địa chỉ email và hoàn tất tài khoản Data2Dash \
-                    của bạn.",
-            action: "Xác nhận email",
-            note: "Liên kết chỉ dùng được một lần, trong 24 giờ. Nếu bạn không đăng ký, hãy bỏ \
-                   qua email này.",
+            intro: "Có người, có lẽ là bạn, muốn tạo tài khoản Data2Dash bằng địa chỉ email \
+                    này. Mở liên kết này và chọn mật khẩu để hoàn tất.",
+            action: "Chọn mật khẩu",
+            note: "Liên kết chỉ dùng được một lần, trong 24 giờ. Nếu không phải bạn, hãy bỏ qua \
+                   email này. Sẽ không có gì xảy ra: không có liên kết này, không ai dùng được \
+                   tài khoản với địa chỉ của bạn.",
         },
     }
 }
@@ -94,7 +97,7 @@ fn already_registered(language: Language) -> Words {
                     Data2Dash account.",
             action: "Log in",
             note: "If you forgot your password, ask for a new one on the login page. If this was \
-                   not you, ignore this email.",
+                   not you, ignore this email. Nothing happens to your account.",
         },
         Language::Vi => Words {
             subject: "Bạn đã có tài khoản",
@@ -102,7 +105,7 @@ fn already_registered(language: Language) -> Words {
                     khoản Data2Dash.",
             action: "Đăng nhập",
             note: "Nếu bạn quên mật khẩu, hãy yêu cầu mật khẩu mới ở trang đăng nhập. Nếu không \
-                   phải bạn, hãy bỏ qua email này.",
+                   phải bạn, hãy bỏ qua email này. Tài khoản của bạn không thay đổi.",
         },
     }
 }

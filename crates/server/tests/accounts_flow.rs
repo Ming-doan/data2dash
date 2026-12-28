@@ -6,7 +6,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use serde_json::json;
 use sqlx::PgPool;
 use support::{
-    accounts::{Api, PASSWORD, error, new_address},
+    accounts::{Api, PASSWORD, error, new_address, session_cookie},
     mail,
 };
 
@@ -35,25 +35,27 @@ async fn expire_links(db: &PgPool) {
 }
 
 #[sqlx::test]
-async fn an_account_is_confirmed_by_email_and_can_log_in(db: PgPool) {
+async fn an_account_is_confirmed_by_email_and_logged_in(db: PgPool) {
     let api = Api::new(db.clone());
     let email = new_address();
 
-    api.register(&email, PASSWORD).await;
+    api.register(&email).await;
     let early = api.try_login(&email, PASSWORD).await;
     assert_eq!(error(early).await, refused(401, "invalid_credentials"));
     assert_eq!(link_lifetime(&db).await, 24.0 * 60.0 * 60.0);
 
     let message = &mail::inbox(&email).await[0];
     assert_eq!(message.subject, "Confirm your email address");
+    assert!(message.text.contains("Nothing happens"));
     let token = message.token("verify");
     assert!(message.html.contains(&format!("/verify#token={token}\"")));
     assert!(message.html.contains("<html lang=\"en\">"));
 
-    let confirmed = api
-        .post("/api/v1/auth/verify", json!({ "token": token }))
-        .await;
-    assert_eq!(confirmed.status(), StatusCode::NO_CONTENT);
+    let confirmed = api.verify(&token, PASSWORD).await;
+    assert_eq!(confirmed.status(), StatusCode::OK);
+    let cookie = session_cookie(&confirmed);
+    assert_eq!(support::json(confirmed).await["email"], email);
+    assert!(api.is_logged_in(&cookie).await);
 
     let cookie = api
         .login(&format!("  {} ", email.to_uppercase()), PASSWORD)
@@ -66,35 +68,73 @@ async fn an_account_is_confirmed_by_email_and_can_log_in(db: PgPool) {
 async fn a_used_or_expired_confirmation_link_is_refused(db: PgPool) {
     let api = Api::new(db.clone());
     let (used, expired) = (new_address(), new_address());
-    let verify = |token: &str| api.post("/api/v1/auth/verify", json!({ "token": token }));
 
-    api.register(&used, PASSWORD).await;
-    let token = mail::inbox(&used).await[0].token("verify");
-    assert_eq!(verify(&token).await.status(), StatusCode::NO_CONTENT);
-    assert_eq!(
-        error(verify(&token).await).await,
-        refused(400, "link_invalid")
-    );
+    api.register(&used).await;
+    let token = api.confirm_token(&used).await;
+    assert_eq!(api.verify(&token, PASSWORD).await.status(), StatusCode::OK);
+    let second = api.verify(&token, NEW_PASSWORD).await;
+    assert_eq!(error(second).await, refused(400, "link_invalid"));
+    api.login(&used, PASSWORD).await;
 
-    api.register(&expired, PASSWORD).await;
-    let token = mail::inbox(&expired).await[0].token("verify");
+    api.register(&expired).await;
+    let token = api.confirm_token(&expired).await;
     expire_links(&db).await;
-    assert_eq!(
-        error(verify(&token).await).await,
-        refused(400, "link_invalid")
-    );
+    let late = api.verify(&token, PASSWORD).await;
+    assert_eq!(error(late).await, refused(400, "link_invalid"));
     let login = api.try_login(&expired, PASSWORD).await;
     assert_eq!(login.status(), StatusCode::UNAUTHORIZED);
 
-    // A new link for the same registration works.
+    // A new link works.
     let again = api
         .post("/api/v1/auth/resend", json!({ "email": expired }))
         .await;
     assert_eq!(again.status(), StatusCode::ACCEPTED);
     api.settled().await;
-    let token = mail::inbox(&expired).await[0].token("verify");
-    assert_eq!(verify(&token).await.status(), StatusCode::NO_CONTENT);
+    let token = api.confirm_token(&expired).await;
+    assert_eq!(api.verify(&token, PASSWORD).await.status(), StatusCode::OK);
     api.login(&expired, PASSWORD).await;
+}
+
+#[sqlx::test]
+async fn a_refused_password_does_not_use_up_a_confirmation_link(db: PgPool) {
+    let api = Api::new(db);
+    let email = new_address();
+    api.register(&email).await;
+    let token = api.confirm_token(&email).await;
+    let long = "long ".repeat(52);
+
+    for (password, code) in [
+        ("too short", "password_too_short"),
+        ("qwertyuiop", "password_too_common"),
+        (long.as_str(), "password_too_long"),
+    ] {
+        let answer = api.verify(&token, password).await;
+
+        assert_eq!(error(answer).await, refused(400, code), "{code}");
+    }
+    assert_eq!(api.verify(&token, PASSWORD).await.status(), StatusCode::OK);
+}
+
+#[sqlx::test]
+async fn of_two_confirmations_with_one_link_only_one_succeeds(db: PgPool) {
+    let api = Api::new(db.clone());
+    let email = new_address();
+    api.register(&email).await;
+    let token = api.confirm_token(&email).await;
+
+    let (first, second) = tokio::join!(
+        api.verify(&token, PASSWORD),
+        api.verify(&token, NEW_PASSWORD)
+    );
+
+    let mut statuses = [first.status().as_u16(), second.status().as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 400]);
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 1);
 }
 
 #[sqlx::test]
@@ -162,31 +202,38 @@ async fn of_two_requests_with_one_link_only_one_succeeds(db: PgPool) {
 #[sqlx::test]
 async fn a_link_for_one_purpose_does_not_serve_another(db: PgPool) {
     let api = Api::new(db);
-    let email = new_address();
-    api.register(&email, PASSWORD).await;
-    let confirm = mail::inbox(&email).await[0].token("verify");
+    let (waiting, confirmed) = (new_address(), new_address());
+    api.register(&waiting).await;
+    api.account(&confirmed, PASSWORD).await;
+    let confirm = api.confirm_token(&waiting).await;
+    let reset = api.reset_token(&confirmed).await;
 
     let body = json!({ "token": confirm, "password": NEW_PASSWORD });
     let as_reset = api.post("/api/v1/auth/reset-password", body).await;
+    let as_confirmation = api.verify(&reset, NEW_PASSWORD).await;
 
     assert_eq!(error(as_reset).await, refused(400, "link_invalid"));
+    assert_eq!(error(as_confirmation).await, refused(400, "link_invalid"));
 }
 
 #[sqlx::test]
-async fn weak_passwords_and_broken_addresses_are_refused(db: PgPool) {
+async fn broken_addresses_are_refused(db: PgPool) {
     let api = Api::new(db.clone());
-    let long = "long ".repeat(52);
 
-    for (email, password, code) in [
-        ("ada@example.com", "too short", "password_too_short"),
-        ("ada@example.com", "qwertyuiop", "password_too_common"),
-        ("ada@example.com", long.as_str(), "password_too_long"),
-        ("ada", PASSWORD, "invalid_email"),
+    for email in [
+        "ada",
+        "ada\u{200b}@example.com",
+        "ａｄａ@example.com",
+        "üser@example.com",
     ] {
-        let body = json!({ "email": email, "password": password });
+        let body = json!({ "email": email });
         let answer = api.post("/api/v1/auth/register", body).await;
 
-        assert_eq!(error(answer).await, refused(400, code), "{code}");
+        assert_eq!(
+            error(answer).await,
+            refused(400, "invalid_email"),
+            "{email}"
+        );
     }
     let accounts: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
         .fetch_one(&db)
@@ -199,7 +246,7 @@ async fn weak_passwords_and_broken_addresses_are_refused(db: PgPool) {
 async fn emails_follow_the_language_of_the_request(db: PgPool) {
     let api = Api::new(db);
     let email = new_address();
-    let body = json!({ "email": email, "password": PASSWORD });
+    let body = json!({ "email": email });
     let request = Request::builder()
         .method(Method::POST)
         .uri("/api/v1/auth/register")
@@ -215,6 +262,7 @@ async fn emails_follow_the_language_of_the_request(db: PgPool) {
     let message = &mail::inbox(&email).await[0];
     assert_eq!(message.subject, "Xác nhận địa chỉ email của bạn");
     assert!(message.text.contains("trong 24 giờ"));
+    assert!(message.text.contains("Sẽ không có gì xảy ra"));
     assert!(message.html.contains("<html lang=\"vi\">"));
-    assert!(message.html.contains("Xác nhận email</a>"));
+    assert!(message.html.contains("Chọn mật khẩu</a>"));
 }

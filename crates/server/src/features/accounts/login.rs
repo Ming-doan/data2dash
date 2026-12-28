@@ -3,26 +3,22 @@
 use axum::{
     Extension, Json,
     extract::State,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::AppendHeaders,
+    http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
-    CurrentUser, address, password,
-    queries::{self, NewSession},
-    session, token,
+    CurrentUser, address, password, queries,
+    session::{self, SetCookie},
+    token,
 };
 use crate::{
     error::{ApiError, ErrorBody},
     http::client_ip::ClientIp,
     state::AppState,
 };
-
-/// Enough to tell one browser from another in the list of sessions.
-const USER_AGENT_CHARACTERS: usize = 200;
 
 #[derive(Deserialize, ToSchema)]
 pub struct Credentials {
@@ -32,14 +28,8 @@ pub struct Credentials {
 
 #[derive(Serialize, ToSchema)]
 pub struct Account {
-    id: Uuid,
-    email: String,
-}
-
-type SetCookie = AppendHeaders<[(header::HeaderName, HeaderValue); 1]>;
-
-fn with_cookie(cookie: HeaderValue) -> SetCookie {
-    AppendHeaders([(header::SET_COOKIE, cookie)])
+    pub(super) id: Uuid,
+    pub(super) email: String,
 }
 
 /// One answer for a wrong password, an unknown address and an unconfirmed account.
@@ -78,26 +68,10 @@ pub(super) async fn login(
         return Err(invalid_credentials());
     };
 
-    let token = token::generate();
-    let user_agent: String = headers
-        .get(header::USER_AGENT)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .chars()
-        .take(USER_AGENT_CHARACTERS)
-        .collect();
-    let new_session = NewSession {
-        user_id: id,
-        password_hash: &password_hash,
-        token_hash: &token::hash(&token),
-        user_agent: &user_agent,
-        lifetime_seconds: session::LIFETIME.as_secs_f64(),
-    };
-    if !queries::create_session(&state.db, new_session).await? {
-        return Err(invalid_credentials());
-    }
-    let cookie = session::set_cookie(&state.config, &token);
-    Ok((with_cookie(cookie), Json(Account { id, email })))
+    let cookie = session::start(&state.db, &state.config, &headers, id, &password_hash)
+        .await?
+        .ok_or_else(invalid_credentials)?;
+    Ok((cookie, Json(Account { id, email })))
 }
 
 /// Ends the session of the cookie. Without one there is nothing to do.
@@ -114,8 +88,8 @@ pub(super) async fn logout(
         let ended = queries::delete_session_by_token(&state.db, &token::hash(token)).await?;
         state.accounts.session_ends.announce(ended);
     }
-    let cookie = session::clear_cookie(&state.config);
-    Ok((StatusCode::NO_CONTENT, with_cookie(cookie)))
+    let cookie = session::with_cookie(session::clear_cookie(&state.config));
+    Ok((StatusCode::NO_CONTENT, cookie))
 }
 
 /// The logged-in account.

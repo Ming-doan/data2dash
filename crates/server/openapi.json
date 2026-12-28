@@ -165,13 +165,13 @@
     },
     "/api/v1/auth/register": {
       "post": {
-        "summary": "Creates an account and emails a link that confirms the address. The answer is the same when\nthe address has an account or may not register.",
+        "summary": "Emails a link that creates the account. The answer is the same when the address has an\naccount or may not register.",
         "operationId": "register",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Registration"
+                "$ref": "#/components/schemas/EmailAddress"
               }
             }
           },
@@ -227,7 +227,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/PasswordReset"
+                "$ref": "#/components/schemas/TokenAndPassword"
               }
             }
           },
@@ -323,20 +323,28 @@
     },
     "/api/v1/auth/verify": {
       "post": {
-        "summary": "Confirms the address of the account that the link was made for.",
+        "summary": "Confirms the address with the token of the link, sets the password and logs in.",
         "operationId": "verify_email",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/LinkToken"
+                "$ref": "#/components/schemas/TokenAndPassword"
               }
             }
           },
           "required": true
         },
         "responses": {
-          "204": {},
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Account"
+                }
+              }
+            }
+          },
           "4XX": {
             "content": {
               "application/json": {
@@ -428,18 +436,6 @@
           }
         }
       },
-      "LinkToken": {
-        "type": "object",
-        "description": "The token from a link in an email.",
-        "required": [
-          "token"
-        ],
-        "properties": {
-          "token": {
-            "type": "string"
-          }
-        }
-      },
       "PasswordChange": {
         "type": "object",
         "required": [
@@ -451,36 +447,6 @@
             "type": "string"
           },
           "new_password": {
-            "type": "string"
-          }
-        }
-      },
-      "PasswordReset": {
-        "type": "object",
-        "required": [
-          "token",
-          "password"
-        ],
-        "properties": {
-          "password": {
-            "type": "string"
-          },
-          "token": {
-            "type": "string"
-          }
-        }
-      },
-      "Registration": {
-        "type": "object",
-        "required": [
-          "email",
-          "password"
-        ],
-        "properties": {
-          "email": {
-            "type": "string"
-          },
-          "password": {
             "type": "string"
           }
         }
@@ -514,6 +480,22 @@
           "user_agent": {
             "type": "string",
             "description": "What the browser said it is when it logged in."
+          }
+        }
+      },
+      "TokenAndPassword": {
+        "type": "object",
+        "description": "The token from a link in an email, and the new password.",
+        "required": [
+          "token",
+          "password"
+        ],
+        "properties": {
+          "password": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
           }
         }
       }

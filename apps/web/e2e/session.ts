@@ -30,7 +30,7 @@ export async function signIn(page: Page, serverUrl: string): Promise<void> {
       [path, JSON.stringify(body)] as const,
     )
 
-  expect(await post('register', { email, password })).toBe(202)
+  expect(await post('register', { email })).toBe(202)
   let token: string | undefined
   await expect
     .poll(async () => {
@@ -38,6 +38,6 @@ export async function signIn(page: Page, serverUrl: string): Promise<void> {
       return token
     })
     .toBeTruthy()
-  expect(await post('verify', { token })).toBe(204)
-  expect(await post('login', { email, password })).toBe(200)
+  // Confirming the address sets the password and logs in.
+  expect(await post('verify', { token, password })).toBe(200)
 }

@@ -6,23 +6,17 @@ use axum::{
     body::Body,
     http::{Method, Request, header},
 };
-use data2dash_server::{app, features};
+use data2dash_server::app;
 use sqlx::PgPool;
 
-/// Every address of the API that changes data, as the OpenAPI document lists them.
+/// Every address of the API that changes data.
 fn writes() -> Vec<(Method, String)> {
-    let (_, document) = features::routes().split_for_parts();
-    let document = serde_json::to_value(document).unwrap();
-    let mut writes = Vec::new();
-    for (path, operations) in document["paths"].as_object().unwrap() {
-        for method in operations.as_object().unwrap().keys() {
-            if method != "get" {
-                let method = method.to_uppercase().parse().unwrap();
-                writes.push((method, path.replace("{id}", &uuid::Uuid::nil().to_string())));
-            }
-        }
-    }
-    writes
+    let nil = uuid::Uuid::nil().to_string();
+    support::operations()
+        .into_iter()
+        .filter(|(method, _)| method != Method::GET)
+        .map(|(method, path)| (method, path.replace("{id}", &nil)))
+        .collect()
 }
 
 #[sqlx::test]

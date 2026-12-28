@@ -2,7 +2,7 @@
 CREATE TABLE users (
     id uuid PRIMARY KEY,
     email text NOT NULL UNIQUE,
-    -- NULL until the address is confirmed, so an unconfirmed account cannot log in.
+    -- Set together with `email_verified_at`, so an unconfirmed account cannot log in.
     password_hash text,
     email_verified_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now()
@@ -36,11 +36,8 @@ CREATE TABLE email_tokens (
     token_hash bytea PRIMARY KEY,
     user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     purpose text NOT NULL CHECK (purpose IN ('confirm', 'reset')),
-    -- The password that a confirmation link activates: the one of the registration it belongs to.
-    password_hash text,
     created_at timestamptz NOT NULL DEFAULT now(),
-    expires_at timestamptz NOT NULL,
-    CHECK ((purpose = 'confirm') = (password_hash IS NOT NULL))
+    expires_at timestamptz NOT NULL
 );
 
 CREATE INDEX email_tokens_user_id ON email_tokens (user_id);

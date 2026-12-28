@@ -3,7 +3,6 @@
 use std::{
     collections::HashSet,
     sync::{Arc, LazyLock},
-    thread::available_parallelism,
 };
 
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
@@ -45,7 +44,7 @@ pub fn accept(password: &str) -> Result<String, ApiError> {
     Ok(password)
 }
 
-/// Hashing takes 19 MiB and some milliseconds, so only as many run at once as there are cores.
+/// Hashing takes 19 MiB and some milliseconds, so only a few run at once.
 #[derive(Clone)]
 pub struct Passwords {
     running: Arc<Semaphore>,
@@ -54,10 +53,9 @@ pub struct Passwords {
 }
 
 impl Passwords {
-    pub fn new() -> Self {
-        let cores = available_parallelism().map_or(1, usize::from);
+    pub fn new(at_once: usize) -> Self {
         Self {
-            running: Arc::new(Semaphore::new(cores)),
+            running: Arc::new(Semaphore::new(at_once)),
             nobody: hash_now(&token::generate()).into(),
         }
     }
@@ -137,7 +135,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_password_of_a_hash_matches_it() {
-        let passwords = Passwords::new();
+        let passwords = Passwords::new(1);
         let hash = passwords.hash("correct horse".into()).await.unwrap();
         let matches = |password: &str, hash: Option<&str>| {
             passwords.matches(password.into(), hash.map(String::from))

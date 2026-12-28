@@ -116,8 +116,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Creates an account and emails a link that confirms the address. The answer is the same when
-         *     the address has an account or may not register.
+         * Emails a link that creates the account. The answer is the same when the address has an
+         *     account or may not register.
          */
         post: operations["register"];
         delete?: never;
@@ -204,7 +204,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Confirms the address of the account that the link was made for. */
+        /** Confirms the address with the token of the link, sets the password and logs in. */
         post: operations["verify_email"];
         delete?: never;
         options?: never;
@@ -239,21 +239,9 @@ export interface components {
             /** @description Translation key of the message for the user. */
             message_key: string;
         };
-        /** @description The token from a link in an email. */
-        LinkToken: {
-            token: string;
-        };
         PasswordChange: {
             current_password: string;
             new_password: string;
-        };
-        PasswordReset: {
-            password: string;
-            token: string;
-        };
-        Registration: {
-            email: string;
-            password: string;
         };
         Session: {
             /** Format: date-time */
@@ -266,6 +254,11 @@ export interface components {
             last_used_at: string;
             /** @description What the browser said it is when it logged in. */
             user_agent: string;
+        };
+        /** @description The token from a link in an email, and the new password. */
+        TokenAndPassword: {
+            password: string;
+            token: string;
         };
     };
     responses: never;
@@ -445,7 +438,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Registration"];
+                "application/json": components["schemas"]["EmailAddress"];
             };
         };
         responses: {
@@ -503,7 +496,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["PasswordReset"];
+                "application/json": components["schemas"]["TokenAndPassword"];
             };
         };
         responses: {
@@ -611,15 +604,17 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["LinkToken"];
+                "application/json": components["schemas"]["TokenAndPassword"];
             };
         };
         responses: {
-            204: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["Account"];
+                };
             };
             "4XX": {
                 headers: {

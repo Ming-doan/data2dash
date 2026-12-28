@@ -11,7 +11,7 @@ use super::{
     messages::{self, Notice},
     password,
     queries::{self, Purpose},
-    registration::{self, EmailAddress},
+    registration::{self, EmailAddress, TokenAndPassword},
     token,
 };
 use crate::{
@@ -22,12 +22,6 @@ use crate::{
 };
 
 const RESET_LIFETIME: Duration = Duration::from_secs(30 * 60);
-
-#[derive(Deserialize, ToSchema)]
-pub struct PasswordReset {
-    token: String,
-    password: String,
-}
 
 #[derive(Deserialize, ToSchema)]
 pub struct PasswordChange {
@@ -62,13 +56,9 @@ async fn send_link(state: &AppState, email: &str, language: Language) -> Result<
     let Some(account) = queries::find_account(&state.db, email).await? else {
         return Ok(());
     };
-    // An unconfirmed account can only confirm its address.
+    // An unconfirmed account has no password yet. The confirmation link lets its owner set one.
     if !account.confirmed {
-        if let Some(password_hash) = queries::latest_registration(&state.db, account.id).await? {
-            registration::send_confirmation(state, account.id, email, &password_hash, language)
-                .await?;
-        }
-        return Ok(());
+        return registration::send_confirmation(state, account.id, email, language).await;
     }
     let token = token::generate();
     queries::add_token(
@@ -76,7 +66,6 @@ async fn send_link(state: &AppState, email: &str, language: Language) -> Result<
         &token::hash(&token),
         account.id,
         Purpose::Reset,
-        None,
         RESET_LIFETIME.as_secs_f64(),
     )
     .await?;
@@ -93,12 +82,12 @@ async fn send_link(state: &AppState, email: &str, language: Language) -> Result<
 #[utoipa::path(
     post,
     path = "/api/v1/auth/reset-password",
-    request_body = PasswordReset,
+    request_body = TokenAndPassword,
     responses((status = NO_CONTENT), (status = "4XX", body = ErrorBody)),
 )]
 pub(super) async fn reset_password(
     State(state): State<AppState>,
-    Json(body): Json<PasswordReset>,
+    Json(body): Json<TokenAndPassword>,
 ) -> Result<StatusCode, ApiError> {
     // Before the link is used, so that a refused password does not cost it.
     let password = password::accept(&body.password)?;
@@ -109,9 +98,9 @@ pub(super) async fn reset_password(
     let user_id = queries::lock_token_owner(&mut tx, &token_hash)
         .await?
         .ok_or_else(registration::link_invalid)?;
-    queries::take_token(&mut tx, &token_hash, Purpose::Reset)
-        .await?
-        .ok_or_else(registration::link_invalid)?;
+    if !queries::take_token(&mut tx, &token_hash, Purpose::Reset).await? {
+        return Err(registration::link_invalid());
+    }
     queries::set_password(&mut tx, user_id, &password_hash).await?;
     queries::delete_tokens(&mut tx, user_id).await?;
     let ended = queries::delete_sessions(&mut *tx, user_id, None).await?;

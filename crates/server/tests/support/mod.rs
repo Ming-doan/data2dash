@@ -11,9 +11,9 @@ use axum::{
     Router,
     body::{Body, to_bytes},
     extract::ConnectInfo,
-    http::{Request, Response},
+    http::{Method, Request, Response},
 };
-use data2dash_server::{app, config::Config, state::AppState};
+use data2dash_server::{app, config::Config, features, state::AppState};
 use serde_json::Value;
 use sqlx::PgPool;
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -46,6 +46,19 @@ pub fn config(extra: &[(&str, &str)]) -> Config {
 
 pub fn state(db: PgPool) -> AppState {
     AppState::new(db, config(&[]))
+}
+
+/// Every operation of the API, as the OpenAPI document lists them.
+pub fn operations() -> Vec<(Method, String)> {
+    let document = serde_json::to_value(features::openapi()).unwrap();
+    let mut operations = Vec::new();
+    for (path, methods) in document["paths"].as_object().unwrap() {
+        for method in methods.as_object().unwrap().keys() {
+            let method = method.to_uppercase().parse().unwrap();
+            operations.push((method, path.clone()));
+        }
+    }
+    operations
 }
 
 /// Sends one request as if it came from `peer`.
