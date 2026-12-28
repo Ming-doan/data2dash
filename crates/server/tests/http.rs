@@ -151,9 +151,9 @@ async fn large_bodies_are_refused(db: PgPool) {
 
 #[sqlx::test]
 async fn landing_and_legal_pages_serve_when_present_while_app_routes_open_index(db: PgPool) {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("web-landing");
-    std::fs::create_dir_all(dir.join("assets")).unwrap();
-    std::fs::create_dir_all(dir.join("vi")).unwrap();
+    let dir = TestFolder::new();
+    std::fs::create_dir(dir.join("assets")).unwrap();
+    std::fs::create_dir(dir.join("vi")).unwrap();
     std::fs::write(dir.join("index.html"), "<title>app</title>").unwrap();
     std::fs::write(dir.join("landing.html"), "<title>landing-en</title>").unwrap();
     std::fs::write(dir.join("vi.html"), "<title>landing-vi</title>").unwrap();
