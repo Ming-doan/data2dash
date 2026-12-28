@@ -9,6 +9,12 @@ export function OverlaysSection() {
   const { t } = useI18n()
   const [dialogOpen, setDialogOpen] = createSignal(false)
   const [panel, setPanel] = createSignal<'left' | 'right'>()
+  const [docked, setDocked] = createSignal(false)
+  const savedQueries = () => (
+    <ul class="m-0 list-none divide-y divide-border rounded-sm border border-border p-0 font-mono text-xs">
+      <For each={SAVED_QUERIES}>{(name) => <li class="p-2.5">{name}</li>}</For>
+    </ul>
+  )
 
   return (
     <Section title={t('devUi.sections.overlays')}>
@@ -52,10 +58,28 @@ export function OverlaysSection() {
           title={t('devUi.labels.panelTitle')}
           description={t('devUi.labels.panelDesc')}
         >
-          <ul class="m-0 list-none divide-y divide-border rounded-sm border border-border p-0 font-mono text-xs">
-            <For each={SAVED_QUERIES}>{(name) => <li class="p-2.5">{name}</li>}</For>
-          </ul>
+          {savedQueries()}
         </SidePanel>
+      </Cell>
+
+      <Cell title={t('devUi.labels.dockedPanel')} wide>
+        <div class="flex h-72 w-full border border-border">
+          <div class="flex min-w-0 flex-1 flex-col items-start gap-3 p-4">
+            <Button onClick={() => setDocked(!docked())} data-testid="dev-docked-panel-trigger">
+              {t('devUi.labels.toggleDockedPanel')}
+            </Button>
+            <Input label={t('devUi.labels.dockedPageField')} />
+          </div>
+          <SidePanel
+            mode="docked"
+            open={docked()}
+            onOpenChange={setDocked}
+            title={t('devUi.labels.panelTitle')}
+            description={t('devUi.labels.panelDesc')}
+          >
+            {savedQueries()}
+          </SidePanel>
+        </div>
       </Cell>
     </Section>
   )

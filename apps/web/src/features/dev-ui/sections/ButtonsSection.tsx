@@ -56,6 +56,9 @@ export function ButtonsSection() {
             {t('devUi.labels.action')}
           </Button>
           <Button href="/dev/ui">{t('devUi.labels.linkButton')}</Button>
+          <Button href="https://example.com" target="_blank">
+            {t('devUi.labels.newTabButton')}
+          </Button>
         </div>
       </Cell>
 

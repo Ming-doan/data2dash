@@ -46,6 +46,7 @@ export const devUiVi: MatchDictionary<typeof devUiEn> = {
       disabled: 'Vô hiệu',
       loading: 'Đang tải',
       linkButton: 'Liên kết',
+      newTabButton: 'Mở trong tab mới',
       longButton: 'Xuất báo cáo doanh thu theo quý cho toàn bộ khu vực',
       longValue:
         'Phân tích tăng trưởng doanh thu theo khu vực miền Bắc, miền Trung và miền Nam năm 2026',
@@ -107,6 +108,9 @@ export const devUiVi: MatchDictionary<typeof devUiEn> = {
       openRightPanel: 'Mở bảng bên phải',
       panelTitle: 'Truy vấn đã lưu',
       panelDesc: 'Chọn một truy vấn để mở.',
+      dockedPanel: 'Bảng cạnh gắn vào trang',
+      toggleDockedPanel: 'Hiện hoặc ẩn bảng',
+      dockedPageField: 'Trang vẫn dùng được',
       stepLive: 'Ba bước',
       stepError: 'Lỗi khi đang lưu',
       step1Title: 'Chi tiết',

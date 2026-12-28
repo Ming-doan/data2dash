@@ -43,6 +43,7 @@ export const devUiEn = {
       disabled: 'Disabled',
       loading: 'Loading',
       linkButton: 'Link',
+      newTabButton: 'Opens a new tab',
       longButton: 'Export the quarterly revenue summary for all regions',
       longValue:
         'Revenue growth by region for the north, the centre and the south of the country in 2026',
@@ -104,6 +105,9 @@ export const devUiEn = {
       openRightPanel: 'Open right panel',
       panelTitle: 'Saved queries',
       panelDesc: 'Choose a query to open.',
+      dockedPanel: 'Docked side panel',
+      toggleDockedPanel: 'Show or hide the panel',
+      dockedPageField: 'The page stays usable',
       stepLive: 'Three steps',
       stepError: 'Error while saving',
       step1Title: 'Details',

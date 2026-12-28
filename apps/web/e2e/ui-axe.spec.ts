@@ -1,5 +1,5 @@
 import AxeBuilder from '@axe-core/playwright'
-import { expect, type Page, test } from '@playwright/test'
+import { expect, type Locator, type Page, test } from '@playwright/test'
 import { type RunningServer, startViteDevServer } from './server'
 import { signIn } from './session'
 import { openDevUi, screenshot } from './uiPage'
@@ -100,6 +100,15 @@ for (const theme of ['light', 'dark'] as const) {
       () => page.getByTestId('dev-left-panel-trigger').click(),
       'dialog',
     )
+    await page.getByTestId('dev-docked-panel-trigger').click()
+    const docked = page.getByRole('complementary')
+    await expect(docked).toBeVisible()
+    await expectAccessible(page, `${theme} docked panel`, 'aside')
+    await docked.scrollIntoViewIfNeeded()
+    await screenshot(page, `${theme}-panel-docked`)
+    await page.getByTestId('dev-docked-panel-trigger').click()
+    await expect(docked).toHaveCount(0)
+
     await checkPopup(
       page,
       `${theme}-tooltip`,
@@ -110,8 +119,7 @@ for (const theme of ['light', 'dark'] as const) {
     for (const variant of ['info', 'ok', 'warn', 'err']) {
       await page.getByTestId(`dev-toast-${variant}`).click()
     }
-    // Kobalte shows three toasts at a time and keeps the others waiting.
-    await expect(page.getByRole('region').getByRole('status')).toHaveCount(3)
+    await expect(page.getByRole('region').getByRole('status')).toHaveCount(4)
     await expectAccessible(page, `${theme} toasts`, '[role="region"]')
     await screenshot(page, `${theme}-toasts`)
 
@@ -131,6 +139,18 @@ for (const theme of ['light', 'dark'] as const) {
     await expectAccessible(page, `${theme} not found`)
   })
 }
+
+test('page headings start where the text of the cells starts', async ({ page }) => {
+  await signIn(page, server.url)
+  const left = async (locator: Locator) => (await locator.boundingBox())?.x
+  await page.goto(server.url)
+  const fact = page.getByTestId('server-status').locator('div > div').first()
+  expect(await left(page.getByRole('heading', { level: 1 }))).toBe(await left(fact))
+
+  await openDevUi(page, server.url)
+  const cell = page.getByRole('heading', { level: 3 }).first()
+  expect(await left(page.getByRole('heading', { level: 1 }))).toBe(await left(cell))
+})
 
 test('Vietnamese texts pass axe and nothing is wider than the page', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 })
