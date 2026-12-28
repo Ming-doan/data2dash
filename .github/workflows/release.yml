@@ -268,11 +268,20 @@ jobs:
             src_args+=("${IMAGE_REPO}@sha256:${digest}")
           done
 
-          docker buildx imagetools create "${tag_args[@]}" "${src_args[@]}"
-          primary_tag="${tags[0]}"
-          manifest_digest="$(docker buildx imagetools inspect "$primary_tag" --format '{{.Manifest.Digest}}')"
+          metadata="${RUNNER_TEMP}/manifest.json"
+          docker buildx imagetools create --metadata-file "$metadata" "${tag_args[@]}" "${src_args[@]}"
+          manifest_digest="$(jq -er '."containerimage.descriptor".digest' "$metadata")"
           echo "digest=${manifest_digest}" >> "$GITHUB_OUTPUT"
-          docker buildx imagetools inspect "$primary_tag"
+
+          # Just after the push, the registry can still answer "not found".
+          for attempt in 1 2 3 4 5; do
+            if docker buildx imagetools inspect "${IMAGE_REPO}@${manifest_digest}"; then
+              exit 0
+            fi
+            sleep $((attempt * 5))
+          done
+          echo "The registry does not return ${IMAGE_REPO}@${manifest_digest}." >&2
+          exit 1
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
