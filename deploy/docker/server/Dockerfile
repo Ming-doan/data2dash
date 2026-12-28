@@ -52,5 +52,8 @@ USER d2d
 ENV D2D_LISTEN_ADDR=0.0.0.0:8081
 ENV D2D_WEB_DIR=/app/web
 EXPOSE 8081
+# Healthy means that the database answers too.
+HEALTHCHECK --interval=10s --timeout=5s --start-period=30s \
+    CMD curl -fsS "http://127.0.0.1:${D2D_LISTEN_ADDR##*:}/readyz" || exit 1
 
 ENTRYPOINT ["/usr/local/bin/data2dash-server"]
