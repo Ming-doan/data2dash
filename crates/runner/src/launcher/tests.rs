@@ -68,6 +68,11 @@ async fn child_receives_only_allowlisted_env_and_hardened_process_state() {
         assert!(matches!(err, LaunchError::InvalidEnvKey(_)));
     }
 
+    // Host unit tests share the caller UID (and its existing runner/cargo threads), so give
+    // RLIMIT_NPROC headroom for the shell to fork `grep`, while still verifying it is applied.
+    let mut limits = ResourceLimits::sandbox_default();
+    limits.max_processes = 4096;
+
     let out = launcher
         .run_output(
             LaunchSpec {
@@ -79,7 +84,7 @@ async fn child_receives_only_allowlisted_env_and_hardened_process_state() {
                 ],
                 cwd: cwd.clone(),
                 env: vec![("CUSTOM_ALLOW".to_owned(), Zeroizing::new("ok-val".to_owned()))],
-                limits: ResourceLimits::sandbox_default(),
+                limits,
             },
             CancellationToken::new(),
         )
@@ -102,7 +107,7 @@ async fn child_receives_only_allowlisted_env_and_hardened_process_state() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("Max processes             64                   64"),
+        stdout.contains("Max processes             4096                 4096"),
         "{stdout}"
     );
 }
