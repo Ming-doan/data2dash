@@ -33,6 +33,7 @@ check:
     pnpm exec biome ci
     pnpm --recursive typecheck
     cargo deny check
+    pnpm audit --audit-level moderate
 
 # Run the Rust and web unit tests
 test:
@@ -41,17 +42,87 @@ test:
 
 # Run integration tests (Docker / testcontainers)
 test-integration:
-    cargo test --workspace --locked -- --ignored
+    #!/usr/bin/env sh
+    set -eu
+    tmp=$(mktemp)
+    trap 'rm -f "$tmp"' EXIT
+    cargo test --workspace --locked -- --ignored | tee "$tmp"
+    total=$(sed -n 's/^running \([0-9][0-9]*\) test.*/\1/p' "$tmp" | awk '{ s += $1 } END { print s + 0 }')
+    if [ "$total" -eq 0 ]; then
+        echo "Notice: integration-test ran 0 tests (no #[ignore] integration tests exist yet)."
+    fi
+
+[private]
+_e2e action:
+    #!/usr/bin/env sh
+    set -eu
+    configs=$(find . -not -path '*/node_modules/*' -not -path '*/target/*' -not -path '*/.git/*' -name 'playwright.config.*' | sort)
+    e2e_pkgs=$(find . -not -path '*/node_modules/*' -not -path '*/target/*' -not -path '*/.git/*' -name 'package.json' -exec grep -lE '"e2e"[[:space:]]*:|"test:e2e"[[:space:]]*:' {} + | sort || true)
+    if [ -z "$configs" ] && [ -z "$e2e_pkgs" ]; then
+        echo "No Playwright configuration or e2e script found yet; skipping."
+        exit 0
+    fi
+
+    find_pw_dir() {
+        search_dir="$1"
+        while true; do
+            if [ -f "${search_dir}/package.json" ] && pnpm --dir "$search_dir" exec playwright --version >/dev/null 2>&1; then
+                echo "$search_dir"
+                return 0
+            fi
+            [ "$search_dir" = "." ] && break
+            search_dir=$(dirname "$search_dir")
+        done
+        for pkg in package.json apps/*/package.json; do
+            [ -f "$pkg" ] || continue
+            d=$(dirname "$pkg")
+            if pnpm --dir "$d" exec playwright --version >/dev/null 2>&1; then
+                echo "$d"
+                return 0
+            fi
+        done
+        return 1
+    }
+
+    if [ -n "$configs" ]; then
+        for cfg in $configs; do
+            pw_dir=$(find_pw_dir "$(dirname "$cfg")") || {
+                echo "Error: Playwright config '$cfg' found, but playwright is not installed." >&2
+                exit 1
+            }
+            cfg_abs="$(cd "$(dirname "$cfg")" && pwd)/$(basename "$cfg")"
+            if [ "{{ action }}" = "install" ]; then
+                pnpm --dir "$pw_dir" exec playwright install --with-deps chromium
+            else
+                pnpm --dir "$pw_dir" exec playwright test -c "$cfg_abs"
+            fi
+        done
+    else
+        for pkg in $e2e_pkgs; do
+            d=$(dirname "$pkg")
+            if [ "{{ action }}" = "install" ]; then
+                pnpm --dir "$d" exec playwright --version >/dev/null 2>&1 || {
+                    echo "Error: e2e script in '$pkg' found, but playwright is not installed." >&2
+                    exit 1
+                }
+                pnpm --dir "$d" exec playwright install --with-deps chromium
+            else
+                if grep -q '"e2e"[[:space:]]*:' "$pkg"; then
+                    pnpm --dir "$d" run e2e
+                else
+                    pnpm --dir "$d" run test:e2e
+                fi
+            fi
+        done
+    fi
+
+# Install Playwright Chromium browser when Playwright tests are configured
+e2e-install:
+    @just _e2e install
 
 # Run end-to-end Playwright tests when configured
 test-e2e:
-    #!/usr/bin/env sh
-    set -eu
-    if [ -f playwright.config.ts ] || [ -f apps/web/playwright.config.ts ] || [ -f e2e/playwright.config.ts ]; then
-        pnpm exec playwright test
-    else
-        echo "No Playwright configuration found yet; skipping."
-    fi
+    @just _e2e test
 
 # Verify generated API client types and offline query data match source (#5 fills this)
 gen-check:
