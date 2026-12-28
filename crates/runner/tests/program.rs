@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Command, Stdio},
     sync::Arc,
@@ -14,7 +14,9 @@ use data2dash_protocol::{
     limits::Timing,
     transport::{Frame, Transport, TransportError},
 };
-use data2dash_runner::{client::Status, health::HealthServer, identity::IdentityFiles};
+use data2dash_runner::{
+    client::Status, health::HealthServer, identity::IdentityFiles, secrets::SecretStore,
+};
 use futures_util::{SinkExt, stream};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -182,4 +184,67 @@ fn wrong_settings_and_damaged_files_are_explained() {
     let damaged = failure(&mut program(&folder, CODE));
     assert!(damaged.contains("identity.json is damaged"), "{damaged}");
     assert_eq!(fs::read(&file).unwrap(), content[..content.len() / 2]);
+}
+
+#[test]
+fn login_reads_api_key_from_stdin_and_redacts_output() {
+    let folder = TestFolder::new();
+    let secret = "sk-ant-stdin-secret-999";
+
+    let layout = data2dash_runner::layout::DataLayout::init(&folder.0, None).unwrap();
+    let dummy_claude = layout.agent_bin_dir().join("claude");
+    fs::write(&dummy_claude, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dummy_claude, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_data2dash-runner"))
+        .args([
+            "login",
+            "--non-interactive",
+            "--agent",
+            "claude",
+            "--auth",
+            "api-key",
+            "--api-key-stdin",
+            "--skip-verify",
+        ])
+        .env_clear()
+        .env("D2D_DATA_DIR", &folder.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{secret}\n").as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !combined.contains(secret),
+        "secret leaked in output: {combined}"
+    );
+
+    let store = SecretStore::open(&layout.secrets_dir()).unwrap();
+    let loaded = store.get("ai", "anthropic_api_key").unwrap().unwrap();
+    assert_eq!(loaded.as_bytes(), secret.as_bytes());
+
+    let cfg = fs::read_to_string(layout.state_dir().join("ai-config.json")).unwrap();
+    assert!(!cfg.contains(secret), "secret leaked in ai-config.json");
 }
