@@ -4,6 +4,7 @@ import type { shellEn } from './en'
 export const shellVi: MatchDictionary<typeof shellEn> = {
   shell: {
     brand: 'Data2Dash',
+    back: 'Quay lại',
     nav: {
       label: 'Điều hướng chính',
       home: 'Trang chủ',

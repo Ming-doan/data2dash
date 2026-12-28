@@ -74,7 +74,7 @@ describe('App shell', () => {
     }
   })
 
-  it('renders the shell, not-found route, and switches theme and language live', () => {
+  it('renders the shell, back control + logo in top-left, not-found route, and switches theme and language live', async () => {
     const container = document.createElement('div')
     const dispose = render(
       () => <App history={memoryHistory('/does-not-exist')} autoConnectSocket={false} />,
@@ -83,24 +83,39 @@ describe('App shell', () => {
 
     try {
       flush()
-      expect(container.querySelector('.d2d-brand')?.textContent).toContain('Data2Dash')
+      expect(container.querySelector('[data-testid="topbar-logo"]')?.textContent).toBe('Data2Dash')
+      const topbarStart = container.querySelector('[data-testid="topbar-start"]')
+      expect(topbarStart?.querySelector('[data-testid="topbar-back"]')).toBeTruthy()
+      expect(topbarStart?.querySelector('[data-testid="topbar-logo"]')).toBeTruthy()
       expect(container.querySelector('[data-testid="not-found-page"] h1')?.textContent).toBe(
         'Page not found',
       )
 
-      const themeSelect = container.querySelector(
+      const themeTrigger = container.querySelector(
         '[data-testid="theme-select"]',
-      ) as HTMLSelectElement
-      themeSelect.value = 'dark'
-      themeSelect.dispatchEvent(new Event('change', { bubbles: true }))
+      ) as HTMLButtonElement
+      themeTrigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      await Promise.resolve()
+      flush()
+      const darkOption = [...document.body.querySelectorAll('[role="option"]')].find((el) =>
+        el.textContent?.includes('Dark'),
+      ) as HTMLElement | undefined
+      darkOption?.click()
+      await Promise.resolve()
       flush()
       expect(document.documentElement.dataset.theme).toBe('dark')
 
-      const localeSelect = container.querySelector(
+      const localeTrigger = container.querySelector(
         '[data-testid="locale-select"]',
-      ) as HTMLSelectElement
-      localeSelect.value = 'vi'
-      localeSelect.dispatchEvent(new Event('change', { bubbles: true }))
+      ) as HTMLButtonElement
+      localeTrigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      await Promise.resolve()
+      flush()
+      const viOption = [...document.body.querySelectorAll('[role="option"]')].find((el) =>
+        el.textContent?.includes('Vietnamese'),
+      ) as HTMLElement | undefined
+      viOption?.click()
+      await Promise.resolve()
       flush()
       expect(container.querySelector('[data-testid="not-found-page"] h1')?.textContent).toBe(
         'Không tìm thấy trang',

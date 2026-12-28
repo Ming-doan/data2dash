@@ -1,6 +1,7 @@
 export const shellEn = {
   shell: {
     brand: 'Data2Dash',
+    back: 'Back',
     nav: {
       label: 'Main navigation',
       home: 'Home',
