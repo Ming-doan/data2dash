@@ -7,27 +7,44 @@ use crate::error::ApiError;
 /// `CallError::Failed` first.
 impl From<CallError> for ApiError {
     fn from(error: CallError) -> Self {
-        let (status, code) = match &error {
-            CallError::Disconnected => (StatusCode::SERVICE_UNAVAILABLE, "runner_offline"),
-            CallError::Busy | CallError::TooSlow => {
-                (StatusCode::SERVICE_UNAVAILABLE, "runner_busy")
-            }
-            CallError::DeadlineExceeded => (StatusCode::GATEWAY_TIMEOUT, "runner_timeout"),
-            CallError::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
-            CallError::InvalidAnswer => (StatusCode::BAD_GATEWAY, "runner_error"),
+        match &error {
+            CallError::Disconnected => offline(),
+            CallError::Busy | CallError::TooSlow => busy(),
+            CallError::DeadlineExceeded => timeout(),
+            CallError::TooLarge => Self::from_status(StatusCode::PAYLOAD_TOO_LARGE),
+            CallError::InvalidAnswer => failed(),
             CallError::Failed(failure) => match failure.code.as_str() {
-                Failure::DEADLINE_EXCEEDED => (StatusCode::GATEWAY_TIMEOUT, "runner_timeout"),
-                Failure::OVERLOADED => (StatusCode::SERVICE_UNAVAILABLE, "runner_busy"),
-                Failure::UNKNOWN_KIND => (StatusCode::BAD_GATEWAY, "runner_outdated"),
+                Failure::DEADLINE_EXCEEDED => timeout(),
+                Failure::OVERLOADED => busy(),
+                Failure::UNKNOWN_KIND => outdated(),
                 _ => {
                     // The text comes from the runner and could hold data, so it is not logged.
                     tracing::warn!(
                         "a runner answered with an error that the feature does not know"
                     );
-                    (StatusCode::BAD_GATEWAY, "runner_error")
+                    failed()
                 }
             },
-        };
-        Self::new(status, code)
+        }
     }
+}
+
+fn offline() -> ApiError {
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "runner_offline")
+}
+
+fn busy() -> ApiError {
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "runner_busy")
+}
+
+fn timeout() -> ApiError {
+    ApiError::new(StatusCode::GATEWAY_TIMEOUT, "runner_timeout")
+}
+
+fn outdated() -> ApiError {
+    ApiError::new(StatusCode::BAD_GATEWAY, "runner_outdated")
+}
+
+fn failed() -> ApiError {
+    ApiError::new(StatusCode::BAD_GATEWAY, "runner_error")
 }
