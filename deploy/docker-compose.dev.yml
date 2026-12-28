@@ -1,0 +1,29 @@
+# Local development only. `just dev` starts and stops it.
+name: data2dash
+
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: data2dash
+      POSTGRES_PASSWORD: local-dev-only
+      POSTGRES_DB: data2dash
+    ports:
+      - "127.0.0.1:${D2D_DB_PORT:-5432}:5432"
+    volumes:
+      - db-data:/var/lib/postgresql
+    healthcheck:
+      # TCP, because the temporary server of the first start listens on the socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "data2dash", "-d", "data2dash"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  mail:
+    image: axllent/mailpit:v1.35.1
+    ports:
+      - "127.0.0.1:${D2D_SMTP_PORT:-1025}:1025"
+      - "127.0.0.1:${D2D_MAIL_UI_PORT:-8025}:8025"
+
+volumes:
+  db-data:

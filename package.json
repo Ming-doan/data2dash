@@ -1,0 +1,17 @@
+{
+  "name": "data2dash",
+  "private": true,
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@12.31.0",
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "24.24.0",
+      "onFail": "download"
+    }
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.12",
+    "concurrently": "^10.1.0"
+  }
+}
