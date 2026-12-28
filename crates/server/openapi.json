@@ -356,6 +356,180 @@
           }
         }
       }
+    },
+    "/api/v1/runners": {
+      "get": {
+        "summary": "The runners of the account, the oldest first. Revoked ones are left out.",
+        "operationId": "list_runners",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Runner"
+                  }
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Creates a runner and the code that pairs it.",
+        "operationId": "create_runner",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunnerName"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NewRunner"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/runners/{id}": {
+      "delete": {
+        "summary": "Disconnects a runner and never lets it back in. Its open code stops working too.",
+        "operationId": "revoke_runner",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "summary": "Gives a runner another name.",
+        "operationId": "rename_runner",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunnerName"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Runner"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/runners/{id}/pairing-code": {
+      "post": {
+        "summary": "Makes a new code for a runner that is not paired yet. The old code stops working.",
+        "operationId": "renew_pairing_code",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NewPairingCode"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -436,6 +610,39 @@
           }
         }
       },
+      "NewPairingCode": {
+        "type": "object",
+        "description": "Shown once. The server keeps only a hash.",
+        "required": [
+          "code",
+          "expires_at"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "example": "7Q2M-0XKD-93TB"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "NewRunner": {
+        "type": "object",
+        "required": [
+          "runner",
+          "pairing"
+        ],
+        "properties": {
+          "pairing": {
+            "$ref": "#/components/schemas/NewPairingCode"
+          },
+          "runner": {
+            "$ref": "#/components/schemas/Runner"
+          }
+        }
+      },
       "PasswordChange": {
         "type": "object",
         "required": [
@@ -450,6 +657,131 @@
             "type": "string"
           }
         }
+      },
+      "Runner": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "status",
+          "connected_twice",
+          "created_at",
+          "pairing_expires_at",
+          "paired_at",
+          "last_seen_at",
+          "software",
+          "keys"
+        ],
+        "properties": {
+          "connected_twice": {
+            "type": "boolean",
+            "description": "Two programs with the same keys took the connection from each other in the last minutes.\nSomebody copied the data folder of the runner."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "keys": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RunnerKeys",
+                "description": "Empty before the pairing."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_seen_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The start or the end of the last connection."
+          },
+          "name": {
+            "type": "string"
+          },
+          "paired_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "pairing_expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The end of the newest pairing code. Empty after the pairing."
+          },
+          "software": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The version of the runner program."
+          },
+          "status": {
+            "$ref": "#/components/schemas/RunnerStatus"
+          }
+        }
+      },
+      "RunnerKeys": {
+        "type": "object",
+        "description": "The public keys as the runner sent them, in base64. `docs/pairing.md` says how to check them.",
+        "required": [
+          "signing_key",
+          "sealing_key",
+          "sealing_key_signature",
+          "fingerprint"
+        ],
+        "properties": {
+          "fingerprint": {
+            "type": "string",
+            "description": "Of both keys. The log of the runner shows the same text."
+          },
+          "sealing_key": {
+            "type": "string",
+            "description": "X25519, for secrets that only the runner may read."
+          },
+          "sealing_key_signature": {
+            "type": "string",
+            "description": "The signature of the sealing key by the signing key."
+          },
+          "signing_key": {
+            "type": "string",
+            "description": "Ed25519."
+          }
+        }
+      },
+      "RunnerName": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "1 to 60 characters. Spaces around it are removed."
+          }
+        }
+      },
+      "RunnerStatus": {
+        "type": "string",
+        "enum": [
+          "not_paired",
+          "online",
+          "offline",
+          "update_needed"
+        ]
       },
       "Session": {
         "type": "object",

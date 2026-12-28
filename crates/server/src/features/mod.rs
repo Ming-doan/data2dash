@@ -36,8 +36,7 @@ fn public_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::with_openapi(ApiDoc::openapi())
         .merge(about::routes())
         .merge(accounts::public_routes())
-        // Runners have no login. The gateway checks each one itself.
-        .merge(runners::routes())
+        .merge(runners::public_routes())
 }
 
 /// The routes behind the login. One line per feature.
@@ -45,6 +44,7 @@ fn private_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .merge(accounts::routes())
         .merge(live::routes())
+        .merge(runners::routes())
 }
 
 /// The routes of all features, with the login in front of the private ones.

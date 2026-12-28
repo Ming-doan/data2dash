@@ -43,6 +43,7 @@ uuid.workspace = true
 [dev-dependencies]
 bytes.workspace = true
 data2dash-runner = { path = "../runner" }
+ed25519-dalek.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "test-util"] }
