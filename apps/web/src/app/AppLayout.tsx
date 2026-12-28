@@ -1,12 +1,22 @@
-import type { RouteSectionProps } from '@solidjs/router'
-import { createMemo, Errored, Loading } from 'solid-js'
+import { type RouteSectionProps, useInRouter, useNavigate } from '@solidjs/router'
+import { createEffect, createMemo, Errored, Loading, onSettled, Show } from 'solid-js'
 import type { WsConnectionState } from '../api/ws'
 import { useLiveSocket } from '../api/wsContext'
 import { translateSocketState } from '../api/wsLabel'
-import { Badge, type BadgeVariant, Select, ToastRegion, TopBar } from '../components'
+import { Badge, type BadgeVariant, Button, Select, ToastRegion, TopBar } from '../components'
+import { useOptionalAuth } from '../features/auth/context'
 import { type Locale, useI18n } from '../i18n/context'
 import { type ThemePreference, useTheme } from '../theme/context'
 import { ErrorPage } from './ErrorPage'
+
+const AUTH_PATHS = new Set([
+  '/login',
+  '/register',
+  '/check-email',
+  '/verify',
+  '/forgot-password',
+  '/reset-password',
+])
 
 function socketBadgeVariant(state: WsConnectionState): BadgeVariant {
   if (state === 'connected') return 'ok'
@@ -18,6 +28,30 @@ export function AppLayout(props: RouteSectionProps) {
   const { t, locale, setLocale } = useI18n()
   const { theme, setTheme } = useTheme()
   const liveSocket = useLiveSocket()
+  const auth = useOptionalAuth()
+  const navigate = useInRouter() ? useNavigate() : undefined
+
+  const isAuthRoute = createMemo(() => AUTH_PATHS.has(props.location.pathname))
+
+  onSettled(() => {
+    void auth?.ensureLoaded()
+  })
+
+  createEffect(
+    () => auth?.sessionExpired(),
+    (expired) => {
+      if (expired && auth && navigate) {
+        auth.clearSessionExpired()
+        navigate('/login?error=session_expired', { replace: true })
+      }
+    },
+  )
+
+  const handleLogout = async () => {
+    if (!auth) return
+    await auth.logout()
+    navigate?.('/login')
+  }
 
   const themeOptions = createMemo(() => [
     { value: 'system' as const, label: t('shell.theme.system') },
@@ -54,6 +88,31 @@ export function AppLayout(props: RouteSectionProps) {
         }
         actions={
           <>
+            <Show when={auth?.user()}>
+              {(account) => (
+                <div class="flex items-center gap-2" data-testid="topbar-account">
+                  <span
+                    class="max-w-48 truncate font-mono text-xs text-text-muted"
+                    data-testid="topbar-account-email"
+                  >
+                    {account().email}
+                  </span>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => void handleLogout()}
+                    data-testid="topbar-logout"
+                  >
+                    {t('auth.actions.logout')}
+                  </Button>
+                </div>
+              )}
+            </Show>
+            <Show when={auth && !auth.user() && !isAuthRoute()}>
+              <Button variant="secondary" size="sm" href="/login" data-testid="topbar-login">
+                {t('auth.actions.logIn')}
+              </Button>
+            </Show>
             <Badge
               variant={socketBadgeVariant(liveSocket.state())}
               dot
