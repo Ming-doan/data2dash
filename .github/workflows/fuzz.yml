@@ -17,7 +17,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: llvm-tools-preview
-      - uses: taiki-e/install-action@cargo-fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
       - name: Run cargo fuzz
         working-directory: crates/sqlguard
-        run: cargo fuzz run fuzz_check -- -max_total_time=60 -max_len=4096
+        env:
+          RUSTUP_TOOLCHAIN: nightly
+        run: cargo +nightly fuzz run fuzz_check -- -max_total_time=60 -max_len=4096
