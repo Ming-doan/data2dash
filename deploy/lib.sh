@@ -2,6 +2,8 @@
 # Shared by the scripts in this folder.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
+# A script sets it to go on while an update has not finished. Never taken from the environment.
+unfinished_ok=
 
 say() { printf '%s\n' "$*" >&2; }
 
@@ -30,8 +32,8 @@ stage_version() {
     ) && sync .env.next
 }
 
-# Checks .env and the network, and allows one of these scripts at a time. Only
-# `prepare --unfinished` goes on while an update has not finished.
+# Checks .env and the network, and allows one of these scripts at a time. It goes on while an
+# update has not finished only when the caller has set unfinished_ok.
 prepare() {
     [ -f .env ] || die "deploy/.env is missing. Copy .env.example to .env and fill it in."
     case $(stat -c %a .env) in
@@ -40,7 +42,7 @@ prepare() {
     esac
     exec 9<.
     flock -n 9 || die "Another deploy, backup or restore is running."
-    if [[ -f .update && ${1:-} != --unfinished ]]; then
+    if [[ -f .update && -z ${unfinished_ok:-} ]]; then
         die "The update to $(noted version) did not finish. Run ./deploy.sh --roll-back to undo it. Do not start the server before that."
     fi
     # Compose needs a version for every command, also before the first deploy.
@@ -72,7 +74,7 @@ compose() { docker compose "$@"; }
 # shell ignores them, so each Docker command runs in a session of its own.
 ignore_terminal() {
     trap '' HUP INT TERM PIPE
-    # shellcheck disable=SC2329 # Takes the place of docker in every later call.
+    # shellcheck disable=SC2317,SC2329 # Takes the place of docker in every later call.
     docker() { setsid --wait docker "$@"; }
 }
 

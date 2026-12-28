@@ -77,7 +77,8 @@ roll_back() {
 }
 
 if [[ $version == --roll-back ]]; then
-    prepare --unfinished
+    unfinished_ok=1
+    prepare
     [[ -f .update ]] || die "No update is unfinished. There is nothing to undo."
     roll_back
     exit 0
