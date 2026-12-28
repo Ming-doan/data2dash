@@ -3,7 +3,7 @@
 use std::{
     env, fs,
     os::unix::process::CommandExt,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, ExitCode},
 };
 
@@ -16,7 +16,10 @@ use data2dash_runner::launcher::{
 };
 use rustix::{
     fd::{AsFd, OwnedFd},
-    fs::{AtFlags, Mode, OFlags, chmodat, chownat, fchmod, fchown, mkdirat, openat},
+    fs::{
+        AtFlags, FileType, Mode, OFlags, chmodat, chownat, fchmod, fchown, mkdirat, openat, statat,
+        unlinkat,
+    },
     process::{
         DumpableBehavior, Pid, Resource, Rlimit, Signal, chdir, getpgrp, getpid, getppid,
         getrlimit, getuid, kill_process_group, set_dumpable_behavior, setpgid, setrlimit, umask,
@@ -260,18 +263,14 @@ fn cmd_init_layout(data_dir: &Path) -> Result<(), String> {
         drop(fd);
     }
 
-    // Temporarily claim agent/ as d2d 0700 so d2d can traverse and fix its children without CAP_DAC_OVERRIDE.
-    let agent_fd = ensure_subdir(&root_fd, "agent", 0o700, d2d_uid, d2d_gid)?;
+    // agent/ is d2d:agent 0750 so agent can traverse it without replacing empty/ or planting symlinks.
+    let agent_fd = ensure_subdir(&root_fd, "agent", 0o750, d2d_uid, agent_gid)?;
     for name in ["bin", "home", "tmp"] {
-        let child = ensure_subdir(&agent_fd, name, 0o700, d2d_uid, d2d_gid)?;
-        fchown(&child, Some(agent_uid), Some(agent_gid))
-            .map_err(|e| format!("chown agent/{name}: {e}"))?;
+        let child = ensure_subdir(&agent_fd, name, 0o700, agent_uid, agent_gid)?;
+        drop(child);
     }
     let empty_fd = ensure_subdir(&agent_fd, "empty", 0o550, d2d_uid, agent_gid)?;
     drop(empty_fd);
-
-    fchmod(&agent_fd, Mode::from_raw_mode(0o700)).map_err(|e| format!("chmod agent: {e}"))?;
-    fchown(&agent_fd, Some(agent_uid), Some(agent_gid)).map_err(|e| format!("chown agent: {e}"))?;
     Ok(())
 }
 
@@ -329,23 +328,38 @@ fn ensure_subdir<Fd: AsFd>(
     match mkdirat(&parent, name, Mode::from_raw_mode(mode & 0o777)) {
         Ok(()) => {}
         Err(rustix::io::Errno::EXIST) => {
-            // Reclaim ownership first in case mode is 0000/0700 under another UID.
-            chownat(
-                &parent,
-                name,
-                Some(Uid::from_raw(D2D_UID)),
-                Some(Gid::from_raw(D2D_GID)),
-                AtFlags::SYMLINK_NOFOLLOW,
-            )
-            .map_err(|e| format!("chownat {name}: {e}"))?;
-            chmodat(&parent, name, Mode::from_raw_mode(0o700), AtFlags::empty())
-                .map_err(|e| format!("chmodat {name}: {e}"))?;
+            let st = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| format!("statat {name}: {e}"))?;
+            match FileType::from_raw_mode(st.st_mode) {
+                FileType::Directory => {
+                    // Reclaim ownership first in case mode is 0000/0700 under another UID.
+                    chownat(
+                        &parent,
+                        name,
+                        Some(Uid::from_raw(D2D_UID)),
+                        Some(Gid::from_raw(D2D_GID)),
+                        AtFlags::SYMLINK_NOFOLLOW,
+                    )
+                    .map_err(|e| format!("chownat {name}: {e}"))?;
+                    if (st.st_mode & 0o700) != 0o700 {
+                        chmodat(&parent, name, Mode::from_raw_mode(0o700), AtFlags::empty())
+                            .map_err(|e| format!("chmodat {name}: {e}"))?;
+                    }
+                }
+                FileType::Symlink => {
+                    unlinkat(&parent, name, AtFlags::empty())
+                        .map_err(|e| format!("unlinkat symlink {name}: {e}"))?;
+                    mkdirat(&parent, name, Mode::from_raw_mode(mode & 0o777))
+                        .map_err(|e| format!("mkdirat {name}: {e}"))?;
+                }
+                _ => return Err(format!("{name} exists and is not a directory")),
+            }
         }
         Err(e) => return Err(format!("mkdirat {name}: {e}")),
     }
     let fd = open_dir_nofollow(parent, Path::new(name))?;
-    fchown(&fd, Some(uid), Some(gid)).map_err(|e| format!("fchown {name}: {e}"))?;
     fchmod(&fd, Mode::from_raw_mode(mode)).map_err(|e| format!("fchmod {name}: {e}"))?;
+    fchown(&fd, Some(uid), Some(gid)).map_err(|e| format!("fchown {name}: {e}"))?;
     Ok(fd)
 }
 
@@ -358,6 +372,3 @@ fn open_dir_nofollow<Fd: AsFd>(parent: Fd, path: &Path) -> Result<OwnedFd, Strin
     )
     .map_err(|e| format!("openat {}: {e}", path.display()))
 }
-
-#[allow(dead_code)]
-fn _pathbuf_used(_p: PathBuf) {}

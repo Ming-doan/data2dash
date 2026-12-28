@@ -62,7 +62,7 @@ impl DataLayout {
         ensure_dir(&layout.secrets_dir(), 0o700)?;
         ensure_dir(&layout.state_dir(), 0o700)?;
         ensure_dir(&layout.projects_dir(), 0o711)?;
-        ensure_dir(&layout.agent_dir(), 0o700)?;
+        ensure_dir(&layout.agent_dir(), 0o750)?;
         ensure_dir(&layout.agent_bin_dir(), 0o700)?;
         ensure_dir(&layout.agent_home_dir(), 0o700)?;
         ensure_dir(&layout.agent_tmp_dir(), 0o700)?;
@@ -191,7 +191,7 @@ mod tests {
         assert_eq!(mode(&layout.secrets_dir()), 0o700);
         assert_eq!(mode(&layout.state_dir()), 0o700);
         assert_eq!(mode(&layout.projects_dir()), 0o711);
-        assert_eq!(mode(&layout.agent_dir()), 0o700);
+        assert_eq!(mode(&layout.agent_dir()), 0o750);
         assert_eq!(mode(&layout.agent_bin_dir()), 0o700);
         assert_eq!(mode(&layout.agent_home_dir()), 0o700);
         assert_eq!(mode(&layout.agent_tmp_dir()), 0o700);

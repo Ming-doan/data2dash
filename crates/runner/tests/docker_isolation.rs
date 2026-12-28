@@ -332,6 +332,10 @@ fn agent_and_sandbox_cannot_read_secrets_keys_or_other_projects() {
          if touch /var/lib/data2dash/agent/empty/deny.txt 2>/dev/null; then
            echo 'agent unexpectedly wrote agent/empty' >&2
            exit 1
+         fi
+         if rmdir /var/lib/data2dash/agent/empty 2>/dev/null || rmdir /var/lib/data2dash/agent/home 2>/dev/null || ln -s /var/lib/data2dash/secrets/secrets.key /var/lib/data2dash/agent/evil 2>/dev/null; then
+           echo 'agent unexpectedly modified /var/lib/data2dash/agent' >&2
+           exit 1
          fi"
     );
     let agent_out = run_as_role(
@@ -661,8 +665,14 @@ fn launcher_kills_runaway_child_tree_and_logs_no_secrets() {
              test ! -d /proc/$gcpid
 
              # Verify RLIMIT_NPROC blocks fork bomb for non-root sandbox user.
-             export D2D_EXEC_SPEC='{fork_spec}'
-             ! /usr/local/libexec/data2dash-exec run >/dev/null 2>&1 || true"
+             set +e
+             fork_err=$(D2D_EXEC_SPEC='{fork_spec}' /usr/local/libexec/data2dash-exec run 2>&1 >/dev/null)
+             fork_rc=$?
+             set -e
+             if [ \"$fork_rc\" -eq 0 ] && ! printf '%s' \"$fork_err\" | grep -qiE 'cannot fork|resource temporarily unavailable'; then
+               echo \"fork bomb was not blocked: rc=$fork_rc err=$fork_err\" >&2
+               exit 1
+             fi"
         ),
     );
     assert!(
@@ -814,5 +824,78 @@ async fn health_check_reports_online_and_offline_states() {
     assert!(
         offline,
         "runner health did not report offline after server disconnect"
+    );
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn init_layout_resists_planted_symlinks_and_locks_agent_parent() {
+    let vol = VolumeGuard::new("symlink");
+    let name = format!("d2d-16-symlink-{}", Uuid::now_v7().simple());
+    let _guard = start_runner_container(
+        &name,
+        &vol,
+        &[
+            "-e",
+            "D2D_SERVER_URL=http://127.0.0.1:9",
+            "-e",
+            "D2D_PAIRING_CODE=7Q2M-0XKD-93TB",
+        ],
+    );
+    wait_for_runner_init(&name);
+
+    // 1. Verify agent/ is d2d:agent 0750 and agent/empty is d2d:agent 0550.
+    let perms = docker_exec(
+        &name,
+        "set -eu
+         test \"$(stat -c '%u:%g:%a' /var/lib/data2dash/agent)\" = '10001:10002:750'
+         test \"$(stat -c '%u:%g:%a' /var/lib/data2dash/agent/empty)\" = '10001:10002:550'
+         test \"$(stat -c '%u:%g:%a' /var/lib/data2dash/agent/home)\" = '10002:10002:700'",
+    );
+    assert!(
+        perms.status.success(),
+        "agent layout mode check failed: stderr={}",
+        String::from_utf8_lossy(&perms.stderr)
+    );
+
+    // 2. Plant a symlink at agent/home -> secrets/secrets.key and re-run init-layout as d2d.
+    //    Ensure secrets.key mode/owner is untouched and init-layout recovers without bricking.
+    let symlink_test = docker_exec(
+        &name,
+        "set -eu
+         test \"$(stat -c '%u:%g:%a' /var/lib/data2dash/secrets/secrets.key)\" = '10001:10001:600'
+         rm -rf /var/lib/data2dash/agent/home
+         ln -s /var/lib/data2dash/secrets/secrets.key /var/lib/data2dash/agent/home
+         /usr/local/libexec/data2dash-exec init-layout /var/lib/data2dash
+         test \"$(stat -c '%u:%g:%a' /var/lib/data2dash/secrets/secrets.key)\" = '10001:10001:600'
+         test -d /var/lib/data2dash/agent/home
+         test ! -L /var/lib/data2dash/agent/home
+         test \"$(stat -c '%u:%g:%a' /var/lib/data2dash/agent/home)\" = '10002:10002:700'
+         test \"$(stat -c '%u:%g:%a' /var/lib/data2dash/agent)\" = '10001:10002:750'",
+    );
+    assert!(
+        symlink_test.status.success(),
+        "planted symlink regression test failed: stderr={}",
+        String::from_utf8_lossy(&symlink_test.stderr)
+    );
+
+    // 3. Verify a regular file occupying a layout directory path is refused cleanly.
+    let non_dir_test = docker_exec(
+        &name,
+        "set -eu
+         rm -rf /var/lib/data2dash/agent/tmp
+         printf 'not-a-dir' > /var/lib/data2dash/agent/tmp
+         if /usr/local/libexec/data2dash-exec init-layout /var/lib/data2dash 2>/dev/null; then
+           echo 'expected init-layout to refuse regular file at agent/tmp' >&2
+           exit 1
+         fi
+         rm -f /var/lib/data2dash/agent/tmp
+         /usr/local/libexec/data2dash-exec init-layout /var/lib/data2dash
+         test -d /var/lib/data2dash/agent/tmp",
+    );
+    assert!(
+        non_dir_test.status.success(),
+        "non-dir refusal test failed: stderr={}",
+        String::from_utf8_lossy(&non_dir_test.stderr)
     );
 }

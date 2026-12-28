@@ -52,10 +52,11 @@ RUN chown root:d2d /usr/local/bin/data2dash-runner /usr/local/libexec/data2dash-
     chown d2d:d2d /var/lib/data2dash /var/lib/data2dash/secrets /var/lib/data2dash/state /var/lib/data2dash/projects && \
     chmod 0711 /var/lib/data2dash /var/lib/data2dash/projects && \
     chmod 0700 /var/lib/data2dash/secrets /var/lib/data2dash/state && \
-    chown -R agent:agent /var/lib/data2dash/agent && \
-    chmod 0700 /var/lib/data2dash/agent /var/lib/data2dash/agent/bin /var/lib/data2dash/agent/home /var/lib/data2dash/agent/tmp && \
-    chown d2d:agent /var/lib/data2dash/agent/empty && \
+    chown d2d:agent /var/lib/data2dash/agent /var/lib/data2dash/agent/empty && \
+    chmod 0750 /var/lib/data2dash/agent && \
     chmod 0550 /var/lib/data2dash/agent/empty && \
+    chown agent:agent /var/lib/data2dash/agent/bin /var/lib/data2dash/agent/home /var/lib/data2dash/agent/tmp && \
+    chmod 0700 /var/lib/data2dash/agent/bin /var/lib/data2dash/agent/home /var/lib/data2dash/agent/tmp && \
     chown -R d2d:d2d /run/data2dash && \
     chmod 0700 /run/data2dash /run/data2dash/tmp && \
     chown root:agent /tmp /var/tmp && \
