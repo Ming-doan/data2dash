@@ -61,6 +61,7 @@ check: gen-check
     cargo clippy --workspace --all-targets --locked -- -D warnings
     pnpm exec biome ci
     pnpm --recursive typecheck
+    pnpm --filter @data2dash/web run check:i18n
     cargo deny check
     pnpm audit --audit-level moderate
 
@@ -157,7 +158,9 @@ e2e-install:
     @just _e2e install
 
 # Run end-to-end Playwright tests when configured
-test-e2e:
+test-e2e: db
+    pnpm --filter @data2dash/web build
+    cargo build --locked -p data2dash-server
     @just _e2e test
 
 # Fail when the OpenAPI file or the TypeScript types are out of date

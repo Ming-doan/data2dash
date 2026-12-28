@@ -9,3 +9,5 @@ permissions:
 # openapi-typescript 7 still names only TypeScript 5 as its peer. `just gen` works with 6.
 overrides:
   "openapi-typescript>typescript:peer": "^5.0.0 || ^6.0.0"
+minimumReleaseAgeExclude:
+  - "@solid-primitives/i18n@3.0.2"
