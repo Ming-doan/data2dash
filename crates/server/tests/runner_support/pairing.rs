@@ -132,7 +132,8 @@ pub fn credentials(
 ) -> StoredCredentials {
     let address = ServerAddress::parse(&format!("http://{}", server.address)).unwrap();
     let files = IdentityFiles::open(folder).unwrap();
-    StoredCredentials::load(&address, files, code.cloned()).unwrap()
+    let code = code.map(PairingCode::to_string);
+    StoredCredentials::load(&address, files, code.as_deref()).unwrap()
 }
 
 /// Starts a runner on a data folder, as a new start of the program does.

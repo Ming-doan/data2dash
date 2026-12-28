@@ -14,7 +14,9 @@ use data2dash_protocol::{
 };
 use data2dash_runner::{
     client::{GaveUp, Status},
-    credentials::CredentialsError,
+    connect::ServerAddress,
+    credentials::{CredentialsError, StoredCredentials},
+    identity::IdentityFiles,
 };
 use data2dash_server::{
     features::runners::{
@@ -459,6 +461,25 @@ async fn guessing_stops_after_a_few_attempts(db: PgPool) {
 }
 
 #[sqlx::test]
+async fn a_paired_runner_does_not_read_the_code(db: PgPool) {
+    let server = start(db).await;
+    let owner = Owner::new(&server).await;
+    let (_, code) = owner.create().await;
+    let folder = TestFolder::new();
+    run(&server, &folder, Some(&code)).online().await;
+    let address = ServerAddress::parse(&format!("http://{}", server.address)).unwrap();
+    let load = |folder: &TestFolder| {
+        let files = IdentityFiles::open(folder).unwrap();
+        StoredCredentials::load(&address, files, Some("not a code"))
+    };
+
+    assert!(load(&folder).unwrap().runner_id().is_some());
+
+    let error = load(&TestFolder::new()).err().unwrap();
+    assert!(matches!(error, CredentialsError::InvalidCode(_)));
+}
+
+#[sqlx::test]
 async fn a_copied_data_folder_is_shown_to_the_owner(db: PgPool) {
     let server = start(db).await;
     let owner = Owner::new(&server).await;
@@ -571,10 +592,10 @@ async fn a_runner_without_a_code_says_what_to_do(db: PgPool) {
     let server = start(db).await;
     let folder = TestFolder::new();
     let address = format!("http://{}", server.address);
-    let address = data2dash_runner::connect::ServerAddress::parse(&address).unwrap();
-    let files = data2dash_runner::identity::IdentityFiles::open(&folder).unwrap();
+    let address = ServerAddress::parse(&address).unwrap();
+    let files = IdentityFiles::open(&folder).unwrap();
 
-    let error = data2dash_runner::credentials::StoredCredentials::load(&address, files, None);
+    let error = StoredCredentials::load(&address, files, None);
 
     let error = error.err().unwrap().to_string();
     assert!(error.contains("D2D_PAIRING_CODE"), "{error}");

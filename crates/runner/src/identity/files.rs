@@ -1,7 +1,7 @@
 //! Files that are written once: complete or not at all, and never over another one.
 
 use std::{
-    fs::{self, DirBuilder, File, OpenOptions, Permissions},
+    fs::{self, DirBuilder, DirEntry, File, OpenOptions, Permissions},
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -62,7 +62,9 @@ impl Folder {
         let content = serde_json::to_vec_pretty(record).expect("records can be written as JSON");
         let content = Zeroizing::new(content);
         let path = self.0.join(name);
-        let draft = self.0.join(format!(".{name}.{}", Uuid::now_v7()));
+        let draft = self
+            .0
+            .join(format!("{}{}", draft_prefix(name), Uuid::now_v7()));
         let created = write(&draft, &content).and_then(|()| publish(&draft, &path));
         // A draft that could not be written fully must not stay either.
         let _ = fs::remove_file(&draft);
@@ -72,6 +74,37 @@ impl Folder {
             .map_err(|source| io_error(&self.0, source))?;
         Ok(created)
     }
+
+    /// Removes what a killed process left behind. Only call it when the file itself exists: then
+    /// no draft can get its name any more, not even one that somebody writes right now.
+    pub fn remove_drafts(&self, name: &str) {
+        let prefix = draft_prefix(name);
+        let is_draft = |entry: &DirEntry| {
+            let name = entry.file_name();
+            let id = name.to_str().and_then(|name| name.strip_prefix(&prefix));
+            id.is_some_and(|id| Uuid::try_parse(id).is_ok())
+        };
+        let remove = || -> io::Result<()> {
+            for entry in fs::read_dir(&self.0)? {
+                let entry = entry?;
+                if is_draft(&entry) {
+                    match fs::remove_file(entry.path()) {
+                        // Another start was faster.
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        result => result?,
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = remove() {
+            tracing::warn!(%error, "an old draft of a key file could not be removed");
+        }
+    }
+}
+
+fn draft_prefix(name: &str) -> String {
+    format!(".{name}.")
 }
 
 fn io_error(path: &Path, source: io::Error) -> FileError {
@@ -93,7 +126,8 @@ fn write(path: &Path, content: &[u8]) -> io::Result<()> {
 fn publish(draft: &Path, path: &Path) -> io::Result<bool> {
     match fs::hard_link(draft, path) {
         Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        // The second case: another start has the name already and removed this draft.
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists || path.exists() => Ok(false),
         Err(error) => Err(error),
     }
 }

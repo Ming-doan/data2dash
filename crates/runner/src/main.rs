@@ -1,6 +1,5 @@
 use std::{error::Error, path::Path, process::ExitCode};
 
-use data2dash_protocol::identity::PairingCode;
 use data2dash_runner::{
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
@@ -39,13 +38,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let server = ServerAddress::parse(&server)?;
     let folder = optional("D2D_DATA_DIR").ok_or("D2D_DATA_DIR is required")?;
     let code = optional("D2D_PAIRING_CODE");
-    let code = code
-        .map(|typed| PairingCode::parse(&typed))
-        .transpose()
-        .map_err(|error| format!("D2D_PAIRING_CODE is not valid: {error}"))?;
 
     let files = IdentityFiles::open(Path::new(&folder))?;
-    let credentials = StoredCredentials::load(&server, files, code)?;
+    let credentials = StoredCredentials::load(&server, files, code.as_deref())?;
     tracing::info!(
         fingerprint = credentials.identity().public().fingerprint(),
         "the app must show the same fingerprint for this runner"

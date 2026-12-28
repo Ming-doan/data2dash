@@ -112,6 +112,12 @@ impl IdentityFiles {
 
     /// The identity of this runner. The first start makes it.
     pub fn identity(&self) -> Result<Identity, FileError> {
+        let identity = self.read_or_create_identity()?;
+        self.folder.remove_drafts(KEYS);
+        Ok(identity)
+    }
+
+    fn read_or_create_identity(&self) -> Result<Identity, FileError> {
         if let Some(identity) = self.read_identity()? {
             return Ok(identity);
         }
@@ -150,6 +156,7 @@ impl IdentityFiles {
         if file.fingerprint != identity.public.fingerprint() {
             return Err(self.folder.damaged(PAIRED, "it belongs to other keys"));
         }
+        self.folder.remove_drafts(PAIRED);
         Ok(Some(file.runner_id))
     }
 

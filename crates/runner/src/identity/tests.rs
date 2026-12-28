@@ -199,3 +199,26 @@ fn debug_shows_no_private_key() {
 
     assert_eq!(format!("{identity:?}"), expected);
 }
+
+#[test]
+fn drafts_of_a_killed_start_are_removed_and_nothing_else() {
+    let folder = TestFolder::new();
+    folder.files();
+    let draft = |name: &str| format!(".{name}.{}", Uuid::now_v7());
+    let plant = || {
+        for name in [draft(KEYS), draft(PAIRED), ".identity.json.copy".into()] {
+            folder.write(&name, "half a key");
+        }
+    };
+    let expected = [".identity.json.copy", KEYS, PAIRED];
+
+    // Before the first complete file, and again when all files are there.
+    for _ in 0..2 {
+        plant();
+        let identity = folder.files().identity().unwrap();
+        let runner_id = Uuid::from_u128(1);
+        folder.files().save_runner_id(&identity, runner_id).unwrap();
+        folder.files().runner_id(&identity).unwrap();
+        assert_eq!(folder.names(), expected);
+    }
+}

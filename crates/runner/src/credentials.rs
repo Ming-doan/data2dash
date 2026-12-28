@@ -4,7 +4,9 @@ use std::sync::OnceLock;
 
 use data2dash_protocol::{
     handshake::{AuthChannel, HandshakeError},
-    identity::{Challenge, Context, Login, Paired, Pairing, PairingCode, Proof},
+    identity::{
+        Challenge, Context, InvalidPairingCode, Login, Paired, Pairing, PairingCode, Proof,
+    },
     message::Hello,
 };
 use futures_util::future::BoxFuture;
@@ -32,6 +34,8 @@ pub enum CredentialsError {
     File(#[from] FileError),
     #[error("this runner is not paired. Create a runner in the app and set D2D_PAIRING_CODE")]
     NotPaired,
+    #[error("D2D_PAIRING_CODE is not valid: {0}")]
+    InvalidCode(#[from] InvalidPairingCode),
     /// Quoted and cut, because the server may send any text.
     #[error(
         "D2D_SERVER_URL is {ours}, but the server says that its address is {theirs:?}. Use the \
@@ -52,18 +56,20 @@ pub struct StoredCredentials {
 }
 
 impl StoredCredentials {
-    /// `code` is for a runner that is not paired yet. A paired one ignores it, because the
-    /// setting stays after the first start.
+    /// `code` is what the owner typed. A paired runner does not even read it, because the setting
+    /// stays after the first start.
     pub fn load(
         server: &ServerAddress,
         files: IdentityFiles,
-        code: Option<PairingCode>,
+        code: Option<&str>,
     ) -> Result<Self, CredentialsError> {
         let identity = files.identity()?;
         let runner_id = files.runner_id(&identity)?;
-        if runner_id.is_none() && code.is_none() {
-            return Err(CredentialsError::NotPaired);
-        }
+        let code = match (runner_id, code) {
+            (Some(_), _) => None,
+            (None, Some(typed)) => Some(PairingCode::parse(typed)?),
+            (None, None) => return Err(CredentialsError::NotPaired),
+        };
         Ok(Self {
             platform: server.to_string(),
             files,
