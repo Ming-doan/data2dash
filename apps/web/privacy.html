@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Privacy Policy (Draft) — Data2Dash</title>
+    <meta
+      name="description"
+      content="Draft privacy policy for Data2Dash explaining what stays on your own Docker runner, what the platform server stores, and what goes to your chosen AI provider."
+    />
+    <link rel="icon" type="image/svg+xml" href="/data2dash-logo.svg" />
+    <link rel="canonical" href="https://data2dash.mingdoan.id.vn/privacy" />
+    <link rel="alternate" hreflang="en" href="https://data2dash.mingdoan.id.vn/privacy" />
+    <link rel="alternate" hreflang="vi" href="https://data2dash.mingdoan.id.vn/vi/privacy" />
+    <link
+      rel="preload"
+      href="/fonts/inter/inter-latin-wght-normal.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      href="/fonts/jetbrains-mono/jetbrains-mono-latin-wght-normal.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <script src="/theme.js"></script>
+    <script type="module" src="/src/landing/main.ts"></script>
+  </head>
+  <body>
+    <div class="d2d-page">
+      <a href="#main-content" class="d2d-skip-link">Skip to main content</a>
+
+      <header class="d2d-header">
+        <div class="d2d-container d2d-header-inner">
+          <a href="/" class="d2d-brand">
+            <img
+              src="/data2dash-logo.svg"
+              alt=""
+              width="24"
+              height="24"
+              class="d2d-brand-img"
+            />
+            <span>Data2Dash</span>
+          </a>
+          <div class="d2d-header-actions">
+            <a href="/" class="d2d-btn d2d-btn-sm d2d-btn-ghost">Home</a>
+            <a href="/vi/privacy" class="d2d-btn d2d-btn-sm d2d-btn-ghost" lang="vi" hreflang="vi">
+              Tiếng Việt
+            </a>
+            <button
+              type="button"
+              class="d2d-btn d2d-btn-sm d2d-btn-ghost"
+              data-theme-toggle
+              data-text-light="Dark"
+              data-text-dark="Light"
+              data-label-to-dark="Switch to dark theme"
+              data-label-to-light="Switch to light theme"
+              aria-label="Switch to dark theme"
+              aria-pressed="false"
+            >
+              <span data-theme-text>Dark</span>
+            </button>
+            <a href="/register" class="d2d-btn d2d-btn-sm d2d-btn-primary">Get started</a>
+          </div>
+        </div>
+      </header>
+
+      <main id="main-content" class="d2d-container">
+        <article class="d2d-legal-wrap">
+          <div class="d2d-draft-banner" role="note">
+            <strong>Draft for review:</strong> This privacy notice is a draft awaiting owner
+            approval before launch. Bracketed values such as
+            <span class="d2d-placeholder">[operator-name]</span> will be finalized prior to
+            release.
+          </div>
+
+          <div class="d2d-kicker">Legal Draft · Privacy</div>
+          <h1 class="d2d-section-title">Privacy Policy (Draft)</h1>
+          <p class="d2d-cell-body">
+            Effective date: <span class="d2d-placeholder">[effective-date]</span> · Operator:
+            <span class="d2d-placeholder">[operator-name]</span> · Address:
+            <span class="d2d-placeholder">[company-address]</span>
+          </p>
+
+          <section class="d2d-legal-section">
+            <h2>1. What stays on your own runner</h2>
+            <p>
+              When you connect your own Docker runner, your database passwords, connection strings,
+              local CSV/TSV/Excel/Parquet/SQLite files, and full query tables stay inside your
+              runner container. Credentials sent from your browser are encrypted for your runner
+              with HPKE and stored at rest with XChaCha20-Poly1305. The platform server does not
+              store your database passwords.
+            </p>
+          </section>
+
+          <section class="d2d-legal-section">
+            <h2>2. What the platform server stores</h2>
+            <ul class="d2d-list">
+              <li>Account details: email address, hashed password or linked Google/GitHub ID, and active session metadata.</li>
+              <li>Workspace data: project names, member roles (owner, editor, viewer), table and column catalog names and descriptions, chat messages, and the latest result of each chart or dashboard part.</li>
+              <li>Operational logs: standard request metadata without query strings, request bodies, or tokens.</li>
+              <li>Retention window after account deletion: <span class="d2d-placeholder">[retention-period]</span>.</li>
+            </ul>
+          </section>
+
+          <section class="d2d-legal-section">
+            <h2>3. Data sent to your AI provider</h2>
+            <p>
+              To answer plain-language questions, the AI agent inside your runner (Claude Code or
+              Codex using your own login or API key) receives the relevant schema context, SQL
+              queries, and sampled rows or query results needed to produce the answer. Those
+              requests are governed by the terms and privacy policy of the AI provider you chose.
+            </p>
+          </section>
+
+          <section class="d2d-legal-section">
+            <h2>4. Cookies and browser storage</h2>
+            <p>
+              Data2Dash uses an essential HttpOnly session cookie (<code>d2d_session</code> or
+              <code>__Host-d2d_session</code>) to keep you signed in, plus browser
+              <code>localStorage</code> keys (<code>d2d.theme</code> and <code>d2d.locale</code>)
+              for your theme and language preferences. We do not use third-party advertising
+              trackers.
+            </p>
+          </section>
+
+          <section class="d2d-legal-section">
+            <h2>5. Contact and requests</h2>
+            <p>
+              To ask about or request deletion of your account data, contact
+              <span class="d2d-placeholder">[privacy-email]</span> or write to
+              <span class="d2d-placeholder">[operator-name]</span> at
+              <span class="d2d-placeholder">[company-address]</span>.
+            </p>
+          </section>
+        </article>
+      </main>
+
+      <footer class="d2d-footer">
+        <div class="d2d-container d2d-footer-grid">
+          <div class="d2d-footer-col">
+            <span class="d2d-cell-body">Data2Dash · Apache-2.0</span>
+          </div>
+          <div class="d2d-footer-col">
+            <a href="/" class="d2d-footer-link">Back to landing page</a>
+          </div>
+          <div class="d2d-footer-col">
+            <a href="/terms" class="d2d-footer-link">Terms of service (Draft)</a>
+          </div>
+        </div>
+      </footer>
+    </div>
+  </body>
+</html>

@@ -1,0 +1,632 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Data2Dash — A free, fast, secure way to ask your data</title>
+    <meta
+      name="description"
+      content="Connect PostgreSQL, MySQL, SQLite, CSV, Excel, and Parquet. Ask questions in plain words with an AI agent on your own Docker runner and turn answers into shareable dashboards."
+    />
+    <link rel="icon" type="image/svg+xml" href="/data2dash-logo.svg" />
+    <link rel="canonical" href="https://data2dash.mingdoan.id.vn/" />
+    <link rel="alternate" hreflang="en" href="https://data2dash.mingdoan.id.vn/" />
+    <link rel="alternate" hreflang="vi" href="https://data2dash.mingdoan.id.vn/vi" />
+    <link rel="alternate" hreflang="x-default" href="https://data2dash.mingdoan.id.vn/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Data2Dash" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:title" content="Data2Dash — A free, fast, secure way to ask your data" />
+    <meta
+      property="og:description"
+      content="Ask questions in plain words across databases and files. Passwords and raw rows stay on your own Docker runner."
+    />
+    <meta property="og:url" content="https://data2dash.mingdoan.id.vn/" />
+    <meta property="og:image" content="https://data2dash.mingdoan.id.vn/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Data2Dash — A free, fast, secure way to ask your data" />
+    <meta
+      name="twitter:description"
+      content="Ask questions in plain words across databases and files. Passwords and raw rows stay on your own Docker runner."
+    />
+    <meta name="twitter:image" content="https://data2dash.mingdoan.id.vn/og-image.png" />
+    <link
+      rel="preload"
+      href="/fonts/inter/inter-latin-wght-normal.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      href="/fonts/jetbrains-mono/jetbrains-mono-latin-wght-normal.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <script src="/theme.js"></script>
+    <script type="module" src="/src/landing/main.ts"></script>
+  </head>
+  <body>
+    <div class="d2d-page">
+      <a href="#main-content" class="d2d-skip-link">Skip to main content</a>
+
+      <header class="d2d-header">
+        <div class="d2d-container d2d-header-inner">
+          <a href="/" class="d2d-brand">
+            <img
+              src="/data2dash-logo.svg"
+              alt=""
+              width="24"
+              height="24"
+              class="d2d-brand-img"
+            />
+            <span>Data2Dash</span>
+          </a>
+
+          <nav class="d2d-nav" aria-label="Primary navigation">
+            <a href="#how-it-works" class="d2d-nav-link">How it works</a>
+            <a href="#sources" class="d2d-nav-link">Sources</a>
+            <a href="#security" class="d2d-nav-link">Runner security</a>
+            <a href="#dashboards" class="d2d-nav-link">Dashboards</a>
+            <a href="#open-source" class="d2d-nav-link">Open source</a>
+          </nav>
+
+          <div class="d2d-header-actions">
+            <a href="/vi" class="d2d-btn d2d-btn-sm d2d-btn-ghost" lang="vi" hreflang="vi">
+              Tiếng Việt
+            </a>
+            <button
+              type="button"
+              class="d2d-btn d2d-btn-sm d2d-btn-ghost"
+              data-theme-toggle
+              data-text-light="Dark"
+              data-text-dark="Light"
+              data-label-to-dark="Switch to dark theme"
+              data-label-to-light="Switch to light theme"
+              aria-label="Switch to dark theme"
+              aria-pressed="false"
+            >
+              <span data-theme-text>Dark</span>
+            </button>
+            <a href="/login" class="d2d-btn d2d-btn-sm">Sign in</a>
+            <a href="/register" class="d2d-btn d2d-btn-sm d2d-btn-primary">Get started</a>
+          </div>
+        </div>
+      </header>
+
+      <main id="main-content" class="d2d-container">
+        <!-- 01 / HEADLINE -->
+        <section class="d2d-band d2d-hero" aria-labelledby="hero-heading">
+          <div class="d2d-hero-copy">
+            <div>
+              <div class="d2d-kicker">Open-source data workspace</div>
+              <h1 id="hero-heading" class="d2d-hero-title">
+                A
+                <span class="d2d-sr-only">free, fast, and secure</span>
+                <span
+                  class="d2d-slogan-slot"
+                  aria-hidden="true"
+                  data-slogan-rotator
+                  data-motion="animated"
+                >
+                  <span class="d2d-slogan-word" data-slogan-word data-state="active">free</span>
+                  <span class="d2d-slogan-word" data-slogan-word data-state="idle">fast</span>
+                  <span class="d2d-slogan-word" data-slogan-word data-state="idle">secure</span>
+                </span>
+                way to ask your data
+              </h1>
+              <p class="d2d-hero-sub">
+                Connect databases and files, ask questions in plain English or Vietnamese, and turn
+                verified SQL results into live dashboards. An AI agent runs inside your own Docker
+                runner, so database passwords and full tables never leave your machine.
+              </p>
+            </div>
+
+            <div class="d2d-hero-actions">
+              <a href="/register" class="d2d-btn d2d-btn-primary">Create free account</a>
+              <a
+                href="https://github.com/Ming-doan/data2dash"
+                class="d2d-btn"
+                rel="noopener noreferrer"
+              >
+                View on GitHub
+              </a>
+            </div>
+
+            <div class="d2d-hero-facts">
+              <div class="d2d-hero-fact">
+                <div class="d2d-hero-fact-label">AI Agents</div>
+                <div class="d2d-hero-fact-value">Claude Code &amp; Codex</div>
+              </div>
+              <div class="d2d-hero-fact">
+                <div class="d2d-hero-fact-label">Query Engine</div>
+                <div class="d2d-hero-fact-value">Read-only SQL + DuckDB</div>
+              </div>
+              <div class="d2d-hero-fact">
+                <div class="d2d-hero-fact-label">Licence</div>
+                <div class="d2d-hero-fact-value">Apache-2.0</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="d2d-hero-visual" data-flow-root data-active-source="postgres">
+            <div class="d2d-flow-bar">
+              <fieldset class="d2d-flow-tabs">
+                <legend class="d2d-sr-only">Select a data source</legend>
+                <button
+                  type="button"
+                  class="d2d-source-btn"
+                  aria-pressed="true"
+                  data-source-btn="postgres"
+                  data-question="What is monthly revenue by subscription tier?"
+                  data-short-question="Monthly revenue by tier?"
+                  data-sql="SELECT month, SUM(net_amount) FROM orders GROUP BY 1 ORDER BY 1"
+                  data-metric="$142.8k"
+                  data-bars="44,58,72,95,84"
+                  data-bar-labels="Aug,Sep,Oct,Nov,Dec"
+                >
+                  PostgreSQL
+                </button>
+                <button
+                  type="button"
+                  class="d2d-source-btn"
+                  aria-pressed="false"
+                  data-source-btn="mysql"
+                  data-question="Which store locations had the fastest order fulfillment?"
+                  data-short-question="Fulfillment speed by store?"
+                  data-sql="SELECT store_code, AVG(hours_to_ship) FROM shipments GROUP BY 1"
+                  data-metric="4.2h avg"
+                  data-bars="88,70,52,38,64"
+                  data-bar-labels="HN,SGN,DN,HP,CT"
+                >
+                  MySQL
+                </button>
+                <button
+                  type="button"
+                  class="d2d-source-btn"
+                  aria-pressed="false"
+                  data-source-btn="files"
+                  data-question="Compare Q4 product margins from our finance spreadsheet."
+                  data-short-question="Q4 margins from Excel?"
+                  data-sql="SELECT category, ROUND(AVG(margin_pct), 1) FROM 'q4_sales.xlsx' GROUP BY 1"
+                  data-metric="38.4%"
+                  data-bars="36,62,80,91,55"
+                  data-bar-labels="Core,API,Sync,Pro,Add"
+                >
+                  CSV / Excel
+                </button>
+                <button
+                  type="button"
+                  class="d2d-source-btn"
+                  aria-pressed="false"
+                  data-source-btn="parquet"
+                  data-question="Join Postgres customers with Parquet event logs in DuckDB."
+                  data-short-question="Join Postgres + Parquet?"
+                  data-sql="SELECT week, COUNT(DISTINCT user_id) FROM pg_users JOIN 'events.parquet' USING (id)"
+                  data-metric="18.4k active"
+                  data-bars="30,48,66,79,96"
+                  data-bar-labels="W1,W2,W3,W4,W5"
+                >
+                  Parquet
+                </button>
+              </fieldset>
+              <span
+                class="d2d-flow-status"
+                data-flow-status
+                data-running-label="FLOW: LIVE"
+                data-paused-label="FLOW: PAUSED"
+              >
+                FLOW: LIVE
+              </span>
+            </div>
+
+            <div class="d2d-flow-stage">
+              <svg
+                class="d2d-flow-svg"
+                viewBox="0 0 720 340"
+                aria-hidden="true"
+                data-flow-svg
+                data-active-source="postgres"
+                data-animation-state="running"
+              >
+                <!-- Base paths -->
+                <path class="d2d-flow-path-base" d="M 172 51 C 216 51, 204 170, 248 170" />
+                <path class="d2d-flow-path-base" d="M 172 129 C 212 129, 208 170, 248 170" />
+                <path class="d2d-flow-path-base" d="M 172 207 C 212 207, 208 170, 248 170" />
+                <path class="d2d-flow-path-base" d="M 172 285 C 216 285, 204 170, 248 170" />
+                <path class="d2d-flow-path-base" d="M 454 170 L 524 170" />
+
+                <!-- Animated paths -->
+                <path
+                  class="d2d-flow-path-animated"
+                  data-flow-in="postgres"
+                  data-active="true"
+                  d="M 172 51 C 216 51, 204 170, 248 170"
+                />
+                <path
+                  class="d2d-flow-path-animated"
+                  data-flow-in="mysql"
+                  data-active="false"
+                  d="M 172 129 C 212 129, 208 170, 248 170"
+                />
+                <path
+                  class="d2d-flow-path-animated"
+                  data-flow-in="files"
+                  data-active="false"
+                  d="M 172 207 C 212 207, 208 170, 248 170"
+                />
+                <path
+                  class="d2d-flow-path-animated"
+                  data-flow-in="parquet"
+                  data-active="false"
+                  d="M 172 285 C 216 285, 204 170, 248 170"
+                />
+                <path
+                  class="d2d-flow-path-animated"
+                  data-flow-out
+                  data-active="true"
+                  d="M 454 170 L 524 170"
+                />
+
+                <!-- Source nodes -->
+                <g class="d2d-svg-source" data-svg-source="postgres" data-active="true">
+                  <rect class="d2d-svg-box" x="16" y="24" width="156" height="54" rx="2" />
+                  <text class="d2d-svg-label" x="28" y="47">PostgreSQL</text>
+                  <text class="d2d-svg-muted" x="28" y="65">orders · customers</text>
+                </g>
+                <g class="d2d-svg-source" data-svg-source="mysql" data-active="false">
+                  <rect class="d2d-svg-box" x="16" y="102" width="156" height="54" rx="2" />
+                  <text class="d2d-svg-label" x="28" y="125">MySQL / MariaDB</text>
+                  <text class="d2d-svg-muted" x="28" y="143">shipments · stores</text>
+                </g>
+                <g class="d2d-svg-source" data-svg-source="files" data-active="false">
+                  <rect class="d2d-svg-box" x="16" y="180" width="156" height="54" rx="2" />
+                  <text class="d2d-svg-label" x="28" y="203">CSV / TSV / Excel</text>
+                  <text class="d2d-svg-muted" x="28" y="221">q4_sales.xlsx</text>
+                </g>
+                <g class="d2d-svg-source" data-svg-source="parquet" data-active="false">
+                  <rect class="d2d-svg-box" x="16" y="258" width="156" height="54" rx="2" />
+                  <text class="d2d-svg-label" x="28" y="281">Parquet + SQLite</text>
+                  <text class="d2d-svg-muted" x="28" y="299">events.parquet</text>
+                </g>
+
+                <!-- Center node: Runner + Question -->
+                <g>
+                  <rect class="d2d-svg-box-strong" x="248" y="86" width="206" height="168" rx="2" />
+                  <text class="d2d-svg-accent-text" x="264" y="112">YOUR RUNNER · LOCAL</text>
+                  <text class="d2d-svg-label" x="264" y="138" data-svg-question>
+                    Monthly revenue by tier?
+                  </text>
+                  <rect class="d2d-svg-box" x="264" y="156" width="174" height="34" rx="2" />
+                  <text class="d2d-svg-muted" x="274" y="177">AI: Claude Code / Codex</text>
+                  <rect class="d2d-svg-box" x="264" y="200" width="174" height="34" rx="2" />
+                  <text class="d2d-svg-muted" x="274" y="221">Guard: Read-only + DuckDB</text>
+                </g>
+
+                <!-- Right node: Dashboard Chart -->
+                <g>
+                  <rect class="d2d-svg-box-strong" x="524" y="44" width="180" height="256" rx="2" />
+                  <text class="d2d-svg-muted" x="540" y="70">DASHBOARD CHART</text>
+                  <text class="d2d-svg-label" x="540" y="92" data-svg-metric>$142.8k</text>
+                  <line class="d2d-flow-path-base" x1="540" y1="278" x2="688" y2="278" />
+                  <rect class="d2d-svg-bar" data-chart-bar x="546" y="229" width="22" height="49" rx="1" />
+                  <rect class="d2d-svg-bar" data-chart-bar x="574" y="213" width="22" height="65" rx="1" />
+                  <rect class="d2d-svg-bar" data-chart-bar x="602" y="197" width="22" height="81" rx="1" />
+                  <rect
+                    class="d2d-svg-bar-highlight"
+                    data-chart-bar
+                    x="630"
+                    y="172"
+                    width="22"
+                    height="106"
+                    rx="1"
+                  />
+                  <rect class="d2d-svg-bar" data-chart-bar x="658" y="184" width="22" height="94" rx="1" />
+                  <text class="d2d-svg-muted" data-chart-label x="547" y="293">Aug</text>
+                  <text class="d2d-svg-muted" data-chart-label x="575" y="293">Sep</text>
+                  <text class="d2d-svg-muted" data-chart-label x="603" y="293">Oct</text>
+                  <text class="d2d-svg-muted" data-chart-label x="631" y="293">Nov</text>
+                  <text class="d2d-svg-muted" data-chart-label x="659" y="293">Dec</text>
+                </g>
+              </svg>
+
+              <div class="d2d-flow-caption">
+                <div class="d2d-flow-caption-cell">
+                  <div class="d2d-flow-caption-label">Plain-word question</div>
+                  <div class="d2d-flow-caption-value" data-flow-question>
+                    What is monthly revenue by subscription tier?
+                  </div>
+                </div>
+                <div class="d2d-flow-caption-cell">
+                  <div class="d2d-flow-caption-label">Inspected read-only SQL</div>
+                  <div class="d2d-flow-caption-value" data-flow-sql>
+                    SELECT month, SUM(net_amount) FROM orders GROUP BY 1 ORDER BY 1
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 02 / HOW IT WORKS -->
+        <section id="how-it-works" class="d2d-band" aria-labelledby="how-heading">
+          <div class="d2d-section-head">
+            <div>
+              <div class="d2d-kicker">01 / How it works</div>
+              <h2 id="how-heading" class="d2d-section-title">From raw sources to live dashboards in four steps</h2>
+            </div>
+            <p class="d2d-section-lead">
+              Pair one Docker runner with your account, describe what your tables mean, and ask questions in plain language.
+            </p>
+          </div>
+          <div class="d2d-grid-4">
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">STEP 01</div>
+              <h3 class="d2d-cell-title">Start your Docker runner</h3>
+              <p class="d2d-cell-body">
+                Run the one-line installer wizard. Sign in once with Claude Code or Codex (using your own account or API key) inside the container.
+              </p>
+            </article>
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">STEP 02</div>
+              <h3 class="d2d-cell-title">Connect databases and files</h3>
+              <p class="d2d-cell-body">
+                Add PostgreSQL, MySQL, SQLite, or CSV, TSV, Excel, and Parquet files. Credentials are encrypted directly from browser to runner.
+              </p>
+            </article>
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">STEP 03</div>
+              <h3 class="d2d-cell-title">Ask in plain words</h3>
+              <p class="d2d-cell-body">
+                Ask questions in English or Vietnamese. Semantic search finds matching columns, while the read-only SQL guard checks every query.
+              </p>
+            </article>
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">STEP 04</div>
+              <h3 class="d2d-cell-title">Pin and share dashboards</h3>
+              <p class="d2d-cell-body">
+                Save charts, tables, and AI summaries to a resizable grid. Inspect the SQL behind every chart or share a public read-only link.
+              </p>
+            </article>
+          </div>
+        </section>
+
+        <!-- 03 / SOURCES -->
+        <section id="sources" class="d2d-band" aria-labelledby="sources-heading">
+          <div class="d2d-section-head">
+            <div>
+              <div class="d2d-kicker">02 / Sources</div>
+              <h2 id="sources-heading" class="d2d-section-title">Query databases and spreadsheets side by side</h2>
+            </div>
+            <p class="d2d-section-lead">
+              Every MVP connector works out of the box with no third-party app approvals required.
+            </p>
+          </div>
+          <div class="d2d-grid-3">
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">RELATIONAL DB</div>
+              <h3 class="d2d-cell-title">PostgreSQL &amp; MySQL / MariaDB</h3>
+              <p class="d2d-cell-body">
+                Connect with read-only database users. Data2Dash indexes table and column meanings so the AI writes accurate queries fast.
+              </p>
+              <div class="d2d-tag-row">
+                <span class="d2d-tag">PostgreSQL</span>
+                <span class="d2d-tag">MySQL</span>
+                <span class="d2d-tag">MariaDB</span>
+              </div>
+            </article>
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">LOCAL FILES</div>
+              <h3 class="d2d-cell-title">SQLite, CSV/TSV, Excel &amp; Parquet</h3>
+              <p class="d2d-cell-body">
+                Explore spreadsheets and analytical files directly on your runner without building an ETL pipeline first.
+              </p>
+              <div class="d2d-tag-row">
+                <span class="d2d-tag">SQLite</span>
+                <span class="d2d-tag">CSV / TSV</span>
+                <span class="d2d-tag">Excel</span>
+                <span class="d2d-tag">Parquet</span>
+              </div>
+            </article>
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">CROSS-SOURCE JOINS</div>
+              <h3 class="d2d-cell-title">Local DuckDB federation</h3>
+              <p class="d2d-cell-body">
+                Each source runs its own read-only SQL, then DuckDB joins the results locally inside an isolated worker process.
+              </p>
+              <div class="d2d-tag-row">
+                <span class="d2d-tag">DuckDB 2</span>
+                <span class="d2d-tag">sqlparser-rs</span>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- 04 / YOUR DATA STAYS ON YOUR RUNNER -->
+        <section id="security" class="d2d-band" aria-labelledby="security-heading">
+          <div class="d2d-section-head">
+            <div>
+              <div class="d2d-kicker">03 / Your data stays on your runner</div>
+              <h2 id="security-heading" class="d2d-section-title">Passwords and raw tables never leave your control</h2>
+            </div>
+            <p class="d2d-section-lead">
+              The platform server coordinates chats and dashboards. Your Docker runner holds secrets and executes every query.
+            </p>
+          </div>
+          <div class="d2d-grid-2">
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">ON YOUR MACHINE · DOCKER RUNNER</div>
+              <h3 class="d2d-cell-title">What stays inside your network</h3>
+              <ul class="d2d-list">
+                <li>Database passwords and connection strings (HPKE-encrypted from browser to runner, stored with XChaCha20-Poly1305).</li>
+                <li>Local CSV, TSV, Excel, SQLite, and Parquet files plus full query result sets.</li>
+                <li>Four-layer read-only SQL guard: writes, DDL, and unsafe statements are refused before execution.</li>
+                <li>Outbound WebSocket connection only — no inbound firewall ports to open.</li>
+              </ul>
+            </article>
+            <article class="d2d-cell d2d-cell-surface">
+              <div class="d2d-cell-index">PLATFORM SERVER &amp; AI PROVIDER</div>
+              <h3 class="d2d-cell-title">What moves and why</h3>
+              <ul class="d2d-list">
+                <li>Platform server stores accounts, team roles (owner, editor, viewer), schema catalog names, chat history, and latest chart results.</li>
+                <li>Stored chart results keep past chats and public dashboards working even when your runner is turned off.</li>
+                <li>Your chosen AI provider (Claude Code or Codex / Azure OpenAI) receives only schema context and sampled rows needed for the question.</li>
+                <li>Wait-free team sharing: editors use an API key or configured provider, never the owner's personal plan login.</li>
+              </ul>
+            </article>
+          </div>
+        </section>
+
+        <!-- 05 / DASHBOARDS -->
+        <section id="dashboards" class="d2d-band" aria-labelledby="dashboards-heading">
+          <div class="d2d-section-head">
+            <div>
+              <div class="d2d-kicker">04 / Dashboards</div>
+              <h2 id="dashboards-heading" class="d2d-section-title">Inspectable charts, AI summaries, and offline-ready links</h2>
+            </div>
+            <p class="d2d-section-lead">
+              Built on ECharts and a 1px Swiss grid layout so numbers stay clear in both light and dark themes.
+            </p>
+          </div>
+          <div class="d2d-grid-3">
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">COMPOSABLE GRID</div>
+              <h3 class="d2d-cell-title">Resize and depend on results</h3>
+              <p class="d2d-cell-body">
+                Arrange charts, tables, and KPI blocks on a drag-and-resize grid. Parts can declare dependencies and pass outputs to an AI summary card.
+              </p>
+            </article>
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">FULL TRANSPARENCY</div>
+              <h3 class="d2d-cell-title">Read the SQL behind every chart</h3>
+              <p class="d2d-cell-body">
+                Every visualization shows the exact read-only query that produced it, so analysts can verify joins, filters, and definitions in one click.
+              </p>
+            </article>
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">PUBLIC LINKS</div>
+              <h3 class="d2d-cell-title">Works logged out, even if runner is off</h3>
+              <p class="d2d-cell-body">
+                Share a dashboard URL with stakeholders who have no account. Visitors see the latest cached result immediately, with lazy refresh when stale.
+              </p>
+            </article>
+          </div>
+        </section>
+
+        <!-- 06 / OPEN SOURCE -->
+        <section id="open-source" class="d2d-band" aria-labelledby="oss-heading">
+          <div class="d2d-section-head">
+            <div>
+              <div class="d2d-kicker">05 / Open source</div>
+              <h2 id="oss-heading" class="d2d-section-title">Apache-2.0 licensed, built in Rust and SolidJS</h2>
+            </div>
+            <p class="d2d-section-lead">
+              Audit the SQL guard, runner protocol, and encryption code, or self-host the entire stack with Docker Compose.
+            </p>
+          </div>
+          <div class="d2d-grid-2">
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">SELF-HOST OR CONTRIBUTE</div>
+              <h3 class="d2d-cell-title">Transparent stack from database to UI</h3>
+              <p class="d2d-cell-body">
+                Server and runner are written in Rust with Axum, PostgreSQL, sqlx, DuckDB, and sqlparser-rs. The web app is built with SolidJS 2, Vite, and ECharts. Both English and Vietnamese are built in.
+              </p>
+              <div class="d2d-tag-row">
+                <span class="d2d-tag">Apache-2.0</span>
+                <span class="d2d-tag">Rust + Axum</span>
+                <span class="d2d-tag">SolidJS 2</span>
+                <span class="d2d-tag">EN + VI</span>
+              </div>
+            </article>
+            <article class="d2d-cell d2d-cell-surface">
+              <div class="d2d-cell-index">QUICK SELF-HOST</div>
+              <h3 class="d2d-cell-title">Run locally or on your own Linux host</h3>
+              <pre class="d2d-code-block"><code>git clone https://github.com/Ming-doan/data2dash.git
+cd data2dash
+just setup &amp;&amp; just dev</code></pre>
+              <p class="d2d-cell-body">
+                Documentation hub: <span class="d2d-placeholder">[docs-url]</span> · Community: <span class="d2d-placeholder">[community-url]</span>
+              </p>
+            </article>
+          </div>
+        </section>
+
+        <!-- 07 / CALL TO ACTION -->
+        <section class="d2d-band d2d-cta-band" aria-labelledby="cta-heading">
+          <div>
+            <div class="d2d-kicker">06 / Ready to start</div>
+            <h2 id="cta-heading" class="d2d-cta-title">Ask your first question with your own runner</h2>
+            <p class="d2d-hero-sub">
+              Free to use with your own Docker runner and AI login or API key. Supports email, Google, and GitHub sign-in.
+            </p>
+          </div>
+          <div class="d2d-hero-actions">
+            <a href="/register" class="d2d-btn d2d-btn-primary">Create free account</a>
+            <a href="/login" class="d2d-btn">Sign in</a>
+            <a
+              href="https://github.com/Ming-doan/data2dash"
+              class="d2d-btn"
+              rel="noopener noreferrer"
+            >
+              GitHub repository
+            </a>
+          </div>
+        </section>
+      </main>
+
+      <footer class="d2d-footer">
+        <div class="d2d-container d2d-footer-grid">
+          <div class="d2d-footer-col">
+            <div class="d2d-brand">
+              <img
+                src="/data2dash-logo.svg"
+                alt=""
+                width="24"
+                height="24"
+                class="d2d-brand-img"
+              />
+              <span>Data2Dash</span>
+            </div>
+            <p class="d2d-cell-body">
+              Open-source analytics powered by your own runner. Licensed under Apache-2.0.
+            </p>
+            <p class="d2d-cell-body">
+              Operator: <span class="d2d-placeholder">[operator-name]</span> · Contact: <span class="d2d-placeholder">[contact-email]</span>
+            </p>
+          </div>
+
+          <div class="d2d-footer-col">
+            <h2 class="d2d-footer-heading">Product &amp; Languages</h2>
+            <ul class="d2d-footer-links">
+              <li><a href="/register" class="d2d-footer-link">Create account</a></li>
+              <li><a href="/login" class="d2d-footer-link">Sign in</a></li>
+              <li><a href="/" class="d2d-footer-link">English (/)</a></li>
+              <li><a href="/vi" class="d2d-footer-link" lang="vi" hreflang="vi">Tiếng Việt (/vi)</a></li>
+            </ul>
+          </div>
+
+          <div class="d2d-footer-col">
+            <h2 class="d2d-footer-heading">Legal &amp; Project</h2>
+            <ul class="d2d-footer-links">
+              <li><a href="/privacy" class="d2d-footer-link">Privacy policy (Draft)</a></li>
+              <li><a href="/terms" class="d2d-footer-link">Terms of service (Draft)</a></li>
+              <li>
+                <a
+                  href="https://github.com/Ming-doan/data2dash"
+                  class="d2d-footer-link"
+                  rel="noopener noreferrer"
+                >
+                  GitHub (Ming-doan/data2dash)
+                </a>
+              </li>
+              <li><span class="d2d-cell-body">Social: <span class="d2d-placeholder">[social-handle]</span></span></li>
+            </ul>
+          </div>
+        </div>
+      </footer>
+    </div>
+  </body>
+</html>

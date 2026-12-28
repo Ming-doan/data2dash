@@ -31,7 +31,7 @@ for (const locale of ['en', 'vi']) {
 
     // With a session the live channel connects, so only the fonts can move the page.
     await signIn(page, server.url)
-    await page.goto(server.url)
+    await page.goto(`${server.url}/app`)
     await expect(page.getByTestId('projects-page')).toBeVisible()
     await expect(page.getByTestId('projects-empty')).toBeVisible()
     const loaded = await page.evaluate(async () => {

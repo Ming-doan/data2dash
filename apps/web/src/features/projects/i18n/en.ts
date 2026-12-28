@@ -26,7 +26,7 @@ export const projectsEn = {
       reroll: 'Generate another name',
       runnerLabel: 'Runner',
       runnerPlaceholder: 'No runners yet',
-      runnerDescription: 'Runners are paired in Settings starting in M2.',
+      runnerDescription: 'You can attach a runner later in Settings.',
       cancel: 'Cancel',
       confirm: 'Create project',
     },

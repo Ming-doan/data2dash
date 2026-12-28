@@ -17,7 +17,7 @@ export default function SettingsStubPage() {
         <Button
           variant="secondary"
           size="sm"
-          href="/"
+          href="/app"
           leadingIcon={<IconArrowLeft class="size-3.5" aria-hidden="true" />}
         >
           {t('projects.settingsStub.back')}

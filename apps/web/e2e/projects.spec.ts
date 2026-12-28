@@ -22,7 +22,7 @@ async function expectAccessible(page: Page, label: string, scope?: string) {
   expect(summary, label).toEqual([])
 }
 
-test('empty state, one-click-plus-confirm create, persistence across reload, detail route, /app route, and typed delete', async ({
+test('empty state, one-click-plus-confirm create, persistence across reload, detail route, and typed delete', async ({
   page,
 }) => {
   server = await startServer()
@@ -34,7 +34,7 @@ test('empty state, one-click-plus-confirm create, persistence across reload, det
     if (msg.type() === 'error') errors.push(msg.text())
   })
 
-  await page.goto(server.url)
+  await page.goto(`${server.url}/app`)
   await expect(page.getByTestId('projects-page')).toBeVisible()
   await expect(page.getByTestId('projects-empty')).toBeVisible()
   await expect(page.getByTestId('projects-settings-button')).toBeVisible()
@@ -74,7 +74,7 @@ test('empty state, one-click-plus-confirm create, persistence across reload, det
   const bgImage = await gradient.evaluate((el) => getComputedStyle(el).backgroundImage)
   expect(bgImage).toContain('linear-gradient(')
 
-  // Reloading / preserves the exact name and gradient.
+  // Reloading /app preserves the exact name and gradient.
   await page.reload()
   await expect(page.getByTestId('project-card')).toContainText(projectName)
   await expect(page.getByTestId('project-card-gradient')).toHaveAttribute(
@@ -87,11 +87,6 @@ test('empty state, one-click-plus-confirm create, persistence across reload, det
       .evaluate((el) => getComputedStyle(el).backgroundImage),
   ).toBe(bgImage)
 
-  // /app also mounts the project grid.
-  await page.goto(`${server.url}/app`)
-  await expect(page.getByTestId('projects-grid')).toBeVisible()
-  await expect(page.getByTestId('project-card')).toContainText(projectName)
-
   // Opening the project navigates to /projects/:id.
   await page.getByRole('link', { name: projectName }).click()
   await expect(page.getByTestId('project-detail-page')).toBeVisible()
@@ -102,7 +97,7 @@ test('empty state, one-click-plus-confirm create, persistence across reload, det
   )
 
   // Delete requires exact project name.
-  await page.goto(server.url)
+  await page.goto(`${server.url}/app`)
   await page.getByTestId('project-card-menu').click()
   await page.getByRole('menuitem', { name: 'Delete' }).click()
 
@@ -143,7 +138,7 @@ for (const theme of ['light', 'dark'] as const) {
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: theme })
     await signIn(page, server.url)
 
-    await page.goto(server.url)
+    await page.goto(`${server.url}/app`)
     await expect(page.getByTestId('projects-empty')).toBeVisible()
     await expectAccessible(page, `${theme} empty projects page`)
 

@@ -32,19 +32,20 @@ export function AppLayout(props: RouteSectionProps) {
 
   const backControl = createMemo(() => ({
     label: t('shell.back'),
-    href: '/',
-    disabled: props.location.pathname === '/',
+    href: '/app',
+    disabled: props.location.pathname === '/app',
   }))
 
   return (
     <div class="d2d-shell">
       <TopBar
         back={backControl()}
+        logoHref="/app"
         wordmark={t('shell.brand')}
         nav={
           <nav class="flex items-center gap-4 text-sm" aria-label={t('shell.nav.label')}>
             <a
-              href="/"
+              href="/app"
               class="font-medium text-text-muted no-underline hover:text-text data-[active]:font-semibold data-[active]:text-accent-fg"
             >
               {t('shell.nav.home')}

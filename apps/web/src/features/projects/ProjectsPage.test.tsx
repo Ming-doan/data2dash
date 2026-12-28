@@ -149,7 +149,7 @@ describe('ProjectsPage', () => {
     const container = document.createElement('div')
     document.body.appendChild(container)
     const dispose = render(
-      () => <App history={memoryHistory('/')} autoConnectSocket={false} />,
+      () => <App history={memoryHistory('/app')} autoConnectSocket={false} />,
       container,
     )
 

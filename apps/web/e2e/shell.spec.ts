@@ -36,7 +36,7 @@ test('serves built shell under CSP, loads server info, excludes /dev/ui, and sta
     }
   })
 
-  const response = await page.goto(server.url)
+  const response = await page.goto(`${server.url}/app`)
   expect(response?.status()).toBe(200)
   expect(response?.headers()['content-security-policy']).toContain("script-src 'self'")
 
@@ -75,7 +75,7 @@ test('opens from Vite dev server with zero console or page errors', async ({ pag
     if (msg.type() === 'error') errors.push(msg.text())
   })
 
-  await page.goto(server.url)
+  await page.goto(`${server.url}/app`)
   await expect(page.getByTestId('projects-page')).toBeVisible()
   await expect(page.getByTestId('projects-empty')).toBeVisible()
   await expect(page.getByTestId('ws-status')).toHaveAttribute('data-state', 'connected')
@@ -89,7 +89,7 @@ test('switches theme and language without reload or flash', async ({ page }) => 
   server = await startServer()
   await signIn(page, server.url)
 
-  await page.goto(server.url)
+  await page.goto(`${server.url}/app`)
   await expect(page.getByTestId('projects-page')).toBeVisible()
 
   await page.evaluate(() => {
@@ -144,7 +144,7 @@ test('reconnects websocket automatically after a real server restart', async ({ 
   const port = server.port
   await signIn(page, server.url)
 
-  await page.goto(server.url)
+  await page.goto(`${server.url}/app`)
   await expect(page.getByTestId('ws-status')).toHaveAttribute('data-state', 'connected')
 
   await server.stop()

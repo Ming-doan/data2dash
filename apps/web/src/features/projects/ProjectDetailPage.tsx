@@ -81,7 +81,7 @@ function ProjectDetailContent(props: { projectId: string }) {
               <Button
                 variant="secondary"
                 size="sm"
-                href="/"
+                href="/app"
                 leadingIcon={<IconArrowLeft class="size-3.5" aria-hidden="true" />}
               >
                 {t('projects.detail.back')}
@@ -109,7 +109,7 @@ function ProjectDetailContent(props: { projectId: string }) {
             }}
             onDeleted={() => {
               setDeleting(false)
-              navigate('/', { replace: true })
+              navigate('/app', { replace: true })
             }}
           />
         </section>

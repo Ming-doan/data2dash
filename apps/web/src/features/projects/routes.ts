@@ -7,10 +7,6 @@ const SettingsStubPage = lazy(() => import('./SettingsStubPage'))
 
 export const projectRoutes = defineRoutes([
   defineRoute({
-    path: '/',
-    component: ProjectsPage,
-  }),
-  defineRoute({
     path: '/app',
     component: ProjectsPage,
   }),

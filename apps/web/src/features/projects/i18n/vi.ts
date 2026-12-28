@@ -29,7 +29,7 @@ export const projectsVi: MatchDictionary<typeof projectsEn> = {
       reroll: 'Tạo tên khác',
       runnerLabel: 'Runner',
       runnerPlaceholder: 'Chưa có runner',
-      runnerDescription: 'Runner được ghép nối trong phần Cài đặt từ M2.',
+      runnerDescription: 'Bạn có thể gắn runner sau trong phần Cài đặt.',
       cancel: 'Hủy',
       confirm: 'Tạo dự án',
     },

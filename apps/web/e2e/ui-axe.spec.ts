@@ -129,7 +129,7 @@ for (const theme of ['light', 'dark'] as const) {
   test(`the shell pages pass axe in the ${theme} theme`, async ({ page }) => {
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: theme })
     await signIn(page, server.url)
-    await page.goto(server.url)
+    await page.goto(`${server.url}/app`)
     await expect(page.getByTestId('projects-empty')).toBeVisible()
     await expectAccessible(page, `${theme} home`)
     await screenshot(page, `home-${theme}`)
@@ -143,7 +143,7 @@ for (const theme of ['light', 'dark'] as const) {
 test('page headings start where the text of the cells starts', async ({ page }) => {
   await signIn(page, server.url)
   const left = async (locator: Locator) => (await locator.boundingBox())?.x
-  await page.goto(server.url)
+  await page.goto(`${server.url}/app`)
   await expect(page.getByTestId('projects-empty')).toBeVisible()
   expect(await left(page.getByRole('heading', { level: 1 }))).toBe(
     await left(page.getByTestId('projects-empty')),
