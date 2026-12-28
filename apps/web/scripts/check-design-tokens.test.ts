@@ -16,6 +16,7 @@ describe('check-design-tokens', () => {
     '<div class="inset-shadow-sm" />',
     '<div class="drop-shadow-lg" />',
     '.a { filter: drop-shadow(0 0 2px var(--d2d-border)); }',
+    '.a { --tw-shadow: 0 0 2px; }',
   ])('rejects the shadow in %s', (line) => {
     expect(broken(line)).not.toEqual([])
   })
@@ -28,6 +29,14 @@ describe('check-design-tokens', () => {
     '<div class="bg-[orange]" />',
     '<div class="text-white" />',
     '<div class="hover:bg-gray-100" />',
+    '.a { color: hotpink; }',
+    "const style = { color: 'coral' }",
+    '<div class="bg-[hotpink]" />',
+    '.a { color: color(display-p3 1 0 0); }',
+    '.a { color: color-mix(in srgb, var(--color-bg), var(--color-text)); }',
+    '<svg><path fill="red" /></svg>',
+    "el.style.color = 'tomato'",
+    "const note = 'see // there'; const style = { color: 'red' }",
   ])('rejects the colour in %s', (line) => {
     expect(broken(line)).not.toEqual([])
   })
@@ -37,14 +46,30 @@ describe('check-design-tokens', () => {
     '<div class="rounded" />',
     '<div class="rounded-t-md" />',
     '.a { border-radius: 8px; }',
+    '.a { border-radius: 2px 12px; }',
+    "el.style.borderRadius = '12px'",
+    "const style = { borderTopLeftRadius: '1rem' }",
   ])('rejects the radius in %s', (line) => {
     expect(broken(line)).not.toEqual([])
+  })
+
+  it('rejects new radii and shadows in the tokens file', () => {
+    expect(broken('  --radius-sm: 8px;', 'src/styles/tokens.css')).not.toEqual([])
+    expect(broken('  --shadow-md: 0 0 2px;', 'src/styles/tokens.css')).not.toEqual([])
+    expect(broken('  --radius-*: initial;', 'src/styles/tokens.css')).toEqual([])
+  })
+
+  it('rejects an empty label', () => {
+    expect(broken('<IconButton label="" icon={icon} />')).not.toEqual([])
+    expect(broken("<Input label={''} />")).not.toEqual([])
+    expect(broken('<Input label="Name" />')).toEqual([])
   })
 
   it('accepts token classes, small radii and comments', () => {
     const code = [
       '<div class="rounded-sm border border-border bg-surface text-text outline-focus-ring" />',
-      '.a { border-radius: 2px; color: var(--color-text); white-space: nowrap; }',
+      '.a { border-radius: 2px 0 0 2px; color: var(--color-text); white-space: nowrap; }',
+      '<path fill="currentColor" stroke="none" />',
       '// A shadow would be #000000.',
       '/* box-shadow: none */',
     ].join('\n')
