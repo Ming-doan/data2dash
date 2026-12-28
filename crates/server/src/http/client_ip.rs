@@ -1,6 +1,6 @@
 //! The visitor's address. Read it with `Extension<ClientIp>`.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use axum::{
     extract::{ConnectInfo, Request, State},
@@ -14,6 +14,16 @@ use crate::state::AppState;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ClientIp(pub IpAddr);
+
+impl ClientIp {
+    /// What limits count. One IPv6 visitor usually owns a whole /64.
+    pub fn network(self) -> IpAddr {
+        match self.0 {
+            IpAddr::V4(_) => self.0,
+            IpAddr::V6(address) => IpAddr::V6(Ipv6Addr::from_bits(address.to_bits() & (!0 << 64))),
+        }
+    }
+}
 
 pub async fn set(
     State(state): State<AppState>,
@@ -60,6 +70,15 @@ mod tests {
             headers.append("x-forwarded-for", value.parse().unwrap());
         }
         resolve(peer.parse().unwrap(), &headers, &trusted).to_string()
+    }
+
+    #[test]
+    fn ipv6_addresses_of_one_network_count_as_one_visitor() {
+        let network = |address: &str| ClientIp(address.parse().unwrap()).network();
+
+        assert_eq!(network("2001:db8:0:1::2"), network("2001:db8:0:1:ffff::3"));
+        assert_ne!(network("2001:db8:0:1::2"), network("2001:db8:0:2::2"));
+        assert_ne!(network("192.0.2.1"), network("192.0.2.2"));
     }
 
     #[test]

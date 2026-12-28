@@ -1,10 +1,6 @@
 //! Limits for each visitor address. A feature adds a stricter one to its own routes.
 
-use std::{
-    net::{IpAddr, Ipv6Addr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
@@ -32,16 +28,8 @@ impl KeyExtractor for VisitorKey {
         request
             .extensions()
             .get::<ClientIp>()
-            .map(|client| network_of(client.0))
+            .map(|client| client.network())
             .ok_or(GovernorError::UnableToExtractKey)
-    }
-}
-
-/// One IPv6 visitor usually owns a whole /64, so the limit counts that range.
-fn network_of(address: IpAddr) -> IpAddr {
-    match address {
-        IpAddr::V4(_) => address,
-        IpAddr::V6(address) => IpAddr::V6(Ipv6Addr::from_bits(address.to_bits() & (!0 << 64))),
     }
 }
 
@@ -85,18 +73,4 @@ fn refuse(error: GovernorError) -> Response {
         .into_response();
     response.headers_mut().extend(headers.unwrap_or_default());
     response
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ipv6_addresses_of_one_network_share_a_limit() {
-        let network = |address: &str| network_of(address.parse().unwrap());
-
-        assert_eq!(network("2001:db8:0:1::2"), network("2001:db8:0:1:ffff::3"));
-        assert_ne!(network("2001:db8:0:1::2"), network("2001:db8:0:2::2"));
-        assert_ne!(network("192.0.2.1"), network("192.0.2.2"));
-    }
 }

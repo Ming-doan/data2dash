@@ -1,9 +1,12 @@
-use std::path::PathBuf;
+use std::{num::NonZeroUsize, path::PathBuf};
 
 use ipnet::IpNet;
 use url::Url;
 
 const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8081";
+const DEFAULT_APP_SOCKETS_MAX: usize = 1000;
+/// Room for an office behind one address, where each person has several tabs open.
+const DEFAULT_APP_SOCKETS_MAX_PER_ADDRESS: usize = 100;
 
 /// Settings from the environment. No `Debug`, because the database URL holds a password.
 #[derive(Clone)]
@@ -16,6 +19,9 @@ pub struct Config {
     pub trusted_proxies: Vec<IpNet>,
     /// The built web app. Without it the server serves only the API.
     pub web_dir: Option<PathBuf>,
+    /// Open `/ws/app` websockets, in total and from one visitor address.
+    pub app_sockets_max: usize,
+    pub app_sockets_max_per_address: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -34,6 +40,7 @@ impl Config {
     pub fn read(variable: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let optional = |name| variable(name).filter(|value| !value.trim().is_empty());
         let required = |name| optional(name).ok_or(ConfigError::Missing(name));
+        let limit = |name, default| optional(name).map_or(Ok(default), |value| count(name, &value));
 
         Ok(Self {
             database_url: required("D2D_DATABASE_URL")?,
@@ -41,6 +48,11 @@ impl Config {
             listen_addr: optional("D2D_LISTEN_ADDR").unwrap_or_else(|| DEFAULT_LISTEN_ADDR.into()),
             trusted_proxies: networks(&optional("D2D_TRUSTED_PROXIES").unwrap_or_default())?,
             web_dir: optional("D2D_WEB_DIR").map(PathBuf::from),
+            app_sockets_max: limit("D2D_APP_SOCKETS_MAX", DEFAULT_APP_SOCKETS_MAX)?,
+            app_sockets_max_per_address: limit(
+                "D2D_APP_SOCKETS_MAX_PER_ADDRESS",
+                DEFAULT_APP_SOCKETS_MAX_PER_ADDRESS,
+            )?,
         })
     }
 
@@ -56,6 +68,14 @@ fn origin(public_url: &str) -> Result<String, ConfigError> {
         return Err(invalid("it must start with http:// or https://"));
     }
     Ok(url.origin().ascii_serialization())
+}
+
+fn count(name: &'static str, value: &str) -> Result<usize, ConfigError> {
+    value
+        .trim()
+        .parse::<NonZeroUsize>()
+        .map(NonZeroUsize::get)
+        .map_err(|_| ConfigError::Invalid(name, "it must be a whole number above 0".into()))
 }
 
 /// A comma-separated list of address ranges, such as `192.0.2.0/24`, or single addresses.
@@ -104,6 +124,8 @@ mod tests {
         assert!(config.is_https());
         assert!(config.trusted_proxies.is_empty());
         assert!(config.web_dir.is_none());
+        assert_eq!(config.app_sockets_max, 1000);
+        assert_eq!(config.app_sockets_max_per_address, 100);
     }
 
     #[test]
@@ -141,6 +163,8 @@ mod tests {
             ("D2D_PUBLIC_URL", "data.example.com"),
             ("D2D_PUBLIC_URL", "ftp://data.example.com"),
             ("D2D_TRUSTED_PROXIES", "everyone"),
+            ("D2D_APP_SOCKETS_MAX", "0"),
+            ("D2D_APP_SOCKETS_MAX_PER_ADDRESS", "many"),
         ] {
             let mut variables = REQUIRED.to_vec();
             variables.retain(|(key, _)| *key != name);
