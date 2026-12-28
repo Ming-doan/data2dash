@@ -46,18 +46,25 @@ test-integration:
     set -eu
     tmp=$(mktemp)
     trap 'rm -f "$tmp"' EXIT
-    cargo test --workspace --locked -- --ignored | tee "$tmp"
-    total=$(sed -n 's/^running \([0-9][0-9]*\) test.*/\1/p' "$tmp" | awk '{ s += $1 } END { print s + 0 }')
+    set +e
+    cargo test --workspace --locked -- --ignored > "$tmp" 2>&1
+    status=$?
+    set -e
+    cat "$tmp"
+    if [ "$status" -ne 0 ]; then
+        exit "$status"
+    fi
+    total=$(awk '/^running [0-9]+ test/ { s += $2 } END { print s + 0 }' "$tmp")
     if [ "$total" -eq 0 ]; then
         echo "Notice: integration-test ran 0 tests (no #[ignore] integration tests exist yet)."
     fi
 
 [private]
 _e2e action:
-    #!/usr/bin/env sh
-    set -eu
-    configs=$(find . -not -path '*/node_modules/*' -not -path '*/target/*' -not -path '*/.git/*' -name 'playwright.config.*' | sort)
-    e2e_pkgs=$(find . -not -path '*/node_modules/*' -not -path '*/target/*' -not -path '*/.git/*' -name 'package.json' -exec grep -lE '"e2e"[[:space:]]*:|"test:e2e"[[:space:]]*:' {} + | sort || true)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    configs=$(find . -not -path '*/node_modules/*' -not -path '*/target/*' -not -path '*/.git/*' -name 'playwright.config.*' | LC_ALL=C sort)
+    e2e_pkgs=$(find . -not -path '*/node_modules/*' -not -path '*/target/*' -not -path '*/.git/*' -name 'package.json' -exec sh -c 'grep -lE "\"(e2e|test:e2e)\"[[:space:]]*:" "$@" || true' _ {} + | LC_ALL=C sort)
     if [ -z "$configs" ] && [ -z "$e2e_pkgs" ]; then
         echo "No Playwright configuration or e2e script found yet; skipping."
         exit 0
