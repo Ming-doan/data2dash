@@ -92,7 +92,17 @@ async fn assets_are_cached_and_missing_ones_are_not_pages(db: PgPool) {
 async fn unknown_api_addresses_answer_in_json(db: PgPool) {
     let app = with_web_app(db, support::PUBLIC_URL);
 
-    for path in ["/api/v1/missing", "/api/auth/x/callback", "/ws/missing"] {
+    for path in [
+        "/api",
+        "/api/",
+        "/api//x",
+        "/api/v1/",
+        "/api/v1/missing",
+        "/api/auth/x/callback",
+        "/ws",
+        "/ws/",
+        "/ws/missing",
+    ] {
         let response = support::get(&app, path).await;
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");

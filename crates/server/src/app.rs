@@ -33,9 +33,18 @@ pub fn router(state: AppState) -> Router {
 
 /// Puts the limits, headers and logs of the server around the API routes.
 pub fn assemble(state: AppState, api: Router<AppState>) -> Router {
-    let api = api
-        .route("/api/{*path}", any(not_found))
-        .route("/ws/{*path}", any(not_found))
+    // Every unknown address here answers as the API does, never with the web app.
+    let unknown = [
+        "/api",
+        "/api/",
+        "/api/{*path}",
+        "/ws",
+        "/ws/",
+        "/ws/{*path}",
+    ];
+    let api = unknown
+        .into_iter()
+        .fold(api, |api, path| api.route(path, any(not_found)))
         .layer(
             ServiceBuilder::new()
                 .layer(axum::middleware::map_response(no_store))
