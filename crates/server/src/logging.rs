@@ -17,9 +17,8 @@ where
 {
     tracing_subscriber::registry()
         .with(filter)
-        // Libraries write request bodies, messages and logins at the debug and trace levels.
         .with(filter_fn(|event| {
-            *event.level() <= Level::INFO || event.target().starts_with("data2dash")
+            *event.level() <= most_detailed(event.target())
         }))
         .with(
             tracing_subscriber::fmt::layer()
@@ -27,4 +26,17 @@ where
                 .flatten_event(true)
                 .with_writer(writer),
         )
+}
+
+/// The most detailed level that `target` may write, whatever `D2D_LOG` says.
+fn most_detailed(target: &str) -> Level {
+    if target.starts_with("data2dash") {
+        Level::TRACE
+    } else if target.starts_with("sqlx_postgres::options::parse") {
+        // It warns about a mistyped option in the database URL and quotes the value.
+        Level::ERROR
+    } else {
+        // Libraries write request bodies, messages and logins at the debug and trace levels.
+        Level::INFO
+    }
 }

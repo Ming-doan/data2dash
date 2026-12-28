@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use axum::{Json, routing::post};
 use data2dash_server::{app, features, logging};
 use serde::Deserialize;
-use sqlx::PgPool;
+use sqlx::{PgPool, postgres::PgConnectOptions};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -48,6 +48,11 @@ async fn secrets_never_reach_the_logs(db: PgPool) {
     let output = Output::default();
     let writer = output.clone();
     logging::subscriber(EnvFilter::new("trace"), move || writer.clone()).init();
+
+    // A mistyped option in the database URL, which sqlx would quote in a warning.
+    "postgres://db.example.com/data2dash?passwrod=secret-option"
+        .parse::<PgConnectOptions>()
+        .unwrap();
 
     // The password has the wrong type, so the rejection of the body quotes it.
     let (api, _) = features::routes().split_for_parts();
