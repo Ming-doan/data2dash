@@ -19,6 +19,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"
 governor = "0.10"
 icu_normalizer = "2"
+idna = "1"
 ipnet = "2"
 lettre = { version = "0.11", default-features = false, features = [
     "builder",

@@ -470,6 +470,7 @@ dependencies = [
  "getrandom 0.4.4",
  "governor",
  "icu_normalizer",
+ "idna",
  "ipnet",
  "lettre",
  "rcgen",
