@@ -1,0 +1,25 @@
+[package]
+name = "data2dash-sqlguard-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+
+[dependencies.data2dash-sqlguard]
+path = ".."
+
+[[bin]]
+name = "fuzz_check"
+path = "fuzz_targets/fuzz_check.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
