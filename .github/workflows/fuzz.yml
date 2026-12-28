@@ -9,19 +9,27 @@ on:
     - cron: "0 3 * * 0"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   fuzz:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
+          toolchain: nightly-2026-12-28
           components: llvm-tools-preview
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
-          tool: cargo-fuzz
+          tool: cargo-fuzz@0.13.2
+      - name: Verify fuzz lockfile
+        working-directory: crates/sqlguard
+        run: cargo +nightly-2026-12-28 check --manifest-path fuzz/Cargo.toml --locked
       - name: Run cargo fuzz
         working-directory: crates/sqlguard
         env:
-          RUSTUP_TOOLCHAIN: nightly
-        run: cargo +nightly fuzz run fuzz_check --target x86_64-unknown-linux-gnu -- -max_total_time=60 -max_len=4096
+          RUSTUP_TOOLCHAIN: nightly-2026-12-28
+        run: cargo +nightly-2026-12-28 fuzz run fuzz_check --target x86_64-unknown-linux-gnu -- -max_total_time=60 -max_len=16384
