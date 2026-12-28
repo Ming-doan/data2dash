@@ -1,0 +1,56 @@
+import type { shellEn } from './en'
+
+type MatchDictionary<T> = {
+  readonly [K in keyof T]: T[K] extends string ? string : MatchDictionary<T[K]>
+}
+
+export const shellVi: MatchDictionary<typeof shellEn> = {
+  shell: {
+    brand: 'Data2Dash',
+    nav: {
+      label: 'Điều hướng chính',
+      home: 'Trang chủ',
+    },
+    theme: {
+      label: 'Giao diện',
+      system: 'Hệ thống',
+      light: 'Sáng',
+      dark: 'Tối',
+    },
+    language: {
+      label: 'Ngôn ngữ',
+      en: 'Tiếng Anh',
+      vi: 'Tiếng Việt',
+    },
+    socket: {
+      connected: 'Đã kết nối',
+      connecting: 'Đang kết nối',
+      reconnecting: 'Đang kết nối lại',
+      disconnected: 'Mất kết nối',
+    },
+  },
+  errorPage: {
+    title: 'Đã xảy ra lỗi',
+    description: 'Không thể tải trang. Vui lòng thử lại hoặc quay về trang chủ.',
+    retry: 'Thử lại',
+    goHome: 'Về trang chủ',
+  },
+  notFound: {
+    title: 'Không tìm thấy trang',
+    description: 'Trang bạn yêu cầu không tồn tại.',
+    goHome: 'Về trang chủ',
+  },
+  errors: {
+    not_found: 'Không tìm thấy mục được yêu cầu.',
+    method_not_allowed: 'Hành động này không được phép.',
+    payload_too_large: 'Yêu cầu quá lớn.',
+    invalid_request: 'Yêu cầu không hợp lệ.',
+    internal_error: 'Máy chủ đã gặp lỗi.',
+    origin_not_allowed: 'Nguồn truy cập này không được phép.',
+    too_many_connections: 'Quá nhiều kết nối đang mở.',
+    rate_limited: 'Quá nhiều yêu cầu. Vui lòng thử lại sau.',
+    database_unavailable: 'Cơ sở dữ liệu hiện không khả dụng.',
+    network_error: 'Không thể kết nối tới máy chủ.',
+    unknown: 'Đã xảy ra lỗi không mong muốn.',
+  },
+}

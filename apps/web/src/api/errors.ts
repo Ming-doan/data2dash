@@ -1,0 +1,62 @@
+import type { AppTranslator } from '../i18n/types'
+import type { components } from './schema.d'
+
+export type ApiErrorBody = components['schemas']['ErrorBody']
+
+export class ApiRequestError extends Error {
+  readonly status: number
+  readonly code: string
+  readonly messageKey: string
+  readonly details: unknown
+
+  constructor(status: number, body: ApiErrorBody) {
+    super(body.message_key)
+    this.name = 'ApiRequestError'
+    this.status = status
+    this.code = body.code
+    this.messageKey = body.message_key
+    this.details = body.details
+  }
+}
+
+export function isApiErrorBody(value: unknown): value is ApiErrorBody {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  return typeof record.code === 'string' && typeof record.message_key === 'string'
+}
+
+export function translateApiError(t: AppTranslator, error: unknown): string {
+  const code =
+    error instanceof ApiRequestError
+      ? error.code
+      : isApiErrorBody(error)
+        ? error.code
+        : error instanceof TypeError
+          ? 'network_error'
+          : 'unknown'
+
+  switch (code) {
+    case 'not_found':
+      return t('errors.not_found')
+    case 'method_not_allowed':
+      return t('errors.method_not_allowed')
+    case 'payload_too_large':
+      return t('errors.payload_too_large')
+    case 'invalid_request':
+      return t('errors.invalid_request')
+    case 'internal_error':
+      return t('errors.internal_error')
+    case 'origin_not_allowed':
+      return t('errors.origin_not_allowed')
+    case 'too_many_connections':
+      return t('errors.too_many_connections')
+    case 'rate_limited':
+      return t('errors.rate_limited')
+    case 'database_unavailable':
+      return t('errors.database_unavailable')
+    case 'network_error':
+      return t('errors.network_error')
+    default:
+      return t('errors.unknown')
+  }
+}

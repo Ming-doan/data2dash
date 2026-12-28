@@ -1,0 +1,200 @@
+import { createRoot, flush } from 'solid-js'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  computeReconnectDelay,
+  createLiveSocket,
+  parseServerMessage,
+  type WebSocketLike,
+} from './ws'
+
+class MockWebSocket implements WebSocketLike {
+  readonly url: string
+  readyState = 0
+  onopen: ((event: Event) => void) | null = null
+  onclose: ((event: CloseEvent) => void) | null = null
+  onerror: ((event: Event) => void) | null = null
+  onmessage: ((event: MessageEvent<unknown>) => void) | null = null
+  sent: string[] = []
+  closedWith: { code: number | undefined; reason: string | undefined } | null = null
+
+  constructor(url: string) {
+    this.url = url
+  }
+
+  send(data: string): void {
+    this.sent.push(data)
+  }
+
+  close(code?: number, reason?: string): void {
+    this.closedWith = { code, reason }
+    this.readyState = 3
+    this.onclose?.({ code: code ?? 1000, reason: reason ?? '' } as CloseEvent)
+  }
+
+  emitOpen(): void {
+    this.readyState = 1
+    this.onopen?.(new Event('open'))
+  }
+
+  emitMessage(data: unknown): void {
+    this.onmessage?.({ data } as MessageEvent<unknown>)
+  }
+
+  emitServerClose(code = 1001, reason = 'server stops'): void {
+    this.readyState = 3
+    this.onclose?.({ code, reason } as CloseEvent)
+  }
+}
+
+describe('websocket client', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('computes exponential backoff with jitter capped at maxDelayMs', () => {
+    const policy = {
+      baseDelayMs: 500,
+      maxDelayMs: 4000,
+      jitterRatio: 0.5,
+      random: () => 0,
+    }
+    expect(computeReconnectDelay(0, policy)).toBe(250)
+    expect(computeReconnectDelay(1, policy)).toBe(500)
+    expect(computeReconnectDelay(2, policy)).toBe(1000)
+    expect(computeReconnectDelay(4, policy)).toBe(2000)
+
+    const maxPolicy = { ...policy, random: () => 1 }
+    expect(computeReconnectDelay(0, maxPolicy)).toBe(500)
+    expect(computeReconnectDelay(3, maxPolicy)).toBe(4000)
+    expect(computeReconnectDelay(6, maxPolicy)).toBe(4000)
+  })
+
+  it('parses typed server messages and ignores malformed ones', () => {
+    expect(parseServerMessage('{"type":"heartbeat"}')).toEqual({ type: 'heartbeat' })
+    expect(parseServerMessage('{"type":"unknown"}')).toBeNull()
+    expect(parseServerMessage('not-json')).toBeNull()
+    expect(parseServerMessage(123)).toBeNull()
+  })
+
+  it('reconnects with backoff after server close and resets attempt on open', () => {
+    const sockets: MockWebSocket[] = []
+    let disposeRoot: (() => void) | undefined
+
+    const live = createRoot((dispose) => {
+      disposeRoot = dispose
+      return createLiveSocket({
+        url: 'ws://example.com/ws/app',
+        heartbeatTimeoutMs: 0,
+        reconnect: { baseDelayMs: 100, maxDelayMs: 1000, jitterRatio: 0, random: () => 0 },
+        createWebSocket: (url) => {
+          const ws = new MockWebSocket(url)
+          sockets.push(ws)
+          return ws
+        },
+      })
+    })
+
+    try {
+      expect(live.state()).toBe('disconnected')
+      live.connect()
+      flush()
+      expect(live.state()).toBe('connecting')
+      expect(sockets).toHaveLength(1)
+
+      sockets[0]?.emitOpen()
+      flush()
+      expect(live.state()).toBe('connected')
+      expect(live.attempt()).toBe(0)
+
+      sockets[0]?.emitServerClose()
+      flush()
+      expect(live.state()).toBe('reconnecting')
+      expect(live.attempt()).toBe(1)
+
+      vi.advanceTimersByTime(99)
+      expect(sockets).toHaveLength(1)
+      vi.advanceTimersByTime(1)
+      expect(sockets).toHaveLength(2)
+
+      sockets[1]?.emitServerClose()
+      flush()
+      expect(live.attempt()).toBe(2)
+      vi.advanceTimersByTime(199)
+      expect(sockets).toHaveLength(2)
+      vi.advanceTimersByTime(1)
+      expect(sockets).toHaveLength(3)
+
+      sockets[2]?.emitOpen()
+      flush()
+      expect(live.state()).toBe('connected')
+      expect(live.attempt()).toBe(0)
+    } finally {
+      live.disconnect()
+      disposeRoot?.()
+    }
+  })
+
+  it('monitors heartbeats and reconnects when heartbeat times out', () => {
+    const sockets: MockWebSocket[] = []
+    const received: string[] = []
+    let disposeRoot: (() => void) | undefined
+
+    const live = createRoot((dispose) => {
+      disposeRoot = dispose
+      return createLiveSocket({
+        url: 'ws://example.com/ws/app',
+        heartbeatTimeoutMs: 1000,
+        reconnect: { baseDelayMs: 200, maxDelayMs: 1000, jitterRatio: 0, random: () => 0 },
+        createWebSocket: (url) => {
+          const ws = new MockWebSocket(url)
+          sockets.push(ws)
+          return ws
+        },
+      })
+    })
+
+    try {
+      const unsubscribe = live.subscribe((msg) => {
+        received.push(msg.type)
+      })
+
+      live.connect()
+      sockets[0]?.emitOpen()
+      flush()
+
+      vi.advanceTimersByTime(800)
+      sockets[0]?.emitMessage('{"type":"heartbeat"}')
+      flush()
+      expect(received).toEqual(['heartbeat'])
+      expect(live.lastHeartbeatAt()).not.toBeNull()
+      expect(live.state()).toBe('connected')
+
+      // Timer was reset by heartbeat, so 800ms later it is still connected.
+      vi.advanceTimersByTime(800)
+      flush()
+      expect(live.state()).toBe('connected')
+
+      // Crossing 1000ms without a heartbeat closes the socket and triggers reconnect.
+      vi.advanceTimersByTime(200)
+      flush()
+      expect(sockets[0]?.closedWith?.code).toBe(4000)
+      expect(live.state()).toBe('reconnecting')
+
+      vi.advanceTimersByTime(200)
+      expect(sockets).toHaveLength(2)
+
+      unsubscribe()
+      live.disconnect()
+      flush()
+      expect(live.state()).toBe('disconnected')
+      vi.advanceTimersByTime(5000)
+      expect(sockets).toHaveLength(2)
+    } finally {
+      disposeRoot?.()
+    }
+  })
+})
