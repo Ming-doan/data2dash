@@ -32,6 +32,11 @@ migrations() {
 
 # Puts back what .update notes. After a failure it can be run again.
 roll_back() {
+    local name
+    for name in version previous previous_id dump migrations; do
+        grep -q "^$name=" .update ||
+            die "deploy/.update is damaged: the line $name= is missing. Nothing was undone and the file is kept. docs/deploy.md says how to go back by hand."
+    done
     ignore_terminal
     set +e
     local version previous previous_id dump before now repository kept

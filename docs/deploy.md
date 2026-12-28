@@ -52,7 +52,7 @@ curl -i http://127.0.0.1:8081/readyz    # use your D2D_PORT
 
 A value with a `$` needs single quotes, such as `'pa$word'`. Otherwise a part of it is lost.
 
-After a change in `.env`, apply it with `docker compose up -d`. For `D2D_SUBNET`, run `docker compose down` first. It keeps the data. Without it, the server no longer finds the database, and the scripts say so.
+After a change in `.env`, apply it with `docker compose up -d`. The first `docker compose up -d` after an update restarts the server once, also without a change. For `D2D_SUBNET`, run `docker compose down` first. It keeps the data. Without it, the server no longer finds the database, and the scripts say so.
 
 ## HTTPS with nginx
 
@@ -172,7 +172,7 @@ It goes back to the previous version, and restores the dump if the new version h
 
 After a restart of the machine, Docker starts the database and the backup by itself. It does not start a new version that was not yet known to work, so the site can be down until you run the command. Until then, do not run `docker compose up` or `docker compose start`.
 
-If the dump cannot be restored, give up the way back: `rm .update`, then `./restore.sh` with an older dump, then `./deploy.sh` with the old version.
+If the dump cannot be restored, or `.update` is damaged, give up the way back: `rm .update`, then `./restore.sh` with an older dump, then `./deploy.sh` with the old version.
 
 ### Back to an older version
 

@@ -6,6 +6,8 @@ set -euo pipefail
 
 target=${1:?Usage: cloudflare-ips.sh <file>}
 read -ra nginx <<<"${NGINX:-nginx}"
+# nginx reads a variable of this name itself and would log an error about it.
+unset NGINX
 log=${NGINX_LOG:-/var/log/nginx/error.log}
 new=$(mktemp "$target.XXXXXX")
 trap 'rm -f "$new" "$target.previous"' EXIT
