@@ -21,7 +21,7 @@ pub struct Providers {
 
 #[derive(Deserialize, ToSchema)]
 pub struct StartLogin {
-    /// The path of the web app to open after the login. Default `/`.
+    /// The path of the web app to open after the login. Default `/app`.
     next: Option<String>,
 }
 

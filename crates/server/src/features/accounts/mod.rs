@@ -14,6 +14,7 @@ mod recovery;
 mod registration;
 mod session;
 mod sessions;
+mod settings;
 mod token;
 
 use std::time::Duration;
@@ -85,12 +86,13 @@ pub fn public_routes() -> OpenApiRouter<AppState> {
 pub fn routes() -> OpenApiRouter<AppState> {
     let guessable = OpenApiRouter::new()
         .routes(routes!(recovery::change_password))
+        .routes(routes!(settings::delete_account))
         .routes(routes!(oauth::identities::link_provider))
         .routes(routes!(oauth::identities::unlink_provider))
         .layer(rate_limit::per_client(REPLENISH, BURST));
 
     OpenApiRouter::new()
-        .routes(routes!(login::me))
+        .routes(routes!(login::me, settings::update_me))
         .routes(routes!(
             sessions::list_sessions,
             sessions::end_other_sessions

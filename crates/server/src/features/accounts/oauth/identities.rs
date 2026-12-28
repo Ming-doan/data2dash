@@ -43,7 +43,7 @@ pub struct LoginMethods {
 pub struct LinkRequest {
     /// Needed when the account has a password.
     password: Option<String>,
-    /// The path of the web app to open afterwards, also after a failure. Default `/`.
+    /// The path of the web app to open afterwards, also after a failure. Default `/app`.
     next: Option<String>,
 }
 

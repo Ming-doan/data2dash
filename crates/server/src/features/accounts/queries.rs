@@ -23,12 +23,24 @@ pub struct Account {
     pub id: Uuid,
     pub password_hash: Option<String>,
     pub confirmed: bool,
+    pub display_name: Option<String>,
+    pub language: String,
+    pub theme: String,
+}
+
+pub struct AccountSettingsRow {
+    pub id: Uuid,
+    pub email: String,
+    pub display_name: Option<String>,
+    pub language: String,
+    pub theme: String,
 }
 
 pub async fn find_account(db: &PgPool, email: &str) -> Result<Option<Account>, sqlx::Error> {
     sqlx::query_as!(
         Account,
-        r#"SELECT id, password_hash, email_verified_at IS NOT NULL AS "confirmed!"
+        r#"SELECT id, password_hash, email_verified_at IS NOT NULL AS "confirmed!",
+               display_name, language, theme
            FROM users WHERE email = $1"#,
         email
     )
@@ -111,21 +123,64 @@ pub async fn delete_tokens(tx: &mut PgConnection, user_id: Uuid) -> Result<(), s
     Ok(())
 }
 
-/// Returns the address of the account, if it was still unconfirmed.
+/// Returns the account details if it was still unconfirmed.
 pub async fn confirm_account(
     tx: &mut PgConnection,
     user_id: Uuid,
     password_hash: &str,
-) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar!(
+) -> Result<Option<AccountSettingsRow>, sqlx::Error> {
+    sqlx::query_as!(
+        AccountSettingsRow,
         "UPDATE users SET email_verified_at = now(), password_hash = $2
          WHERE id = $1 AND email_verified_at IS NULL
-         RETURNING email",
+         RETURNING id, email, display_name, language, theme",
         user_id,
         password_hash
     )
     .fetch_optional(tx)
     .await
+}
+
+pub async fn update_account_settings(
+    db: &PgPool,
+    user_id: Uuid,
+    display_name: Option<Option<&str>>,
+    language: Option<&str>,
+    theme: Option<&str>,
+) -> Result<Option<AccountSettingsRow>, sqlx::Error> {
+    let set_display_name = display_name.is_some();
+    let display_name_value = display_name.flatten();
+    sqlx::query_as!(
+        AccountSettingsRow,
+        "UPDATE users
+         SET display_name = CASE WHEN $2 THEN $3 ELSE display_name END,
+             language = COALESCE($4, language),
+             theme = COALESCE($5, theme)
+         WHERE id = $1
+         RETURNING id, email, display_name, language, theme",
+        user_id,
+        set_display_name,
+        display_name_value,
+        language,
+        theme
+    )
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn delete_user(
+    db: impl PgExecutor<'_>,
+    user_id: Uuid,
+    expected_password_hash: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query!(
+        "DELETE FROM users WHERE id = $1 AND password_hash IS NOT DISTINCT FROM $2",
+        user_id,
+        expected_password_hash
+    )
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
 }
 
 pub async fn set_password(
@@ -231,6 +286,9 @@ pub struct LiveSession {
     pub id: Uuid,
     pub user_id: Uuid,
     pub email: String,
+    pub display_name: Option<String>,
+    pub language: String,
+    pub theme: String,
     /// Not renewed for a while.
     pub stale: bool,
 }
@@ -243,6 +301,7 @@ pub async fn find_session(
     sqlx::query_as!(
         LiveSession,
         r#"SELECT sessions.id, sessions.user_id, users.email,
+               users.display_name, users.language, users.theme,
                sessions.last_used_at < now() - make_interval(secs => $2) AS "stale!"
            FROM sessions JOIN users ON users.id = sessions.user_id
            WHERE sessions.token_hash = $1 AND sessions.expires_at > now()"#,
