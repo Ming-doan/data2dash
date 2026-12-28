@@ -162,7 +162,7 @@ e2e-install:
     @just _e2e install
 
 # Run end-to-end Playwright tests when configured
-test-e2e: db
+test-e2e: db mail
     pnpm --filter @data2dash/web build
     cargo build --locked -p data2dash-server
     @just _e2e test

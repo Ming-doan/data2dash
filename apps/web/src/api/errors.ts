@@ -64,6 +64,22 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.runner_outdated')
     case 'runner_error':
       return t('errors.runner_error')
+    case 'not_logged_in':
+      return t('errors.not_logged_in')
+    case 'invalid_credentials':
+      return t('errors.invalid_credentials')
+    case 'invalid_email':
+      return t('errors.invalid_email')
+    case 'password_too_short':
+      return t('errors.password_too_short')
+    case 'password_too_long':
+      return t('errors.password_too_long')
+    case 'password_too_common':
+      return t('errors.password_too_common')
+    case 'wrong_password':
+      return t('errors.wrong_password')
+    case 'link_invalid':
+      return t('errors.link_invalid')
     case 'network_error':
       return t('errors.network_error')
     default:

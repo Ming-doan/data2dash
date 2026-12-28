@@ -1,6 +1,7 @@
 import { gzipSync } from 'node:zlib'
 import { expect, test } from '@playwright/test'
 import { type RunningServer, startServer, startViteDevServer } from './server'
+import { signIn } from './session'
 
 const MAX_FIRST_LOAD_GZIP_BYTES = 200 * 1024
 
@@ -17,6 +18,7 @@ test('serves built shell under CSP, loads server info, and stays within 200 KB c
   page,
 }) => {
   server = await startServer()
+  await signIn(page, server.url)
 
   const errors: string[] = []
   page.on('pageerror', (err) => errors.push(err.message))
@@ -62,6 +64,7 @@ test('serves built shell under CSP, loads server info, and stays within 200 KB c
 
 test('opens from Vite dev server with zero console or page errors', async ({ page }) => {
   server = await startViteDevServer()
+  await signIn(page, server.url)
 
   const errors: string[] = []
   page.on('pageerror', (err) => errors.push(err.message))
@@ -133,6 +136,7 @@ test('switches theme and language without reload or flash', async ({ page }) => 
 test('reconnects websocket automatically after a real server restart', async ({ page }) => {
   server = await startServer()
   const port = server.port
+  await signIn(page, server.url)
 
   await page.goto(server.url)
   await expect(page.getByTestId('ws-status')).toHaveAttribute('data-state', 'connected')
