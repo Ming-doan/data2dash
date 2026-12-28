@@ -6,7 +6,7 @@ mod base64;
 mod keys;
 mod pairing_code;
 mod proof;
-mod statement;
+pub(crate) mod statement;
 
 pub use self::{
     base64::Base64,
