@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:24.24.0-trixie-slim AS web-builder
+FROM node:24.24.0-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6 AS web-builder
 WORKDIR /app
 
 ENV PNPM_HOME=/pnpm
@@ -16,7 +16,7 @@ RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
 COPY apps/web ./apps/web
 RUN pnpm --filter @data2dash/web build
 
-FROM rust:1-slim-trixie AS rust-builder
+FROM rust:1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS rust-builder
 WORKDIR /app
 
 ENV SQLX_OFFLINE=true
@@ -34,7 +34,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cp target/release/data2dash-server /usr/local/bin/data2dash-server && \
     strip /usr/local/bin/data2dash-server
 
-FROM debian:trixie-slim AS runtime
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl && \
