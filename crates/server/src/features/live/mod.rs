@@ -1,5 +1,5 @@
-//! `/ws/app`, the websocket for live updates in the browser. Login comes with accounts (#9);
-//! until then nobody is a `Viewer` and it carries only the heartbeat.
+//! `/ws/app`, the websocket for live updates in the browser. It needs a login and ends with the
+//! session.
 
 mod hub;
 mod outbox;
@@ -13,12 +13,12 @@ use axum::{
     routing::get,
 };
 use utoipa_axum::router::OpenApiRouter;
-use uuid::Uuid;
 
 pub use self::hub::Hub;
 use self::outbox::Outbox;
 use crate::{
     error::ApiError,
+    features::accounts::{self, CurrentUser},
     http::{client_ip::ClientIp, origin},
     state::AppState,
 };
@@ -28,12 +28,6 @@ pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// Held for each connection. Browsers send little, so the 128 KiB default would be wasted.
 const READ_BUFFER_BYTES: usize = 4 * 1024;
 
-/// The account whose events the browser gets. The login puts it into the request as an extension.
-#[derive(Clone, Copy)]
-pub struct Viewer {
-    pub account_id: Uuid,
-}
-
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new().route("/ws/app", get(upgrade))
 }
@@ -41,17 +35,22 @@ pub fn routes() -> OpenApiRouter<AppState> {
 async fn upgrade(
     State(state): State<AppState>,
     Extension(visitor): Extension<ClientIp>,
-    viewer: Option<Extension<Viewer>>,
     headers: HeaderMap,
+    user: Result<CurrentUser, ApiError>,
     websocket: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     // Browsers send cookies with websockets from any site, so the origin must be ours.
     if !origin::is_ours(&headers, &state.config) {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "origin_not_allowed"));
+        return Err(origin::refusal());
     }
-    // Both are taken before the upgrade and dropped with the closure, however the connection
+    let user = user?;
+    // All are taken before the upgrade and dropped with the closure, however the connection
     // ends, also when the upgrade itself fails.
     let slot = state.app_sockets.take(visitor)?;
+    let account_slot = state
+        .app_sockets_per_account
+        .take(user.id)
+        .ok_or_else(|| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_connections"))?;
     let open = state.connections.token();
     Ok(websocket
         .read_buffer_size(READ_BUFFER_BYTES)
@@ -59,9 +58,10 @@ async fn upgrade(
         .max_frame_size(MAX_MESSAGE_BYTES)
         .on_upgrade(async move |connection| {
             let (outbox, queued) = Outbox::new();
-            let subscription =
-                viewer.map(|viewer| state.live.subscribe(viewer.account_id, outbox.clone()));
-            socket::run(connection, outbox, queued, state.shutdown).await;
-            drop((subscription, open, slot));
+            let subscription = state.live.subscribe(user.id, outbox.clone());
+            let shutdown = state.shutdown.clone();
+            let ended = accounts::session_ended(state, user.session_id);
+            socket::run(connection, outbox, queued, shutdown, ended).await;
+            drop((subscription, open, slot, account_slot));
         }))
 }

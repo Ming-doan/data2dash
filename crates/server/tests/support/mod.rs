@@ -2,6 +2,9 @@
 //! Not every test file uses every helper.
 #![allow(dead_code)]
 
+pub mod accounts;
+pub mod mail;
+
 use std::net::SocketAddr;
 
 use axum::{
@@ -18,12 +21,19 @@ use tower::ServiceExt;
 
 pub const PUBLIC_URL: &str = "https://data.example.com";
 
-/// The settings of a test server, with `extra` variables on top of the required ones.
+/// The settings of a test server, with `extra` variables on top of the required ones. All email
+/// goes to Mailpit.
 pub fn config(extra: &[(&str, &str)]) -> Config {
+    let smtp_port = std::env::var("D2D_SMTP_PORT").unwrap_or_else(|_| "1025".into());
     Config::read(|name| {
         let required = [
             ("D2D_DATABASE_URL", "postgres://unused.example.com/unused"),
             ("D2D_PUBLIC_URL", PUBLIC_URL),
+            ("D2D_SMTP_HOST", "127.0.0.1"),
+            ("D2D_SMTP_PORT", smtp_port.as_str()),
+            ("D2D_SMTP_TLS", "none"),
+            ("D2D_SMTP_FROM", "Data2Dash <no-reply@example.com>"),
+            ("D2D_SIGNUP", "open"),
         ];
         extra
             .iter()

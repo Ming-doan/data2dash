@@ -11,15 +11,21 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+argon2.workspace = true
 axum = { workspace = true, features = ["ws"] }
 data2dash-protocol = { path = "../protocol" }
 futures-util.workspace = true
+getrandom.workspace = true
 governor.workspace = true
+icu_normalizer.workspace = true
 ipnet.workspace = true
+lettre.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
+time.workspace = true
 tokio.workspace = true
 tokio-tungstenite = { workspace = true, default-features = false }
 tokio-util.workspace = true

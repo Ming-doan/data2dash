@@ -3,12 +3,15 @@ use std::{num::NonZeroUsize, path::PathBuf};
 use ipnet::IpNet;
 use url::Url;
 
+use crate::{features::accounts::Signup, mail::MailConfig};
+
 const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8081";
 const DEFAULT_APP_SOCKETS_MAX: usize = 1000;
 /// Room for an office behind one address, where each person has several tabs open.
 const DEFAULT_APP_SOCKETS_MAX_PER_ADDRESS: usize = 100;
 const DEFAULT_RUNNER_SOCKETS_MAX: usize = 1000;
 const DEFAULT_RUNNER_SOCKETS_MAX_PER_ADDRESS: usize = 20;
+const DEFAULT_APP_SOCKETS_MAX_PER_ACCOUNT: usize = 20;
 
 /// Settings from the environment. No `Debug`, because the database URL holds a password.
 #[derive(Clone)]
@@ -21,12 +24,15 @@ pub struct Config {
     pub trusted_proxies: Vec<IpNet>,
     /// The built web app. Without it the server serves only the API.
     pub web_dir: Option<PathBuf>,
-    /// Open `/ws/app` websockets, in total and from one visitor address.
+    /// Open `/ws/app` websockets, in total, from one visitor address and of one account.
     pub app_sockets_max: usize,
     pub app_sockets_max_per_address: usize,
     /// Open `/ws/runner` websockets, in total and from one address.
     pub runner_sockets_max: usize,
     pub runner_sockets_max_per_address: usize,
+    pub app_sockets_max_per_account: usize,
+    pub mail: MailConfig,
+    pub signup: Signup,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -63,6 +69,12 @@ impl Config {
                 "D2D_RUNNER_SOCKETS_MAX_PER_ADDRESS",
                 DEFAULT_RUNNER_SOCKETS_MAX_PER_ADDRESS,
             )?,
+            app_sockets_max_per_account: limit(
+                "D2D_APP_SOCKETS_MAX_PER_ACCOUNT",
+                DEFAULT_APP_SOCKETS_MAX_PER_ACCOUNT,
+            )?,
+            mail: MailConfig::read(optional)?,
+            signup: Signup::read(optional)?,
         })
     }
 
@@ -120,9 +132,11 @@ mod tests {
         })
     }
 
-    const REQUIRED: [(&str, &str); 2] = [
+    const REQUIRED: [(&str, &str); 4] = [
         ("D2D_DATABASE_URL", "postgres://db.example.com/data2dash"),
         ("D2D_PUBLIC_URL", "https://data.example.com/"),
+        ("D2D_SMTP_HOST", "mail.example.com"),
+        ("D2D_SMTP_FROM", "Data2Dash <no-reply@example.com>"),
     ];
 
     #[test]
@@ -136,6 +150,53 @@ mod tests {
         assert!(config.web_dir.is_none());
         assert_eq!(config.app_sockets_max, 1000);
         assert_eq!(config.app_sockets_max_per_address, 100);
+        assert_eq!(config.app_sockets_max_per_account, 20);
+        assert_eq!(config.mail.port, 587);
+        assert!(!config.signup.allows("ada@example.com"));
+    }
+
+    #[test]
+    fn a_closed_signup_allows_the_listed_addresses() {
+        let mut variables = REQUIRED.to_vec();
+        variables.push((
+            "D2D_SIGNUP_ALLOWED_EMAILS",
+            "Ada@example.com, eve@example.com,",
+        ));
+        let closed = read(&variables).ok().unwrap().signup;
+        variables.push(("D2D_SIGNUP", "open"));
+        let open = read(&variables).ok().unwrap().signup;
+
+        assert!(closed.allows("ada@example.com"));
+        assert!(!closed.allows("bob@example.com"));
+        assert!(open.allows("bob@example.com"));
+    }
+
+    #[test]
+    fn the_port_of_the_mail_server_follows_its_encryption() {
+        for (mode, port) in [("starttls", 587), ("tls", 465), ("none", 25)] {
+            let mut variables = REQUIRED.to_vec();
+            variables.push(("D2D_SMTP_TLS", mode));
+
+            assert_eq!(read(&variables).ok().unwrap().mail.port, port, "{mode}");
+        }
+    }
+
+    #[test]
+    fn a_mail_password_needs_a_user_and_encryption() {
+        for extra in [
+            &[("D2D_SMTP_USERNAME", "mailer")][..],
+            &[("D2D_SMTP_PASSWORD", "fake-password")],
+            &[
+                ("D2D_SMTP_USERNAME", "mailer"),
+                ("D2D_SMTP_PASSWORD", "fake-password"),
+                ("D2D_SMTP_TLS", "none"),
+            ],
+        ] {
+            let mut variables = REQUIRED.to_vec();
+            variables.extend_from_slice(extra);
+
+            assert!(read(&variables).is_err(), "{extra:?}");
+        }
     }
 
     #[test]
@@ -176,6 +237,12 @@ mod tests {
             ("D2D_APP_SOCKETS_MAX", "0"),
             ("D2D_APP_SOCKETS_MAX_PER_ADDRESS", "many"),
             ("D2D_RUNNER_SOCKETS_MAX", "-1"),
+            ("D2D_APP_SOCKETS_MAX_PER_ACCOUNT", "0"),
+            ("D2D_SMTP_FROM", "nobody"),
+            ("D2D_SMTP_TLS", "ssl"),
+            ("D2D_SMTP_PORT", "mail"),
+            ("D2D_SIGNUP", "maybe"),
+            ("D2D_SIGNUP_ALLOWED_EMAILS", "not-an-address"),
         ] {
             let mut variables = REQUIRED.to_vec();
             variables.retain(|(key, _)| *key != name);

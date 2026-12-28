@@ -1,6 +1,7 @@
 //! One folder per feature. `AGENTS.md` says how to add one.
 
 mod about;
+pub mod accounts;
 pub mod health;
 pub mod live;
 pub mod runners;
@@ -18,6 +19,7 @@ struct ApiDoc;
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::with_openapi(ApiDoc::openapi())
         .merge(about::routes())
+        .merge(accounts::routes())
         .merge(live::routes())
         .merge(runners::routes())
 }

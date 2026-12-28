@@ -5,4 +5,5 @@ pub mod error;
 pub mod features;
 pub mod http;
 pub mod logging;
+pub mod mail;
 pub mod state;

@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT users.id FROM users JOIN email_tokens ON email_tokens.user_id = users.id\n         WHERE email_tokens.token_hash = $1\n         FOR NO KEY UPDATE OF users",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0712eed1ef563995012472d6096535d9d5da59b1bf0c4b00875061b77bd341e0"
+}

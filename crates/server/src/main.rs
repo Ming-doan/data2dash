@@ -1,6 +1,13 @@
 use std::{error::Error, process::ExitCode};
 
-use data2dash_server::{app, config::Config, db, features, logging, state::AppState};
+use data2dash_server::{
+    app,
+    config::Config,
+    db,
+    features::{self, accounts::Signup},
+    logging,
+    state::AppState,
+};
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
@@ -40,6 +47,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
     let db = db::connect(&config.database_url).await?;
     db::migrate(&db).await?;
+
+    if matches!(&config.signup, Signup::Closed(allowed) if allowed.is_empty()) {
+        tracing::warn!("sign-up is closed and the list of allowed addresses is empty");
+    }
 
     let listener = TcpListener::bind(&config.listen_addr).await?;
     let state = AppState::new(db.clone(), config);

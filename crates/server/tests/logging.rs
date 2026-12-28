@@ -59,6 +59,7 @@ async fn secrets_never_reach_the_logs(db: PgPool) {
     let api = api.route("/api/v1/sign-in/{token}", post(async |_: Json<SignIn>| ()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let sessions = db.clone();
     let app = app::assemble(support::state(db), api);
     tokio::spawn(async move {
         axum::serve(
@@ -68,16 +69,22 @@ async fn secrets_never_reach_the_logs(db: PgPool) {
         .await
     });
 
+    support::accounts::sign_in(&sessions, "secret-session").await;
     let body = r#"{"password":"secret-password"}"#;
-    let secret_headers = "Cookie: session=secret-cookie\r\n\
-        Authorization: Bearer secret-authorization\r\n\
-        X-Forwarded-For: secret-forwarded\r\n";
+    let secret_headers = format!(
+        "Cookie: session=secret-cookie; {}\r\n\
+         Authorization: Bearer secret-authorization\r\n\
+         X-Forwarded-For: secret-forwarded\r\n",
+        support::accounts::cookie("secret-session")
+    );
     let sign_in = exchange(
         address,
         format!(
             "POST /api/v1/sign-in/secret-path?password=secret-query HTTP/1.1\r\n\
              Host: localhost\r\n{secret_headers}Content-Type: application/json\r\n\
+             Origin: {}\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            support::PUBLIC_URL,
             body.len()
         ),
     )
