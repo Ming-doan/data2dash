@@ -107,6 +107,15 @@ impl Api {
         super::send(&self.app, &next_peer(), request.body(body).unwrap()).await
     }
 
+    /// Opens an address as a link or a redirect does: a `GET` without `Origin`.
+    pub async fn navigate(&self, path: &str, cookie: &str) -> Response<Body> {
+        let request = Request::get(path)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap();
+        super::send(&self.app, &next_peer(), request).await
+    }
+
     pub async fn post(&self, path: &str, body: Value) -> Response<Body> {
         self.request(Method::POST, path, None, Some(body)).await
     }
