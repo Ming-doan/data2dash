@@ -8,7 +8,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::outbox::Outbox;
+use super::outbox::{Outbox, Queued};
 
 const HEARTBEAT: Duration = Duration::from_secs(25);
 /// Browsers answer each ping, so a longer silence means that the connection is dead.
@@ -16,9 +16,13 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(60);
 /// Page scripts cannot see pings, so they watch for this message.
 const HEARTBEAT_MESSAGE: &str = r#"{"type":"heartbeat"}"#;
 
-pub async fn run(connection: WebSocket, shutdown: CancellationToken) {
+pub async fn run(
+    connection: WebSocket,
+    outbox: Outbox,
+    queued: mpsc::Receiver<Queued>,
+    shutdown: CancellationToken,
+) {
     let (sink, stream) = connection.split();
-    let (outbox, queued) = Outbox::new();
 
     tokio::select! {
         () = write(sink, queued, shutdown) => {}
@@ -30,22 +34,25 @@ pub async fn run(connection: WebSocket, shutdown: CancellationToken) {
 
 async fn write(
     mut sink: impl Sink<Message> + Unpin,
-    mut queued: mpsc::Receiver<Message>,
+    mut queued: mpsc::Receiver<Queued>,
     shutdown: CancellationToken,
 ) {
     loop {
-        let message = tokio::select! {
-            () = shutdown.cancelled() => Message::Close(Some(CloseFrame {
-                code: close_code::AWAY,
-                reason: "server stops".into(),
-            })),
-            message = queued.recv() => match message {
-                Some(message) => message,
-                None => return,
-            },
+        let queued = tokio::select! {
+            () = shutdown.cancelled() => {
+                let goodbye = CloseFrame {
+                    code: close_code::AWAY,
+                    reason: "server stops".into(),
+                };
+                let _ = sink.send(Message::Close(Some(goodbye))).await;
+                return;
+            }
+            queued = queued.recv() => queued,
         };
-        let is_last = matches!(message, Message::Close(_));
-        if sink.send(message).await.is_err() || is_last {
+        let Some(Queued { message, _room }) = queued else {
+            return;
+        };
+        if sink.send(message).await.is_err() {
             return;
         }
     }
@@ -80,8 +87,10 @@ mod tests {
         let started = Instant::now();
 
         for beats in 1..=2 {
-            assert!(matches!(queued.recv().await, Some(Message::Ping(_))));
-            assert_eq!(queued.recv().await, Some(Message::text(HEARTBEAT_MESSAGE)));
+            let ping = queued.recv().await.unwrap().message;
+            assert!(matches!(ping, Message::Ping(_)));
+            let message = queued.recv().await.unwrap().message;
+            assert_eq!(message, Message::text(HEARTBEAT_MESSAGE));
             assert_eq!(started.elapsed(), HEARTBEAT * beats);
         }
         beating.abort();
