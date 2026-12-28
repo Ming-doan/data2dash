@@ -1,7 +1,11 @@
 //! SQLite allow-lists for table-valued and scalar/aggregate/window functions.
+//!
+//! Only functions present in standard bundled SQLite (without optional
+//! `-DSQLITE_ENABLE_MATH_FUNCTIONS` or loadable `generate_series` extensions)
+//! are listed so accepted queries match the bundled engine.
 
 pub(super) fn is_allowed_table_function(name: &str) -> bool {
-    matches!(name, "json_each" | "json_tree" | "generate_series")
+    matches!(name, "json_each" | "json_tree")
 }
 
 pub(super) fn is_allowed_scalar_function(name: &str) -> bool {
@@ -41,40 +45,11 @@ pub(super) fn is_allowed_scalar_function(name: &str) -> bool {
             | "likely"
             | "unlikely"
             | "likelihood"
-            // Math & numeric
+            // Core numeric (built into bundled SQLite without SQLITE_ENABLE_MATH_FUNCTIONS)
             | "abs"
-            | "acos"
-            | "acosh"
-            | "asin"
-            | "asinh"
-            | "atan"
-            | "atan2"
-            | "atanh"
-            | "ceil"
-            | "ceiling"
-            | "cos"
-            | "cosh"
-            | "degrees"
-            | "exp"
-            | "floor"
-            | "ln"
-            | "log"
-            | "log10"
-            | "log2"
-            | "mod"
-            | "pi"
-            | "pow"
-            | "power"
-            | "radians"
             | "random"
             | "round"
             | "sign"
-            | "sin"
-            | "sinh"
-            | "sqrt"
-            | "tan"
-            | "tanh"
-            | "trunc"
             // String & text
             | "char"
             | "concat"

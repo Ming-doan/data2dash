@@ -1,4 +1,69 @@
-//! PostgreSQL allow-lists for table-valued and scalar/aggregate/window functions.
+//! PostgreSQL allow-lists for table-valued and scalar/aggregate/window
+//! functions, the output columns of the table functions, and the built-ins that
+//! a qualified name could call.
+
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+/// Sorted by bytes; `#` lines are comments.
+static CATALOG: LazyLock<Vec<&str>> = LazyLock::new(|| {
+    include_str!("pg_catalog_functions.txt")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .collect()
+});
+
+/// Built-ins that only convert or measure a value and are common column names.
+/// `alias.name` stays usable for them; a direct call is still refused.
+const COLUMN_NAMES: &[&str] = &[
+    "area",
+    "center",
+    "circle",
+    "date",
+    "diameter",
+    "height",
+    "interval",
+    "money",
+    "name",
+    "numeric",
+    "oid",
+    "path",
+    "point",
+    "box",
+    "radius",
+    "time",
+    "timestamp",
+    "width",
+];
+
+/// Returns `true` when `alias.name` could call a built-in that is not allowed.
+pub(crate) fn is_unsafe_field_name(name: &str) -> bool {
+    CATALOG.binary_search(&name).is_ok()
+        && !is_allowed_scalar_function(name)
+        && !COLUMN_NAMES.contains(&name)
+}
+
+/// The columns of an allow-listed table function called without a column list,
+/// or `None` when its row is a composite type that only the database knows.
+pub(crate) fn table_function_columns(name: &str, qualifier: &str) -> Option<HashSet<String>> {
+    let columns: &[&str] = match name {
+        "json_populate_record"
+        | "json_populate_recordset"
+        | "jsonb_populate_record"
+        | "jsonb_populate_recordset" => return None,
+        // These need a column list.
+        "json_to_record" | "json_to_recordset" | "jsonb_to_record" | "jsonb_to_recordset" => &[],
+        "json_array_elements"
+        | "json_array_elements_text"
+        | "jsonb_array_elements"
+        | "jsonb_array_elements_text" => &["value"],
+        "json_each" | "json_each_text" | "jsonb_each" | "jsonb_each_text" => &["key", "value"],
+        // One column named like the alias, or three for a `tsvector`.
+        "unnest" => &[qualifier, "lexeme", "positions", "weights"],
+        _ => &[qualifier],
+    };
+    Some(columns.iter().map(ToString::to_string).collect())
+}
 
 pub(super) fn is_allowed_table_function(name: &str) -> bool {
     matches!(
@@ -160,8 +225,6 @@ pub(super) fn is_allowed_scalar_function(name: &str) -> bool {
             | "tand"
             | "tanh"
             | "isfinite"
-            | "isinf"
-            | "isnan"
             // String, text & binary
             | "ascii"
             | "bit_length"
@@ -368,4 +431,14 @@ pub(super) fn is_allowed_scalar_function(name: &str) -> bool {
             | "json_to_tsvector"
             | "jsonb_to_tsvector"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CATALOG;
+
+    #[test]
+    fn catalog_is_sorted_for_binary_search() {
+        assert!(CATALOG.windows(2).all(|pair| pair[0] < pair[1]));
+    }
 }

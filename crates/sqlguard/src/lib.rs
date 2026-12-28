@@ -12,21 +12,65 @@
 //! 2. `sqlparser-rs` tokenizes and parses **only** that cleaned text.
 //! 3. An exhaustive AST walker verifies a single `SELECT` / `WITH ... SELECT`
 //!    statement, plain table identifiers (refusing DuckDB file/URL replacement
-//!    scans and SQLite `pragma_*` tables), and per-dialect allow-lists for
-//!    scalar, aggregate, window, and table functions.
+//!    scans and SQLite `pragma_*` tables), per-dialect allow-lists for scalar,
+//!    aggregate, window, and table functions, and PostgreSQL qualified names
+//!    (`alias.name`), which can call a function.
 //! 4. [`Checked`] exposes [`Checked::sql`], the **only** SQL text that downstream
 //!    executors (such as the runner in `#26`) may send to the database.
 //!
-//! For DuckDB (`#27`), `sqlguard` refuses non-plain or dotted table names that
-//! trigger file/URL replacement scans; `#27` must additionally lock DuckDB down
-//! with `enable_external_access=false`, extension install/autoload and
-//! community extensions disabled, `lock_configuration=true`, and the OS
-//! `sandbox` user.
+//! # Required connection and engine settings (`#26` and `#27`)
+//!
+//! `sqlguard` is one of four defence-in-depth layers and relies on the runner
+//! enforcing the following connection and engine settings:
+//!
+//! - **MySQL / MariaDB (`#26`):** Connections **must** use `utf8mb4` (never
+//!   stateful or multi-byte charsets with `0x5C` trailing bytes such as `gbk` or
+//!   `big5`, which can swallow a backslash before a quote and break string
+//!   boundaries) and must not run in `sql_mode=ORACLE` (where `seq.nextval`
+//!   syntax can advance a sequence outside a read-only transaction). Always run
+//!   with a `SELECT`-only user inside `START TRANSACTION READ ONLY`.
+//! - **PostgreSQL (`#26`):** Connections **must** use `UTF8` client encoding
+//!   with `standard_conforming_strings = on`, a `SELECT`-only role, and
+//!   `SET TRANSACTION READ ONLY`.
+//! - **DuckDB (`#27`):** `sqlguard` refuses non-plain or dotted table names that
+//!   trigger file/URL replacement scans. `#27` **must** additionally set
+//!   `enable_external_access=false`, `allow_community_extensions=false`,
+//!   `autoinstall_known_extensions=false`, `autoload_known_extensions=false`
+//!   (otherwise even a type cast such as `'1'::INET` triggers extension
+//!   autoloading), `lock_configuration=true`, and run as the OS `sandbox` user.
+//!
+//! # What the guard cannot know
+//!
+//! The guard never asks the database which objects exist. A `SELECT`-only user
+//! and a read-only transaction cover these cases:
+//!
+//! - **User-defined functions on a PostgreSQL row.** `t.name` calls `name(t)`
+//!   when `t` has no column `name`. The guard refuses built-ins that are not
+//!   allow-listed, and limits table function names to their columns, but it
+//!   cannot tell a column of a table from a user function of its row type.
+//! - **User-defined overloads in PostgreSQL.** A user can define `lower(integer)`,
+//!   an operator, a cast or a domain that runs a function, and an allow-listed
+//!   name or plain syntax then reaches it.
+//! - **Views**, which run whatever their definition calls.
+//! - **Older servers.** The allow-lists and the built-in names were checked
+//!   against PostgreSQL 18, MySQL 8.4 and `MariaDB` 11.8. On an older version a
+//!   name added later can reach a user function of that name.
+//!
+//! # Queries that are refused on purpose
+//!
+//! - MySQL and `MariaDB`: space between a function name and `(`, and quoted
+//!   function names. Both can call a stored function instead of the built-in.
+//! - PostgreSQL: quoted function names, and `alias.name` where `name` is a
+//!   built-in that is not allowed. A column with such a name must be written
+//!   without the alias.
+//! - SQLite: `::`, and `(` directly after a `$`, `:` or `@` name.
 
 mod dialect;
 mod error;
 mod functions;
 mod lexer;
+mod mysql_calls;
+mod pg_names;
 mod walker;
 
 use sqlparser::parser::Parser;
@@ -44,9 +88,19 @@ use walker::check_statement;
 
 /// Result of a passing SQL guard check.
 ///
-/// Can only be constructed by [`check`]. Downstream query executors should
-/// accept `&Checked` (never raw user SQL) and send only [`Checked::sql`] to
-/// the database matching [`Checked::dialect`].
+/// Can only be constructed by [`check`]. Downstream query executors (`#26`)
+/// should accept `&Checked` (never raw user SQL) and send only [`Checked::sql`]
+/// to a database matching [`Checked::dialect`].
+///
+/// # Connection requirements
+///
+/// - **MySQL / MariaDB:** The connection **must** use `utf8mb4` (non-UTF-8
+///   charsets such as `gbk` or `big5` break string-literal boundary parity) and
+///   must not enable `sql_mode=ORACLE`.
+/// - **PostgreSQL:** The connection **must** use `UTF8` client encoding with
+///   `standard_conforming_strings = on`.
+/// - **DuckDB:** Run with `enable_external_access=false`, extension install
+///   and autoload disabled, `lock_configuration=true`, and OS sandboxing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checked {
     sql: String,
@@ -58,7 +112,10 @@ pub struct Checked {
 impl Checked {
     /// Returns the cleaned, comment-free SQL text that passed validation.
     ///
-    /// This is the ONLY SQL text that may be sent to the database.
+    /// This is the ONLY SQL text that may be sent to the database, and only on
+    /// a connection enforcing the required encoding and settings (`utf8mb4` for
+    /// MySQL/MariaDB; `UTF8` with `standard_conforming_strings = on` for
+    /// PostgreSQL; external access and extension autoload disabled for DuckDB).
     #[must_use]
     pub fn sql(&self) -> &str {
         &self.sql
@@ -72,14 +129,15 @@ impl Checked {
 
     /// Returns `true` only when the outer query specifies a literal,
     /// non-negative row limit (`LIMIT <n>`, `LIMIT <off>, <n>`, or
-    /// `FETCH FIRST [<n>] ROW(S) ONLY` without `PERCENT`).
+    /// `FETCH FIRST [<n>] ROW(S) ONLY` without `PERCENT` or `WITH TIES`).
     #[must_use]
     pub const fn has_limit(&self) -> bool {
         self.has_limit
     }
 
     /// Returns deduplicated external table names referenced by the query
-    /// (CTEs excluded).
+    /// (CTEs excluded). A part that holds `.` or `"` is quoted. Do not use the
+    /// list for access control: views and functions read tables too.
     #[must_use]
     pub fn tables(&self) -> &[String] {
         &self.tables
@@ -133,6 +191,10 @@ pub fn check(sql: &str, dialect: Dialect) -> Result<Checked, GuardError> {
                 }
                 _ => {}
             }
+        }
+
+        if dialect == Dialect::MySql {
+            mysql_calls::check_call_spacing(&tokens)?;
         }
 
         let statements = Parser::new(sql_dialect)

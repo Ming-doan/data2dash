@@ -5,13 +5,15 @@ use sqlparser::ast::{
     CeilFloorKind, Cte, DataType, DictionaryField, Distinct, EnumMember, Expr, Fetch, Function,
     FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments,
     GroupByExpr, GroupByWithModifier, Ident, InTarget, Interval, Join, JoinConstraint,
-    JoinOperator, LambdaFunction, LimitClause, Map, MapEntry, MemberOf, NamedWindowDefinition,
-    NamedWindowExpr, ObjectName, ObjectNamePart, Offset, OrderBy, OrderByExpr, OrderByKind, Query,
-    Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator,
-    SetQuantifier, Spanned, Statement, StructField, Subscript, TableFactor, TableIndexDirective,
-    TableSample, TableSampleKind, TableSampleQuantity, TableSampleSeed, TableWithJoins,
-    TypedString, UnaryOperator, UnionField, Value, ValueWithSpan, WildcardAdditionalOptions,
-    WindowFrame, WindowFrameBound, WindowSpec, WindowType, With,
+    JoinOperator, JsonTableColumn, JsonTableColumnErrorHandling, JsonTableNamedColumn,
+    JsonTableNestedColumn, LambdaFunction, LimitClause, Map, MapEntry, MemberOf,
+    NamedWindowDefinition, NamedWindowExpr, ObjectName, ObjectNamePart, Offset, OrderBy,
+    OrderByExpr, OrderByKind, OrderByOptions, OrderBySort, Query, Select, SelectFlavor, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Spanned, Statement,
+    StructField, Subscript, TableFactor, TableIndexDirective, TableSample, TableSampleKind,
+    TableSampleMethod, TableSampleQuantity, TableSampleSeed, TableWithJoins, TypedString,
+    UnaryOperator, UnionField, Value, ValueWithSpan, WildcardAdditionalOptions, WindowFrame,
+    WindowFrameBound, WindowSpec, WindowType, With,
 };
 use sqlparser::tokenizer::{Location, Span};
 
@@ -21,6 +23,7 @@ use crate::functions::{
     display_object_name, is_allowed_scalar_function, is_allowed_table_function,
     normalized_function_parts,
 };
+use crate::pg_names::{PgNames, fold as pg_fold_ident};
 
 #[derive(Debug, Default)]
 pub(crate) struct WalkState {
@@ -28,33 +31,36 @@ pub(crate) struct WalkState {
     pub(crate) tables: Vec<String>,
     seen_tables: HashSet<String>,
     cte_scopes: Vec<Vec<CteName>>,
+    pg: PgNames,
 }
 
 #[derive(Debug, Clone)]
 struct CteName {
-    value: String,
-    quoted: bool,
+    raw: String,
+    pg_folded: String,
 }
 
 impl CteName {
     fn from_ident(ident: &Ident) -> Self {
         Self {
-            value: ident.value.clone(),
-            quoted: ident.quote_style.is_some(),
+            raw: ident.value.clone(),
+            pg_folded: pg_fold_ident(ident),
         }
     }
 
-    fn matches(&self, ident: &Ident) -> bool {
-        if !self.quoted && ident.quote_style.is_none() {
-            self.value.eq_ignore_ascii_case(&ident.value)
-        } else {
-            self.value == ident.value
+    fn matches(&self, ident: &Ident, dialect: Dialect) -> bool {
+        match dialect {
+            Dialect::PostgreSql => self.pg_folded == pg_fold_ident(ident),
+            // MySQL matches CTE names case-sensitively. MariaDB does not, so a
+            // CTE can be listed as a table there, never the other way round.
+            Dialect::MySql => self.raw == ident.value,
+            Dialect::Sqlite | Dialect::DuckDb => self.raw.eq_ignore_ascii_case(&ident.value),
         }
     }
 }
 
 impl WalkState {
-    fn is_cte_in_scope(&self, name: &ObjectName) -> bool {
+    fn is_cte_in_scope(&self, name: &ObjectName, dialect: Dialect) -> bool {
         if name.0.len() != 1 {
             return false;
         }
@@ -64,25 +70,48 @@ impl WalkState {
         self.cte_scopes
             .iter()
             .rev()
-            .any(|scope| scope.iter().any(|cte| cte.matches(ident)))
+            .any(|scope| scope.iter().any(|cte| cte.matches(ident, dialect)))
     }
 
-    fn record_table(&mut self, name: &ObjectName) {
-        if self.is_cte_in_scope(name) {
+    fn record_table(&mut self, name: &ObjectName, dialect: Dialect) {
+        if self.is_cte_in_scope(name, dialect) {
             return;
         }
         let formatted = name
             .0
             .iter()
             .filter_map(|part| match part {
-                ObjectNamePart::Identifier(ident) => Some(ident.value.as_str()),
+                ObjectNamePart::Identifier(ident) => Some(table_name_part(&ident.value)),
                 ObjectNamePart::Function(_) => None,
             })
             .collect::<Vec<_>>()
             .join(".");
-        if !formatted.is_empty() && self.seen_tables.insert(formatted.clone()) {
+        let dedup_key = if dialect == Dialect::PostgreSql {
+            name.0
+                .iter()
+                .filter_map(|part| match part {
+                    ObjectNamePart::Identifier(ident) => {
+                        Some(table_name_part(&pg_fold_ident(ident)))
+                    }
+                    ObjectNamePart::Function(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join(".")
+        } else {
+            formatted.clone()
+        };
+        if !formatted.is_empty() && self.seen_tables.insert(dedup_key) {
             self.tables.push(formatted);
         }
+    }
+}
+
+/// Quotes a part that would otherwise read as two parts.
+fn table_name_part(value: &str) -> String {
+    if value.contains(['.', '"']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
     }
 }
 
@@ -137,11 +166,12 @@ fn query_has_limit(query: &Query) -> bool {
 
     let has_fetch = match &query.fetch {
         Some(Fetch {
-            with_ties: _,
+            with_ties,
             percent,
             quantity,
         }) => {
-            !*percent
+            !*with_ties
+                && !*percent
                 && match quantity {
                     Some(expr) => is_non_negative_int_literal(expr),
                     // `FETCH FIRST ROW ONLY` without a number means 1 row.
@@ -195,15 +225,25 @@ fn walk_query(
         ));
     }
 
-    let pushed_scope = if let Some(with) = with {
+    let pushed_cte_scope = if let Some(with) = with {
         walk_with(with, dialect, q_loc, state)?;
         true
     } else {
         false
     };
 
-    let body_res = walk_set_expr(body, dialect, q_loc, is_top_level, state);
-    if body_res.is_ok() {
+    // PostgreSQL resolves `ORDER BY` of a `SELECT` against its `FROM`. After a
+    // parenthesized or set query it may reach a `FROM` that is out of scope here.
+    let mark = state.pg.enter();
+    let direct_select = matches!(body.as_ref(), SetExpr::Select(_));
+    let res = if let SetExpr::Select(select) = body.as_ref() {
+        walk_select(select, dialect, q_loc, state)
+    } else {
+        walk_set_expr(body, dialect, q_loc, is_top_level, state)
+    };
+
+    let res = res.and_then(|()| {
+        let outer = state.pg.set_unresolvable(!direct_select);
         if let Some(order_by) = order_by {
             walk_order_by(order_by, dialect, q_loc, state)?;
         }
@@ -213,13 +253,16 @@ fn walk_query(
         if let Some(fetch) = fetch {
             walk_fetch(fetch, dialect, q_loc, state)?;
         }
-    }
+        state.pg.set_unresolvable(outer);
+        Ok(())
+    });
 
-    if pushed_scope {
+    state.pg.leave(mark);
+    if pushed_cte_scope {
         state.cte_scopes.pop();
     }
 
-    body_res
+    res
 }
 
 fn walk_with(
@@ -283,7 +326,12 @@ fn walk_set_expr(
     let mut stack = vec![(root, fallback, is_top_level)];
     while let Some((set_expr, loc_fallback, top_level)) = stack.pop() {
         match set_expr {
-            SetExpr::Select(select) => walk_select(select, dialect, loc_fallback, state)?,
+            SetExpr::Select(select) => {
+                let mark = state.pg.enter();
+                let res = walk_select(select, dialect, loc_fallback, state);
+                state.pg.leave(mark);
+                res?;
+            }
             SetExpr::Query(subquery) => {
                 walk_query(subquery, dialect, loc_fallback, top_level, state)?;
             }
@@ -354,6 +402,7 @@ fn walk_set_expr(
     Ok(())
 }
 
+/// Walks a `Select`. The caller leaves the PostgreSQL scope that it binds.
 fn walk_select(
     select: &Select,
     dialect: Dialect,
@@ -447,6 +496,11 @@ fn walk_select(
         ));
     }
 
+    // FROM comes first: it binds the names that every other clause may qualify.
+    for twj in from {
+        walk_table_with_joins(twj, dialect, sel_loc, state)?;
+    }
+
     if let Some(distinct) = distinct {
         match distinct {
             Distinct::All | Distinct::Distinct => {}
@@ -467,10 +521,6 @@ fn walk_select(
 
     for item in projection {
         walk_select_item(item, dialect, sel_loc, state)?;
-    }
-
-    for twj in from {
-        walk_table_with_joins(twj, dialect, sel_loc, state)?;
     }
 
     if let Some(selection) = selection {
@@ -514,7 +564,9 @@ fn walk_select_item(
         SelectItem::Wildcard(opts) => walk_wildcard_options(opts, dialect, fallback, state),
         SelectItem::QualifiedWildcard(kind, opts) => {
             match kind {
-                SelectItemQualifiedWildcardKind::ObjectName(_) => {}
+                SelectItemQualifiedWildcardKind::ObjectName(obj_name) => {
+                    check_qualified_wildcard_object(obj_name, dialect, fallback, state)?;
+                }
                 SelectItemQualifiedWildcardKind::Expr(expr) => {
                     walk_expr(expr, dialect, fallback, state)?;
                 }
@@ -527,6 +579,33 @@ fn walk_select_item(
             "multi-alias projection is not supported",
         )),
     }
+}
+
+fn check_qualified_wildcard_object(
+    obj_name: &ObjectName,
+    dialect: Dialect,
+    fallback: Location,
+    state: &WalkState,
+) -> Result<(), GuardError> {
+    let idents: Option<Vec<Ident>> = obj_name
+        .0
+        .iter()
+        .map(|part| match part {
+            ObjectNamePart::Identifier(id) => Some(id.clone()),
+            ObjectNamePart::Function(_) => None,
+        })
+        .collect();
+    let Some(idents) = idents else {
+        return Err(GuardError::at_location(
+            ErrorCode::DisallowedExpr,
+            span_start_or(obj_name.span(), fallback),
+            "function-style qualified wildcard is not allowed",
+        ));
+    };
+    if dialect == Dialect::PostgreSql {
+        state.pg.check(&idents, fallback)?;
+    }
+    Ok(())
 }
 
 fn walk_wildcard_options(
@@ -658,7 +737,10 @@ fn walk_order_by_expr(
 ) -> Result<(), GuardError> {
     let OrderByExpr {
         expr,
-        options: _,
+        options: OrderByOptions {
+            sort,
+            nulls_first: _,
+        },
         with_fill,
     } = ob_expr;
     if with_fill.is_some() {
@@ -667,6 +749,20 @@ fn walk_order_by_expr(
             span_start_or(ob_expr.span(), fallback),
             "WITH FILL is not allowed",
         ));
+    }
+    if let Some(OrderBySort::Using(op_name)) = sort {
+        let allowed = op_name.0.len() == 1
+            && matches!(
+                op_name.0.first(),
+                Some(ObjectNamePart::Identifier(id)) if matches!(id.value.as_str(), "<" | ">")
+            );
+        if !allowed {
+            return Err(GuardError::at_location(
+                ErrorCode::DisallowedOperator,
+                span_start_or(op_name.span(), fallback),
+                "ORDER BY ... USING only allows '<' or '>'",
+            ));
+        }
     }
     walk_expr(expr, dialect, fallback, state)
 }
@@ -860,13 +956,62 @@ fn walk_join(
 
     match constraint {
         JoinConstraint::On(expr) => walk_expr(expr, dialect, loc, state),
-        JoinConstraint::Using(_) | JoinConstraint::Natural | JoinConstraint::None => Ok(()),
+        JoinConstraint::Using(cols) => {
+            for col in cols {
+                if col.0.len() != 1 || !matches!(col.0.first(), Some(ObjectNamePart::Identifier(_)))
+                {
+                    return Err(GuardError::at_location(
+                        ErrorCode::DisallowedExpr,
+                        span_start_or(col.span(), loc),
+                        "JOIN USING requires unqualified plain column identifiers",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        JoinConstraint::Natural | JoinConstraint::None => Ok(()),
         JoinConstraint::UsingAlias(_, _) => Err(GuardError::at_location(
             ErrorCode::UnsupportedSyntax,
             loc,
             "JOIN USING ... AS alias is not supported",
         )),
     }
+}
+
+fn walk_json_table_columns(
+    columns: &[JsonTableColumn],
+    dialect: Dialect,
+    fallback: Location,
+) -> Result<(), GuardError> {
+    for col in columns {
+        match col {
+            JsonTableColumn::Named(JsonTableNamedColumn {
+                name: _,
+                r#type,
+                path,
+                exists: _,
+                on_empty,
+                on_error,
+            }) => {
+                check_data_type(r#type, fallback)?;
+                walk_value(path, dialect, fallback)?;
+                for handling in [on_empty, on_error].into_iter().flatten() {
+                    if let JsonTableColumnErrorHandling::Default(val) = handling {
+                        walk_value(val, dialect, fallback)?;
+                    }
+                }
+            }
+            JsonTableColumn::ForOrdinality(_) => {}
+            JsonTableColumn::Nested(JsonTableNestedColumn {
+                path,
+                columns: nested_cols,
+            }) => {
+                walk_value(path, dialect, fallback)?;
+                walk_json_table_columns(nested_cols, dialect, fallback)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn walk_table_factor(
@@ -879,11 +1024,11 @@ fn walk_table_factor(
     match factor {
         TableFactor::Table {
             name,
-            alias: _,
+            alias,
             args,
             with_hints,
             version,
-            with_ordinality: _,
+            with_ordinality,
             partitions,
             json_path,
             sample,
@@ -939,10 +1084,18 @@ fn walk_table_factor(
                         "table function SETTINGS clause is not allowed",
                     ));
                 }
-                check_table_function(name, &tf_args.args, dialect, loc, state)?;
+                let func_name = check_table_function(name, &tf_args.args, dialect, loc, state)?;
+                if dialect == Dialect::PostgreSql {
+                    state.pg.bind_table_function(
+                        &func_name,
+                        alias.as_ref(),
+                        *with_ordinality,
+                        loc,
+                    )?;
+                }
             } else {
                 check_table_name(name, dialect, loc)?;
-                state.record_table(name);
+                state.record_table(name, dialect);
             }
             Ok(())
         }
@@ -950,9 +1103,17 @@ fn walk_table_factor(
             lateral: _,
             name,
             args,
-            with_ordinality: _,
-            alias: _,
-        } => check_table_function(name, args, dialect, loc, state),
+            with_ordinality,
+            alias,
+        } => {
+            let func_name = check_table_function(name, args, dialect, loc, state)?;
+            if dialect == Dialect::PostgreSql {
+                state
+                    .pg
+                    .bind_table_function(&func_name, alias.as_ref(), *with_ordinality, loc)?;
+            }
+            Ok(())
+        }
         TableFactor::Derived {
             lateral: _,
             subquery,
@@ -965,14 +1126,19 @@ fn walk_table_factor(
             walk_query(subquery, dialect, loc, false, state)
         }
         TableFactor::UNNEST {
-            alias: _,
+            alias,
             array_exprs,
             with_offset: _,
             with_offset_alias: _,
-            with_ordinality: _,
+            with_ordinality,
         } => {
             for expr in array_exprs {
                 walk_expr(expr, dialect, loc, state)?;
+            }
+            if dialect == Dialect::PostgreSql {
+                state
+                    .pg
+                    .bind_table_function("unnest", alias.as_ref(), *with_ordinality, loc)?;
             }
             Ok(())
         }
@@ -982,8 +1148,8 @@ fn walk_table_factor(
         } => walk_table_with_joins(table_with_joins, dialect, loc, state),
         TableFactor::JsonTable {
             json_expr,
-            json_path: _,
-            columns: _,
+            json_path,
+            columns,
             alias: _,
         } => {
             if !matches!(dialect, Dialect::MySql | Dialect::PostgreSql) {
@@ -993,7 +1159,9 @@ fn walk_table_factor(
                     "JSON_TABLE is only supported in MySQL and PostgreSQL",
                 ));
             }
-            walk_expr(json_expr, dialect, loc, state)
+            walk_expr(json_expr, dialect, loc, state)?;
+            walk_value(json_path, dialect, loc)?;
+            walk_json_table_columns(columns, dialect, loc)
         }
         TableFactor::Pivot {
             table,
@@ -1090,12 +1258,31 @@ fn walk_table_sample(
     };
     let TableSample {
         modifier: _,
-        name: _,
+        name,
         quantity,
         seed,
         bucket,
         offset,
     } = inner.as_ref();
+    if let Some(method) = name {
+        let allowed = matches!(
+            (dialect, method),
+            (
+                Dialect::PostgreSql | Dialect::DuckDb,
+                TableSampleMethod::Bernoulli | TableSampleMethod::System
+            ) | (
+                Dialect::DuckDb,
+                TableSampleMethod::Row | TableSampleMethod::Block
+            )
+        );
+        if !allowed {
+            return Err(GuardError::at_location(
+                ErrorCode::UnsupportedSyntax,
+                fallback,
+                "TABLESAMPLE method is not supported in this dialect",
+            ));
+        }
+    }
     if let Some(TableSampleQuantity { value, .. }) = quantity {
         walk_expr(value, dialect, fallback, state)?;
     }
@@ -1121,9 +1308,9 @@ fn check_table_function(
     dialect: Dialect,
     fallback: Location,
     state: &mut WalkState,
-) -> Result<(), GuardError> {
+) -> Result<String, GuardError> {
     let loc = span_start_or(name.span(), fallback);
-    let Some(parts) = normalized_function_parts(name) else {
+    let Some(parts) = normalized_function_parts(name, dialect) else {
         return Err(GuardError::at_location(
             ErrorCode::DisallowedTableFunction,
             loc,
@@ -1145,8 +1332,24 @@ fn check_table_function(
     for arg in args {
         walk_function_arg(arg, dialect, loc, state)?;
     }
-    Ok(())
+    Ok(parts.last().cloned().unwrap_or_default())
 }
+
+/// Keywords that PostgreSQL evaluates as a function when they stand in `FROM`.
+const PG_VALUE_KEYWORDS: &[&str] = &[
+    "current_catalog",
+    "current_date",
+    "current_role",
+    "current_schema",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "localtime",
+    "localtimestamp",
+    "session_user",
+    "system_user",
+    "user",
+];
 
 fn check_table_name(name: &ObjectName, dialect: Dialect, loc: Location) -> Result<(), GuardError> {
     if name.0.is_empty() {
@@ -1179,6 +1382,20 @@ fn check_table_name(name: &ObjectName, dialect: Dialect, loc: Location) -> Resul
                 "empty identifier is not allowed as a table name",
             ));
         }
+    }
+
+    if dialect == Dialect::PostgreSql
+        && let [ObjectNamePart::Identifier(ident)] = name.0.as_slice()
+        && ident.quote_style.is_none()
+        && PG_VALUE_KEYWORDS
+            .iter()
+            .any(|keyword| ident.value.eq_ignore_ascii_case(keyword))
+    {
+        return Err(GuardError::at_location(
+            ErrorCode::DisallowedTableFactor,
+            loc,
+            format!("'{}' is a function in PostgreSQL, not a table", ident.value),
+        ));
     }
 
     match dialect {
@@ -1277,6 +1494,9 @@ fn walk_expr(
             Expr::CompoundIdentifier(idents) => {
                 if let Some(first) = idents.first() {
                     check_identifier(first, dialect, span_start_or(first.span, cur_fallback))?;
+                }
+                if dialect == Dialect::PostgreSql {
+                    state.pg.check(idents, cur_fallback)?;
                 }
             }
             Expr::CompoundFieldAccess { root, access_chain } => {
@@ -1425,7 +1645,7 @@ fn walk_expr(
                             check_table_function(name, tf_args, dialect, loc, state)?;
                         } else {
                             check_table_name(name, dialect, loc)?;
-                            state.record_table(name);
+                            state.record_table(name, dialect);
                         }
                     }
                 }
@@ -1557,7 +1777,27 @@ fn walk_expr(
                 stack.push((time_zone, cur_fallback));
                 stack.push((timestamp, cur_fallback));
             }
-            Expr::Ceil { expr: inner, field } | Expr::Floor { expr: inner, field } => {
+            Expr::Ceil { expr: inner, field } => {
+                if dialect == Dialect::Sqlite {
+                    return Err(GuardError::at_location(
+                        ErrorCode::DisallowedFunction,
+                        span_start_or(expr.span(), cur_fallback),
+                        "function 'ceil' is not allowed in SQLite",
+                    ));
+                }
+                if let CeilFloorKind::Scale(scale) = field {
+                    walk_value(scale, dialect, cur_fallback)?;
+                }
+                stack.push((inner, cur_fallback));
+            }
+            Expr::Floor { expr: inner, field } => {
+                if dialect == Dialect::Sqlite {
+                    return Err(GuardError::at_location(
+                        ErrorCode::DisallowedFunction,
+                        span_start_or(expr.span(), cur_fallback),
+                        "function 'floor' is not allowed in SQLite",
+                    ));
+                }
                 if let CeilFloorKind::Scale(scale) = field {
                     walk_value(scale, dialect, cur_fallback)?;
                 }
@@ -1711,7 +1951,10 @@ fn walk_expr(
                 }
                 walk_value(match_value, dialect, cur_fallback)?;
             }
-            Expr::Wildcard(_) | Expr::QualifiedWildcard(_, _) => {}
+            Expr::Wildcard(_) => {}
+            Expr::QualifiedWildcard(obj_name, _) => {
+                check_qualified_wildcard_object(obj_name, dialect, cur_fallback, state)?;
+            }
             Expr::Lambda(LambdaFunction { body, .. }) => {
                 if dialect != Dialect::DuckDb {
                     return Err(GuardError::at_location(
@@ -1858,7 +2101,7 @@ fn walk_function(
         ));
     }
 
-    let Some(parts) = normalized_function_parts(name) else {
+    let Some(parts) = normalized_function_parts(name, dialect) else {
         return Err(GuardError::at_location(
             ErrorCode::DisallowedFunction,
             loc,
@@ -1920,8 +2163,14 @@ fn walk_function_arguments(
                     FunctionArgumentClause::Having(bound) => {
                         walk_expr(&bound.1, dialect, fallback, state)?;
                     }
-                    FunctionArgumentClause::OnOverflow(_)
-                    | FunctionArgumentClause::Separator(_)
+                    FunctionArgumentClause::OnOverflow(_) => {
+                        return Err(GuardError::at_location(
+                            ErrorCode::DisallowedQueryClause,
+                            fallback,
+                            "ON OVERFLOW is not allowed",
+                        ));
+                    }
+                    FunctionArgumentClause::Separator(_)
                     | FunctionArgumentClause::JsonNullClause(_)
                     | FunctionArgumentClause::JsonReturningClause(_) => {}
                 }
@@ -1957,7 +2206,10 @@ fn walk_function_arg_expr(
 ) -> Result<(), GuardError> {
     match arg_expr {
         FunctionArgExpr::Expr(expr) => walk_expr(expr, dialect, fallback, state),
-        FunctionArgExpr::QualifiedWildcard(_) | FunctionArgExpr::Wildcard => Ok(()),
+        FunctionArgExpr::Wildcard => Ok(()),
+        FunctionArgExpr::QualifiedWildcard(obj_name) => {
+            check_qualified_wildcard_object(obj_name, dialect, fallback, state)
+        }
         FunctionArgExpr::WildcardWithOptions(opts) => {
             walk_wildcard_options(opts, dialect, fallback, state)
         }

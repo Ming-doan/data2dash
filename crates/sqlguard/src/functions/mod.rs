@@ -13,19 +13,33 @@ use sqlparser::ast::{ObjectName, ObjectNamePart};
 
 use crate::dialect::Dialect;
 
+pub(crate) use postgres::{
+    is_unsafe_field_name as is_pg_unsafe_field_name,
+    table_function_columns as pg_table_function_columns,
+};
+
 /// Extracts normalized lowercase ASCII path segments from `ObjectName`.
 ///
 /// Returns `None` if any segment is non-identifier, empty, or contains non-ASCII
-/// characters (preventing Unicode case-folding tricks such as `ſLEEP`).
-pub(crate) fn normalized_function_parts(name: &ObjectName) -> Option<Vec<String>> {
+/// characters (preventing Unicode case-folding tricks such as `ſLEEP`). In
+/// PostgreSQL, MySQL and MariaDB it also returns `None` for a quoted segment,
+/// which those databases can resolve to a user function instead of the built-in.
+pub(crate) fn normalized_function_parts(
+    name: &ObjectName,
+    dialect: Dialect,
+) -> Option<Vec<String>> {
     if name.0.is_empty() {
         return None;
     }
+    let quoting_matters = matches!(dialect, Dialect::PostgreSql | Dialect::MySql);
     name.0
         .iter()
         .map(|part| match part {
             ObjectNamePart::Identifier(ident) => {
-                if ident.value.is_empty() || !ident.value.is_ascii() {
+                if ident.value.is_empty()
+                    || !ident.value.is_ascii()
+                    || (quoting_matters && ident.quote_style.is_some())
+                {
                     return None;
                 }
                 Some(ident.value.to_ascii_lowercase())

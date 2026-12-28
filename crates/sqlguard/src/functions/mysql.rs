@@ -1,4 +1,7 @@
 //! MySQL / MariaDB allow-lists for table-valued and scalar/aggregate/window functions.
+//!
+//! Only functions built into both MySQL 8.4 and MariaDB 11.8 are listed so no
+//! allowed name can fall through to a user-defined stored function on MariaDB.
 
 pub(super) fn is_allowed_table_function(_name: &str) -> bool {
     // MySQL `JSON_TABLE` is parsed as `TableFactor::JsonTable`, not a generic table function.
@@ -14,7 +17,6 @@ pub(super) fn is_allowed_scalar_function(name: &str) -> bool {
             | "avg"
             | "min"
             | "max"
-            | "any_value"
             | "bit_and"
             | "bit_or"
             | "bit_xor"
@@ -28,7 +30,6 @@ pub(super) fn is_allowed_scalar_function(name: &str) -> bool {
             | "variance"
             | "var_pop"
             | "var_samp"
-            | "grouping"
             // Window functions
             | "row_number"
             | "rank"
@@ -133,7 +134,6 @@ pub(super) fn is_allowed_scalar_function(name: &str) -> bool {
             | "weight_string"
             // Regex
             | "regexp_instr"
-            | "regexp_like"
             | "regexp_replace"
             | "regexp_substr"
             // Date & time
@@ -218,10 +218,8 @@ pub(super) fn is_allowed_scalar_function(name: &str) -> bool {
             | "json_remove"
             | "json_replace"
             | "json_schema_valid"
-            | "json_schema_validation_report"
             | "json_search"
             | "json_set"
-            | "json_storage_size"
             | "json_type"
             | "json_unquote"
             | "json_valid"
@@ -233,9 +231,6 @@ pub(super) fn is_allowed_scalar_function(name: &str) -> bool {
             | "sha2"
             | "uuid"
             | "uuid_short"
-            | "uuid_to_bin"
-            | "bin_to_uuid"
-            | "is_uuid"
             | "inet_aton"
             | "inet_ntoa"
             | "inet6_aton"
