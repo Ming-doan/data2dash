@@ -174,6 +174,8 @@ The script stops the server, loads the dump into a new database, puts it in the 
 
 It also works on a new installation with an empty database, as in the next section.
 
+This was tested on 2026-12-28. A dump of one installation was restored into the empty database of a second one, with the steps of the next section. All 1000 test rows were there, with the same checksum, and the server became healthy.
+
 ## Move to another machine
 
 On the **old** machine, in the `deploy` folder. Stop the server first, so that nothing is written after the dump:
@@ -181,7 +183,7 @@ On the **old** machine, in the `deploy` folder. Stop the server first, so that n
 ```sh
 docker compose stop server
 ./backup.sh ~/data2dash-move.dump
-grep D2D_VERSION .env
+grep '^D2D_VERSION=' .env
 ```
 
 Copy `~/data2dash-move.dump` and `deploy/.env` to the new machine, over an encrypted connection such as `scp`. Both are secret.
