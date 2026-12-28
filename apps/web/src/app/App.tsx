@@ -2,6 +2,7 @@ import type { RouterHistory } from '@solidjs/router'
 import { Errored } from 'solid-js'
 import type { LiveSocketOptions } from '../api/ws'
 import { LiveSocketProvider } from '../api/wsContext'
+import { AuthProvider } from '../features/auth/context'
 import { I18nProvider } from '../i18n/context'
 import { ThemeProvider } from '../theme/context'
 import { OuterErrorPage } from './OuterErrorPage'
@@ -24,7 +25,9 @@ export function App(props: AppProps) {
             options={props.liveSocketOptions}
             autoConnect={props.autoConnectSocket}
           >
-            <Router />
+            <AuthProvider>
+              <Router />
+            </AuthProvider>
           </LiveSocketProvider>
         </Errored>
       </I18nProvider>

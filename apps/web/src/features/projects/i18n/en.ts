@@ -8,7 +8,6 @@ export const projectsEn = {
     loadError: 'Could not load projects: {{ reason }}',
     retry: 'Retry',
     loginRequiredTitle: 'Sign in to view your projects',
-    loginRequiredDescription: 'Your session has ended or you are not logged in yet.',
     loginAction: 'Log in',
     emptyTitle: 'No projects yet',
     emptyDescription:

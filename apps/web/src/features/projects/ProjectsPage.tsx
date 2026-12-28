@@ -81,10 +81,15 @@ export default function ProjectsPage() {
                   <EmptyState
                     icon={<IconFolder class="size-4" aria-hidden="true" />}
                     title={t('projects.loginRequiredTitle')}
-                    description={t('projects.loginRequiredDescription')}
+                    description={t('auth.account.guestPrompt')}
                     action={
                       <Button variant="primary" size="sm" href="/login">
                         {t('projects.loginAction')}
+                      </Button>
+                    }
+                    secondaryAction={
+                      <Button variant="secondary" size="sm" href="/register">
+                        {t('auth.actions.register')}
                       </Button>
                     }
                   />

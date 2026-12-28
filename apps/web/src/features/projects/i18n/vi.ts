@@ -11,7 +11,6 @@ export const projectsVi: MatchDictionary<typeof projectsEn> = {
     loadError: 'Không thể tải dự án: {{ reason }}',
     retry: 'Thử lại',
     loginRequiredTitle: 'Đăng nhập để xem dự án của bạn',
-    loginRequiredDescription: 'Phiên làm việc đã kết thúc hoặc bạn chưa đăng nhập.',
     loginAction: 'Đăng nhập',
     emptyTitle: 'Chưa có dự án nào',
     emptyDescription:

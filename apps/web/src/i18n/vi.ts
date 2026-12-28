@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import { shellVi } from '../app/i18n/vi'
 import { uiVi } from '../components/i18n/vi'
+import { authVi } from '../features/auth/i18n/vi'
 import { devUiVi } from '../features/dev-ui/i18n/vi'
 import { projectsVi } from '../features/projects/i18n/vi'
 import type { enDict } from './en'
@@ -11,6 +12,7 @@ const includeDevUi = typeof import.meta.env === 'undefined' ? true : import.meta
 export const viDict: MatchDictionary<typeof enDict> = {
   ...shellVi,
   ...uiVi,
+  ...authVi,
   ...projectsVi,
   ...(includeDevUi ? devUiVi : ({} as typeof devUiVi)),
 }

@@ -1,0 +1,76 @@
+.d2d-auth-split {
+  min-height: calc(100vh - 3rem);
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.d2d-auth-graphic-panel {
+  display: none;
+}
+
+@media (min-width: 900px) {
+  .d2d-auth-split {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .d2d-auth-graphic-panel {
+    display: flex;
+  }
+}
+
+@keyframes d2d-flow-dash {
+  to {
+    stroke-dashoffset: -48;
+  }
+}
+
+@keyframes d2d-bar-pulse {
+  0%,
+  100% {
+    transform: scaleY(1);
+  }
+  50% {
+    transform: scaleY(0.68);
+  }
+}
+
+@keyframes d2d-node-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.d2d-auth-flow {
+  stroke-dasharray: 6 6;
+  animation: d2d-flow-dash 2.2s linear infinite;
+}
+
+.d2d-auth-bar {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: d2d-bar-pulse 2.8s ease-in-out infinite;
+}
+
+.d2d-auth-bar-delay-1 {
+  animation-delay: 0.35s;
+}
+
+.d2d-auth-bar-delay-2 {
+  animation-delay: 0.7s;
+}
+
+.d2d-auth-node {
+  animation: d2d-node-blink 2.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .d2d-auth-flow,
+  .d2d-auth-bar,
+  .d2d-auth-node {
+    /* biome-ignore lint/complexity/noImportantStyles: must stop SVG animations immediately when reduced motion is preferred. */
+    animation: none !important;
+  }
+}
