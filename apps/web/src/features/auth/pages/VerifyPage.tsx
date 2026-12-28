@@ -132,7 +132,7 @@ export default function VerifyPage() {
               <p class="m-0 pt-1 text-xs text-text-muted">{t('auth.verify.notYouHint')}</p>
             </div>
             <div class="flex flex-col gap-2.5">
-              <Button variant="primary" fullWidth href="/" data-testid="verify-continue">
+              <Button variant="primary" fullWidth href="/app" data-testid="verify-continue">
                 {t('auth.actions.continueApp')}
               </Button>
               <Button

@@ -92,7 +92,7 @@ export default function RegisterPage() {
         </Button>
       </form>
 
-      <OAuthButtons next="/" disabled={submitting()} onError={setFormError} />
+      <OAuthButtons next="/app" disabled={submitting()} onError={setFormError} />
 
       <p class="m-0 border-t border-border pt-4 text-sm text-text-muted">
         {t('auth.register.hasAccount')}{' '}

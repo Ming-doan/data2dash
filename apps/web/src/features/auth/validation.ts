@@ -96,9 +96,9 @@ export function parseHashToken(hash: string): string | null {
 
 /** Ensures redirects stay inside the web app. */
 export function safeNextPath(raw: string | null | undefined): string {
-  if (!raw) return '/'
-  if (raw.length > 200) return '/'
-  if (!raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\')) return '/'
-  if (hasWhitespaceOrControl(raw)) return '/'
+  if (!raw || raw === '/') return '/app'
+  if (raw.length > 200) return '/app'
+  if (!raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\')) return '/app'
+  if (hasWhitespaceOrControl(raw)) return '/app'
   return raw
 }

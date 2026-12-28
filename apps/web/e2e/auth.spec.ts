@@ -204,6 +204,7 @@ test('registers email-only, validates fields in en/vi, sets password on /verify,
 
   // Continuing to the app keeps showing the signed-in account and connects live socket.
   await page.getByTestId('verify-continue').click()
+  await expect(page).toHaveURL(/\/app$/)
   await expect(page.getByTestId('home-account-email')).toHaveText(email)
   await expect(page.getByTestId('ws-status')).toHaveAttribute('data-state', 'connected')
 
@@ -282,6 +283,7 @@ test('logs in with keyboard only, refuses wrong password, and completes forgot/r
   await page.keyboard.type(firstPassword)
   await page.keyboard.press('Enter')
 
+  await expect(page).toHaveURL(/\/app$/)
   await expect(page.getByTestId('home-page')).toBeVisible()
   await expect(page.getByTestId('home-account-email')).toHaveText(email)
 
