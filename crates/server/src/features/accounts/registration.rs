@@ -20,7 +20,7 @@ use super::{
     messages::{self, Notice},
     password,
     queries::{self, Purpose},
-    session::{self, SetCookie},
+    session::{self, Proof, SetCookie},
     token,
 };
 use crate::{
@@ -139,7 +139,8 @@ pub(super) async fn verify_email(
         .await?
         .ok_or_else(link_invalid)?;
     queries::delete_tokens(&mut tx, id).await?;
-    let cookie = session::start(&mut *tx, &state.config, &headers, id, &password_hash)
+    let proof = Proof::Password(&password_hash);
+    let cookie = session::start(&mut *tx, &state.config, &headers, id, proof)
         .await?
         .ok_or_else(link_invalid)?;
     tx.commit().await?;

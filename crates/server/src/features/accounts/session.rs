@@ -73,31 +73,30 @@ impl FromRequestParts<AppState> for CurrentUser {
     }
 }
 
-/// The `__Host-` prefix stops other hosts of a domain from planting a session. Browsers refuse it
+const SESSION_COOKIE: &str = "d2d_session";
+
+/// The `__Host-` prefix stops other hosts of a domain from planting a cookie. Browsers refuse it
 /// on plain `http://localhost`, where they still accept a `Secure` cookie.
-fn cookie_name(config: &Config) -> &'static str {
-    if config.is_https() {
-        "__Host-d2d_session"
-    } else {
-        "d2d_session"
-    }
+fn cookie_prefix(config: &Config) -> &'static str {
+    if config.is_https() { "__Host-" } else { "" }
 }
 
-fn cookie(config: &Config, value: &str, max_age: u64) -> HeaderValue {
-    let name = cookie_name(config);
-    let cookie =
-        format!("{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; Secure; SameSite=Lax");
+pub(super) fn cookie(config: &Config, name: &str, value: &str, max_age: u64) -> HeaderValue {
+    let prefix = cookie_prefix(config);
+    let cookie = format!(
+        "{prefix}{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; Secure; SameSite=Lax"
+    );
     let mut cookie = HeaderValue::from_str(&cookie).expect("a token is plain text");
     cookie.set_sensitive(true);
     cookie
 }
 
 fn set_cookie(config: &Config, token: &str) -> HeaderValue {
-    cookie(config, token, LIFETIME.as_secs())
+    cookie(config, SESSION_COOKIE, token, LIFETIME.as_secs())
 }
 
 pub fn clear_cookie(config: &Config) -> HeaderValue {
-    cookie(config, "", 0)
+    cookie(config, SESSION_COOKIE, "", 0)
 }
 
 /// The part of an answer that sets or clears the cookie.
@@ -107,14 +106,22 @@ pub fn with_cookie(cookie: HeaderValue) -> SetCookie {
     AppendHeaders([(header::SET_COOKIE, cookie)])
 }
 
-/// Starts a session and returns what sets its cookie, unless the password is no longer
-/// `password_hash`.
+/// What the person showed to get a session.
+pub enum Proof<'a> {
+    /// The hash that the password was checked against.
+    Password(&'a str),
+    /// A login at a provider.
+    Identity { provider: &'a str, subject: &'a str },
+}
+
+/// Starts a session and returns what sets its cookie, unless the proof no longer holds: the
+/// password changed, or the provider was unlinked.
 pub async fn start(
     db: impl PgExecutor<'_>,
     config: &Config,
     headers: &HeaderMap,
     user_id: Uuid,
-    password_hash: &str,
+    proof: Proof<'_>,
 ) -> Result<Option<SetCookie>, sqlx::Error> {
     let token = token::generate();
     let user_agent: String = headers
@@ -126,23 +133,36 @@ pub async fn start(
         .collect();
     let new_session = NewSession {
         user_id,
-        password_hash,
         token_hash: &token::hash(&token),
         user_agent: &user_agent,
         lifetime_seconds: LIFETIME.as_secs_f64(),
     };
-    let started = queries::create_session(db, new_session).await?;
+    let started = match proof {
+        Proof::Password(hash) => queries::create_session(db, new_session, hash).await?,
+        Proof::Identity { provider, subject } => {
+            queries::create_identity_session(db, new_session, provider, subject).await?
+        }
+    };
     Ok(started.then(|| with_cookie(set_cookie(config, &token))))
 }
 
 pub fn token_from<'a>(headers: &'a HeaderMap, config: &Config) -> Option<&'a str> {
+    read_cookie(headers, config, SESSION_COOKIE)
+}
+
+pub(super) fn read_cookie<'a>(
+    headers: &'a HeaderMap,
+    config: &Config,
+    wanted: &str,
+) -> Option<&'a str> {
+    let prefix = cookie_prefix(config);
     headers
         .get_all(COOKIE)
         .iter()
         .filter_map(|header| header.to_str().ok())
         .flat_map(|header| header.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find_map(|(name, value)| (name == cookie_name(config)).then_some(value))
+        .find_map(|(name, value)| (name.strip_prefix(prefix) == Some(wanted)).then_some(value))
 }
 
 #[derive(Clone, Default)]

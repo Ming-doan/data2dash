@@ -170,8 +170,6 @@ pub async fn replace_password(
 
 pub struct NewSession<'a> {
     pub user_id: Uuid,
-    /// The hash that the password was checked against.
-    pub password_hash: &'a str,
     pub token_hash: &'a [u8],
     pub user_agent: &'a str,
     pub lifetime_seconds: f64,
@@ -182,6 +180,7 @@ pub struct NewSession<'a> {
 pub async fn create_session(
     db: impl PgExecutor<'_>,
     session: NewSession<'_>,
+    password_hash: &str,
 ) -> Result<bool, sqlx::Error> {
     let done = sqlx::query!(
         "WITH expired AS (DELETE FROM sessions WHERE user_id = $2 AND expires_at <= now())
@@ -191,7 +190,34 @@ pub async fn create_session(
          FOR SHARE",
         Uuid::now_v7(),
         session.user_id,
-        session.password_hash,
+        password_hash,
+        session.token_hash,
+        session.user_agent,
+        session.lifetime_seconds
+    )
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Creates a session unless the provider is no longer linked. The lock makes a running unlink
+/// finish first, so that no session survives it. Also forgets expired sessions.
+pub async fn create_identity_session(
+    db: impl PgExecutor<'_>,
+    session: NewSession<'_>,
+    provider: &str,
+    subject: &str,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query!(
+        "WITH expired AS (DELETE FROM sessions WHERE user_id = $2 AND expires_at <= now())
+         INSERT INTO sessions (id, user_id, token_hash, user_agent, expires_at)
+         SELECT $1, user_id, $5, $6, now() + make_interval(secs => $7)
+         FROM identities WHERE user_id = $2 AND provider = $3 AND subject = $4
+         FOR SHARE",
+        Uuid::now_v7(),
+        session.user_id,
+        provider,
+        subject,
         session.token_hash,
         session.user_agent,
         session.lifetime_seconds

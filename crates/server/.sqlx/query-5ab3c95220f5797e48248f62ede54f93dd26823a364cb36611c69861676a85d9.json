@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM oauth_flows\n         WHERE state_hash = $1 AND provider = $2 AND expires_at > now()\n         RETURNING pkce_verifier, next_path, link_session_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pkce_verifier",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "oauth_flows",
+            "name": "pkce_verifier"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "next_path",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "oauth_flows",
+            "name": "next_path"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "link_session_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "oauth_flows",
+            "name": "link_session_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "5ab3c95220f5797e48248f62ede54f93dd26823a364cb36611c69861676a85d9"
+}

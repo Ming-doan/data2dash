@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH expired AS (DELETE FROM oauth_flows WHERE expires_at <= now())\n         INSERT INTO oauth_flows\n             (state_hash, provider, pkce_verifier, next_path, link_session_id, expires_at)\n         VALUES ($1, $2, $3, $4, $5, now() + make_interval(secs => $6))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "50231c2ec40057e6f5f5a1c2f3246e71f540f5959ac51e1aa39aad1f4ddc7661"
+}

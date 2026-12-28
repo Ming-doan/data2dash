@@ -4,6 +4,8 @@
 
 pub mod accounts;
 pub mod mail;
+pub mod oauth;
+pub mod provider;
 
 use std::net::SocketAddr;
 
