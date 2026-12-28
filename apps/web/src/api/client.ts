@@ -1,8 +1,6 @@
 import createClient from 'openapi-fetch'
 import { ApiRequestError, isApiErrorBody } from './errors'
-import type { components, paths } from './schema.d'
-
-export type ServerAbout = components['schemas']['About']
+import type { paths } from './schema.d'
 
 function defaultBaseUrl(): string {
   if (typeof window === 'undefined') return ''
@@ -16,15 +14,11 @@ export const apiClient = createClient<paths>({
   fetch: (request) => globalThis.fetch(request),
 })
 
-export async function fetchServerAbout(signal?: AbortSignal): Promise<ServerAbout> {
-  const { data, error, response } = await apiClient.GET('/api/v1', signal ? { signal } : undefined)
-  if (data) {
-    return data
-  }
+export function throwApiError(status: number, error: unknown): never {
   if (isApiErrorBody(error)) {
-    throw new ApiRequestError(response.status, error)
+    throw new ApiRequestError(status, error)
   }
-  throw new ApiRequestError(response.status, {
+  throw new ApiRequestError(status, {
     code: 'unknown',
     message_key: 'errors.unknown',
     details: error ?? null,

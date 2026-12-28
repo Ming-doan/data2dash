@@ -1,0 +1,218 @@
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use serde::{Deserialize, Deserializer, Serialize};
+use time::OffsetDateTime;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::{
+    access::{ProjectPermission, require_project_access},
+    queries::{self, ProjectRow},
+    words,
+};
+use crate::{
+    error::{ApiError, ErrorBody},
+    features::accounts::CurrentUser,
+    state::AppState,
+};
+
+const MAX_NAME_CHARACTERS: usize = 80;
+/// Keeps lists responsive and prevents a single account from filling the server.
+const MAX_PROJECTS_PER_OWNER: i64 = 100;
+
+#[derive(Serialize, ToSchema)]
+pub struct Project {
+    id: Uuid,
+    name: String,
+    gradient_seed: String,
+    #[schema(required)]
+    runner_id: Option<Uuid>,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    updated_at: OffsetDateTime,
+}
+
+impl From<ProjectRow> for Project {
+    fn from(row: ProjectRow) -> Self {
+        Self {
+            id: row.id,
+            name: row.name,
+            gradient_seed: row.gradient_seed,
+            runner_id: row.runner_id,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct CreateProject {
+    /// 1 to 80 characters after trimming. Omit to generate a random adjective-noun name.
+    name: Option<String>,
+    runner_id: Option<Uuid>,
+}
+
+fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct UpdateProject {
+    /// 1 to 80 characters after trimming.
+    name: Option<String>,
+    /// Runner attachment. Send `null` to detach.
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<Uuid>)]
+    runner_id: Option<Option<Uuid>>,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct DeleteProject {
+    /// Must match the project's current name.
+    confirm_name: String,
+}
+
+fn validate_name(raw: &str) -> Result<&str, ApiError> {
+    let name = raw.trim();
+    let length = name.chars().count();
+    if !(1..=MAX_NAME_CHARACTERS).contains(&length) || name.contains(char::is_control) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "project_name_invalid",
+        ));
+    }
+    Ok(name)
+}
+
+fn not_found() -> ApiError {
+    ApiError::from_status(StatusCode::NOT_FOUND)
+}
+
+/// Lists all projects accessible to the logged-in user, newest first.
+#[utoipa::path(
+    get,
+    path = "/api/v1/projects",
+    responses((status = OK, body = [Project]), (status = "4XX", body = ErrorBody)),
+)]
+pub(super) async fn list_projects(
+    State(state): State<AppState>,
+    user: CurrentUser,
+) -> Result<Json<Vec<Project>>, ApiError> {
+    let rows = queries::list_accessible(&state.db, user.id).await?;
+    Ok(Json(rows.into_iter().map(Project::from).collect()))
+}
+
+/// Creates a project owned by the logged-in user.
+#[utoipa::path(
+    post,
+    path = "/api/v1/projects",
+    request_body = CreateProject,
+    responses((status = CREATED, body = Project), (status = "4XX", body = ErrorBody)),
+)]
+pub(super) async fn create_project(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Json(body): Json<CreateProject>,
+) -> Result<(StatusCode, Json<Project>), ApiError> {
+    let name = match body.name.as_deref() {
+        Some(raw) => validate_name(raw)?.to_owned(),
+        None => words::random_name(),
+    };
+    if body.runner_id.is_some() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "runner_not_found"));
+    }
+    let gradient_seed = words::random_gradient_seed();
+    let row = queries::create(
+        &state.db,
+        user.id,
+        &name,
+        &gradient_seed,
+        MAX_PROJECTS_PER_OWNER,
+    )
+    .await?
+    .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "too_many_projects"))?;
+    Ok((StatusCode::CREATED, Json(Project::from(row))))
+}
+
+/// Returns one project if the user has view access.
+#[utoipa::path(
+    get,
+    path = "/api/v1/projects/{id}",
+    params(("id" = Uuid, Path)),
+    responses((status = OK, body = Project), (status = "4XX", body = ErrorBody)),
+)]
+pub(super) async fn get_project(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Project>, ApiError> {
+    let access = require_project_access(&state.db, user.id, id, ProjectPermission::View).await?;
+    let row = queries::find(&state.db, access.project_id)
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(Project::from(row)))
+}
+
+/// Updates a project's name or runner attachment.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/projects/{id}",
+    params(("id" = Uuid, Path)),
+    request_body = UpdateProject,
+    responses((status = OK, body = Project), (status = "4XX", body = ErrorBody)),
+)]
+pub(super) async fn update_project(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<UpdateProject>,
+) -> Result<Json<Project>, ApiError> {
+    let access = require_project_access(&state.db, user.id, id, ProjectPermission::Manage).await?;
+    let name = body.name.as_deref().map(validate_name).transpose()?;
+    if matches!(body.runner_id, Some(Some(_))) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "runner_not_found"));
+    }
+    let row = if name.is_none() && body.runner_id.is_none() {
+        queries::find(&state.db, access.project_id).await?
+    } else {
+        queries::update(&state.db, access.project_id, name, body.runner_id).await?
+    }
+    .ok_or_else(not_found)?;
+    Ok(Json(Project::from(row)))
+}
+
+/// Deletes a project after confirming its current name.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/projects/{id}",
+    params(("id" = Uuid, Path)),
+    request_body = DeleteProject,
+    responses((status = NO_CONTENT), (status = "4XX", body = ErrorBody)),
+)]
+pub(super) async fn delete_project(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<DeleteProject>,
+) -> Result<StatusCode, ApiError> {
+    let access = require_project_access(&state.db, user.id, id, ProjectPermission::Delete).await?;
+    if queries::delete_with_name(&state.db, access.project_id, &body.confirm_name).await? {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    if queries::exists(&state.db, access.project_id).await? {
+        Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "project_name_mismatch",
+        ))
+    } else {
+        Err(not_found())
+    }
+}

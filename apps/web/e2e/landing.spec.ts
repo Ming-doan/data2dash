@@ -230,5 +230,5 @@ test('Vite dev server serves / and /vi as landing pages while /app serves the So
   await expect(page.locator('[data-flow-svg]')).toBeVisible()
 
   await page.goto(`${server.url}/app`)
-  await expect(page.getByTestId('home-page')).toBeVisible()
+  await expect(page.getByTestId('projects-page')).toBeVisible()
 })

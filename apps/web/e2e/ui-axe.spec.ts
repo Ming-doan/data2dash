@@ -130,7 +130,7 @@ for (const theme of ['light', 'dark'] as const) {
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: theme })
     await signIn(page, server.url)
     await page.goto(`${server.url}/app`)
-    await expect(page.getByTestId('server-status')).toContainText('data2dash')
+    await expect(page.getByTestId('projects-empty')).toBeVisible()
     await expectAccessible(page, `${theme} home`)
     await screenshot(page, `home-${theme}`)
 
@@ -144,8 +144,10 @@ test('page headings start where the text of the cells starts', async ({ page }) 
   await signIn(page, server.url)
   const left = async (locator: Locator) => (await locator.boundingBox())?.x
   await page.goto(`${server.url}/app`)
-  const fact = page.getByTestId('server-status').locator('div > div').first()
-  expect(await left(page.getByRole('heading', { level: 1 }))).toBe(await left(fact))
+  await expect(page.getByTestId('projects-empty')).toBeVisible()
+  expect(await left(page.getByRole('heading', { level: 1 }))).toBe(
+    await left(page.getByTestId('projects-empty')),
+  )
 
   await openDevUi(page, server.url)
   const cell = page.getByRole('heading', { level: 3 }).first()

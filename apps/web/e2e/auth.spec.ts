@@ -205,11 +205,12 @@ test('registers email-only, validates fields in en/vi, sets password on /verify,
   // Continuing to the app keeps showing the signed-in account and connects live socket.
   await page.getByTestId('verify-continue').click()
   await expect(page).toHaveURL(/\/app$/)
-  await expect(page.getByTestId('home-account-email')).toHaveText(email)
+  await expect(page.getByTestId('projects-page')).toBeVisible()
+  await expect(page.getByTestId('topbar-account-email')).toHaveText(email)
   await expect(page.getByTestId('ws-status')).toHaveAttribute('data-state', 'connected')
 
   // Logging out clears session and returns to login.
-  await page.getByTestId('home-logout').click()
+  await page.getByTestId('topbar-logout').click()
   await expect(page.getByTestId('login-page')).toBeVisible()
   await expect(page.getByTestId('topbar-account')).toHaveCount(0)
 
@@ -284,11 +285,11 @@ test('logs in with keyboard only, refuses wrong password, and completes forgot/r
   await page.keyboard.press('Enter')
 
   await expect(page).toHaveURL(/\/app$/)
-  await expect(page.getByTestId('home-page')).toBeVisible()
-  await expect(page.getByTestId('home-account-email')).toHaveText(email)
+  await expect(page.getByTestId('projects-page')).toBeVisible()
+  await expect(page.getByTestId('topbar-account-email')).toHaveText(email)
 
   // Forgot password -> Mailpit reset link -> Reset password.
-  await page.getByTestId('home-logout').click()
+  await page.getByTestId('topbar-logout').click()
   await page.getByTestId('forgot-password-link').click()
   await expect(page.getByTestId('forgot-password-page')).toBeVisible()
   await page.getByTestId('forgot-email').fill(email)
@@ -313,7 +314,8 @@ test('logs in with keyboard only, refuses wrong password, and completes forgot/r
 
   await page.getByTestId('login-password').fill(nextPassword)
   await page.getByTestId('login-submit').click()
-  await expect(page.getByTestId('home-account-email')).toHaveText(email)
+  await expect(page.getByTestId('projects-page')).toBeVisible()
+  await expect(page.getByTestId('topbar-account-email')).toHaveText(email)
 
   // Reusing reset token is refused.
   await page.goto(`${server.url}/reset-password#token=${resetToken}`)
@@ -377,7 +379,8 @@ test('redirects to login when the session expires on the server', async ({ page,
   await page.getByTestId('verify-confirm-password').fill(password)
   await page.getByTestId('verify-submit').click()
   await page.getByTestId('verify-continue').click()
-  await expect(page.getByTestId('home-account-email')).toHaveText(email)
+  await expect(page.getByTestId('projects-page')).toBeVisible()
+  await expect(page.getByTestId('topbar-account-email')).toHaveText(email)
   await expect(page.getByTestId('ws-status')).toHaveAttribute('data-state', 'connected')
 
   // Second browser context logs in and revokes all other sessions on the server.
@@ -388,7 +391,8 @@ test('redirects to login when the session expires on the server', async ({ page,
     await otherPage.getByTestId('login-email').fill(email)
     await otherPage.getByTestId('login-password').fill(password)
     await otherPage.getByTestId('login-submit').click()
-    await expect(otherPage.getByTestId('home-account-email')).toHaveText(email)
+    await expect(otherPage.getByTestId('projects-page')).toBeVisible()
+    await expect(otherPage.getByTestId('topbar-account-email')).toHaveText(email)
 
     const status = await otherPage.evaluate(async () => {
       const res = await fetch('/api/v1/auth/sessions', { method: 'DELETE' })

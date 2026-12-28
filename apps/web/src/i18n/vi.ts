@@ -3,7 +3,7 @@ import { shellVi } from '../app/i18n/vi'
 import { uiVi } from '../components/i18n/vi'
 import { authVi } from '../features/auth/i18n/vi'
 import { devUiVi } from '../features/dev-ui/i18n/vi'
-import { homeVi } from '../features/home/i18n/vi'
+import { projectsVi } from '../features/projects/i18n/vi'
 import type { enDict } from './en'
 import type { MatchDictionary } from './types'
 
@@ -13,6 +13,6 @@ export const viDict: MatchDictionary<typeof enDict> = {
   ...shellVi,
   ...uiVi,
   ...authVi,
-  ...homeVi,
+  ...projectsVi,
   ...(includeDevUi ? devUiVi : ({} as typeof devUiVi)),
 }

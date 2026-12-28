@@ -1,7 +1,7 @@
 import { createRouter, defineRoute, defineRoutes, type RouterHistory } from '@solidjs/router'
 import { lazy } from 'solid-js'
 import { authRoutes } from '../features/auth/routes'
-import { homeRoutes } from '../features/home/routes'
+import { projectRoutes } from '../features/projects/routes'
 import { AppLayout } from './AppLayout'
 import { NotFoundPage } from './NotFoundPage'
 
@@ -15,7 +15,7 @@ const devUiRoutes = import.meta.env.DEV
   : []
 
 const shellRoutes = defineRoutes([
-  ...homeRoutes,
+  ...projectRoutes,
   ...authRoutes,
   ...devUiRoutes,
   defineRoute({
