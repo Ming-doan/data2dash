@@ -6,18 +6,19 @@ use std::{net::SocketAddr, time::Duration};
 use axum::Router;
 use data2dash_protocol::{
     Failure, Handlers, Never, Peer, Request,
-    handshake::{AuthChannel, HandshakeError},
+    handshake::AuthChannel,
     limits::Timing,
-    message::Hello,
+    message::{Hello, refusal},
 };
 use data2dash_runner::{
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
-    credentials::Credentials,
+    credentials::{Credentials, CredentialsError},
 };
 use data2dash_server::{
     app, features,
-    features::runners::{AuthError, RunnerAuth, RunnerIdentity, Runners},
+    features::runners::{AuthError, Authenticated, RunnerAuth, RunnerIdentity, Runners, Sighting},
+    http::client_ip::ClientIp,
     state::AppState,
 };
 use futures_util::future::BoxFuture;
@@ -31,6 +32,7 @@ use uuid::Uuid;
 use crate::support;
 
 pub mod net;
+pub mod pairing;
 
 pub const PATIENCE: Duration = Duration::from_secs(10);
 pub const MINUTE: Duration = Duration::from_secs(60);
@@ -61,19 +63,31 @@ impl RunnerAuth for TestAuth {
     fn authenticate<'a>(
         &'a self,
         _hello: &'a Hello,
+        _address: ClientIp,
         channel: &'a mut AuthChannel<'_>,
-    ) -> BoxFuture<'a, Result<RunnerIdentity, AuthError>> {
+    ) -> BoxFuture<'a, Result<Authenticated, AuthError>> {
         Box::pin(async {
             channel.send(&[2, 3]).await?;
             let answer: Answer = channel.receive().await?;
             if answer.sum != 5 {
-                return Err(AuthError::Refused);
+                return Err(AuthError::Refused(refusal::UNAUTHORIZED));
             }
-            Ok(RunnerIdentity {
-                runner_id: answer.runner_id,
-                account_id: answer.account_id,
+            Ok(Authenticated {
+                identity: RunnerIdentity {
+                    runner_id: answer.runner_id,
+                    account_id: answer.account_id,
+                },
+                instance_id: answer.runner_id,
             })
         })
+    }
+
+    fn seen<'a>(
+        &'a self,
+        _identity: RunnerIdentity,
+        _sighting: Sighting<'a>,
+    ) -> BoxFuture<'a, Result<bool, AuthError>> {
+        Box::pin(async { Ok(true) })
     }
 }
 
@@ -82,8 +96,9 @@ pub struct TestCredentials(pub RunnerIdentity);
 impl Credentials for TestCredentials {
     fn authenticate<'a>(
         &'a self,
+        _hello: &'a Hello,
         channel: &'a mut AuthChannel<'_>,
-    ) -> BoxFuture<'a, Result<(), HandshakeError>> {
+    ) -> BoxFuture<'a, Result<(), CredentialsError>> {
         Box::pin(async {
             let numbers: [u32; 2] = channel.receive().await?;
             let answer = Answer {
@@ -91,7 +106,7 @@ impl Credentials for TestCredentials {
                 runner_id: self.0.runner_id,
                 account_id: self.0.account_id,
             };
-            channel.send(&answer).await
+            Ok(channel.send(&answer).await?)
         })
     }
 }
@@ -226,10 +241,12 @@ pub async fn known(state: &AppState, runner_id: Uuid) -> Peer {
 }
 
 pub mod browser {
+    use futures_util::StreamExt;
+    use serde_json::Value;
     use tokio::net::TcpStream;
     use tokio_tungstenite::{
         MaybeTlsStream, WebSocketStream, connect_async,
-        tungstenite::{client::IntoClientRequest, http::HeaderValue},
+        tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
     };
 
     use super::*;
@@ -240,14 +257,35 @@ pub mod browser {
     pub async fn open(server: &TestServer, account_id: Uuid) -> Browser {
         let token = Uuid::now_v7().to_string();
         support::accounts::sign_in_as(&server.state.db, account_id, &token).await;
+        open_as(server, &token).await
+    }
+
+    /// Opens `/ws/app` with the session of this token.
+    pub async fn open_as(server: &TestServer, token: &str) -> Browser {
+        let config = &server.state.config;
+        let cookie = if config.is_https() {
+            support::accounts::cookie(token)
+        } else {
+            format!("d2d_session={token}")
+        };
         let mut request = format!("ws://{}/ws/app", server.address)
             .into_client_request()
             .unwrap();
         let headers = request.headers_mut();
-        headers.insert("origin", HeaderValue::from_static(support::PUBLIC_URL));
-        let cookie = support::accounts::cookie(&token);
+        let origin = HeaderValue::from_str(&config.public_origin).unwrap();
+        headers.insert("origin", origin);
         headers.insert("cookie", HeaderValue::from_str(&cookie).unwrap());
         connect_async(request).await.unwrap().0
+    }
+
+    /// The next JSON message on a websocket.
+    pub async fn next_event(socket: &mut Browser) -> Value {
+        loop {
+            let message = timeout(PATIENCE, socket.next()).await;
+            if let Message::Text(text) = message.expect("it comes soon").unwrap().unwrap() {
+                return serde_json::from_str(&text).unwrap();
+            }
+        }
     }
 }
 

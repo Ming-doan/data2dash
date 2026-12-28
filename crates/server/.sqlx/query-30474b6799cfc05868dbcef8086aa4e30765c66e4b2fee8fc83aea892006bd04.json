@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE runners\n         SET pairing_code_hash = $3, pairing_expires_at = now() + make_interval(secs => $4)\n         WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL AND paired_at IS NULL\n         RETURNING pairing_expires_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pairing_expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "runners",
+            "name": "pairing_expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "30474b6799cfc05868dbcef8086aa4e30765c66e4b2fee8fc83aea892006bd04"
+}

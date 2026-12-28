@@ -53,6 +53,7 @@ data2dash-runner = { path = "../runner" }
 # This crate itself, so that only test builds have the feature.
 data2dash-server = { path = ".", features = ["fake-providers"] }
 flate2.workspace = true
+ed25519-dalek.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "test-util"] }

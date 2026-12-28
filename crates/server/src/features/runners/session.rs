@@ -13,19 +13,19 @@ use data2dash_protocol::{
 use tokio::time::timeout;
 
 use super::{
-    auth::{AuthError, RunnerIdentity},
-    registry::{Runners, Status, publish},
+    auth::{AuthError, Authenticated, Sighting},
+    registry::{Runners, Status, publish, revoked},
 };
-use crate::{features::live::Hub, state::AppState};
+use crate::{features::live::Hub, http::client_ip::ClientIp, state::AppState};
 
 struct Accepted {
-    identity: RunnerIdentity,
+    runner: Authenticated,
     version: u32,
     software: String,
 }
 
-pub async fn run(mut transport: Transport, state: &AppState) {
-    let accepting = accept(&mut transport, &state.runners, &state.live);
+pub async fn run(mut transport: Transport, address: ClientIp, state: &AppState) {
+    let accepting = accept(&mut transport, address, &state.runners, &state.live);
     let accepted = tokio::select! {
         accepted = timeout(HANDSHAKE_LIMIT, accepting) => accepted,
         () = state.shutdown.cancelled() => return transport.close(stopping()).await,
@@ -44,18 +44,34 @@ pub async fn run(mut transport: Transport, state: &AppState) {
     };
 
     let Accepted {
-        identity,
+        runner,
         version,
         software,
     } = accepted;
     // Runners have nothing to ask the server yet, so there are no handlers.
     let handlers = Arc::new(Handlers::new());
     let (peer, connection) = Peer::new(transport, version, handlers, state.runners.timing);
-    let presence = state.runners.connect(identity, peer.clone(), &state.live);
+    let presence = state
+        .runners
+        .connect(runner, software.clone(), peer.clone(), &state.live);
+    let identity = runner.identity;
     let runner_id = identity.runner_id;
-    // Quoted and cut, because the runner may send any text.
-    let software: String = software.chars().take(64).collect();
     tracing::info!(%runner_id, version, ?software, "a runner is online");
+
+    let seen = || {
+        let sighting = Sighting {
+            software: &software,
+            update_needed: false,
+        };
+        state.runners.auth.seen(identity, sighting)
+    };
+    // The proof was checked before the server knew this connection. A revoke in between could
+    // not end it, so the runner is checked again now.
+    match seen().await {
+        Ok(true) => {}
+        Ok(false) => peer.close(revoked()),
+        Err(_) => peer.close(CloseReason::new(CloseReason::FAILED, "cannot check")),
+    }
 
     let mut running = std::pin::pin!(connection.run());
     let ended = tokio::select! {
@@ -66,21 +82,28 @@ pub async fn run(mut transport: Transport, state: &AppState) {
         }
     };
     drop(presence);
+    // For the time of the last contact. The cause of a failure is in the log already.
+    let _ = seen().await;
     tracing::info!(%runner_id, reason = %ended, "a runner connection ended");
 }
 
 async fn accept(
     transport: &mut Transport,
+    address: ClientIp,
     runners: &Runners,
     live: &Hub,
 ) -> Result<Accepted, AuthError> {
     let hello = receive_hello(transport).await?;
     let mut channel = AuthChannel::new(transport);
-    let identity = match runners.auth.authenticate(&hello, &mut channel).await {
-        Ok(identity) => identity,
+    let runner = match runners
+        .auth
+        .authenticate(&hello, address, &mut channel)
+        .await
+    {
+        Ok(runner) => runner,
         Err(error) => {
             let code = match error {
-                AuthError::Refused => refusal::UNAUTHORIZED,
+                AuthError::Refused(code) => code,
                 AuthError::Unavailable => refusal::UNAVAILABLE,
                 AuthError::Handshake(_) => return Err(error),
             };
@@ -89,13 +112,22 @@ async fn accept(
         }
     };
 
+    // Cut and without control characters, because the runner may send any text.
+    let software = hello.software.chars().filter(|it| !it.is_control());
+    let software: String = software.take(64).collect();
+
     // After the identity, so that the account can be told which runner needs an update.
     let version = match negotiate(runners.versions, hello.versions) {
         Ok(version) => version,
         Err(outdated) => {
             let code = match outdated {
                 Outdated::Runner => {
-                    publish(live, identity, Status::UpdateNeeded);
+                    let sighting = Sighting {
+                        software: &software,
+                        update_needed: true,
+                    };
+                    runners.auth.seen(runner.identity, sighting).await?;
+                    publish(live, runner.identity, Status::UpdateNeeded);
                     refusal::UPDATE_RUNNER
                 }
                 Outdated::Server => refusal::UPDATE_SERVER,
@@ -107,9 +139,9 @@ async fn accept(
     };
     send(transport, &Welcome { version }).await?;
     Ok(Accepted {
-        identity,
+        runner,
         version,
-        software: hello.software,
+        software,
     })
 }
 

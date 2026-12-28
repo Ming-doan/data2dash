@@ -45,6 +45,11 @@ const ROUTES: &[(&str, &str, Access)] = &[
         "/api/v1/auth/identities/{provider}/unlink",
         LoggedIn,
     ),
+    ("GET", "/api/v1/runners", LoggedIn),
+    ("POST", "/api/v1/runners", LoggedIn),
+    ("PATCH", "/api/v1/runners/{id}", LoggedIn),
+    ("DELETE", "/api/v1/runners/{id}", LoggedIn),
+    ("POST", "/api/v1/runners/{id}/pairing-code", LoggedIn),
     ("GET", "/ws/app", LoggedIn),
     ("GET", "/ws/runner", Public),
 ];

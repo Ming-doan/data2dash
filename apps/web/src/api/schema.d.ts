@@ -314,6 +314,59 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/runners": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The runners of the account, the oldest first. Revoked ones are left out. */
+        get: operations["list_runners"];
+        put?: never;
+        /** Creates a runner and the code that pairs it. */
+        post: operations["create_runner"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/runners/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Disconnects a runner and never lets it back in. Its open code stops working too. */
+        delete: operations["revoke_runner"];
+        options?: never;
+        head?: never;
+        /** Gives a runner another name. */
+        patch: operations["rename_runner"];
+        trace?: never;
+    };
+    "/api/v1/runners/{id}/pairing-code": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Makes a new code for a runner that is not paired yet. The old code stops working. */
+        post: operations["renew_pairing_code"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -361,6 +414,17 @@ export interface components {
             /** @description Whether the account has a password. One without can get it with `forgot-password`. */
             password: boolean;
         };
+        /** @description Shown once. The server keeps only a hash. */
+        NewPairingCode: {
+            /** @example 7Q2M-0XKD-93TB */
+            code: string;
+            /** Format: date-time */
+            expires_at: string;
+        };
+        NewRunner: {
+            pairing: components["schemas"]["NewPairingCode"];
+            runner: components["schemas"]["Runner"];
+        };
         PasswordChange: {
             current_password: string;
             new_password: string;
@@ -370,6 +434,51 @@ export interface components {
         Providers: {
             providers: components["schemas"]["Provider"][];
         };
+        Runner: {
+            /**
+             * @description Two programs with the same keys took the connection from each other in the last minutes.
+             *     Somebody copied the data folder of the runner.
+             */
+            connected_twice: boolean;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            keys: components["schemas"]["RunnerKeys"] | null;
+            /**
+             * Format: date-time
+             * @description The start or the end of the last connection.
+             */
+            last_seen_at: string | null;
+            name: string;
+            /** Format: date-time */
+            paired_at: string | null;
+            /**
+             * Format: date-time
+             * @description The end of the newest pairing code. Empty after the pairing.
+             */
+            pairing_expires_at: string | null;
+            /** @description The version of the runner program. */
+            software: string | null;
+            status: components["schemas"]["RunnerStatus"];
+        };
+        /** @description The public keys as the runner sent them, in base64. `docs/pairing.md` says how to check them. */
+        RunnerKeys: {
+            /** @description Of both keys. The log of the runner shows the same text. */
+            fingerprint: string;
+            /** @description X25519, for secrets that only the runner may read. */
+            sealing_key: string;
+            /** @description The signature of the sealing key by the signing key. */
+            sealing_key_signature: string;
+            /** @description Ed25519. */
+            signing_key: string;
+        };
+        RunnerName: {
+            /** @description 1 to 60 characters. Spaces around it are removed. */
+            name: string;
+        };
+        /** @enum {string} */
+        RunnerStatus: "not_paired" | "online" | "offline" | "update_needed";
         Session: {
             /** Format: date-time */
             created_at: string;
@@ -916,6 +1025,153 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Account"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_runners: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Runner"][];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    create_runner: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunnerName"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NewRunner"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    revoke_runner: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    rename_runner: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunnerName"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Runner"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    renew_pairing_code: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NewPairingCode"];
                 };
             };
             "4XX": {

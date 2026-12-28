@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM runners WHERE id = $1 AND account_id = $2 AND paired_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "af89d0250e41c3e3edabe1dad1d7299445f5de38e9a95a51a775228c089ca6a7"
+}
