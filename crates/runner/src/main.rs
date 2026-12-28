@@ -1,30 +1,65 @@
-use std::{error::Error, path::Path, process::ExitCode};
+use std::{
+    error::Error,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use data2dash_runner::{
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
     credentials::StoredCredentials,
     features,
+    health::{HealthServer, HealthState, check_health},
     identity::IdentityFiles,
+    layout::DataLayout,
+    logging,
+    projects::ProjectRegistry,
+    secrets::SecretStore,
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
     sync::watch,
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{Level, level_filters::LevelFilter};
-use tracing_subscriber::{
-    EnvFilter, filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt,
-};
+
+const DEFAULT_HEALTH_SOCKET: &str = "/run/data2dash/health.sock";
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    init_logs();
+    if std::env::args().nth(1).as_deref() == Some("health") {
+        return run_health().await;
+    }
+
+    logging::init();
     if let Err(error) = run().await {
         tracing::error!(%error, "the runner stopped");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+async fn run_health() -> ExitCode {
+    let socket = std::env::var("D2D_HEALTH_SOCKET")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_HEALTH_SOCKET.to_owned());
+
+    match check_health(Path::new(&socket)).await {
+        Ok(status) => {
+            if let Ok(json) = serde_json::to_string(&status) {
+                println!("{json}");
+            }
+            if status.state == HealthState::Online {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
@@ -38,13 +73,26 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let server = ServerAddress::parse(&server)?;
     let folder = optional("D2D_DATA_DIR").ok_or("D2D_DATA_DIR is required")?;
     let code = optional("D2D_PAIRING_CODE");
+    let helper = optional("D2D_EXEC_HELPER").map(PathBuf::from);
+    let health_socket = optional("D2D_HEALTH_SOCKET").map(PathBuf::from);
 
-    let files = IdentityFiles::open(Path::new(&folder))?;
+    let layout = DataLayout::init(Path::new(&folder), helper.as_deref())?;
+    let files = IdentityFiles::open(layout.root())?;
     let credentials = StoredCredentials::load(&server, files, code.as_deref())?;
+    let fingerprint = credentials.identity().public().fingerprint();
     tracing::info!(
-        fingerprint = credentials.identity().public().fingerprint(),
+        fingerprint,
         "the app must show the same fingerprint for this runner"
     );
+
+    let _secrets = SecretStore::open(&layout.secrets_dir())?;
+    let _projects = ProjectRegistry::open(&layout, helper)?;
+
+    let (status_tx, status_rx) = watch::channel(Status::Connecting);
+    let _health_server = health_socket
+        .map(|path| HealthServer::bind(&path, status_rx, fingerprint))
+        .transpose()?;
+
     let client = Client::new(server, network, credentials, features::handlers());
 
     let stop = CancellationToken::new();
@@ -58,24 +106,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
         stopping.cancel();
     });
-    client
-        .run(watch::Sender::new(Status::Connecting), stop)
-        .await?;
+    client.run(status_tx, stop).await?;
     tracing::info!("stopped");
     Ok(())
-}
-
-/// Logs on standard output, at the levels of `D2D_LOG`. Libraries write messages and logins at the
-/// debug and trace levels, so they never get below `info`.
-fn init_logs() {
-    let filter = EnvFilter::builder()
-        .with_default_directive(LevelFilter::INFO.into())
-        .parse_lossy(std::env::var("D2D_LOG").unwrap_or_default());
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(filter_fn(|event| {
-            event.target().starts_with("data2dash") || *event.level() <= Level::INFO
-        }))
-        .with(tracing_subscriber::fmt::layer())
-        .init();
 }

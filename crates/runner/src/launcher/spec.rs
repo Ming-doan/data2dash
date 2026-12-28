@@ -1,0 +1,110 @@
+//! Launch specifications, resource limits, and helper wire request.
+
+use std::{fmt, path::PathBuf, time::Duration};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+pub const EXEC_SPEC_ENV: &str = "D2D_EXEC_SPEC";
+
+/// Execution role determining Linux UID/GID, filesystem scope, and umask.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Role {
+    Agent,
+    Sandbox { project_id: Uuid, project_gid: u32 },
+}
+
+/// Process resource limits enforced on child execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceLimits {
+    pub wall_time: Duration,
+    pub cpu_seconds: u64,
+    pub memory_bytes: Option<u64>,
+    pub max_processes: u64,
+    pub max_open_files: u64,
+    pub max_file_bytes: Option<u64>,
+}
+
+impl ResourceLimits {
+    #[must_use]
+    pub const fn sandbox_default() -> Self {
+        Self {
+            wall_time: Duration::from_secs(60),
+            cpu_seconds: 60,
+            memory_bytes: Some(512 * 1024 * 1024),
+            max_processes: 64,
+            max_open_files: 512,
+            max_file_bytes: Some(256 * 1024 * 1024),
+        }
+    }
+
+    #[must_use]
+    pub const fn agent_default() -> Self {
+        Self {
+            wall_time: Duration::from_secs(600),
+            cpu_seconds: 600,
+            memory_bytes: Some(4 * 1024 * 1024 * 1024),
+            max_processes: 128,
+            max_open_files: 1024,
+            max_file_bytes: Some(256 * 1024 * 1024),
+        }
+    }
+}
+
+/// High-level specification for launching a child process under a constrained role.
+#[derive(Clone)]
+pub struct LaunchSpec {
+    pub role: Role,
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: Vec<(String, Zeroizing<String>)>,
+    pub limits: ResourceLimits,
+}
+
+impl fmt::Debug for LaunchSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env_keys: Vec<&str> = self.env.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("LaunchSpec")
+            .field("role", &self.role)
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("cwd", &self.cwd)
+            .field("env_keys", &env_keys)
+            .field("limits", &self.limits)
+            .finish()
+    }
+}
+
+/// JSON payload passed to `data2dash-exec` via `D2D_EXEC_SPEC`.
+#[derive(Serialize, Deserialize)]
+pub struct ExecRequest {
+    pub uid: u32,
+    pub gid: u32,
+    pub umask: u32,
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: Vec<(String, Zeroizing<String>)>,
+    pub cpu_seconds: u64,
+    pub memory_bytes: Option<u64>,
+    pub max_processes: u64,
+    pub max_open_files: u64,
+    pub max_file_bytes: Option<u64>,
+}
+
+impl fmt::Debug for ExecRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env_keys: Vec<&str> = self.env.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("ExecRequest")
+            .field("uid", &self.uid)
+            .field("gid", &self.gid)
+            .field("umask", &self.umask)
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("cwd", &self.cwd)
+            .field("env_keys", &env_keys)
+            .finish()
+    }
+}

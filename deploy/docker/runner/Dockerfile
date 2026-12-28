@@ -14,22 +14,65 @@ COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/app/target \
-    cargo build --release --locked -p data2dash-runner && \
+    cargo build --release --locked -p data2dash-runner --bin data2dash-runner --bin data2dash-exec && \
+    mkdir -p /usr/local/libexec && \
     cp target/release/data2dash-runner /usr/local/bin/data2dash-runner && \
-    strip /usr/local/bin/data2dash-runner
+    cp target/release/data2dash-exec /usr/local/libexec/data2dash-exec && \
+    strip /usr/local/bin/data2dash-runner /usr/local/libexec/data2dash-exec
 
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates && \
-    rm -rf /var/lib/apt/lists/* && \
+    apt-get install -y --no-install-recommends ca-certificates tini libcap2-bin && \
     groupadd --system --gid 10001 d2d && \
-    useradd --system --uid 10001 --gid d2d --home-dir /app --shell /usr/sbin/nologin d2d
+    useradd --system --uid 10001 --gid d2d --home-dir /var/lib/data2dash --shell /usr/sbin/nologin d2d && \
+    groupadd --system --gid 10002 agent && \
+    useradd --system --uid 10002 --gid agent --home-dir /var/lib/data2dash/agent/home --shell /usr/sbin/nologin agent && \
+    groupadd --system --gid 10003 sandbox && \
+    useradd --system --uid 10003 --gid sandbox --home-dir /nonexistent --shell /usr/sbin/nologin sandbox
 
-WORKDIR /app
 COPY --from=rust-builder /usr/local/bin/data2dash-runner /usr/local/bin/data2dash-runner
-RUN chown -R d2d:d2d /app
+COPY --from=rust-builder /usr/local/libexec/data2dash-exec /usr/local/libexec/data2dash-exec
+
+RUN chown root:d2d /usr/local/bin/data2dash-runner /usr/local/libexec/data2dash-exec && \
+    chmod 0750 /usr/local/bin/data2dash-runner /usr/local/libexec/data2dash-exec && \
+    setcap cap_chown,cap_setgid,cap_setuid,cap_kill=ep /usr/local/libexec/data2dash-exec && \
+    apt-get purge -y --auto-remove libcap2-bin && \
+    rm -rf /var/lib/apt/lists/* && \
+    find / -xdev -perm /6000 -type f -exec chmod a-s {} + && \
+    mkdir -p \
+        /var/lib/data2dash/secrets \
+        /var/lib/data2dash/state \
+        /var/lib/data2dash/projects \
+        /var/lib/data2dash/agent/bin \
+        /var/lib/data2dash/agent/home \
+        /var/lib/data2dash/agent/tmp \
+        /var/lib/data2dash/agent/empty \
+        /run/data2dash/tmp && \
+    chown d2d:d2d /var/lib/data2dash /var/lib/data2dash/secrets /var/lib/data2dash/state /var/lib/data2dash/projects && \
+    chmod 0711 /var/lib/data2dash /var/lib/data2dash/projects && \
+    chmod 0700 /var/lib/data2dash/secrets /var/lib/data2dash/state && \
+    chown d2d:agent /var/lib/data2dash/agent /var/lib/data2dash/agent/empty && \
+    chmod 0750 /var/lib/data2dash/agent && \
+    chmod 0550 /var/lib/data2dash/agent/empty && \
+    chown agent:agent /var/lib/data2dash/agent/bin /var/lib/data2dash/agent/home /var/lib/data2dash/agent/tmp && \
+    chmod 0700 /var/lib/data2dash/agent/bin /var/lib/data2dash/agent/home /var/lib/data2dash/agent/tmp && \
+    chown -R d2d:d2d /run/data2dash && \
+    chmod 0700 /run/data2dash /run/data2dash/tmp && \
+    chown root:agent /tmp /var/tmp && \
+    chmod 1770 /tmp /var/tmp
+
+ENV D2D_DATA_DIR=/var/lib/data2dash
+ENV D2D_HEALTH_SOCKET=/run/data2dash/health.sock
+ENV D2D_EXEC_HELPER=/usr/local/libexec/data2dash-exec
+ENV TMPDIR=/run/data2dash/tmp
+
+VOLUME ["/var/lib/data2dash"]
+WORKDIR /var/lib/data2dash
 
 USER d2d
 
-ENTRYPOINT ["/usr/local/bin/data2dash-runner"]
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s \
+    CMD ["/usr/local/bin/data2dash-runner", "health"]
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/data2dash-runner"]

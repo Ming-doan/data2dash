@@ -1,0 +1,364 @@
+//! Hardened child process launcher with privilege separation and process-group termination.
+
+pub mod ids;
+pub mod spec;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    env, io,
+    path::PathBuf,
+    process::{Command as StdCommand, ExitStatus, Stdio},
+    time::Duration,
+};
+
+use tokio::{
+    io::AsyncReadExt,
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+use self::{
+    ids::{
+        AGENT_GID, AGENT_UID, PROJECT_GID_MAX, PROJECT_GID_MIN, SANDBOX_UID, is_env_key_allowed,
+    },
+    spec::{EXEC_SPEC_ENV, ExecRequest, LaunchSpec, ResourceLimits, Role},
+};
+use crate::layout::DataLayout;
+
+const KILL_GRACE: Duration = Duration::from_secs(1);
+
+/// Controls whether child processes switch UID/GID via `data2dash-exec` or run as the current user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UserSwitch {
+    Helper(PathBuf),
+    CurrentUser,
+}
+
+/// Errors from [`Launcher`].
+#[derive(Debug, thiserror::Error)]
+pub enum LaunchError {
+    #[error("environment variable {0:?} is not allowed for child processes")]
+    InvalidEnvKey(String),
+    #[error("project GID {0} is outside {PROJECT_GID_MIN}..={PROJECT_GID_MAX}")]
+    InvalidProjectGid(u32),
+    #[error("cannot locate data2dash-exec helper binary")]
+    MissingHelper,
+    #[error("cannot start or manage child process: {0}")]
+    Io(#[from] io::Error),
+    #[error("cannot encode launch request")]
+    Serialize,
+}
+
+/// Output captured by [`Launcher::run_output`].
+#[derive(Debug)]
+pub struct RunOutput {
+    pub status: Option<ExitStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+}
+
+/// Spawns constrained `agent` and `sandbox` processes via `data2dash-exec`.
+#[derive(Clone, Debug)]
+pub struct Launcher {
+    layout: DataLayout,
+    user_switch: UserSwitch,
+}
+
+impl Launcher {
+    #[must_use]
+    pub fn new(layout: DataLayout, user_switch: UserSwitch) -> Self {
+        Self {
+            layout,
+            user_switch,
+        }
+    }
+
+    /// Spawns a child process with cleared environment, allow-listed variables, and limits.
+    pub fn spawn(&self, spec: LaunchSpec) -> Result<ChildHandle, LaunchError> {
+        let request = self.build_request(spec)?;
+        let (helper, same_user) = self.resolve_helper()?;
+        let payload =
+            Zeroizing::new(serde_json::to_string(&request).map_err(|_| LaunchError::Serialize)?);
+
+        let mut cmd = Command::new(&helper);
+        cmd.arg("run");
+        if same_user {
+            cmd.arg("--same-user");
+        }
+        cmd.env_clear()
+            .env(EXEC_SPEC_ENV, payload.as_str())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(false);
+
+        let child = cmd.spawn()?;
+        let pid = child.id();
+        Ok(ChildHandle {
+            child,
+            helper,
+            pid,
+            exited: false,
+        })
+    }
+
+    /// Runs a child process to completion, killing its process group on timeout or cancellation.
+    pub async fn run_output(
+        &self,
+        spec: LaunchSpec,
+        cancel: CancellationToken,
+    ) -> Result<RunOutput, LaunchError> {
+        let wall_time = spec.limits.wall_time;
+        let mut handle = self.spawn(spec)?;
+
+        let stdout_task = handle.stdout().map(|mut out| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = out.read_to_end(&mut buf).await;
+                buf
+            })
+        });
+        let stderr_task = handle.stderr().map(|mut err| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = err.read_to_end(&mut buf).await;
+                buf
+            })
+        });
+
+        let mut timed_out = false;
+        let mut cancelled = false;
+        let status = tokio::select! {
+            res = handle.wait() => Some(res?),
+            () = tokio::time::sleep(wall_time) => {
+                timed_out = true;
+                handle.kill_tree().await?;
+                None
+            }
+            () = cancel.cancelled() => {
+                cancelled = true;
+                handle.kill_tree().await?;
+                None
+            }
+        };
+
+        let stdout = match stdout_task {
+            Some(task) => task.await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let stderr = match stderr_task {
+            Some(task) => task.await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+
+        Ok(RunOutput {
+            status,
+            stdout,
+            stderr,
+            timed_out,
+            cancelled,
+        })
+    }
+
+    fn resolve_helper(&self) -> Result<(PathBuf, bool), LaunchError> {
+        match &self.user_switch {
+            UserSwitch::Helper(path) => Ok((path.clone(), false)),
+            UserSwitch::CurrentUser => {
+                let path = find_current_user_helper().ok_or(LaunchError::MissingHelper)?;
+                Ok((path, true))
+            }
+        }
+    }
+
+    fn build_request(&self, spec: LaunchSpec) -> Result<ExecRequest, LaunchError> {
+        for (key, _) in &spec.env {
+            if !is_env_key_allowed(key) {
+                return Err(LaunchError::InvalidEnvKey(key.clone()));
+            }
+        }
+
+        let (uid, gid, umask, default_home, default_tmp, default_path) = match &spec.role {
+            Role::Agent => (
+                AGENT_UID,
+                AGENT_GID,
+                0o077,
+                self.layout.agent_home_dir(),
+                self.layout.agent_tmp_dir(),
+                format!(
+                    "{}:/usr/local/bin:/usr/bin:/bin",
+                    self.layout.agent_bin_dir().display()
+                ),
+            ),
+            Role::Sandbox {
+                project_id,
+                project_gid,
+            } => {
+                if !(*project_gid >= PROJECT_GID_MIN && *project_gid <= PROJECT_GID_MAX) {
+                    return Err(LaunchError::InvalidProjectGid(*project_gid));
+                }
+                let work_dir = self
+                    .layout
+                    .projects_dir()
+                    .join(project_id.to_string())
+                    .join("work");
+                (
+                    SANDBOX_UID,
+                    *project_gid,
+                    0o027,
+                    work_dir.clone(),
+                    work_dir,
+                    "/usr/local/bin:/usr/bin:/bin".to_owned(),
+                )
+            }
+        };
+
+        let mut env = Vec::with_capacity(spec.env.len() + 3);
+        let has_key = |target: &str| spec.env.iter().any(|(k, _)| k == target);
+        if !has_key("HOME") {
+            env.push((
+                "HOME".to_owned(),
+                Zeroizing::new(default_home.display().to_string()),
+            ));
+        }
+        if !has_key("TMPDIR") {
+            env.push((
+                "TMPDIR".to_owned(),
+                Zeroizing::new(default_tmp.display().to_string()),
+            ));
+        }
+        if !has_key("PATH") {
+            env.push(("PATH".to_owned(), Zeroizing::new(default_path)));
+        }
+        env.extend(spec.env);
+
+        let ResourceLimits {
+            wall_time: _,
+            cpu_seconds,
+            memory_bytes,
+            max_processes,
+            max_open_files,
+            max_file_bytes,
+        } = spec.limits;
+
+        Ok(ExecRequest {
+            uid,
+            gid,
+            umask,
+            program: spec.program,
+            args: spec.args,
+            cwd: spec.cwd,
+            env,
+            cpu_seconds,
+            memory_bytes,
+            max_processes,
+            max_open_files,
+            max_file_bytes,
+        })
+    }
+}
+
+/// Handle to a running child process launched by [`Launcher`].
+pub struct ChildHandle {
+    child: Child,
+    helper: PathBuf,
+    pid: Option<u32>,
+    exited: bool,
+}
+
+impl ChildHandle {
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    pub fn stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub fn stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    pub fn stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    pub async fn wait(&mut self) -> Result<ExitStatus, LaunchError> {
+        let status = self.child.wait().await?;
+        self.exited = true;
+        Ok(status)
+    }
+
+    /// Sends `SIGTERM` to the child's process group, waits up to 1s, then sends `SIGKILL` and reaps.
+    pub async fn kill_tree(&mut self) -> Result<(), LaunchError> {
+        if self.exited {
+            return Ok(());
+        }
+        if let Some(pid) = self.pid {
+            let _ = Command::new(&self.helper)
+                .args(["kill", &pid.to_string(), "term"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+
+            if let Ok(Ok(status)) = timeout(KILL_GRACE, self.child.wait()).await {
+                let _ = status;
+                self.exited = true;
+                return Ok(());
+            }
+
+            let _ = Command::new(&self.helper)
+                .args(["kill", &pid.to_string(), "kill"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        self.exited = true;
+        Ok(())
+    }
+}
+
+impl Drop for ChildHandle {
+    fn drop(&mut self) {
+        if self.exited {
+            return;
+        }
+        if let Some(pid) = self.pid {
+            let _ = StdCommand::new(&self.helper)
+                .args(["kill", &pid.to_string(), "kill"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = self.child.start_kill();
+        let _ = self.child.try_wait();
+    }
+}
+
+fn find_current_user_helper() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("D2D_EXEC_HELPER") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(6) {
+            let candidate = ancestor.join("data2dash-exec");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let system = PathBuf::from("/usr/local/libexec/data2dash-exec");
+    system.is_file().then_some(system)
+}
