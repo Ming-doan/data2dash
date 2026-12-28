@@ -351,6 +351,196 @@ export interface paths {
         patch: operations["update_project"];
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/connectors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists connector descriptors exposed by the project's attached runner. */
+        get: operations["list_connectors"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists all sources belonging to a project. */
+        get: operations["list_sources"];
+        put?: never;
+        /** Creates a source, delivers any sealed secret directly to the runner, and starts discovery. */
+        post: operations["create_source"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/sources/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Tests unsaved source settings on the project's attached runner without storing anything. */
+        post: operations["test_transient_source"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/sources/{source_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns one source. */
+        get: operations["get_source"];
+        put?: never;
+        post?: never;
+        /** Deletes a source and removes its secret from the runner immediately or on reconnect. */
+        delete: operations["delete_source"];
+        options?: never;
+        head?: never;
+        /** Updates a source's name, non-secret configuration, or sealed secret. */
+        patch: operations["update_source"];
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/sources/{source_id}/columns/{column_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Sets or clears the user-authored description on a discovered column. */
+        patch: operations["update_column_description"];
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/sources/{source_id}/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Starts a background catalog refresh for a saved source. */
+        post: operations["refresh_source"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/sources/{source_id}/schemas": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists discovered schemas for a source. */
+        get: operations["list_schemas"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/sources/{source_id}/tables": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists discovered tables for a source with optional schema filter, search, and pagination. */
+        get: operations["list_tables"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/sources/{source_id}/tables/{table_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Sets or clears the user-authored description on a discovered table. */
+        patch: operations["update_table_description"];
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/sources/{source_id}/tables/{table_id}/columns": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists discovered columns for a table. */
+        get: operations["list_columns"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/sources/{source_id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Tests a saved source using its stored secret or optional override inputs. */
+        post: operations["test_saved_source"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/runners": {
         parameters: {
             query?: never;
@@ -421,11 +611,91 @@ export interface components {
         Authorize: {
             url: string;
         };
+        CatalogColumn: {
+            canonical_type: string;
+            data_type: string;
+            /** Format: uuid */
+            id: string;
+            is_indexed: boolean;
+            is_primary_key: boolean;
+            name: string;
+            nullable: boolean;
+            /** Format: int32 */
+            ordinal_position: number;
+            /** Format: int32 */
+            primary_key_position: number | null;
+            source_comment: string | null;
+            /** Format: uuid */
+            table_id: string;
+            user_description: string | null;
+        };
+        /** @enum {string} */
+        CatalogHierarchyDto: "database_schema_table" | "database_table" | "table_only";
+        CatalogSchema: {
+            database_name: string;
+            /** Format: uuid */
+            id: string;
+            schema_name: string;
+            /** Format: uuid */
+            source_id: string;
+        };
+        CatalogTable: {
+            /** Format: int64 */
+            column_count: number;
+            database_name: string;
+            /** Format: uuid */
+            id: string;
+            kind: string;
+            name: string;
+            /** Format: int64 */
+            row_estimate: number | null;
+            /** Format: uuid */
+            schema_id: string;
+            schema_name: string;
+            source_comment: string | null;
+            /** Format: uuid */
+            source_id: string;
+            user_description: string | null;
+        };
+        /** @enum {string} */
+        ConnectorCategoryDto: "database" | "file" | "cloud" | "api";
+        ConnectorDescriptorDto: {
+            category: components["schemas"]["ConnectorCategoryDto"];
+            description_key: string;
+            dialect: components["schemas"]["SqlDialectDto"] | null;
+            display_name_key: string;
+            fields: components["schemas"]["FieldSpecDto"][];
+            hierarchy: components["schemas"]["CatalogHierarchyDto"];
+            kind: string;
+            presets: components["schemas"]["ConnectorPresetDto"][];
+            supports_preview: boolean;
+            supports_query: boolean;
+        };
+        /** @enum {string} */
+        ConnectorErrorCodeDto: "invalid_config" | "missing_secret" | "network_unreachable" | "dns_failed" | "tls_error" | "authentication_failed" | "permission_denied" | "database_not_found" | "table_not_found" | "syntax_error" | "read_only_violation" | "query_timeout" | "cancelled" | "corrupted_file" | "path_not_allowed" | "unsupported" | "internal";
+        ConnectorErrorDetailDto: {
+            code: components["schemas"]["ConnectorErrorCodeDto"];
+            hint_key: string | null;
+            message: string;
+            position: components["schemas"]["ErrorPositionDto"] | null;
+        };
+        ConnectorPresetDto: {
+            defaults: unknown;
+            id: string;
+            label_key: string;
+        };
         CreateProject: {
             /** @description 1 to 80 characters after trimming. Omit to generate a random adjective-noun name. */
             name?: string | null;
             /** Format: uuid */
             runner_id?: string | null;
+        };
+        CreateSource: {
+            config?: unknown;
+            kind: string;
+            /** @description 1 to 80 characters after trimming. */
+            name: string;
+            sealed_secret?: components["schemas"]["SealedSecretInput"] | null;
         };
         Credentials: {
             email: string;
@@ -435,6 +705,13 @@ export interface components {
             /** @description Must match the project's current name. */
             confirm_name: string;
         };
+        DiscoveryAccepted: {
+            /** Format: uuid */
+            source_id: string;
+            status: components["schemas"]["DiscoveryStatus"];
+        };
+        /** @enum {string} */
+        DiscoveryStatus: "pending" | "running" | "succeeded" | "failed";
         EmailAddress: {
             email: string;
         };
@@ -444,6 +721,38 @@ export interface components {
             details: unknown;
             /** @description Translation key of the message for the user. */
             message_key: string;
+        };
+        ErrorPositionDto: {
+            /** Format: int32 */
+            column: number;
+            /** Format: int32 */
+            line: number;
+        };
+        /** @enum {string} */
+        FieldGroupDto: "connection" | "authentication" | "tls" | "advanced";
+        /** @enum {string} */
+        FieldKindDto: "text" | "password" | "number" | "boolean" | "select" | "textarea" | "file_path";
+        FieldSpecDto: {
+            default_value?: unknown;
+            group: components["schemas"]["FieldGroupDto"];
+            help_key?: string | null;
+            key: string;
+            kind: components["schemas"]["FieldKindDto"];
+            label_key: string;
+            options: components["schemas"]["SelectOptionDto"][];
+            placeholder?: string | null;
+            required: boolean;
+            secret: boolean;
+            validation?: components["schemas"]["FieldValidationDto"] | null;
+        };
+        FieldValidationDto: {
+            /** Format: int64 */
+            max?: number | null;
+            /** Format: int32 */
+            max_length?: number | null;
+            /** Format: int64 */
+            min?: number | null;
+            pattern?: string | null;
         };
         Identity: {
             /** Format: date-time */
@@ -538,6 +847,18 @@ export interface components {
         };
         /** @enum {string} */
         RunnerStatus: "not_paired" | "online" | "offline" | "update_needed";
+        SealedSecretInput: {
+            /** @description Base64-encoded AES-256-GCM ciphertext and authentication tag. */
+            ciphertext: string;
+            /** @description 32-byte X25519 HPKE encapsulated key encoded as standard base64. */
+            enc: string;
+            /** Format: int32 */
+            version: number;
+        };
+        SelectOptionDto: {
+            label_key: string;
+            value: string;
+        };
         Session: {
             /** Format: date-time */
             created_at: string;
@@ -550,9 +871,54 @@ export interface components {
             /** @description What the browser said it is when it logged in. */
             user_agent: string;
         };
+        Source: {
+            config: unknown;
+            /** Format: date-time */
+            created_at: string;
+            discovery_error_code: string | null;
+            discovery_status: components["schemas"]["DiscoveryStatus"];
+            /** Format: uuid */
+            id: string;
+            kind: string;
+            /** Format: date-time */
+            last_discovered_at: string | null;
+            name: string;
+            /** Format: uuid */
+            project_id: string;
+            /** Format: uuid */
+            runner_id: string;
+            /** Format: date-time */
+            updated_at: string;
+            warnings: components["schemas"]["SourceWarningDto"][];
+        };
+        SourceWarningDto: {
+            code: components["schemas"]["WarningCodeDto"];
+            details?: unknown;
+            message_key: string;
+            severity: components["schemas"]["WarningSeverityDto"];
+        };
+        /** @enum {string} */
+        SqlDialectDto: "postgresql" | "mysql" | "sqlite" | "duckdb";
         StartLogin: {
             /** @description The path of the web app to open after the login. Default `/`. */
             next?: string | null;
+        };
+        TestSavedSourceInput: {
+            config?: unknown;
+            sealed_secret?: components["schemas"]["SealedSecretInput"] | null;
+        };
+        TestSourceInput: {
+            config?: unknown;
+            kind: string;
+            sealed_secret?: components["schemas"]["SealedSecretInput"] | null;
+        };
+        TestSourceResult: {
+            error: components["schemas"]["ConnectorErrorDetailDto"] | null;
+            /** Format: int64 */
+            latency_ms: number | null;
+            ok: boolean;
+            server_version: string | null;
+            warnings: components["schemas"]["SourceWarningDto"][];
         };
         /** @description The token from a link in an email, and the new password. */
         TokenAndPassword: {
@@ -563,6 +929,10 @@ export interface components {
             /** @description Needed when the account has a password. */
             password?: string | null;
         };
+        UpdateDescription: {
+            /** @description Up to 2,000 characters after trimming. Send `null` or empty string to clear. */
+            description?: string | null;
+        };
         UpdateProject: {
             /** @description 1 to 80 characters after trimming. */
             name?: string | null;
@@ -572,6 +942,17 @@ export interface components {
              */
             runner_id?: string | null;
         };
+        UpdateSource: {
+            config?: unknown;
+            /** @description 1 to 80 characters after trimming. */
+            name?: string | null;
+            sealed_secret?: components["schemas"]["SealedSecretInput"] | null;
+        };
+        WarningCodeDto: "write_rights" | "superuser" | "table_owner" | "tls_disabled" | {
+            custom: string;
+        };
+        /** @enum {string} */
+        WarningSeverityDto: "info" | "warning" | "critical";
     };
     responses: never;
     parameters: never;
@@ -1244,6 +1625,452 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Project"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_connectors: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorDescriptorDto"][];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_sources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Source"][];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    create_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSource"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Source"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    test_transient_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestSourceInput"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestSourceResult"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Source"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    delete_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    update_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateSource"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Source"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    update_column_description: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                source_id: string;
+                column_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateDescription"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogColumn"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    refresh_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscoveryAccepted"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_schemas: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogSchema"][];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_tables: {
+        parameters: {
+            query?: {
+                schema_id?: string;
+                search?: string;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogTable"][];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    update_table_description: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                source_id: string;
+                table_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateDescription"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogTable"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_columns: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                source_id: string;
+                table_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogColumn"][];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    test_saved_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TestSavedSourceInput"] | null;
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestSourceResult"];
                 };
             };
             "4XX": {

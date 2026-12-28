@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO catalog_columns (\n                 id, table_id, name, ordinal_position, data_type, canonical_type,\n                 nullable, is_primary_key, primary_key_position, is_indexed, source_comment\n             )\n             SELECT * FROM UNNEST(\n                 $1::uuid[], $2::uuid[], $3::text[], $4::integer[], $5::text[],\n                 $6::text[], $7::boolean[], $8::boolean[], $9::smallint[],\n                 $10::boolean[], $11::text[]\n             )\n             ON CONFLICT (table_id, name) DO UPDATE SET\n                 ordinal_position = EXCLUDED.ordinal_position,\n                 data_type = EXCLUDED.data_type,\n                 canonical_type = EXCLUDED.canonical_type,\n                 nullable = EXCLUDED.nullable,\n                 is_primary_key = EXCLUDED.is_primary_key,\n                 primary_key_position = EXCLUDED.primary_key_position,\n                 is_indexed = EXCLUDED.is_indexed,\n                 source_comment = EXCLUDED.source_comment,\n                 updated_at = now()\n             RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "UuidArray",
+        "TextArray",
+        "Int4Array",
+        "TextArray",
+        "TextArray",
+        "BoolArray",
+        "BoolArray",
+        "Int2Array",
+        "BoolArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a9d4da0171cced4ed66b3934e09a04457aa5349ed8ad3242ebf8713370e5829f"
+}

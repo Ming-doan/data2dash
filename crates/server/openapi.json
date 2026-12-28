@@ -757,6 +757,743 @@
         }
       }
     },
+    "/api/v1/projects/{project_id}/connectors": {
+      "get": {
+        "summary": "Lists connector descriptors exposed by the project's attached runner.",
+        "operationId": "list_connectors",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ConnectorDescriptorDto"
+                  }
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/sources": {
+      "get": {
+        "summary": "Lists all sources belonging to a project.",
+        "operationId": "list_sources",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Source"
+                  }
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Creates a source, delivers any sealed secret directly to the runner, and starts discovery.",
+        "operationId": "create_source",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSource"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Source"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/sources/test": {
+      "post": {
+        "summary": "Tests unsaved source settings on the project's attached runner without storing anything.",
+        "operationId": "test_transient_source",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestSourceInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestSourceResult"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/sources/{source_id}": {
+      "get": {
+        "summary": "Returns one source.",
+        "operationId": "get_source",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Source"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Deletes a source and removes its secret from the runner immediately or on reconnect.",
+        "operationId": "delete_source",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "summary": "Updates a source's name, non-secret configuration, or sealed secret.",
+        "operationId": "update_source",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSource"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Source"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/sources/{source_id}/columns/{column_id}": {
+      "patch": {
+        "summary": "Sets or clears the user-authored description on a discovered column.",
+        "operationId": "update_column_description",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "column_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateDescription"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogColumn"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/sources/{source_id}/refresh": {
+      "post": {
+        "summary": "Starts a background catalog refresh for a saved source.",
+        "operationId": "refresh_source",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryAccepted"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/sources/{source_id}/schemas": {
+      "get": {
+        "summary": "Lists discovered schemas for a source.",
+        "operationId": "list_schemas",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CatalogSchema"
+                  }
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/sources/{source_id}/tables": {
+      "get": {
+        "summary": "Lists discovered tables for a source with optional schema filter, search, and pagination.",
+        "operationId": "list_tables",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "schema_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CatalogTable"
+                  }
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/sources/{source_id}/tables/{table_id}": {
+      "patch": {
+        "summary": "Sets or clears the user-authored description on a discovered table.",
+        "operationId": "update_table_description",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "table_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateDescription"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogTable"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/sources/{source_id}/tables/{table_id}/columns": {
+      "get": {
+        "summary": "Lists discovered columns for a table.",
+        "operationId": "list_columns",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "table_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CatalogColumn"
+                  }
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/sources/{source_id}/test": {
+      "post": {
+        "summary": "Tests a saved source using its stored secret or optional override inputs.",
+        "operationId": "test_saved_source",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/TestSavedSourceInput"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestSourceResult"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/runners": {
       "get": {
         "summary": "The runners of the account, the oldest first. Revoked ones are left out.",
@@ -977,6 +1714,313 @@
           }
         }
       },
+      "CatalogColumn": {
+        "type": "object",
+        "required": [
+          "id",
+          "table_id",
+          "name",
+          "ordinal_position",
+          "data_type",
+          "canonical_type",
+          "nullable",
+          "is_primary_key",
+          "primary_key_position",
+          "is_indexed",
+          "source_comment",
+          "user_description"
+        ],
+        "properties": {
+          "canonical_type": {
+            "type": "string"
+          },
+          "data_type": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "is_indexed": {
+            "type": "boolean"
+          },
+          "is_primary_key": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "nullable": {
+            "type": "boolean"
+          },
+          "ordinal_position": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "primary_key_position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "source_comment": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "table_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "user_description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CatalogHierarchyDto": {
+        "type": "string",
+        "enum": [
+          "database_schema_table",
+          "database_table",
+          "table_only"
+        ]
+      },
+      "CatalogSchema": {
+        "type": "object",
+        "required": [
+          "id",
+          "source_id",
+          "database_name",
+          "schema_name"
+        ],
+        "properties": {
+          "database_name": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "source_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "CatalogTable": {
+        "type": "object",
+        "required": [
+          "id",
+          "source_id",
+          "schema_id",
+          "database_name",
+          "schema_name",
+          "name",
+          "kind",
+          "row_estimate",
+          "source_comment",
+          "user_description",
+          "column_count"
+        ],
+        "properties": {
+          "column_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "database_name": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "row_estimate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "schema_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "source_comment": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "user_description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ConnectorCategoryDto": {
+        "type": "string",
+        "enum": [
+          "database",
+          "file",
+          "cloud",
+          "api"
+        ]
+      },
+      "ConnectorDescriptorDto": {
+        "type": "object",
+        "required": [
+          "kind",
+          "display_name_key",
+          "description_key",
+          "category",
+          "dialect",
+          "hierarchy",
+          "supports_preview",
+          "supports_query",
+          "fields",
+          "presets"
+        ],
+        "properties": {
+          "category": {
+            "$ref": "#/components/schemas/ConnectorCategoryDto"
+          },
+          "description_key": {
+            "type": "string"
+          },
+          "dialect": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SqlDialectDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "display_name_key": {
+            "type": "string"
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FieldSpecDto"
+            }
+          },
+          "hierarchy": {
+            "$ref": "#/components/schemas/CatalogHierarchyDto"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "presets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConnectorPresetDto"
+            }
+          },
+          "supports_preview": {
+            "type": "boolean"
+          },
+          "supports_query": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ConnectorErrorCodeDto": {
+        "type": "string",
+        "enum": [
+          "invalid_config",
+          "missing_secret",
+          "network_unreachable",
+          "dns_failed",
+          "tls_error",
+          "authentication_failed",
+          "permission_denied",
+          "database_not_found",
+          "table_not_found",
+          "syntax_error",
+          "read_only_violation",
+          "query_timeout",
+          "cancelled",
+          "corrupted_file",
+          "path_not_allowed",
+          "unsupported",
+          "internal"
+        ]
+      },
+      "ConnectorErrorDetailDto": {
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "position",
+          "hint_key"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ConnectorErrorCodeDto"
+          },
+          "hint_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "position": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ErrorPositionDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ConnectorPresetDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "label_key",
+          "defaults"
+        ],
+        "properties": {
+          "defaults": {},
+          "id": {
+            "type": "string"
+          },
+          "label_key": {
+            "type": "string"
+          }
+        }
+      },
       "CreateProject": {
         "type": "object",
         "properties": {
@@ -993,6 +2037,33 @@
               "null"
             ],
             "format": "uuid"
+          }
+        }
+      },
+      "CreateSource": {
+        "type": "object",
+        "required": [
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "config": {},
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "description": "1 to 80 characters after trimming."
+          },
+          "sealed_secret": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SealedSecretInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -1023,6 +2094,31 @@
           }
         }
       },
+      "DiscoveryAccepted": {
+        "type": "object",
+        "required": [
+          "source_id",
+          "status"
+        ],
+        "properties": {
+          "source_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "$ref": "#/components/schemas/DiscoveryStatus"
+          }
+        }
+      },
+      "DiscoveryStatus": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "running",
+          "succeeded",
+          "failed"
+        ]
+      },
       "EmailAddress": {
         "type": "object",
         "required": [
@@ -1050,6 +2146,140 @@
           "message_key": {
             "type": "string",
             "description": "Translation key of the message for the user."
+          }
+        }
+      },
+      "ErrorPositionDto": {
+        "type": "object",
+        "required": [
+          "line",
+          "column"
+        ],
+        "properties": {
+          "column": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "line": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "FieldGroupDto": {
+        "type": "string",
+        "enum": [
+          "connection",
+          "authentication",
+          "tls",
+          "advanced"
+        ]
+      },
+      "FieldKindDto": {
+        "type": "string",
+        "enum": [
+          "text",
+          "password",
+          "number",
+          "boolean",
+          "select",
+          "textarea",
+          "file_path"
+        ]
+      },
+      "FieldSpecDto": {
+        "type": "object",
+        "required": [
+          "key",
+          "label_key",
+          "kind",
+          "group",
+          "required",
+          "secret",
+          "options"
+        ],
+        "properties": {
+          "default_value": {},
+          "group": {
+            "$ref": "#/components/schemas/FieldGroupDto"
+          },
+          "help_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FieldKindDto"
+          },
+          "label_key": {
+            "type": "string"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SelectOptionDto"
+            }
+          },
+          "placeholder": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "secret": {
+            "type": "boolean"
+          },
+          "validation": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FieldValidationDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "FieldValidationDto": {
+        "type": "object",
+        "properties": {
+          "max": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "max_length": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "min": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "pattern": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -1339,6 +2569,44 @@
           "update_needed"
         ]
       },
+      "SealedSecretInput": {
+        "type": "object",
+        "required": [
+          "version",
+          "enc",
+          "ciphertext"
+        ],
+        "properties": {
+          "ciphertext": {
+            "type": "string",
+            "description": "Base64-encoded AES-256-GCM ciphertext and authentication tag."
+          },
+          "enc": {
+            "type": "string",
+            "description": "32-byte X25519 HPKE encapsulated key encoded as standard base64."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "SelectOptionDto": {
+        "type": "object",
+        "required": [
+          "value",
+          "label_key"
+        ],
+        "properties": {
+          "label_key": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      },
       "Session": {
         "type": "object",
         "required": [
@@ -1371,6 +2639,103 @@
           }
         }
       },
+      "Source": {
+        "type": "object",
+        "required": [
+          "id",
+          "project_id",
+          "runner_id",
+          "name",
+          "kind",
+          "config",
+          "warnings",
+          "discovery_status",
+          "discovery_error_code",
+          "last_discovered_at",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "config": {},
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "discovery_error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "discovery_status": {
+            "$ref": "#/components/schemas/DiscoveryStatus"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "last_discovered_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "runner_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceWarningDto"
+            }
+          }
+        }
+      },
+      "SourceWarningDto": {
+        "type": "object",
+        "required": [
+          "code",
+          "severity",
+          "message_key"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/WarningCodeDto"
+          },
+          "details": {},
+          "message_key": {
+            "type": "string"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/WarningSeverityDto"
+          }
+        }
+      },
+      "SqlDialectDto": {
+        "type": "string",
+        "enum": [
+          "postgresql",
+          "mysql",
+          "sqlite",
+          "duckdb"
+        ]
+      },
       "StartLogin": {
         "type": "object",
         "properties": {
@@ -1380,6 +2745,89 @@
               "null"
             ],
             "description": "The path of the web app to open after the login. Default `/`."
+          }
+        }
+      },
+      "TestSavedSourceInput": {
+        "type": "object",
+        "properties": {
+          "config": {},
+          "sealed_secret": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SealedSecretInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "TestSourceInput": {
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "config": {},
+          "kind": {
+            "type": "string"
+          },
+          "sealed_secret": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SealedSecretInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "TestSourceResult": {
+        "type": "object",
+        "required": [
+          "ok",
+          "server_version",
+          "latency_ms",
+          "warnings",
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConnectorErrorDetailDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "latency_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "server_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceWarningDto"
+            }
           }
         }
       },
@@ -1411,6 +2859,18 @@
           }
         }
       },
+      "UpdateDescription": {
+        "type": "object",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Up to 2,000 characters after trimming. Send `null` or empty string to clear."
+          }
+        }
+      },
       "UpdateProject": {
         "type": "object",
         "properties": {
@@ -1430,6 +2890,76 @@
             "description": "Runner attachment. Send `null` to detach."
           }
         }
+      },
+      "UpdateSource": {
+        "type": "object",
+        "properties": {
+          "config": {},
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "1 to 80 characters after trimming."
+          },
+          "sealed_secret": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SealedSecretInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "WarningCodeDto": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "write_rights"
+            ]
+          },
+          {
+            "type": "string",
+            "enum": [
+              "superuser"
+            ]
+          },
+          {
+            "type": "string",
+            "enum": [
+              "table_owner"
+            ]
+          },
+          {
+            "type": "string",
+            "enum": [
+              "tls_disabled"
+            ]
+          },
+          {
+            "type": "object",
+            "required": [
+              "custom"
+            ],
+            "properties": {
+              "custom": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "WarningSeverityDto": {
+        "type": "string",
+        "enum": [
+          "info",
+          "warning",
+          "critical"
+        ]
       }
     }
   }
