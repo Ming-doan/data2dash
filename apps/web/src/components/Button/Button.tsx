@@ -2,15 +2,17 @@ import type { JSX } from '@solidjs/web'
 import { omit, Show } from 'solid-js'
 import IconLoaderCircle from '~icons/lucide/loader-circle'
 import { BUTTON_BASE_CLASSES, BUTTON_VARIANT_CLASSES, type ButtonVariant } from '../buttonVariants'
+import { type LinkAttributes, safeRel } from '../linkAttributes'
 
 export type { ButtonVariant }
 export type ButtonSize = 'sm' | 'md' | 'lg'
 
 export interface ButtonProps
   extends Omit<
-    JSX.ButtonHTMLAttributes<HTMLButtonElement>,
-    'children' | 'type' | 'tabindex' | 'onClick' | 'class'
-  > {
+      JSX.ButtonHTMLAttributes<HTMLButtonElement>,
+      'children' | 'type' | 'tabindex' | 'onClick' | 'class'
+    >,
+    LinkAttributes {
   type?: 'button' | 'submit' | 'reset' | undefined
   tabindex?: number | string | undefined
   variant?: ButtonVariant | undefined
@@ -20,7 +22,10 @@ export interface ButtonProps
   fullWidth?: boolean | undefined
   leadingIcon?: JSX.Element | undefined
   trailingIcon?: JSX.Element | undefined
-  /** Renders a link that looks like a button. */
+  /**
+   * Renders a link that looks like a button. The router takes a plain link to a page of the app.
+   * For an address of the server, add `rel="external"` or `download`.
+   */
   href?: string | undefined
   onClick?: ((event: MouseEvent) => void) | undefined
   class?: string | undefined
@@ -93,6 +98,7 @@ export function Button(props: ButtonProps) {
       <a
         {...(rest as JSX.AnchorHTMLAttributes<HTMLAnchorElement>)}
         href={props.href}
+        rel={safeRel(props.target, props.rel)}
         onClick={(event) => props.onClick?.(event)}
         class={classes()}
       >

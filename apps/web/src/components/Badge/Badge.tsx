@@ -51,9 +51,11 @@ export function Badge(props: BadgeProps) {
         />
       </Show>
       <Show when={props.icon}>
-        <span class="inline-flex shrink-0 items-center" aria-hidden="true">
-          {props.icon}
-        </span>
+        {(icon) => (
+          <span class="inline-flex shrink-0 items-center" aria-hidden="true">
+            {icon()}
+          </span>
+        )}
       </Show>
       <span class="truncate">{props.children}</span>
     </span>

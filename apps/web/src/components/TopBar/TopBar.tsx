@@ -52,12 +52,10 @@ export function TopBar(props: TopBarProps) {
         >
           <Logo showWordmark wordmark={props.wordmark} />
         </a>
-        <Show when={props.nav}>
-          <div class="flex items-center px-4">{props.nav}</div>
-        </Show>
+        <Show when={props.nav}>{(nav) => <div class="flex items-center px-4">{nav()}</div>}</Show>
       </div>
       <Show when={props.actions}>
-        <div class="flex flex-wrap items-center gap-2 px-3 py-2">{props.actions}</div>
+        {(actions) => <div class="flex flex-wrap items-center gap-2 px-3 py-2">{actions()}</div>}
       </Show>
     </header>
   )

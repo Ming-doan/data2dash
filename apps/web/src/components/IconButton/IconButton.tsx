@@ -3,15 +3,17 @@ import type { JSX } from '@solidjs/web'
 import { omit, Show } from 'solid-js'
 import IconLoaderCircle from '~icons/lucide/loader-circle'
 import { BUTTON_BASE_CLASSES, BUTTON_VARIANT_CLASSES, type ButtonVariant } from '../buttonVariants'
+import { type LinkAttributes, safeRel } from '../linkAttributes'
 import { TooltipBubble } from '../Tooltip/TooltipBubble'
 
 export type IconButtonSize = 'sm' | 'md'
 
 export interface IconButtonProps
   extends Omit<
-    JSX.ButtonHTMLAttributes<HTMLButtonElement>,
-    'children' | 'aria-label' | 'title' | 'type' | 'tabindex' | 'onClick' | 'disabled' | 'class'
-  > {
+      JSX.ButtonHTMLAttributes<HTMLButtonElement>,
+      'children' | 'aria-label' | 'title' | 'type' | 'tabindex' | 'onClick' | 'disabled' | 'class'
+    >,
+    LinkAttributes {
   /** The accessible name and the tooltip. An icon button does not compile without it. */
   label: string
   icon: JSX.Element
@@ -57,7 +59,9 @@ export function IconButton(props: IconButtonProps) {
     <KobalteTooltip placement={props.tooltipPlacement ?? 'top'} openDelay={150} closeDelay={0}>
       <KobalteTooltip.Trigger
         {...(rest as Record<string, unknown>)}
-        {...(isLink() ? { href: props.href } : { type: props.type ?? 'button' })}
+        {...(isLink()
+          ? { href: props.href, rel: safeRel(props.target, props.rel) }
+          : { type: props.type ?? 'button' })}
         as={isLink() ? 'a' : 'button'}
         aria-label={props.label}
         aria-disabled={props.disabled ? 'true' : undefined}

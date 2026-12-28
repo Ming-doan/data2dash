@@ -70,7 +70,7 @@ export function Checkbox(props: CheckboxProps) {
       </div>
 
       <Show when={props.error}>
-        <KobalteCheckbox.ErrorMessage class={[FIELD_ERROR_CLASSES, 'pl-6']}>
+        <KobalteCheckbox.ErrorMessage class={[FIELD_ERROR_CLASSES, 'pl-6.5']}>
           {props.error}
         </KobalteCheckbox.ErrorMessage>
       </Show>

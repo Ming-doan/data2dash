@@ -16,7 +16,14 @@ export interface InputProps {
   hideLabel?: boolean | undefined
   description?: string | undefined
   error?: string | undefined
-  type?: 'text' | 'email' | 'password' | 'search' | 'url' | 'number' | undefined
+  type?: 'text' | 'email' | 'password' | 'search' | 'url' | 'number' | 'date' | undefined
+  min?: number | string | undefined
+  max?: number | string | undefined
+  maxlength?: number | undefined
+  inputmode?: 'text' | 'numeric' | 'decimal' | 'email' | 'tel' | 'url' | 'search' | undefined
+  /** The input element itself. */
+  ref?: ((el: HTMLInputElement) => void) | undefined
+  onKeyDown?: ((event: KeyboardEvent) => void) | undefined
   value?: string | undefined
   defaultValue?: string | undefined
   placeholder?: string | undefined
@@ -36,7 +43,6 @@ export interface InputProps {
 export function Input(props: InputProps) {
   return (
     <KobalteTextField
-      {...(props.id !== undefined ? { id: props.id } : {})}
       {...(props.name !== undefined ? { name: props.name } : {})}
       {...(props.value !== undefined ? { value: props.value } : {})}
       {...(props.defaultValue !== undefined ? { defaultValue: props.defaultValue } : {})}
@@ -61,13 +67,22 @@ export function Input(props: InputProps) {
         ]}
       >
         <Show when={props.leadingIcon}>
-          <span class="flex shrink-0 items-center pl-2.5 text-text-muted" aria-hidden="true">
-            {props.leadingIcon}
-          </span>
+          {(icon) => (
+            <span class="flex shrink-0 items-center pl-2.5 text-text-muted" aria-hidden="true">
+              {icon()}
+            </span>
+          )}
         </Show>
 
         <KobalteTextField.Input
+          {...(props.id !== undefined ? { id: props.id } : {})}
+          ref={(el: HTMLInputElement) => props.ref?.(el)}
           type={props.type ?? 'text'}
+          min={props.min}
+          max={props.max}
+          maxlength={props.maxlength}
+          inputmode={props.inputmode}
+          onKeyDown={(event: KeyboardEvent) => props.onKeyDown?.(event)}
           placeholder={props.placeholder}
           autocomplete={props.autocomplete}
           onBlur={props.onBlur}
@@ -79,7 +94,7 @@ export function Input(props: InputProps) {
         />
 
         <Show when={props.trailingAction}>
-          <span class="flex shrink-0 items-center pr-1">{props.trailingAction}</span>
+          {(action) => <span class="flex shrink-0 items-center pr-1">{action()}</span>}
         </Show>
       </div>
 

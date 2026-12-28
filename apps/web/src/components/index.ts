@@ -6,6 +6,7 @@ export { EmptyState, type EmptyStateProps } from './EmptyState/EmptyState'
 export { IconButton, type IconButtonProps, type IconButtonSize } from './IconButton/IconButton'
 export { Input, type InputProps } from './Input/Input'
 export { Logo, type LogoProps } from './Logo/Logo'
+export type { LinkAttributes } from './linkAttributes'
 export {
   Menu,
   type MenuActionItem,

@@ -1,5 +1,5 @@
 import { Select as KobalteSelect } from '@kobalte/core/select'
-import { createMemo, Show } from 'solid-js'
+import { createMemo, createSignal, Show, untrack } from 'solid-js'
 import IconCheck from '~icons/lucide/check'
 import IconChevronDown from '~icons/lucide/chevron-down'
 import IconLoaderCircle from '~icons/lucide/loader-circle'
@@ -43,15 +43,53 @@ export interface SelectProps<V extends string = string> {
 export function Select<V extends string = string>(props: SelectProps<V>) {
   const { t } = useI18n()
 
+  /*
+   * Kobalte builds its items again for a new list, which loses the focus. So it gets one object for
+   * each value, which reads through to the current options. It reads labels without tracking them,
+   * and gets a new list for other values, and for other labels only while the list is closed.
+   */
+  const [open, setOpen] = createSignal(false)
+  const current = createMemo(
+    () => new Map<string, SelectOption<V>>(props.options.map((opt) => [opt.value, opt])),
+  )
+  const values = createMemo(() =>
+    JSON.stringify(props.options.map((opt) => [opt.value, Boolean(opt.disabled)])),
+  )
+  const labels = createMemo((previous: string | undefined) => {
+    const next = JSON.stringify(props.options.map((opt) => opt.label))
+    return open() ? (previous ?? next) : next
+  })
+  const options = createMemo((): SelectOption<V>[] => {
+    values()
+    labels()
+    return untrack(() => props.options).map(({ value, disabled }) => ({
+      value,
+      disabled,
+      get label() {
+        return current().get(value)?.label ?? ''
+      },
+      get description() {
+        return current().get(value)?.description
+      },
+    }))
+  })
+
   const selectedOption = createMemo(() => {
     if (props.value === undefined) return undefined
-    return props.options.find((opt) => opt.value === props.value) ?? null
+    return options().find((opt) => opt.value === props.value) ?? null
   })
 
   const defaultOption = createMemo(() => {
     if (props.defaultValue === undefined) return undefined
-    return props.options.find((opt) => opt.value === props.defaultValue)
+    return options().find((opt) => opt.value === props.defaultValue)
   })
+
+  const [picked, setPicked] = createSignal<string | undefined>(untrack(() => props.defaultValue))
+  const formValue = () => {
+    const value = props.value ?? picked()
+    return value !== undefined && current().has(value) ? value : ''
+  }
+  let trigger: HTMLButtonElement | undefined
 
   const initialOption = () => {
     const def = defaultOption()
@@ -68,13 +106,15 @@ export function Select<V extends string = string>(props: SelectProps<V>) {
       {...(props.id !== undefined ? { id: props.id } : {})}
       {...(props.name !== undefined ? { name: props.name } : {})}
       multiple={false}
-      options={[...props.options]}
+      options={options()}
       optionValue="value"
-      optionTextValue="label"
+      optionTextValue={(opt) => untrack(() => opt.label)}
+      onOpenChange={setOpen}
       optionDisabled="disabled"
       {...controlledOption()}
       {...initialOption()}
       onChange={(next) => {
+        setPicked(() => next?.value)
         if (next) props.onChange?.(next.value)
       }}
       placeholder={props.placeholder ?? t('ui.selectPlaceholder')}
@@ -111,7 +151,28 @@ export function Select<V extends string = string>(props: SelectProps<V>) {
         <RequiredMark required={props.required} />
       </KobalteSelect.Label>
 
+      {/*
+       * Carries the name, the value and `required` in a form. Not Kobalte's hidden select: that
+       * has a focusable input inside an `aria-hidden` box.
+       */}
+      <Show when={props.name !== undefined || props.required}>
+        <select
+          class="sr-only"
+          aria-hidden="true"
+          tabindex={-1}
+          name={props.name}
+          required={props.required}
+          disabled={props.disabled || props.loading}
+          onFocus={() => trigger?.focus()}
+        >
+          <option value={formValue()} />
+        </select>
+      </Show>
+
       <KobalteSelect.Trigger
+        ref={(el: HTMLButtonElement) => {
+          trigger = el
+        }}
         data-testid={props['data-testid']}
         aria-busy={props.loading ? 'true' : undefined}
         class={[

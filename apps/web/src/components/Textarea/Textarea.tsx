@@ -33,7 +33,6 @@ export interface TextareaProps {
 export function Textarea(props: TextareaProps) {
   return (
     <KobalteTextField
-      {...(props.id !== undefined ? { id: props.id } : {})}
       {...(props.name !== undefined ? { name: props.name } : {})}
       {...(props.value !== undefined ? { value: props.value } : {})}
       {...(props.defaultValue !== undefined ? { defaultValue: props.defaultValue } : {})}
@@ -50,6 +49,7 @@ export function Textarea(props: TextareaProps) {
       </KobalteTextField.Label>
 
       <KobalteTextField.TextArea
+        {...(props.id !== undefined ? { id: props.id } : {})}
         rows={props.rows ?? 4}
         autoResize={Boolean(props.autoResize)}
         submitOnEnter={Boolean(props.submitOnEnter)}

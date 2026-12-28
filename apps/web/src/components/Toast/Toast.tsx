@@ -45,6 +45,8 @@ export function showToast(input: ShowToastInput): number {
     const { t } = useI18n()
     return (
       <KobalteToast
+        // Errors stay, so the list can grow past the screen. A new message scrolls into sight.
+        ref={(el: HTMLElement) => queueMicrotask(() => el.scrollIntoView({ block: 'nearest' }))}
         toastId={toastProps.toastId}
         duration={input.duration ?? 5000}
         // An error stays until the user closes it.
@@ -99,8 +101,9 @@ export function ToastRegion() {
   const { t } = useI18n()
   return (
     <Portal>
-      <KobalteToast.Region aria-label={t('ui.notifications')}>
-        <KobalteToast.List class="fixed bottom-4 right-4 z-50 flex flex-col gap-2" />
+      {/* No small limit: errors that stay open would keep every later message hidden. */}
+      <KobalteToast.Region aria-label={t('ui.notifications')} limit={100}>
+        <KobalteToast.List class="fixed bottom-4 right-4 z-50 flex max-h-[calc(100vh-2rem)] flex-col gap-2 overflow-y-auto" />
       </KobalteToast.Region>
     </Portal>
   )

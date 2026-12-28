@@ -1,5 +1,5 @@
 import type { JSX } from '@solidjs/web'
-import { Show } from 'solid-js'
+import { children, Show } from 'solid-js'
 
 export interface EmptyStateProps {
   icon?: JSX.Element | undefined
@@ -12,6 +12,10 @@ export interface EmptyStateProps {
 }
 
 export function EmptyState(props: EmptyStateProps) {
+  // Read once, so a slot is built once.
+  const action = children(() => props.action)
+  const secondaryAction = children(() => props.secondaryAction)
+
   return (
     <div
       data-testid={props['data-testid']}
@@ -21,12 +25,14 @@ export function EmptyState(props: EmptyStateProps) {
       ]}
     >
       <Show when={props.icon}>
-        <div
-          class="flex size-9 items-center justify-center rounded-sm border border-border bg-bg text-accent-fg"
-          aria-hidden="true"
-        >
-          {props.icon}
-        </div>
+        {(icon) => (
+          <div
+            class="flex size-9 items-center justify-center rounded-sm border border-border bg-bg text-accent-fg"
+            aria-hidden="true"
+          >
+            {icon()}
+          </div>
+        )}
       </Show>
       <div class="flex flex-col gap-1 max-w-prose">
         <h2 class="m-0 text-sm font-semibold text-text">{props.title}</h2>
@@ -34,10 +40,10 @@ export function EmptyState(props: EmptyStateProps) {
           <p class="m-0 text-sm text-text-muted">{props.description}</p>
         </Show>
       </div>
-      <Show when={props.action || props.secondaryAction}>
+      <Show when={action() || secondaryAction()}>
         <div class="flex flex-wrap items-center gap-2 pt-1">
-          {props.action}
-          {props.secondaryAction}
+          {action()}
+          {secondaryAction()}
         </div>
       </Show>
     </div>
