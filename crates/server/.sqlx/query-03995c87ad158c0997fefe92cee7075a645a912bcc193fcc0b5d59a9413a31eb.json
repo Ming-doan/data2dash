@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE runners SET revoked_at = coalesce(revoked_at, now())\n         WHERE id = $1 AND account_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "03995c87ad158c0997fefe92cee7075a645a912bcc193fcc0b5d59a9413a31eb"
+}

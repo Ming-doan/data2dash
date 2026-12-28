@@ -12,7 +12,7 @@ export function NotFoundPage() {
       <h1 class="m-0 text-lg font-bold text-text">{t('notFound.title')}</h1>
       <p class="m-0 text-sm text-text-muted">{t('notFound.description')}</p>
       <div class="flex flex-wrap gap-2 pt-1">
-        <Button variant="primary" href="/">
+        <Button variant="primary" href="/app">
           {t('notFound.goHome')}
         </Button>
       </div>

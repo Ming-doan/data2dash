@@ -11,15 +11,12 @@ use data2dash_protocol::{
     version::Versions,
 };
 use data2dash_runner::client::Status;
-use data2dash_server::{
-    error::ApiError,
-    features::runners::{RefuseAll, RunnerIdentity},
-    state::AppState,
-};
+use data2dash_server::{error::ApiError, features::runners::RunnerIdentity, state::AppState};
 use futures_util::{SinkExt, StreamExt};
 use runner_support::{
-    MINUTE, PATIENCE, TestServer, Wait, browser, client, connect, double, doubling, identity,
-    known, run, start, start_on, start_with, test_runners,
+    MINUTE, PATIENCE, TestServer, Wait,
+    browser::{self, next_event},
+    connect, double, doubling, identity, known, start, start_on, start_with, test_runners,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -53,27 +50,27 @@ async fn soon<T>(work: impl Future<Output = T>) -> T {
     timeout(PATIENCE, work).await.expect("it ends soon")
 }
 
-async fn next_event(browser: &mut browser::Browser) -> Value {
-    loop {
-        if let Message::Text(text) = soon(browser.next()).await.unwrap().unwrap() {
-            return serde_json::from_str(&text).unwrap();
-        }
-    }
-}
-
 #[tokio::test]
-async fn a_server_without_pairing_refuses_every_runner() {
-    let server = start(data2dash_server::features::runners::Runners::new(RefuseAll)).await;
-    let default = support::start(support::state(runner_support::no_database())).await;
+async fn a_real_server_knows_no_proof_of_the_tests() {
+    let server = support::start(support::state(runner_support::no_database())).await;
+    let mut socket = connect_async(format!("ws://{}/ws/runner", server.address))
+        .await
+        .unwrap()
+        .0;
+    let hello = json!({ "type": "hello", "versions": { "min": 1, "max": 1 }, "software": "1" });
+    let identity = identity();
+    let who = json!({
+        "sum": 5, "runner_id": identity.runner_id, "account_id": identity.account_id
+    });
 
-    for address in [server.address, default.address] {
-        let url = format!("http://{address}");
-        let mut runner = run(client(&url, identity(), doubling()));
-        let refused = runner
-            .until(|status| matches!(status, Status::Refused(_) | Status::Online(_)))
-            .await;
-        assert!(matches!(refused, Status::Refused(code) if code == "unauthorized"));
+    let who = json!({ "type": "auth", "data": who });
+    for message in [hello, who] {
+        let message = Message::text(message.to_string());
+        socket.send(message).await.unwrap();
     }
+
+    assert_eq!(close_code(&mut socket).await, CloseReason::PROTOCOL_ERROR);
+    assert!(server.state.runners.get(identity.runner_id).is_none());
 }
 
 #[tokio::test]

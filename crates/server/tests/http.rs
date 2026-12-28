@@ -2,8 +2,6 @@
 
 mod support;
 
-use std::path::PathBuf;
-
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -12,27 +10,30 @@ use axum::{
 };
 use data2dash_server::{app, state::AppState};
 use sqlx::PgPool;
+use support::folder::TestFolder;
 
-fn web_app() -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("web");
-    std::fs::create_dir_all(dir.join("assets")).unwrap();
+/// The folder is a new one for each test, because they run at the same time.
+fn web_app() -> TestFolder {
+    let dir = TestFolder::new();
+    std::fs::create_dir(dir.join("assets")).unwrap();
     std::fs::write(dir.join("index.html"), "<title>app</title>").unwrap();
     std::fs::write(dir.join("assets/app-1a2b.js"), "export {}").unwrap();
     dir
 }
 
-fn with_web_app(db: PgPool, public_url: &str) -> Router {
+/// The folder must live as long as the app is used.
+fn with_web_app(db: PgPool, public_url: &str) -> (Router, TestFolder) {
     let dir = web_app();
     let config = support::config(&[
         ("D2D_PUBLIC_URL", public_url),
         ("D2D_WEB_DIR", dir.to_str().unwrap()),
     ]);
-    app::router(AppState::new(db, config))
+    (app::router(AppState::new(db, config)), dir)
 }
 
 #[sqlx::test]
 async fn every_answer_has_the_security_headers(db: PgPool) {
-    let app = with_web_app(db, support::PUBLIC_URL);
+    let (app, _dir) = with_web_app(db, support::PUBLIC_URL);
 
     for path in ["/", "/api/v1", "/api/v1/missing", "/healthz"] {
         let response = support::get(&app, path).await;
@@ -50,7 +51,7 @@ async fn every_answer_has_the_security_headers(db: PgPool) {
 
 #[sqlx::test]
 async fn plain_http_has_no_strict_transport_security(db: PgPool) {
-    let app = with_web_app(db, "http://localhost:8080");
+    let (app, _dir) = with_web_app(db, "http://localhost:8080");
 
     let response = support::get(&app, "/").await;
 
@@ -59,7 +60,7 @@ async fn plain_http_has_no_strict_transport_security(db: PgPool) {
 
 #[sqlx::test]
 async fn pages_of_the_web_app_open_the_index(db: PgPool) {
-    let app = with_web_app(db, support::PUBLIC_URL);
+    let (app, _dir) = with_web_app(db, support::PUBLIC_URL);
 
     for path in ["/", "/projects/1"] {
         let response = support::get(&app, path).await;
@@ -72,7 +73,7 @@ async fn pages_of_the_web_app_open_the_index(db: PgPool) {
 
 #[sqlx::test]
 async fn assets_are_cached_and_missing_ones_are_not_pages(db: PgPool) {
-    let app = with_web_app(db, support::PUBLIC_URL);
+    let (app, _dir) = with_web_app(db, support::PUBLIC_URL);
 
     let found = support::get(&app, "/assets/app-1a2b.js").await;
     let missing = support::get(&app, "/assets/app-old.js").await;
@@ -90,7 +91,7 @@ async fn assets_are_cached_and_missing_ones_are_not_pages(db: PgPool) {
 
 #[sqlx::test]
 async fn unknown_api_addresses_answer_in_json(db: PgPool) {
-    let app = with_web_app(db, support::PUBLIC_URL);
+    let (app, _dir) = with_web_app(db, support::PUBLIC_URL);
 
     for path in [
         "/api",
@@ -146,4 +147,45 @@ async fn large_bodies_are_refused(db: PgPool) {
     assert_eq!(fits.status(), StatusCode::NO_CONTENT);
     assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(support::json(too_large).await["code"], "payload_too_large");
+}
+
+#[sqlx::test]
+async fn landing_and_legal_pages_serve_when_present_while_app_routes_open_index(db: PgPool) {
+    let dir = TestFolder::new();
+    std::fs::create_dir(dir.join("assets")).unwrap();
+    std::fs::create_dir(dir.join("vi")).unwrap();
+    std::fs::write(dir.join("index.html"), "<title>app</title>").unwrap();
+    std::fs::write(dir.join("landing.html"), "<title>landing-en</title>").unwrap();
+    std::fs::write(dir.join("vi.html"), "<title>landing-vi</title>").unwrap();
+    std::fs::write(dir.join("privacy.html"), "<title>privacy-en</title>").unwrap();
+    std::fs::write(dir.join("terms.html"), "<title>terms-en</title>").unwrap();
+    std::fs::write(dir.join("vi/privacy.html"), "<title>privacy-vi</title>").unwrap();
+    std::fs::write(dir.join("vi/terms.html"), "<title>terms-vi</title>").unwrap();
+    std::fs::write(dir.join("sitemap.xml"), "<urlset />").unwrap();
+
+    let config = support::config(&[
+        ("D2D_PUBLIC_URL", support::PUBLIC_URL),
+        ("D2D_WEB_DIR", dir.to_str().unwrap()),
+    ]);
+    let app = app::router(AppState::new(db, config));
+
+    for (path, expected) in [
+        ("/", "<title>landing-en</title>"),
+        ("/vi", "<title>landing-vi</title>"),
+        ("/vi/", "<title>landing-vi</title>"),
+        ("/privacy", "<title>privacy-en</title>"),
+        ("/terms", "<title>terms-en</title>"),
+        ("/vi/privacy", "<title>privacy-vi</title>"),
+        ("/vi/terms", "<title>terms-vi</title>"),
+        ("/sitemap.xml", "<urlset />"),
+        ("/app", "<title>app</title>"),
+        ("/login", "<title>app</title>"),
+        ("/register", "<title>app</title>"),
+    ] {
+        let response = support::get(&app, path).await;
+
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(response.headers()["cache-control"], "no-cache", "{path}");
+        assert_eq!(support::text(response).await, expected, "{path}");
+    }
 }

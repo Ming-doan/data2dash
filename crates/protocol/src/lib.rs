@@ -2,6 +2,7 @@
 //! use for it. `docs/protocol.md` describes the contract.
 
 pub mod handshake;
+pub mod identity;
 pub mod limits;
 pub mod message;
 pub mod peer;

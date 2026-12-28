@@ -69,12 +69,26 @@ Login with Google and GitHub:
 - An account has no password before its address is proven, so nobody can prepare an account for somebody else. A confirmation that succeeds ends every other open link of the account.
 - Addresses are compared in lower case. Before the `@` only ASCII is accepted. The domain is stored in its IDNA ASCII form.
 - Routes are private unless `features/mod.rs` puts them in `public_routes`. Even there, only an operation of the OpenAPI document or a websocket in `PUBLIC_WEBSOCKETS` is open to a visitor. `tests/login_required.rs` lists every operation and websocket.
-- `/ws/app` gets the events of the account that is logged in. `/ws/runner` needs no login and no `Origin`: the runner gateway checks each runner itself, and refuses all of them until runners can be paired.
+- `/ws/app` gets the events of the account that is logged in. `/ws/runner` needs no login, because the runner gateway checks the key of each runner itself. It refuses requests with an `Origin`, because only browsers send one.
 - A handler takes `CurrentUser` as an argument to learn who is logged in. A websocket also closes when `session_ended` returns, with code 1008.
 - The email links are `<D2D_PUBLIC_URL>/verify#token=…` and `<D2D_PUBLIC_URL>/reset-password#token=…`. The part after `#` reaches no server log.
 - Email is in the language of `Accept-Language`, English or Vietnamese.
 - `register`, `resend` and `forgot-password` answer a valid address with `202`, also when they send nothing. So nobody learns which addresses have an account or may register.
 - The session cookie is `Secure`. Browsers accept it over `https` and on `http://localhost`, so a server on another plain `http` address cannot keep anyone logged in.
+
+## Runners
+
+All routes need a login. A runner of another account answers `404`. How a runner proves who it is: [docs/pairing.md](../../docs/pairing.md).
+
+| Route                                    | What it does                                                                |
+| ---------------------------------------- | --------------------------------------------------------------------------- |
+| `GET /api/v1/runners`                    | Lists the runners with their status, version, last contact and keys         |
+| `POST /api/v1/runners`                   | Creates a runner and shows its pairing code once                            |
+| `PATCH /api/v1/runners/{id}`             | Renames it                                                                  |
+| `DELETE /api/v1/runners/{id}`            | Revokes it: disconnects it at once and never lets it back in                |
+| `POST /api/v1/runners/{id}/pairing-code` | Makes a new code for a runner that is not paired. The old one stops working |
+
+Whoever deletes an account calls `state.runners.disconnect_account(..)` after its rows are gone.
 
 ## Requests that change data
 
@@ -101,6 +115,8 @@ The peer is what the server sees. With a proxy on the host and the server in Doc
 - Each of these limits for an account remembers 100,000 keys at most, and forgets idle ones each minute. A full limit forgets the keys that used the least, so a flood of new addresses locks nobody out.
 - Email to one address: `register`, `resend` and `forgot-password` each send 3 at once, then one every 20 minutes.
 - Passwords: 10 to 256 characters, and not on the list of common passwords. They are stored with argon2id.
+- Pairing codes: 20 new ones at once for one address, then one every 6 seconds. Tries: 10 at once from one address, then one every 30 seconds. There is no limit for all addresses together, see [docs/pairing.md](../../docs/pairing.md#guessing-a-code).
+- Runners: 50 for each account.
 - `/ws/app`: at most 1000 open in total, 100 from one address and 20 of one account, all settings. One more is refused before the upgrade with `too_many_connections`: status 429 for the address or the account, 503 for the server. Raise the limit of one address for a large office behind one address, and check the limit of open files of the host when you raise the total.
 - `/ws/app`: messages from the browser up to 64 KiB, 64 messages or 1 MiB waiting for the browser. The server sends a ping and `{"type":"heartbeat"}` every 25 seconds, and drops a browser that is silent for 60 seconds.
 - `/ws/runner`: at most 1000 open in total and 20 from one address, both settings, refused in the same way. The limits inside of a connection are in [docs/protocol.md](../../docs/protocol.md#limits).

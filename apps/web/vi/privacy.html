@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Chính sách riêng tư (Bản nháp) — Data2Dash</title>
+    <meta
+      name="description"
+      content="Bản nháp chính sách riêng tư của Data2Dash giải thích dữ liệu nào ở lại trên Docker runner của bạn, dữ liệu nào lưu trên máy chủ nền tảng và dữ liệu gửi tới nhà cung cấp AI."
+    />
+    <link rel="icon" type="image/svg+xml" href="/data2dash-logo.svg" />
+    <link rel="canonical" href="https://data2dash.mingdoan.id.vn/vi/privacy" />
+    <link rel="alternate" hreflang="en" href="https://data2dash.mingdoan.id.vn/privacy" />
+    <link rel="alternate" hreflang="vi" href="https://data2dash.mingdoan.id.vn/vi/privacy" />
+    <link
+      rel="preload"
+      href="/fonts/inter/inter-vietnamese-wght-normal.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      href="/fonts/inter/inter-latin-wght-normal.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <script src="/theme.js"></script>
+    <script type="module" src="/src/landing/main.ts"></script>
+  </head>
+  <body>
+    <div class="d2d-page">
+      <a href="#main-content" class="d2d-skip-link">Chuyển tới nội dung chính</a>
+
+      <header class="d2d-header">
+        <div class="d2d-container d2d-header-inner">
+          <a href="/vi" class="d2d-brand">
+            <img
+              src="/data2dash-logo.svg"
+              alt=""
+              width="24"
+              height="24"
+              class="d2d-brand-img"
+            />
+            <span>Data2Dash</span>
+          </a>
+          <div class="d2d-header-actions">
+            <a href="/vi" class="d2d-btn d2d-btn-sm d2d-btn-ghost">Trang chủ</a>
+            <a href="/privacy" class="d2d-btn d2d-btn-sm d2d-btn-ghost" lang="en" hreflang="en">
+              English
+            </a>
+            <button
+              type="button"
+              class="d2d-btn d2d-btn-sm d2d-btn-ghost"
+              data-theme-toggle
+              data-text-light="Tối"
+              data-text-dark="Sáng"
+              data-label-to-dark="Chuyển sang giao diện tối"
+              data-label-to-light="Chuyển sang giao diện sáng"
+              aria-label="Chuyển sang giao diện tối"
+              aria-pressed="false"
+            >
+              <span data-theme-text>Tối</span>
+            </button>
+            <a href="/register" class="d2d-btn d2d-btn-sm d2d-btn-primary">Bắt đầu</a>
+          </div>
+        </div>
+      </header>
+
+      <main id="main-content" class="d2d-container">
+        <article class="d2d-legal-wrap">
+          <div class="d2d-draft-banner" role="note">
+            <strong>Bản nháp chờ duyệt:</strong> Tài liệu này là bản nháp chờ chủ sở hữu phê duyệt
+            trước khi ra mắt. Các giá trị trong ngoặc vuông như
+            <span class="d2d-placeholder">[operator-name]</span> sẽ được điền trước khi phát hành.
+          </div>
+
+          <div class="d2d-kicker">Bản nháp pháp lý · Riêng tư</div>
+          <h1 class="d2d-section-title">Chính sách riêng tư (Bản nháp)</h1>
+          <p class="d2d-cell-body">
+            Ngày hiệu lực: <span class="d2d-placeholder">[effective-date]</span> · Đơn vị vận hành:
+            <span class="d2d-placeholder">[operator-name]</span> · Địa chỉ:
+            <span class="d2d-placeholder">[company-address]</span>
+          </p>
+
+          <section class="d2d-legal-section">
+            <h2>1. Dữ liệu ở lại trên runner của bạn</h2>
+            <p>
+              Khi bạn kết nối Docker runner của riêng mình, mật khẩu cơ sở dữ liệu, chuỗi kết nối,
+              các tệp CSV/TSV/Excel/Parquet/SQLite cục bộ và toàn bộ bảng dữ liệu gốc luôn nằm
+              trong container runner của bạn. Thông tin đăng nhập gửi từ trình duyệt được mã hóa
+              tới runner bằng HPKE và lưu bằng XChaCha20-Poly1305. Máy chủ nền tảng không lưu mật
+              khẩu cơ sở dữ liệu của bạn.
+            </p>
+          </section>
+
+          <section class="d2d-legal-section">
+            <h2>2. Dữ liệu máy chủ nền tảng lưu trữ</h2>
+            <ul class="d2d-list">
+              <li>Thông tin tài khoản: địa chỉ email, mật khẩu đã băm hoặc mã định danh Google/GitHub đã liên kết và phiên đăng nhập đang hoạt động.</li>
+              <li>Dữ liệu dự án: tên dự án, vai trò thành viên (chủ sở hữu, biên tập, người xem), danh mục tên bảng/cột và mô tả, lịch sử hội thoại và kết quả mới nhất của từng biểu đồ trên dashboard.</li>
+              <li>Nhật ký vận hành: siêu dữ liệu yêu cầu cơ bản, không ghi chuỗi truy vấn, nội dung thân yêu cầu hoặc token.</li>
+              <li>Thời hạn lưu trữ sau khi xóa tài khoản: <span class="d2d-placeholder">[retention-period]</span>.</li>
+            </ul>
+          </section>
+
+          <section class="d2d-legal-section">
+            <h2>3. Dữ liệu gửi tới nhà cung cấp AI</h2>
+            <p>
+              Để trả lời câu hỏi bằng ngôn ngữ tự nhiên, tác tử AI trong runner của bạn (Claude Code
+              hoặc Codex sử dụng tài khoản hoặc API key riêng của bạn) nhận ngữ cảnh lược đồ, câu
+              SQL và các dòng mẫu hoặc kết quả truy vấn cần thiết. Các yêu cầu này tuân theo điều
+              khoản và chính sách riêng tư của nhà cung cấp AI bạn đã chọn.
+            </p>
+          </section>
+
+          <section class="d2d-legal-section">
+            <h2>4. Cookie và bộ nhớ trình duyệt</h2>
+            <p>
+              Data2Dash dùng một cookie phiên HttpOnly thiết yếu (<code>d2d_session</code> hoặc
+              <code>__Host-d2d_session</code>) để giữ trạng thái đăng nhập, cùng khóa
+              <code>localStorage</code> (<code>d2d.theme</code> và <code>d2d.locale</code>) để lưu
+              giao diện và ngôn ngữ. Chúng tôi không dùng trình theo dõi quảng cáo của bên thứ ba.
+            </p>
+          </section>
+
+          <section class="d2d-legal-section">
+            <h2>5. Liên hệ và yêu cầu dữ liệu</h2>
+            <p>
+              Để hỏi hoặc yêu cầu xóa dữ liệu tài khoản, vui lòng liên hệ
+              <span class="d2d-placeholder">[privacy-email]</span> hoặc gửi thư tới
+              <span class="d2d-placeholder">[operator-name]</span> tại
+              <span class="d2d-placeholder">[company-address]</span>.
+            </p>
+          </section>
+        </article>
+      </main>
+
+      <footer class="d2d-footer">
+        <div class="d2d-container d2d-footer-grid">
+          <div class="d2d-footer-col">
+            <span class="d2d-cell-body">Data2Dash · Apache-2.0</span>
+          </div>
+          <div class="d2d-footer-col">
+            <a href="/vi" class="d2d-footer-link">Quay về trang giới thiệu</a>
+          </div>
+          <div class="d2d-footer-col">
+            <a href="/vi/terms" class="d2d-footer-link">Điều khoản sử dụng (Bản nháp)</a>
+          </div>
+        </div>
+      </footer>
+    </div>
+  </body>
+</html>

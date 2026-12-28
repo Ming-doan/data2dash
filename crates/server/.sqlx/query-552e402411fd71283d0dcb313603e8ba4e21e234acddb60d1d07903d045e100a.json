@@ -1,0 +1,150 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE runners SET name = $3\n         WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL\n         RETURNING id, name, created_at, pairing_expires_at, paired_at, signing_key, sealing_key,\n             sealing_key_signature, last_seen_at, software, update_needed",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runners",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runners",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "runners",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "pairing_expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "runners",
+            "name": "pairing_expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "paired_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "runners",
+            "name": "paired_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "signing_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "runners",
+            "name": "signing_key"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "sealing_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "runners",
+            "name": "sealing_key"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "sealing_key_signature",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "runners",
+            "name": "sealing_key_signature"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "last_seen_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "runners",
+            "name": "last_seen_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "software",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runners",
+            "name": "software"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "update_needed",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "runners",
+            "name": "update_needed"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "552e402411fd71283d0dcb313603e8ba4e21e234acddb60d1d07903d045e100a"
+}

@@ -62,16 +62,16 @@ The runner can ask the server in the same way, through the `Peer` in `client::St
 ## Connection
 
 1. The runner sends `hello` with the versions that it speaks.
-2. Both sides send `auth` messages. The protocol does not look into their data. `RunnerAuth` in the server and `Credentials` in the runner define them.
-3. The server sends `welcome` with the chosen version, or `refused` with a code: `unauthorized`, `unavailable`, `update_runner` or `update_server`. The identity comes first, so that the owner can be told which runner needs an update.
+2. Both sides send `auth` messages. The protocol does not look into their data. `RunnerAuth` in the server and `Credentials` in the runner define them, and [Pairing and identity](pairing.md) describes them.
+3. The server sends `welcome` with the chosen version, or `refused` with a code: `unavailable`, `update_runner`, `update_server`, or one of the [codes of the pairing](pairing.md#messages). The identity comes first, so that the owner can be told which runner needs an update.
 
-This takes 10 seconds at most. A server has no way yet to know a runner, so it refuses all of them until pairing (#15) is done.
+This takes 10 seconds at most.
 
-Both sides send a websocket ping every 25 seconds. After 60 seconds without any message, the connection counts as dead. The runner then connects again. The delay starts at one second, doubles up to 30 seconds and has a random part. A refused runner tries again about every 30 seconds.
+Both sides send a websocket ping every 25 seconds. After 60 seconds without any message, the connection counts as dead. The runner then connects again. The delay starts at one second, doubles up to 30 seconds and has a random part. A refused runner tries again about every 30 seconds, or stops when trying again cannot help.
 
-A new connection of the same runner replaces the old one, because the server may not have noticed yet that the old one is dead.
+A new connection of the same runner replaces the old one, because the server may not have noticed yet that the old one is dead. When two programs use the same keys, they take the connection from each other. The account is told, see [Pairing and identity](pairing.md#rules).
 
-Browsers of the account get this event on `/ws/app`, with the status `online`, `offline` or `update_needed`:
+Browsers of the account get this event on `/ws/app`, with the status `online`, `offline`, `update_needed` or `revoked`. With `online` there can be `"connected_twice": true`:
 
 ```json
 { "type": "runner_status", "runner_id": "01900000-0000-7000-8000-000000000001", "status": "online" }
@@ -132,4 +132,4 @@ The current version is 1. A side speaks the current version and the one before i
 - **New version:** a change that an older program would misunderstand, such as another limit. Raise `CURRENT` in `version.rs`, look at `Peer::version()` where the two differ, and add a file with the new messages to `crates/protocol/tests/messages`.
 - `hello`, `auth`, `welcome` and `refused` keep their form for ever.
 
-A message that breaks the rules ends the connection: code 1002, or 1009 when it is too large. Other close codes are 1001 (the side stops), 1008 (refused), 4000 (replaced by a new connection) and 4001 (the other side does not read).
+A message that breaks the rules ends the connection: code 1002, or 1009 when it is too large. Other close codes are 1001 (the side stops), 1008 (refused), 1011 (the server cannot go on), 4000 (replaced by a new connection), 4001 (the other side does not read) and 4002 (the runner was revoked).

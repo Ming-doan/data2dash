@@ -1,6 +1,10 @@
 //! The websocket as this crate sees it. Server and runner use different websocket libraries.
 
-use std::{pin::Pin, time::Duration};
+use std::{
+    pin::Pin,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream};
@@ -32,10 +36,14 @@ impl CloseReason {
     /// `refused` says why.
     pub const REFUSED: u16 = 1008;
     pub const TOO_LARGE: u16 = 1009;
+    /// The server cannot go on, for example because its database is down.
+    pub const FAILED: u16 = 1011;
     /// Another connection of the same runner took over.
     pub const REPLACED: u16 = 4000;
     /// The other side does not read what it is sent.
     pub const TOO_SLOW: u16 = 4001;
+    /// The owner removed the runner.
+    pub const REVOKED: u16 = 4002;
 
     pub fn new(code: u16, text: impl Into<String>) -> Self {
         Self {
@@ -56,7 +64,61 @@ pub enum TransportError {
     Lost,
 }
 
-pub(crate) type FrameSink = Pin<Box<dyn Sink<Frame, Error = TransportError> + Send>>;
+/// A sink that is left alone after its first error. Some, such as `sink_map_err`, panic when they
+/// are used again, and saying goodbye uses it again.
+pub(crate) struct FrameSink {
+    sink: Pin<Box<dyn Sink<Frame, Error = TransportError> + Send>>,
+    has_failed: bool,
+}
+
+impl FrameSink {
+    fn poll(
+        &mut self,
+        work: impl FnOnce(
+            Pin<&mut (dyn Sink<Frame, Error = TransportError> + Send)>,
+        ) -> Poll<Result<(), TransportError>>,
+    ) -> Poll<Result<(), TransportError>> {
+        if self.has_failed {
+            return Poll::Ready(Err(TransportError::Lost));
+        }
+        let result = ready!(work(self.sink.as_mut()));
+        self.has_failed = result.is_err();
+        Poll::Ready(result)
+    }
+}
+
+impl Sink<Frame> for FrameSink {
+    type Error = TransportError;
+
+    fn poll_ready(
+        mut self: Pin<&mut Self>,
+        context: &mut Context,
+    ) -> Poll<Result<(), Self::Error>> {
+        self.poll(|sink| sink.poll_ready(context))
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, frame: Frame) -> Result<(), Self::Error> {
+        match self.poll(|sink| Poll::Ready(sink.start_send(frame))) {
+            Poll::Ready(result) => result,
+            Poll::Pending => unreachable!("starting never waits"),
+        }
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        context: &mut Context,
+    ) -> Poll<Result<(), Self::Error>> {
+        self.poll(|sink| sink.poll_flush(context))
+    }
+
+    fn poll_close(
+        mut self: Pin<&mut Self>,
+        context: &mut Context,
+    ) -> Poll<Result<(), Self::Error>> {
+        self.poll(|sink| sink.poll_close(context))
+    }
+}
+
 pub(crate) type FrameStream = Pin<Box<dyn Stream<Item = Result<Frame, TransportError>> + Send>>;
 
 /// An open websocket. It must refuse messages above `limits::MAX_FRAME_BYTES`.
@@ -71,7 +133,10 @@ impl Transport {
         stream: impl Stream<Item = Result<Frame, TransportError>> + Send + 'static,
     ) -> Self {
         Self {
-            sink: Box::pin(sink),
+            sink: FrameSink {
+                sink: Box::pin(sink),
+                has_failed: false,
+            },
             stream: Box::pin(stream),
         }
     }
@@ -83,5 +148,26 @@ impl Transport {
             let _ = self.sink.close().await;
         };
         let _ = timeout(CLOSE_LIMIT, goodbye).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::{sink::unfold, stream};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn saying_goodbye_after_an_error_does_not_panic() {
+        let broken = unfold((), async |(), _: Frame| Err::<(), _>(()));
+        let sink = broken.sink_map_err(|()| TransportError::Invalid);
+        let mut transport = Transport::new(sink, stream::empty());
+
+        let first = transport.sink.send(Frame::Ping).await;
+        assert!(matches!(first, Err(TransportError::Invalid)));
+
+        transport
+            .close(CloseReason::new(CloseReason::REFUSED, ""))
+            .await;
     }
 }

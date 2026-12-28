@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod accounts;
+pub mod folder;
 pub mod mail;
 pub mod oauth;
 pub mod provider;

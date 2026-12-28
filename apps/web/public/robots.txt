@@ -1,0 +1,8 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /ws/
+Disallow: /app
+Disallow: /dev/
+
+Sitemap: https://data2dash.mingdoan.id.vn/sitemap.xml

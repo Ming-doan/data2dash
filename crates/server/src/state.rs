@@ -9,7 +9,7 @@ use crate::{
     features::{
         accounts::Accounts,
         live::Hub,
-        runners::{RefuseAll, Runners},
+        runners::{PairedRunners, Runners},
     },
     http::connection_limit::{ConnectionLimits, Limit},
     mail::Mailer,
@@ -44,13 +44,13 @@ impl AppState {
             config.runner_sockets_max,
             config.runner_sockets_max_per_address,
         );
+        let paired = PairedRunners::new(db.clone(), config.public_origin.clone());
         Self {
             db,
             app_sockets,
             runner_sockets,
             live: Hub::default(),
-            // Pairing (#15) puts the real check here.
-            runners: Runners::new(RefuseAll),
+            runners: Runners::new(paired),
             app_sockets_per_account: Limit::new(config.app_sockets_max_per_account),
             accounts: Accounts::new(config.password_hashes_max),
             mailer: Mailer::new(&config.mail),

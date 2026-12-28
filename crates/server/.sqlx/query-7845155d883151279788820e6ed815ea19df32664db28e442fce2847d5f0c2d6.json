@@ -1,0 +1,43 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE runners\n         SET paired_at = now(), signing_key = $2, sealing_key = $3, sealing_key_signature = $4\n         WHERE pairing_code_hash = $1 AND paired_at IS NULL AND revoked_at IS NULL\n             AND pairing_expires_at > now()\n         RETURNING id AS runner_id, account_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "runner_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runners",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "account_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runners",
+            "name": "account_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea",
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "7845155d883151279788820e6ed815ea19df32664db28e442fce2847d5f0c2d6"
+}
