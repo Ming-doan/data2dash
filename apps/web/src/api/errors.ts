@@ -116,6 +116,22 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.runner_not_found')
     case 'too_many_projects':
       return t('errors.too_many_projects')
+    case 'project_no_runner':
+      return t('errors.project_no_runner')
+    case 'source_name_invalid':
+      return t('errors.source_name_invalid')
+    case 'source_name_taken':
+      return t('errors.source_name_taken')
+    case 'too_many_sources':
+      return t('errors.too_many_sources')
+    case 'connector_not_found':
+      return t('errors.connector_not_found')
+    case 'source_config_invalid':
+      return t('errors.source_config_invalid')
+    case 'secret_decryption_failed':
+      return t('errors.secret_decryption_failed')
+    case 'description_too_long':
+      return t('errors.description_too_long')
     case 'network_error':
       return t('errors.network_error')
     default:

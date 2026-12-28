@@ -81,6 +81,16 @@ export const shellVi: MatchDictionary<typeof shellEn> = {
     project_name_mismatch: 'Tên vừa nhập không khớp với tên dự án.',
     runner_not_found: 'Không tìm thấy runner này.',
     too_many_projects: 'Bạn đã đạt giới hạn dự án. Hãy xóa bớt một dự án trước.',
+    project_no_runner: 'Hãy gắn một runner vào dự án này trước khi thêm nguồn dữ liệu.',
+    source_name_invalid: 'Hãy nhập tên nguồn dữ liệu có từ 1 đến 80 ký tự.',
+    source_name_taken: 'Một nguồn dữ liệu khác trong dự án này đã dùng tên đó.',
+    too_many_sources:
+      'Bạn đã đạt giới hạn nguồn dữ liệu cho dự án này. Hãy xóa bớt một nguồn trước.',
+    connector_not_found: 'Runner được gắn không hỗ trợ loại kết nối này.',
+    source_config_invalid: 'Cấu hình nguồn dữ liệu không hợp lệ.',
+    secret_decryption_failed:
+      'Runner không thể giải mã mật khẩu. Hãy kiểm tra dấu vân tay của runner rồi thử lại.',
+    description_too_long: 'Hãy nhập mô tả tối đa 2.000 ký tự.',
     network_error: 'Không thể kết nối tới máy chủ.',
     unknown: 'Đã xảy ra lỗi không mong muốn.',
   },

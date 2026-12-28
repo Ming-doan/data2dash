@@ -79,6 +79,29 @@ describe('websocket client', () => {
 
   it('parses typed server messages and ignores malformed ones', () => {
     expect(parseServerMessage('{"type":"heartbeat"}')).toEqual({ type: 'heartbeat' })
+    expect(
+      parseServerMessage(
+        '{"type":"source_discovery","project_id":"p1","source_id":"s1","status":"running","tables_discovered":42}',
+      ),
+    ).toEqual({
+      type: 'source_discovery',
+      project_id: 'p1',
+      source_id: 's1',
+      status: 'running',
+      tables_discovered: 42,
+    })
+    expect(
+      parseServerMessage(
+        '{"type":"source_discovery","project_id":"p1","source_id":"s1","status":"failed","tables_discovered":0,"error_code":"runner_offline"}',
+      ),
+    ).toEqual({
+      type: 'source_discovery',
+      project_id: 'p1',
+      source_id: 's1',
+      status: 'failed',
+      tables_discovered: 0,
+      error_code: 'runner_offline',
+    })
     expect(parseServerMessage('{"type":"unknown"}')).toBeNull()
     expect(parseServerMessage('not-json')).toBeNull()
     expect(parseServerMessage(123)).toBeNull()
