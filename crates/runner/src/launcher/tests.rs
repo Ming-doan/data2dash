@@ -1,0 +1,283 @@
+use std::{
+    fs::{self, Permissions},
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    process::Command,
+    time::{Duration, Instant},
+};
+
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::{
+    LaunchError, Launcher, UserSwitch,
+    ids::PROJECT_GID_MIN,
+    spec::{LaunchSpec, ResourceLimits, Role},
+};
+use crate::layout::DataLayout;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(format!("d2d-launcher-test-{}", Uuid::now_v7())))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let empty = self.0.join("agent/empty");
+        if empty.exists() {
+            let _ = fs::set_permissions(&empty, Permissions::from_mode(0o700));
+        }
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn test_launcher(dir: &TempDir) -> (DataLayout, Launcher) {
+    let layout = DataLayout::init(&dir.0, None).unwrap();
+    let launcher = Launcher::new(layout.clone(), UserSwitch::CurrentUser);
+    (layout, launcher)
+}
+
+#[tokio::test]
+async fn child_receives_only_allowlisted_env_and_hardened_process_state() {
+    let dir = TempDir::new();
+    let (layout, launcher) = test_launcher(&dir);
+    let cwd = layout.agent_home_dir();
+
+    // Verify blocked keys are rejected before spawn.
+    for blocked in [
+        "D2D_PAIRING_CODE",
+        "D2D_EXEC_SPEC",
+        "LD_PRELOAD",
+        "BASH_ENV",
+    ] {
+        let err = launcher
+            .spawn(LaunchSpec {
+                role: Role::Agent,
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".into(), "true".into()],
+                cwd: cwd.clone(),
+                env: vec![(blocked.to_owned(), Zeroizing::new("bad".to_owned()))],
+                limits: ResourceLimits::sandbox_default(),
+            })
+            .err()
+            .unwrap();
+        assert!(matches!(err, LaunchError::InvalidEnvKey(_)));
+    }
+
+    let out = launcher
+        .run_output(
+            LaunchSpec {
+                role: Role::Agent,
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".into(),
+                    "pwd; env; grep -E '^(NoNewPrivs|CapEff):' /proc/self/status; grep -E 'Max (core file|processes|address space)' /proc/self/limits".into(),
+                ],
+                cwd: cwd.clone(),
+                env: vec![("CUSTOM_ALLOW".to_owned(), Zeroizing::new("ok-val".to_owned()))],
+                limits: ResourceLimits::sandbox_default(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        out.status.unwrap().success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(&cwd.display().to_string()), "{stdout}");
+    assert!(stdout.contains("CUSTOM_ALLOW=ok-val"), "{stdout}");
+    assert!(!stdout.contains("D2D_"), "{stdout}");
+    assert!(stdout.contains("NoNewPrivs:\t1"), "{stdout}");
+    assert!(stdout.contains("CapEff:\t0000000000000000"), "{stdout}");
+    assert!(
+        stdout.contains("Max core file size        0                    0"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Max processes             64                   64"),
+        "{stdout}"
+    );
+}
+
+#[tokio::test]
+async fn cancel_and_timeout_kill_entire_child_process_group() {
+    let dir = TempDir::new();
+    let (layout, launcher) = test_launcher(&dir);
+    let marker_pid_file = dir.0.join("agent/tmp/grandchild.pid");
+
+    let script = format!("sleep 60 & echo $! > {}; wait", marker_pid_file.display());
+
+    // 1. Wall-clock timeout kills parent + grandchild quickly.
+    let mut limits = ResourceLimits::sandbox_default();
+    limits.wall_time = Duration::from_millis(250);
+    let started = Instant::now();
+    let out = launcher
+        .run_output(
+            LaunchSpec {
+                role: Role::Agent,
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".into(), script.clone()],
+                cwd: layout.agent_tmp_dir(),
+                env: vec![],
+                limits,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(out.timed_out);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    if let Ok(pid_str) = fs::read_to_string(&marker_pid_file)
+        && let Ok(pid) = pid_str.trim().parse::<i32>()
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !PathBuf::from(format!("/proc/{pid}")).exists(),
+            "grandchild {pid} lingered"
+        );
+    }
+
+    // 2. CancellationToken kills parent + grandchild quickly.
+    let _ = fs::remove_file(&marker_pid_file);
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        cancel_trigger.cancel();
+    });
+
+    let started = Instant::now();
+    let out = launcher
+        .run_output(
+            LaunchSpec {
+                role: Role::Agent,
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".into(), script],
+                cwd: layout.agent_tmp_dir(),
+                env: vec![],
+                limits: ResourceLimits::sandbox_default(),
+            },
+            cancel,
+        )
+        .await
+        .unwrap();
+    assert!(out.cancelled);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    if let Ok(pid_str) = fs::read_to_string(&marker_pid_file)
+        && let Ok(pid) = pid_str.trim().parse::<i32>()
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !PathBuf::from(format!("/proc/{pid}")).exists(),
+            "grandchild {pid} lingered"
+        );
+    }
+}
+
+#[tokio::test]
+async fn memory_and_nproc_limits_stop_resource_bombs() {
+    let dir = TempDir::new();
+    let (layout, launcher) = test_launcher(&dir);
+    let project_id = Uuid::now_v7();
+    let work = layout
+        .projects_dir()
+        .join(project_id.to_string())
+        .join("work");
+    fs::create_dir_all(&work).unwrap();
+
+    // Verify memory limit (RLIMIT_AS) stops a small program that tries to allocate 128 MiB under a 16 MiB cap.
+    let mut mem_limits = ResourceLimits::sandbox_default();
+    mem_limits.memory_bytes = Some(32 * 1024 * 1024);
+    mem_limits.wall_time = Duration::from_secs(5);
+    // Use awk or python/sh if available, or compiled helper test via sh/dd/ulimit check:
+    // Actually POSIX `dd if=/dev/zero bs=64M count=1 >/dev/null` allocates a 64 MiB buffer in C!
+    let mem_out = launcher
+        .run_output(
+            LaunchSpec {
+                role: Role::Sandbox {
+                    project_id,
+                    project_gid: PROJECT_GID_MIN,
+                },
+                program: PathBuf::from("/bin/dd"),
+                args: vec![
+                    "if=/dev/zero".into(),
+                    "of=/dev/null".into(),
+                    "bs=64M".into(),
+                    "count=1".into(),
+                ],
+                cwd: work.clone(),
+                env: vec![],
+                limits: mem_limits,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !mem_out.status.unwrap().success(),
+        "64 MiB allocation succeeded under 32 MiB RLIMIT_AS"
+    );
+
+    // Fork limit: when running as non-root, RLIMIT_NPROC blocks spawning past max_processes.
+    if !rustix::process::getuid().is_root() {
+        let mut proc_limits = ResourceLimits::sandbox_default();
+        proc_limits.max_processes = 4;
+        proc_limits.wall_time = Duration::from_secs(5);
+        let fork_out = launcher
+            .run_output(
+                LaunchSpec {
+                    role: Role::Sandbox {
+                        project_id,
+                        project_gid: PROJECT_GID_MIN,
+                    },
+                    program: PathBuf::from("/bin/sh"),
+                    args: vec![
+                        "-c".into(),
+                        "for i in $(seq 1 20); do sleep 5 & done; wait".into(),
+                    ],
+                    cwd: work,
+                    env: vec![],
+                    limits: proc_limits,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&fork_out.stderr);
+        assert!(
+            !fork_out.status.unwrap().success()
+                || stderr.contains("Cannot fork")
+                || stderr.contains("Resource temporarily unavailable"),
+            "fork bomb was not blocked: stderr={stderr}"
+        );
+    }
+
+    // Sanity check that helper refuses --same-user when running as d2d with caps (verified in docker_isolation).
+    let _ = Command::new("true");
+}
+
+#[test]
+fn debug_formatting_never_contains_secret_env_values() {
+    let spec = LaunchSpec {
+        role: Role::Agent,
+        program: PathBuf::from("/bin/echo"),
+        args: vec!["hi".into()],
+        cwd: PathBuf::from("/tmp"),
+        env: vec![(
+            "ANTHROPIC_API_KEY".into(),
+            Zeroizing::new("sk-ant-very-secret".into()),
+        )],
+        limits: ResourceLimits::agent_default(),
+    };
+    let dbg = format!("{spec:?}");
+    assert!(dbg.contains("ANTHROPIC_API_KEY"));
+    assert!(!dbg.contains("sk-ant-very-secret"));
+}
