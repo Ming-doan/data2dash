@@ -6,7 +6,13 @@
     "useIgnoreFile": true
   },
   "files": {
-    "ignoreUnknown": true
+    "ignoreUnknown": true,
+    "includes": [
+      "**",
+      "!crates/server/.sqlx",
+      "!crates/server/openapi.json",
+      "!apps/web/src/api/schema.d.ts"
+    ]
   },
   "formatter": {
     "indentStyle": "space",
