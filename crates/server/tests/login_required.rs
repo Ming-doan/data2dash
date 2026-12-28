@@ -1,15 +1,17 @@
-//! Every operation of the API has its line here, public or behind the login. A new route fails
-//! this test until somebody has decided who may use it. The rights that a route needs can
-//! become more kinds of `Access`.
+//! Every operation of the API and every websocket has its line here, public or behind the
+//! login. A new one fails this test until somebody has decided who may use it. The rights that a
+//! route needs can become more kinds of `Access`.
 
 mod support;
 
 use axum::{
     body::Body,
     http::{Request, StatusCode, header},
+    routing::get,
 };
-use data2dash_server::app;
+use data2dash_server::{app, features};
 use sqlx::PgPool;
+use utoipa_axum::router::OpenApiRouter;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Access {
@@ -33,6 +35,8 @@ const ROUTES: &[(&str, &str, Access)] = &[
     ("GET", "/api/v1/auth/sessions", LoggedIn),
     ("DELETE", "/api/v1/auth/sessions", LoggedIn),
     ("DELETE", "/api/v1/auth/sessions/{id}", LoggedIn),
+    ("GET", "/ws/app", LoggedIn),
+    ("GET", "/ws/runner", Public),
 ];
 
 #[tokio::test]
@@ -43,12 +47,19 @@ async fn every_operation_is_listed() {
         .collect();
     let mut listed: Vec<_> = ROUTES
         .iter()
+        .filter(|(_, path, _)| path.starts_with("/api"))
         .map(|(method, path, _)| format!("{method} {path}"))
         .collect();
     served.sort();
     listed.sort();
 
     assert_eq!(served, listed, "add or remove the line in `ROUTES`");
+    let public_websockets: Vec<_> = ROUTES
+        .iter()
+        .filter(|(_, path, access)| path.starts_with("/ws") && *access == Public)
+        .map(|(_, path, _)| *path)
+        .collect();
+    assert_eq!(public_websockets, features::PUBLIC_WEBSOCKETS);
 }
 
 #[sqlx::test]
@@ -81,4 +92,16 @@ async fn only_public_routes_answer_without_a_login(db: PgPool) {
             );
         }
     }
+}
+
+#[sqlx::test]
+async fn a_plain_route_among_the_public_ones_needs_a_login(db: PgPool) {
+    let state = support::state(db);
+    let public = OpenApiRouter::new().route("/api/v1/plain", get(async || ()));
+    let api = features::guard(&state, public, OpenApiRouter::new());
+    let app = app::assemble(state, api);
+
+    let response = support::get(&app, "/api/v1/plain").await;
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }

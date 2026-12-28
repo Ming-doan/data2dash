@@ -21,7 +21,7 @@ Read the issue you work on. Decisions are in [issue #2](https://github.com/Ming-
 
 A feature is one folder in `crates/server/src/features/<name>/`. See `health` for queries and `about` for a route. More in [crates/server/README.md](crates/server/README.md).
 
-1. Routes: `mod.rs` has `pub fn routes() -> OpenApiRouter<AppState>`. Add `mod <name>;` and `.merge(<name>::routes())` in `private_routes` of `features/mod.rs`, which needs a login. Only routes that a visitor may use go in `public_routes`. List each operation in `crates/server/tests/login_required.rs`.
+1. Routes: `mod.rs` has `pub fn routes() -> OpenApiRouter<AppState>`. Add `mod <name>;` and `.merge(<name>::routes())` in `private_routes` of `features/mod.rs`, which needs a login. Only routes that a visitor may use go in `public_routes`. There, a route is public only if it is added with `.routes(routes!(..))`, or is a websocket named in `PUBLIC_WEBSOCKETS`. A plain `.route()` stays behind the login. List each operation and websocket in `crates/server/tests/login_required.rs`.
 2. OpenAPI entry: give each handler `#[utoipa::path]` with its full path (`/api/v1/...`) and add it with `.routes(routes!(handler))`. Types derive `ToSchema`. Then run `just gen`.
 3. Queries: in `queries.rs`, with the checked `sqlx::query!` macros. IDs are `Uuid::now_v7()`. Times are `time::OffsetDateTime`, RFC 3339 in JSON.
 4. Migration: a new file in `crates/server/migrations`. Then run `just sqlx-prepare`.

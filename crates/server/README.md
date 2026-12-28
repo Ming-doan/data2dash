@@ -52,7 +52,8 @@ All routes are under `/api/v1/auth`. The OpenAPI file has the exact bodies.
 
 - An account has no password before its address is proven, so nobody can prepare an account for somebody else. A confirmation that succeeds ends every other open link of the account.
 - Addresses are compared in lower case. Before the `@` only ASCII is accepted. The domain is stored in its IDNA ASCII form.
-- Routes are private unless `features/mod.rs` puts them in `public_routes`. The router refuses a visitor on the private ones, and `tests/login_required.rs` lists every operation.
+- Routes are private unless `features/mod.rs` puts them in `public_routes`. Even there, only an operation of the OpenAPI document or a websocket in `PUBLIC_WEBSOCKETS` is open to a visitor. `tests/login_required.rs` lists every operation and websocket.
+- `/ws/app` gets the events of the account that is logged in. `/ws/runner` needs no login and no `Origin`: the runner gateway checks each runner itself, and refuses all of them until runners can be paired.
 - A handler takes `CurrentUser` as an argument to learn who is logged in. A websocket also closes when `session_ended` returns, with code 1008.
 - The email links are `<D2D_PUBLIC_URL>/verify#token=…` and `<D2D_PUBLIC_URL>/reset-password#token=…`. The part after `#` reaches no server log.
 - Email is in the language of `Accept-Language`, English or Vietnamese.
