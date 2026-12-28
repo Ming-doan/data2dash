@@ -5,7 +5,7 @@ A runner belongs to one account. It proves this with a key that never leaves its
 ## For the owner of a runner
 
 1. Create a runner in the app. It shows a code such as `7Q2M-0XKD-93TB`. The code works once, for 10 minutes.
-2. Start the runner with the code in `D2D_PAIRING_CODE`. After that it needs no code. The setting may stay: a paired runner ignores it.
+2. Start the runner with the code in `D2D_PAIRING_CODE`. After that it needs no code. The setting may stay: a paired runner does not read it.
 3. Compare the fingerprint in the app with the one in the log of the runner, for example `XHF0-WNXX-FWTN-QMRG-4Q6N`. All 20 characters must be the same. Enter the first password only after that.
 
 | What you see                                           | What it means                                             | What to do                                                                                         |
@@ -71,7 +71,7 @@ The runner signs the address in its own setting `D2D_SERVER_URL`, never the one 
 | `revoked`              | The runner has the right key, but was revoked                                         | stops       |
 | `pairing_code_invalid` | The code is wrong, used, replaced or too old. The server does not say which           | stops       |
 | `identity_in_use`      | These keys were paired before with another code, also when that runner is revoked now | stops       |
-| `too_many_attempts`    | Too many codes were tried                                                             | tries again |
+| `too_many_attempts`    | Too many codes were tried from this address                                           | tries again |
 
 ## Signatures
 
@@ -107,16 +107,32 @@ The sealing key is an X25519 key for HPKE. Before the browser uses it:
 
 Both files are written once: to a draft, then to the disk, and only then they get their name. An existing file is never replaced, so the folder must be on a file system with hard links. The fingerprint in the files shows damage. A backup of the folder is as good as the runner itself, so keep it safe.
 
+A runner that is killed while it writes can leave a draft, with a private key in it. The next start removes it, but only when the real file is there. Then no draft can become that file any more.
+
 ## Rules
 
 - **A code** has 60 random bits. One statement in the database uses it up, so of two runners at the same moment only one gets it. The same runner may repeat its pairing with the same keys and the same code, because the answer can get lost.
-- **Attempts:** 10 at once from one address, then one every 30 seconds. All addresses together have 200 at once, then two each second. So a flood from many addresses can hold up new pairings, but never a runner that is paired. With 1,000 open codes, guessing at full speed needs millions of years for one hit.
-- **Revoke:** the server first writes it to the database, then closes the connection. A runner that is in the middle of its login is checked again after the server knows its connection. The row stays, so that the same keys can never be paired again.
+- **Attempts:** 10 at once from one address, then one every 30 seconds, right or wrong. An IPv6 address counts with its `/64` range. There is no limit for all addresses together, because a stranger with many addresses would use it up and keep everybody else from pairing. [Guessing a code](#guessing-a-code) says why none is needed.
+- **No browsers:** `/ws/runner` refuses every request with an `Origin` header, with status 403. Browsers always send it and runners never do. So no web page can try codes from the addresses of its visitors.
+- **Revoke:** the server first writes it to the database, then closes the connection. A runner that is in the middle of its login is checked again after the server knows its connection.
+- **Rows of revoked runners:** a runner that never paired is deleted. The row of a paired one stays until the account is deleted, on purpose: it is how the server knows the keys and refuses them forever. Such a row is small, and each one needs a new code and a real pairing.
 - **Two connections with the same keys:** the new one replaces the old one. If the program that was replaced comes back, both are alive. Then the list says `connected_twice` for five minutes, and so does the event for the browser.
 - **Deleting an account** deletes its runners from the table. Whoever does it calls `Runners::disconnect_account` afterwards. The call ends the open connections, and the check after the login refuses the rest. Run both in a task of their own, as `revoke_runner` does, because a browser that leaves cancels its request.
 
+## Guessing a code
+
+A code has 60 random bits, so there are 2^60 codes, about 1,150,000,000,000,000,000. Say that 1,000 codes are open at every moment, and that somebody with very many addresses tries 10,000 codes each second:
+
+- During the 10 minutes of a code, the chance to hit any of the 1,000 is about 5 in 1,000,000,000.
+- One hit takes about 3,650 years on average.
+
+A hit gives no access to data either. The runner of the owner is refused, and the app shows a fingerprint that is not in its log.
+
+The limit for each address keeps one sender from causing much work. It does not carry the security of the codes.
+
 ## Why not
 
+- **A limit for all addresses together:** it would be a switch with which any stranger can stop all pairings. When right codes pass such a limit, it protects nothing that the size of the codes does not protect already.
 - **A token after the pairing:** it would be a secret in a database that opens every runner.
 - **Client certificates or binding to the TLS connection:** TLS ends at the proxy in front of the server.
 - **A pairing that also proves the keys with the code (PAKE):** it would stop a proxy that swaps keys. With a simple form, the server would have to store something as good as the code. The stronger form has no well-kept library in Rust. The fingerprint covers this case.
