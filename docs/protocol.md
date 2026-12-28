@@ -98,21 +98,25 @@ Text messages are JSON objects with a `type`:
 
 Binary messages carry files and large results: one byte for the kind (1 for data, 2 for the last data), 16 bytes for the stream ID, then the data. A request has one stream in each direction, and the stream ID is the ID of the request. So a stream can never outlive its request. The output of a request ends with `done` or `failed`, its input with kind 2.
 
-After `cancel`, the answering side still sends `done` or `failed`. Only then is the place of the request free. Messages for an ID that is not open are ignored, because they can cross on the way.
+After `cancel`, the answering side still sends `done` or `failed`. Only then is the place of the request free.
+
+`done` or `failed` is the last message of a request. What still arrives for it is dropped: it does not reach the caller, does not change the result and takes no memory. The same holds for a request that was cancelled, ran out of time, or was never sent. This is not an error, because messages cross on the way: input can meet an early answer, and output can meet a cancel. The receiver also cannot tell a late message from one for an ID that it never knew. What came before the last message stays readable.
+
+Inside of a running request the rules are strict: data after the end of the input, more data than the window allows, or more credit than was used ends the connection.
 
 ## Limits
 
 They hold on both sides and are in `crates/protocol/src/limits.rs`.
 
-| What                                                  | Limit                 | Over it                                                         |
-| ----------------------------------------------------- | --------------------- | --------------------------------------------------------------- |
-| JSON message                                          | 256 KiB               | The request fails, or the connection ends if it was sent anyway |
-| Binary message                                        | 1 MiB with its header | The connection ends. Our engine sends pieces of 256 KiB         |
-| Open requests, each direction                         | 64                    | `CallError::Busy`, or the connection ends if it was sent anyway |
-| Unread events and data of one request, each direction | 2 MiB                 | The sender waits. The connection ends if it was sent anyway     |
-| Unread events and data of one connection              | 16 MiB                | The request with the most unread data fails with `TooSlow`      |
-| Waiting to be written                                 | 2 MiB                 | The sender waits                                                |
-| One write to the network                              | 60 seconds            | The connection ends                                             |
+| What                                                  | Limit                 | Over it                                                                                         |
+| ----------------------------------------------------- | --------------------- | ----------------------------------------------------------------------------------------------- |
+| JSON message                                          | 256 KiB               | The request fails, or the connection ends if it was sent anyway                                 |
+| Binary message                                        | 1 MiB with its header | The connection ends. Our engine sends pieces of 256 KiB                                         |
+| Open requests, each direction                         | 64                    | `CallError::Busy`, or the connection ends if it was sent anyway                                 |
+| Unread events and data of one request, each direction | 2 MiB                 | The sender waits. The connection ends if it was sent anyway                                     |
+| Unread events and data of one connection              | 16 MiB                | The request with the most unread data fails with `TooSlow`, even if its answer is there already |
+| Waiting to be written                                 | 2 MiB                 | The sender waits                                                                                |
+| One write to the network                              | 60 seconds            | The connection ends                                                                             |
 
 An event or a piece of data counts with its size, but at least 1 KiB. The reader gives credit back after it has read a quarter of the window.
 

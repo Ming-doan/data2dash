@@ -59,6 +59,12 @@ pub enum Next<E> {
 }
 
 impl Asked {
+    /// Only then the other side may send something for it. A final message ends the request, and
+    /// what comes after it is dropped, although the reader may still take what came before.
+    fn is_running(&self) -> bool {
+        self.sent && self.open
+    }
+
     /// Drops what is unread. The first outcome counts.
     fn finish(&mut self, outcome: Outcome) -> usize {
         self.credit.close();
@@ -102,6 +108,7 @@ impl Table {
         Ok(credit)
     }
 
+    /// Called right before the request leaves, so that no answer can come earlier.
     pub fn mark_sent(&mut self, id: Uuid) {
         if let Some(asked) = self.asked.get_mut(&id) {
             asked.sent = true;
@@ -131,7 +138,7 @@ impl Table {
             return false;
         }
         self.unread -= asked.finish(Err(error));
-        asked.sent && asked.open
+        asked.is_running()
     }
 
     /// Nobody waits for the outcome any more. Returns whether the other side must be told.
@@ -153,7 +160,7 @@ impl Table {
 
     /// The final message of the other side.
     pub fn finished(&mut self, id: Uuid, outcome: Outcome) {
-        let Some(asked) = self.asked.get_mut(&id).filter(|asked| asked.open) else {
+        let Some(asked) = running(&mut self.asked, id) else {
             return;
         };
         asked.open = false;
@@ -234,10 +241,15 @@ impl Table {
     }
 }
 
-/// Streams in both directions. An unknown ID belongs to a request that has just ended.
+fn running(asked: &mut HashMap<Uuid, Asked>, id: Uuid) -> Option<&mut Asked> {
+    asked.get_mut(&id).filter(|asked| asked.is_running())
+}
+
+/// Streams in both directions. What belongs to no running request is dropped, because messages
+/// cross on the way with a cancel or an early answer.
 impl Table {
     pub fn event(&mut self, id: Uuid, data: Box<RawValue>) -> Result<Option<Uuid>, Violation> {
-        if let Some(asked) = self.asked.get_mut(&id) {
+        if let Some(asked) = running(&mut self.asked, id) {
             self.unread += asked.inbox.put(Received::Event(data))?;
         }
         Ok(self.make_room())
@@ -245,10 +257,10 @@ impl Table {
 
     pub fn data(&mut self, id: Uuid, data: Bytes, last: bool) -> Result<Option<Uuid>, Violation> {
         let is_empty_end = last && data.is_empty();
-        let inbox = if let Some(asked) = self.asked.get_mut(&id) {
+        let inbox = if let Some(asked) = running(&mut self.asked, id) {
             Some(&mut asked.inbox)
         } else if let Some(served) = self.served.get_mut(&id) {
-            if served.input_ended {
+            if served.input_ended && served.stopped.is_none() {
                 return Err(Violation::WrongPlace("data"));
             }
             served.input_ended = last;
@@ -267,11 +279,14 @@ impl Table {
     }
 
     pub fn credit(&mut self, id: Uuid, bytes: u64) -> Result<(), Violation> {
-        let credit = match (self.asked.get(&id), self.served.get(&id)) {
+        let credit = match (running(&mut self.asked, id), self.served.get(&id)) {
             (Some(asked), _) => &asked.credit,
             (_, Some(served)) => &served.credit,
             _ => return Ok(()),
         };
+        if credit.is_closed() {
+            return Ok(());
+        }
         // Checked first, because a semaphore panics when it gets too much.
         let bytes = usize::try_from(bytes).map_err(|_| Violation::TooMuchCredit)?;
         if bytes > WINDOW_BYTES - credit.available_permits().min(WINDOW_BYTES) {
@@ -313,4 +328,32 @@ impl Table {
 
 pub fn cancelled() -> Failure {
     Failure::new(Failure::CANCELLED, "the request was cancelled")
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::value::to_raw_value;
+
+    use super::*;
+
+    #[test]
+    fn nothing_is_accepted_for_a_request_that_was_not_sent() {
+        let mut table = Table::default();
+        let id = Uuid::now_v7();
+        let credit = table.ask(id).unwrap();
+        let json = || to_raw_value(&1).unwrap();
+
+        table.event(id, json()).unwrap();
+        table.data(id, Bytes::from_static(b"early"), false).unwrap();
+        table.credit(id, u64::MAX).unwrap();
+        table.finished(id, Ok(json()));
+
+        assert!(matches!(table.next_of_asked(id), Next::Wait(_)));
+        assert_eq!(credit.available_permits(), WINDOW_BYTES);
+        assert_eq!((table.open, table.unread), (1, 0));
+
+        table.mark_sent(id);
+        table.finished(id, Ok(json()));
+        assert!(matches!(table.next_of_asked(id), Next::End(Ok(_))));
+    }
 }

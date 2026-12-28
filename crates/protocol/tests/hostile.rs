@@ -5,13 +5,13 @@ mod support;
 use std::{sync::Arc, time::Duration};
 
 use data2dash_protocol::{
-    CallError, Handlers, Incoming,
+    Call, CallError, Failure, Handlers, Incoming, Item, Peer,
     limits::{MAX_OPEN_REQUESTS, MAX_TEXT_BYTES, WINDOW_BYTES},
     message::Violation,
     peer::Ended,
     transport::Frame,
 };
-use support::{Double, MINUTE, Raw, Wait, against_raw, double, soon};
+use support::{Count, Double, MINUTE, Raw, Wait, against_raw, double, soon};
 use tokio::{task::JoinHandle, time::Instant};
 use uuid::Uuid;
 
@@ -45,14 +45,10 @@ async fn violation(ended: JoinHandle<Ended>) -> Violation {
 async fn still_works(raw: &mut Raw) {
     let id = Uuid::now_v7();
     raw.send(request(id, "test.double")).await;
-    loop {
-        let message = soon(raw.receive()).await;
-        if message["id"] == id.to_string() {
-            assert_eq!(message["type"], "done");
-            assert_eq!(message["answer"], 2);
-            return;
-        }
-    }
+    let message = soon(raw.receive()).await;
+    assert_eq!(message["id"], id.to_string(), "{message}");
+    assert_eq!(message["type"], "done");
+    assert_eq!(message["answer"], 2);
 }
 
 #[tokio::test]
@@ -177,6 +173,171 @@ async fn messages_for_finished_requests_are_ignored() {
     raw.send_binary(data(id, 100)).await;
 
     still_works(&mut raw).await;
+}
+
+/// Everything that the answering side can send for a request.
+async fn send_all_kinds(raw: &Raw, id: Uuid, bytes: usize) {
+    raw.send(format!(r#"{{"type":"event","id":"{id}","data":999}}"#))
+        .await;
+    raw.send_binary(data(id, bytes)).await;
+    raw.send(format!(
+        r#"{{"type":"credit","id":"{id}","bytes":9999999}}"#
+    ))
+    .await;
+    raw.send(format!(r#"{{"type":"done","id":"{id}","answer":999}}"#))
+        .await;
+    raw.send(format!(
+        r#"{{"type":"failed","id":"{id}","error":{{"code":"late"}}}}"#
+    ))
+    .await;
+}
+
+/// Opens a request and returns its ID as the other side sees it.
+async fn open(peer: &Peer, raw: &mut Raw) -> (Call<Count>, Uuid) {
+    let call = peer.call(Count::default(), MINUTE).await.unwrap();
+    let id = soon(raw.receive()).await["id"].as_str().unwrap().parse();
+    (call, id.unwrap())
+}
+
+#[tokio::test]
+async fn nothing_after_the_final_message_reaches_the_caller() {
+    let failed = CallError::Failed(Failure::new("own", ""));
+    let endings = [
+        (r#""type":"done","answer":"42""#, Ok("42".to_owned())),
+        (r#""type":"failed","error":{"code":"own"}"#, Err(failed)),
+    ];
+    for (ending, expected) in endings {
+        let (peer, mut raw, _ended) = against_raw(handlers());
+        let (call, id) = open(&peer, &mut raw).await;
+
+        raw.send(format!(r#"{{"type":"event","id":"{id}","data":1}}"#))
+            .await;
+        raw.send(format!(r#"{{"id":"{id}",{ending}}}"#)).await;
+        send_all_kinds(&raw, id, 100).await;
+        still_works(&mut raw).await;
+
+        // What came before is still there, and nothing else.
+        assert_eq!(call.next().await, Ok(Some(Item::Event(1))));
+        assert_eq!(call.next().await.err(), expected.clone().err());
+        assert_eq!(call.answer().await, expected);
+    }
+}
+
+#[tokio::test]
+async fn data_after_the_final_message_takes_no_memory_and_no_answer() {
+    let (peer, mut raw, _ended) = against_raw(handlers());
+    let mut calls = Vec::new();
+    // Together more than one connection may have unread.
+    for _ in 0..20 {
+        let (call, id) = open(&peer, &mut raw).await;
+        raw.send(format!(r#"{{"type":"done","id":"{id}","answer":"42"}}"#))
+            .await;
+        for _ in 0..3 {
+            raw.send_binary(data(id, WINDOW_BYTES / 2 - 17)).await;
+        }
+        calls.push(call);
+    }
+    still_works(&mut raw).await;
+
+    for call in calls {
+        assert_eq!(call.next().await, Ok(None));
+        assert_eq!(call.answer().await, Ok("42".to_owned()));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_reaches_a_request_that_was_cancelled_or_ran_out_of_time() {
+    let (peer, mut raw, _ended) = against_raw(handlers());
+
+    let (cancelled, id) = open(&peer, &mut raw).await;
+    drop(cancelled);
+    assert_eq!(raw.receive().await["type"], "cancel");
+    // More than the window, because it crosses with the cancel message.
+    for _ in 0..3 {
+        raw.send_binary(data(id, WINDOW_BYTES / 2)).await;
+    }
+    send_all_kinds(&raw, id, 100).await;
+    send_all_kinds(&raw, id, 100).await;
+    still_works(&mut raw).await;
+
+    let late = peer.call(Count::default(), Duration::from_secs(2)).await;
+    let late = late.unwrap();
+    let id = raw.receive().await["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(late.next().await, Err(CallError::DeadlineExceeded));
+    assert_eq!(raw.receive().await["type"], "cancel");
+    raw.send_binary(data(id, 100)).await;
+    raw.send(format!(r#"{{"type":"done","id":"{id}","answer":"42"}}"#))
+        .await;
+    send_all_kinds(&raw, id, 100).await;
+    still_works(&mut raw).await;
+    assert_eq!(late.answer().await, Err(CallError::DeadlineExceeded));
+}
+
+/// The answering side: input can cross with its final message.
+#[tokio::test]
+async fn input_after_the_final_message_is_dropped() {
+    let (_peer, mut raw, ended) = against_raw(handlers());
+
+    for kind in ["test.double", "future.kind"] {
+        let id = Uuid::now_v7();
+        raw.send(request(id, kind)).await;
+        let last = soon(raw.receive()).await;
+        assert!(last["type"] == "done" || last["type"] == "failed");
+
+        for _ in 0..3 {
+            raw.send_binary(data(id, WINDOW_BYTES / 2)).await;
+        }
+        let end = [&[2][..], id.as_bytes()].concat();
+        raw.send_binary(end.clone()).await;
+        raw.send_binary(end).await;
+        raw.send(format!(
+            r#"{{"type":"credit","id":"{id}","bytes":9999999}}"#
+        ))
+        .await;
+        raw.send(format!(r#"{{"type":"cancel","id":"{id}"}}"#))
+            .await;
+        // `still_works` fails when anything else is sent for the request.
+        still_works(&mut raw).await;
+    }
+    assert!(!ended.is_finished());
+}
+
+/// The answering side: the handler has to stop, but its final message is not there yet.
+#[tokio::test(start_paused = true)]
+async fn input_for_a_request_that_was_cancelled_or_ran_out_of_time_is_dropped() {
+    let stubborn = Handlers::new()
+        .on(|request: Double, _| double(request))
+        .on(async |_: Wait, _| std::future::pending().await);
+    let (_peer, mut raw, _ended) = against_raw(stubborn);
+
+    for code in ["cancelled", "deadline_exceeded"] {
+        let id = Uuid::now_v7();
+        if code == "cancelled" {
+            raw.send(request(id, "test.wait")).await;
+            raw.send(format!(r#"{{"type":"cancel","id":"{id}"}}"#))
+                .await;
+        } else {
+            raw.send(request(id, "test.wait").replace("60000", "1000"))
+                .await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        for _ in 0..3 {
+            raw.send_binary(data(id, WINDOW_BYTES / 2)).await;
+        }
+        let end = [&[2][..], id.as_bytes()].concat();
+        raw.send_binary(end.clone()).await;
+        raw.send_binary(end).await;
+        raw.send(format!(
+            r#"{{"type":"credit","id":"{id}","bytes":9999999}}"#
+        ))
+        .await;
+        // The place of the request is still taken, so this answer comes first.
+        still_works(&mut raw).await;
+
+        let last = raw.receive().await;
+        assert_eq!(last["id"], id.to_string());
+        assert_eq!(last["error"]["code"], code);
+    }
 }
 
 #[tokio::test]

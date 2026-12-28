@@ -58,11 +58,10 @@ impl<R: Request> Call<R> {
     }
 
     pub(super) async fn open(&self, text: String) -> Result<(), CallError> {
-        match timeout_at(self.deadline, self.shared.outbox.send(Frame::Text(text))).await {
-            Ok(Ok(())) => {
-                self.shared.table().mark_sent(self.id);
-                Ok(())
-            }
+        let mark_sent = || self.shared.table().mark_sent(self.id);
+        let sending = self.shared.outbox.send_after(Frame::Text(text), mark_sent);
+        match timeout_at(self.deadline, sending).await {
+            Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => Err(CallError::Disconnected),
             Err(_) => Err(CallError::DeadlineExceeded),
         }
