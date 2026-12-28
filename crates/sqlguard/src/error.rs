@@ -7,13 +7,17 @@ use thiserror::Error;
 pub enum ErrorCode {
     /// Input was empty or contained only whitespace/comments/semicolons.
     EmptyQuery,
-    /// SQL tokenizer failed.
+    /// Input exceeded byte length, token count, nesting depth, or operator chain limits.
+    LimitExceeded,
+    /// Disallowed character (control char, NUL, non-ASCII whitespace, or non-ASCII outside literals).
+    DisallowedCharacter,
+    /// SQL tokenizer failed or encountered ambiguous/unterminated lexical syntax.
     TokenizeError,
     /// SQL parser failed.
     ParseError,
     /// More than one SQL statement was supplied.
     MultipleStatements,
-    /// Disallowed comment syntax such as MySQL version comments or optimizer hints.
+    /// Disallowed comment syntax such as executable comments, optimizer hints, or ambiguous comments.
     DisallowedComment,
     /// Top-level statement was not a `SELECT` / `WITH ... SELECT` query.
     DisallowedStatement,
@@ -29,11 +33,11 @@ pub enum ErrorCode {
     IntoOutfile,
     /// Row locking clause (`FOR UPDATE`, `FOR SHARE`) is disallowed.
     LockingClause,
-    /// Disallowed table factor or file/URL replacement scan.
+    /// Disallowed table factor, non-plain table source, or file/URL replacement scan.
     DisallowedTableFactor,
     /// Table-valued function is not on the dialect allow-list.
     DisallowedTableFunction,
-    /// Function is on the dialect deny-list.
+    /// Function is not on the dialect allow-list (or used via disallowed field-call syntax).
     DisallowedFunction,
     /// Disallowed expression kind.
     DisallowedExpr,
@@ -51,6 +55,8 @@ impl ErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::EmptyQuery => "empty_query",
+            Self::LimitExceeded => "limit_exceeded",
+            Self::DisallowedCharacter => "disallowed_character",
             Self::TokenizeError => "tokenize_error",
             Self::ParseError => "parse_error",
             Self::MultipleStatements => "multiple_statements",
@@ -77,6 +83,8 @@ impl ErrorCode {
     pub const fn message_key(self) -> &'static str {
         match self {
             Self::EmptyQuery => "sqlguard.error.empty_query",
+            Self::LimitExceeded => "sqlguard.error.limit_exceeded",
+            Self::DisallowedCharacter => "sqlguard.error.disallowed_character",
             Self::TokenizeError => "sqlguard.error.tokenize_error",
             Self::ParseError => "sqlguard.error.parse_error",
             Self::MultipleStatements => "sqlguard.error.multiple_statements",
@@ -155,27 +163,12 @@ impl GuardError {
                 Self::at_location(ErrorCode::ParseError, loc, msg.clone())
             }
             ParserError::RecursionLimitExceeded => Self::at_location(
-                ErrorCode::ParseError,
+                ErrorCode::LimitExceeded,
                 Location::new(1, 1),
                 "SQL nesting depth exceeds limit",
             ),
         }
     }
-}
-
-/// Computes the 1-based end location of `sql` for EOF error fallback.
-pub(crate) fn eof_location(sql: &str) -> Location {
-    let mut line = 1_u64;
-    let mut column = 1_u64;
-    for ch in sql.chars() {
-        if ch == '\n' {
-            line += 1;
-            column = 1;
-        } else {
-            column += 1;
-        }
-    }
-    Location::new(line, column)
 }
 
 /// Extracts `Line: X, Column: Y` from sqlparser's `Location::Display` suffix.
