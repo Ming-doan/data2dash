@@ -6,20 +6,63 @@ One program that serves the API, the websockets and the built web app.
 
 All settings are environment variables.
 
-| Variable                             | Required | Meaning                                                                                        |
-| ------------------------------------ | -------- | ---------------------------------------------------------------------------------------------- |
-| `D2D_DATABASE_URL`                   | yes      | PostgreSQL 18                                                                                  |
-| `D2D_PUBLIC_URL`                     | yes      | The one public address. The `Origin` check uses it. With `https`, the server sends HSTS        |
-| `D2D_LISTEN_ADDR`                    | no       | Default `127.0.0.1:8081`. In a container use `0.0.0.0` and a port                              |
-| `D2D_WEB_DIR`                        | no       | Folder of the built web app (`apps/web/dist`). Without it, only the API is served              |
-| `D2D_TRUSTED_PROXIES`                | no       | Comma-separated addresses and ranges of the reverse proxies in front of the server             |
-| `D2D_APP_SOCKETS_MAX`                | no       | Open `/ws/app` websockets in total, default `1000`                                             |
-| `D2D_APP_SOCKETS_MAX_PER_ADDRESS`    | no       | Open `/ws/app` websockets from one visitor address, default `100`                              |
-| `D2D_RUNNER_SOCKETS_MAX`             | no       | Open `/ws/runner` websockets in total, default `1000`                                          |
-| `D2D_RUNNER_SOCKETS_MAX_PER_ADDRESS` | no       | Open `/ws/runner` websockets from one address, default `20`                                    |
-| `D2D_LOG`                            | no       | Log levels, default `info`. Libraries never log below `info`, because they would write secrets |
+| Variable                             | Required | Meaning                                                                                                |
+| ------------------------------------ | -------- | ------------------------------------------------------------------------------------------------------ |
+| `D2D_DATABASE_URL`                   | yes      | PostgreSQL 18                                                                                          |
+| `D2D_PUBLIC_URL`                     | yes      | The one public address. The `Origin` check and email links use it. With `https`, the server sends HSTS |
+| `D2D_SMTP_HOST`                      | yes      | Mail server                                                                                            |
+| `D2D_SMTP_FROM`                      | yes      | Sender of all email, such as `Data2Dash <no-reply@example.com>`                                        |
+| `D2D_SMTP_TLS`                       | no       | `starttls` (default), `tls` or `none`                                                                  |
+| `D2D_SMTP_PORT`                      | no       | Default 587 with `starttls`, 465 with `tls`, 25 with `none`                                            |
+| `D2D_SMTP_USERNAME`                  | no       | Login at the mail server. Needs a password and TLS                                                     |
+| `D2D_SMTP_PASSWORD`                  | no       | Password or API key at the mail server                                                                 |
+| `D2D_SIGNUP`                         | no       | `closed` (default) or `open`: who may register                                                         |
+| `D2D_SIGNUP_ALLOWED_EMAILS`          | no       | Comma-separated addresses that may register while sign-up is closed                                    |
+| `D2D_LISTEN_ADDR`                    | no       | Default `127.0.0.1:8081`. In a container use `0.0.0.0` and a port                                      |
+| `D2D_WEB_DIR`                        | no       | Folder of the built web app (`apps/web/dist`). Without it, only the API is served                      |
+| `D2D_TRUSTED_PROXIES`                | no       | Comma-separated addresses and ranges of the reverse proxies in front of the server                     |
+| `D2D_APP_SOCKETS_MAX`                | no       | Open `/ws/app` websockets in total, default `1000`                                                     |
+| `D2D_APP_SOCKETS_MAX_PER_ADDRESS`    | no       | Open `/ws/app` websockets from one visitor address, default `100`                                      |
+| `D2D_APP_SOCKETS_MAX_PER_ACCOUNT`    | no       | Open `/ws/app` websockets of one account, default `20`                                                 |
+| `D2D_RUNNER_SOCKETS_MAX`             | no       | Open `/ws/runner` websockets in total, default `1000`                                                  |
+| `D2D_RUNNER_SOCKETS_MAX_PER_ADDRESS` | no       | Open `/ws/runner` websockets from one address, default `20`                                            |
+| `D2D_PASSWORD_HASHES_MAX`            | no       | Passwords hashed at the same time, each with 19 MiB. Default: the cores, at most `4`                   |
+| `D2D_LOG`                            | no       | Log levels, default `info`. Libraries never log below `info`, because they would write secrets         |
 
 The server stops at start when a required value is missing or wrong. It applies the migrations before it listens.
+
+## Accounts
+
+All routes are under `/api/v1/auth`. The OpenAPI file has the exact bodies.
+
+| Route                   | Login | What it does                                                |
+| ----------------------- | ----- | ----------------------------------------------------------- |
+| `POST /register`        | no    | Takes an address and emails a confirmation link             |
+| `POST /verify`          | no    | Takes the token and a password, confirms and logs in        |
+| `POST /resend`          | no    | Emails a new confirmation link                              |
+| `POST /login`           | no    | Starts a session and sets its cookie                        |
+| `POST /logout`          | no    | Ends the session of the cookie and clears it                |
+| `POST /forgot-password` | no    | Emails a link for a new password, or to confirm the address |
+| `POST /reset-password`  | no    | Sets the new password and ends all sessions                 |
+| `GET /me`               | yes   | The logged-in account                                       |
+| `POST /password`        | yes   | Changes the password and ends all other sessions            |
+| `GET /sessions`         | yes   | Lists the sessions                                          |
+| `DELETE /sessions`      | yes   | Ends all other sessions                                     |
+| `DELETE /sessions/{id}` | yes   | Ends one session                                            |
+
+- An account has no password before its address is proven, so nobody can prepare an account for somebody else. A confirmation that succeeds ends every other open link of the account.
+- Addresses are compared in lower case. Before the `@` only ASCII is accepted. The domain is stored in its IDNA ASCII form.
+- Routes are private unless `features/mod.rs` puts them in `public_routes`. Even there, only an operation of the OpenAPI document or a websocket in `PUBLIC_WEBSOCKETS` is open to a visitor. `tests/login_required.rs` lists every operation and websocket.
+- `/ws/app` gets the events of the account that is logged in. `/ws/runner` needs no login and no `Origin`: the runner gateway checks each runner itself, and refuses all of them until runners can be paired.
+- A handler takes `CurrentUser` as an argument to learn who is logged in. A websocket also closes when `session_ended` returns, with code 1008.
+- The email links are `<D2D_PUBLIC_URL>/verify#token=…` and `<D2D_PUBLIC_URL>/reset-password#token=…`. The part after `#` reaches no server log.
+- Email is in the language of `Accept-Language`, English or Vietnamese.
+- `register`, `resend` and `forgot-password` answer a valid address with `202`, also when they send nothing. So nobody learns which addresses have an account or may register.
+- The session cookie is `Secure`. Browsers accept it over `https` and on `http://localhost`, so a server on another plain `http` address cannot keep anyone logged in.
+
+## Requests that change data
+
+Every request under `/api` other than `GET`, `HEAD` and `OPTIONS` needs an `Origin` header equal to `D2D_PUBLIC_URL`. A route for programs that are not browsers must be kept out of this check.
 
 ## Visitor address behind a proxy
 
@@ -37,7 +80,12 @@ The peer is what the server sees. With a proxy on the host and the server in Doc
 
 - Request bodies: 1 MiB, unless a route sets its own `DefaultBodyLimit`.
 - API and websocket requests: 100 at once from one address, then 10 each second. An IPv6 address counts with its `/64` range.
-- `/ws/app`: at most 1000 open in total and 100 from one address, both settings. One more is refused before the upgrade with `too_many_connections`: status 429 for the address, 503 for the server. Raise the limit of one address for a large office behind one address, and check the limit of open files of the host when you raise the total.
+- Routes that take a password, a link token or an email address: 20 at once from one address, then one every 6 seconds.
+- Logins of one account: 10 at once from one network, then one every 90 seconds. After 100 attempts from all networks together, each network has 3, then one every 5 minutes. A network that has not tried yet can always log in.
+- Each of these limits for an account remembers 100,000 keys at most, and forgets idle ones each minute. A full limit forgets the keys that used the least, so a flood of new addresses locks nobody out.
+- Email to one address: `register`, `resend` and `forgot-password` each send 3 at once, then one every 20 minutes.
+- Passwords: 10 to 256 characters, and not on the list of common passwords. They are stored with argon2id.
+- `/ws/app`: at most 1000 open in total, 100 from one address and 20 of one account, all settings. One more is refused before the upgrade with `too_many_connections`: status 429 for the address or the account, 503 for the server. Raise the limit of one address for a large office behind one address, and check the limit of open files of the host when you raise the total.
 - `/ws/app`: messages from the browser up to 64 KiB, 64 messages or 1 MiB waiting for the browser. The server sends a ping and `{"type":"heartbeat"}` every 25 seconds, and drops a browser that is silent for 60 seconds.
 - `/ws/runner`: at most 1000 open in total and 20 from one address, both settings, refused in the same way. The limits inside of a connection are in [docs/protocol.md](../../docs/protocol.md#limits).
 
@@ -60,5 +108,5 @@ Server tests use `#[sqlx::test]`. It creates a new database for each test, appli
 
 Locally and in CI, one of these:
 
-- With Docker: `just test`. It starts the database of `deploy/docker-compose.dev.yml` and uses the address in `.env`, or the default of that file when there is no `.env`. CI needs nothing else.
-- With your own PostgreSQL, for example a CI service: set `DATABASE_URL` to it and `SQLX_OFFLINE=true`, then run `cargo test`.
+- With Docker: `just test`. It starts the database and Mailpit of `deploy/docker-compose.dev.yml` and uses the address and ports in `.env`, or the defaults of that file when there is no `.env`. CI needs nothing else.
+- With your own PostgreSQL, for example a CI service: set `DATABASE_URL` to it and `SQLX_OFFLINE=true`, then run `cargo test`. The account tests also need Mailpit, with its ports in `D2D_SMTP_PORT` and `D2D_MAIL_UI_PORT`.

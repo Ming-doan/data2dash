@@ -16,16 +16,18 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(60);
 /// Page scripts cannot see pings, so they watch for this message.
 const HEARTBEAT_MESSAGE: &str = r#"{"type":"heartbeat"}"#;
 
+/// Serves until the browser is gone, the server stops or `ended` returns: the login is over.
 pub async fn run(
     connection: WebSocket,
     outbox: Outbox,
     queued: mpsc::Receiver<Queued>,
     shutdown: CancellationToken,
+    ended: impl Future,
 ) {
     let (sink, stream) = connection.split();
 
     tokio::select! {
-        () = write(sink, queued, shutdown) => {}
+        () = write(sink, queued, shutdown, ended) => {}
         () = read(stream) => {}
         () = beat(&outbox) => {}
         () = outbox.overflowed() => tracing::warn!("a browser reads too slowly"),
@@ -36,17 +38,15 @@ async fn write(
     mut sink: impl Sink<Message> + Unpin,
     mut queued: mpsc::Receiver<Queued>,
     shutdown: CancellationToken,
+    ended: impl Future,
 ) {
+    tokio::pin!(ended);
     loop {
         let queued = tokio::select! {
-            () = shutdown.cancelled() => {
-                let goodbye = CloseFrame {
-                    code: close_code::AWAY,
-                    reason: "server stops".into(),
-                };
-                let _ = sink.send(Message::Close(Some(goodbye))).await;
-                return;
-            }
+            // A login that is over comes before the events that wait.
+            biased;
+            () = shutdown.cancelled() => return close(sink, close_code::AWAY, "server stops").await,
+            _ = &mut ended => return close(sink, close_code::POLICY, "session ended").await,
             queued = queued.recv() => queued,
         };
         let Some(Queued { message, _room }) = queued else {
@@ -56,6 +56,14 @@ async fn write(
             return;
         }
     }
+}
+
+async fn close(mut sink: impl Sink<Message> + Unpin, code: u16, reason: &'static str) {
+    let goodbye = CloseFrame {
+        code,
+        reason: reason.into(),
+    };
+    let _ = sink.send(Message::Close(Some(goodbye))).await;
 }
 
 /// The browser has nothing to say yet. Reading still answers its pings and close messages.
@@ -116,13 +124,43 @@ mod tests {
         let shutdown = CancellationToken::new();
         shutdown.cancel();
 
-        write(Box::pin(sink), queued, shutdown)
-            .now_or_never()
-            .unwrap();
+        write(
+            Box::pin(sink),
+            queued,
+            shutdown,
+            std::future::pending::<()>(),
+        )
+        .now_or_never()
+        .unwrap();
 
         assert!(matches!(
             sent.as_slice(),
             [Message::Close(Some(frame))] if frame.code == close_code::AWAY
+        ));
+    }
+
+    #[test]
+    fn the_end_of_a_session_comes_before_waiting_events() {
+        let mut sent = Vec::new();
+        let sink = futures_util::sink::unfold(&mut sent, |sent, message| async move {
+            sent.push(message);
+            Ok::<_, Infallible>(sent)
+        });
+        let (outbox, queued) = Outbox::new();
+        outbox.push(Message::text("event"));
+
+        write(
+            Box::pin(sink),
+            queued,
+            CancellationToken::new(),
+            std::future::ready(()),
+        )
+        .now_or_never()
+        .unwrap();
+
+        assert!(matches!(
+            sent.as_slice(),
+            [Message::Close(Some(frame))] if frame.code == close_code::POLICY
         ));
     }
 }

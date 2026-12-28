@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH expired AS (DELETE FROM sessions WHERE user_id = $2 AND expires_at <= now())\n         INSERT INTO sessions (id, user_id, token_hash, user_agent, expires_at)\n         SELECT $1, id, $4, $5, now() + make_interval(secs => $6)\n         FROM users WHERE id = $2 AND password_hash = $3\n         FOR SHARE",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Bytea",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cf7cd7225978e10da4d0d2615cbf89a74fbaf43bc2bd0a6196cfab3585573717"
+}

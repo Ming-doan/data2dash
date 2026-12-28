@@ -18,8 +18,9 @@ use axum::{Router, body::Body, extract::State, response::Response, routing::get}
 use data2dash_protocol::{Bytes, CallError, Handlers, Incoming, Item};
 use data2dash_server::{error::ApiError, state::AppState};
 use futures_util::StreamExt;
-use runner_support::{Flood, MINUTE, browser, connect, identity, known, start_with, test_runners};
+use runner_support::{Flood, MINUTE, browser, connect, identity, known, start_on, test_runners};
 use serde_json::json;
+use sqlx::PgPool;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -77,8 +78,8 @@ async fn download(
     Ok(Response::new(Body::from_stream(stream)))
 }
 
-#[tokio::test]
-async fn memory_stays_small_when_a_browser_does_not_read() {
+#[sqlx::test]
+async fn memory_stays_small_when_a_browser_does_not_read(db: PgPool) {
     let sent = Arc::new(AtomicUsize::new(0));
     let counted = sent.clone();
     let handlers = Handlers::new().on(move |_: Flood, incoming: Incoming<Flood>| {
@@ -95,7 +96,7 @@ async fn memory_stays_small_when_a_browser_does_not_read() {
     let runner_id = identity.runner_id;
     let route = get(move |state| download(state, runner_id));
     let api = Router::new().route("/api/v1/download", route);
-    let server = start_with(test_runners(), api).await;
+    let server = start_on(db, test_runners(), api).await;
     let _runner = connect(server.address, identity, handlers).await;
     known(&server.state, runner_id).await;
 
@@ -131,7 +132,7 @@ async fn memory_stays_small_when_a_browser_does_not_read() {
     assert!(grown() < 16 * MIB, "memory grew by {} bytes", grown());
 
     // A browser with live updates does not read them.
-    let mut browser = browser::open(server.address, identity.account_id).await;
+    let mut browser = browser::open(&server, identity.account_id).await;
     let grown = growth();
     let event = json!({ "type": "test", "text": "x".repeat(4000) });
     for number in 0..100_000 {

@@ -3,13 +3,7 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use axum::{
-    Router,
-    body::Body,
-    extract::Request as HttpRequest,
-    middleware::{Next, from_fn},
-    response::Response,
-};
+use axum::Router;
 use data2dash_protocol::{
     Failure, Handlers, Never, Peer, Request,
     handshake::{AuthChannel, HandshakeError},
@@ -22,11 +16,8 @@ use data2dash_runner::{
     credentials::Credentials,
 };
 use data2dash_server::{
-    app,
-    features::{
-        live::Viewer,
-        runners::{AuthError, RunnerAuth, RunnerIdentity, Runners},
-    },
+    app, features,
+    features::runners::{AuthError, RunnerAuth, RunnerIdentity, Runners},
     state::AppState,
 };
 use futures_util::future::BoxFuture;
@@ -48,8 +39,6 @@ pub const FAST: Timing = Timing {
     heartbeat: Duration::from_millis(200),
     silence: Duration::from_millis(700),
 };
-/// The header that names the account of a test browser.
-const ACCOUNT_HEADER: &str = "x-test-account";
 
 pub fn identity() -> RunnerIdentity {
     RunnerIdentity {
@@ -119,9 +108,13 @@ pub fn no_database() -> PgPool {
 }
 
 pub fn state(runners: Runners) -> AppState {
+    state_on(no_database(), runners)
+}
+
+fn state_on(db: PgPool, runners: Runners) -> AppState {
     AppState {
         runners,
-        ..support::state(no_database())
+        ..support::state(db)
     }
 }
 
@@ -137,17 +130,10 @@ impl Drop for TestServer {
     }
 }
 
-/// Serves the real routes and `api`. A header names the account of a browser.
+/// Serves the real routes and `api`.
 pub async fn serve(state: AppState, api: Router<AppState>, listener: TcpListener) -> TestServer {
-    async fn sign_in(mut request: HttpRequest<Body>, next: Next) -> Response {
-        if let Some(account) = request.headers().get(ACCOUNT_HEADER) {
-            let account_id = account.to_str().unwrap().parse().unwrap();
-            request.extensions_mut().insert(Viewer { account_id });
-        }
-        next.run(request).await
-    }
-    let (routes, _) = data2dash_server::features::routes().split_for_parts();
-    let app = app::assemble(state.clone(), routes.merge(api)).layer(from_fn(sign_in));
+    let routes = features::api(&state).merge(api);
+    let app = app::assemble(state.clone(), routes);
     let app = app.into_make_service_with_connect_info::<SocketAddr>();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -163,8 +149,13 @@ pub async fn start(runners: Runners) -> TestServer {
 }
 
 pub async fn start_with(runners: Runners, api: Router<AppState>) -> TestServer {
+    start_on(no_database(), runners, api).await
+}
+
+/// With a database, which browsers need for their login.
+pub async fn start_on(db: PgPool, runners: Runners, api: Router<AppState>) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    serve(state(runners), api, listener).await
+    serve(state_on(db, runners), api, listener).await
 }
 
 pub struct TestRunner {
@@ -245,15 +236,17 @@ pub mod browser {
 
     pub type Browser = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-    /// Opens `/ws/app`, signed in to an account.
-    pub async fn open(address: SocketAddr, account_id: Uuid) -> Browser {
-        let mut request = format!("ws://{address}/ws/app")
+    /// Opens `/ws/app` with a new session of the account.
+    pub async fn open(server: &TestServer, account_id: Uuid) -> Browser {
+        let token = Uuid::now_v7().to_string();
+        support::accounts::sign_in_as(&server.state.db, account_id, &token).await;
+        let mut request = format!("ws://{}/ws/app", server.address)
             .into_client_request()
             .unwrap();
         let headers = request.headers_mut();
         headers.insert("origin", HeaderValue::from_static(support::PUBLIC_URL));
-        let account = HeaderValue::from_str(&account_id.to_string()).unwrap();
-        headers.insert(ACCOUNT_HEADER, account);
+        let cookie = support::accounts::cookie(&token);
+        headers.insert("cookie", HeaderValue::from_str(&cookie).unwrap());
         connect_async(request).await.unwrap().0
     }
 }

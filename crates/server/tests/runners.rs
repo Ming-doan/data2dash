@@ -11,13 +11,18 @@ use data2dash_protocol::{
     version::Versions,
 };
 use data2dash_runner::client::Status;
-use data2dash_server::{error::ApiError, features::runners::RefuseAll, state::AppState};
+use data2dash_server::{
+    error::ApiError,
+    features::runners::{RefuseAll, RunnerIdentity},
+    state::AppState,
+};
 use futures_util::{SinkExt, StreamExt};
 use runner_support::{
     MINUTE, PATIENCE, TestServer, Wait, browser, client, connect, double, doubling, identity,
-    known, run, start, start_with, test_runners,
+    known, run, start, start_on, start_with, test_runners,
 };
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -81,28 +86,39 @@ async fn a_runner_answers_the_server() {
     assert_eq!(double(&server.state, identity.runner_id, 21).await, 42);
 }
 
-#[tokio::test]
-async fn browsers_of_the_account_see_runners_come_and_go() {
-    let server = start(test_runners()).await;
-    let identity = identity();
-    let mut mine = browser::open(server.address, identity.account_id).await;
-    let mut other = browser::open(server.address, runner_support::identity().account_id).await;
-
-    let runner = connect(server.address, identity, doubling()).await;
-    let status = |status| json!({ "type": "runner_status", "runner_id": identity.runner_id, "status": status });
-    assert_eq!(next_event(&mut mine).await, status("online"));
+/// Connects a runner of `owner` and takes it away again. Only the owner's browser hears of it.
+async fn assert_only_the_owner_is_told(
+    server: &TestServer,
+    owner: RunnerIdentity,
+    owners: &mut browser::Browser,
+    strangers: &mut browser::Browser,
+) {
+    let status =
+        |status| json!({ "type": "runner_status", "runner_id": owner.runner_id, "status": status });
+    let runner = connect(server.address, owner, doubling()).await;
+    assert_eq!(next_event(owners).await, status("online"));
     drop(runner);
-    assert_eq!(next_event(&mut mine).await, status("offline"));
-
-    let quiet = timeout(Duration::from_millis(200), other.next()).await;
+    assert_eq!(next_event(owners).await, status("offline"));
+    let quiet = timeout(Duration::from_millis(200), strangers.next()).await;
     assert!(quiet.is_err(), "another account got {quiet:?}");
 }
 
-#[tokio::test]
-async fn a_new_connection_replaces_the_old_one() {
-    let server = start(test_runners()).await;
+#[sqlx::test]
+async fn only_the_account_of_a_runner_sees_it_come_and_go(db: PgPool) {
+    let server = start_on(db, test_runners(), Router::new()).await;
+    let (ada, eve) = (identity(), identity());
+    let mut adas = browser::open(&server, ada.account_id).await;
+    let mut eves = browser::open(&server, eve.account_id).await;
+
+    assert_only_the_owner_is_told(&server, ada, &mut adas, &mut eves).await;
+    assert_only_the_owner_is_told(&server, eve, &mut eves, &mut adas).await;
+}
+
+#[sqlx::test]
+async fn a_new_connection_replaces_the_old_one(db: PgPool) {
+    let server = start_on(db, test_runners(), Router::new()).await;
     let identity = identity();
-    let mut browser = browser::open(server.address, identity.account_id).await;
+    let mut browser = browser::open(&server, identity.account_id).await;
     let (handlers, mut noticed) = waiting();
     let mut old = connect(server.address, identity, handlers).await;
     let peer = known(&server.state, identity.runner_id).await;
@@ -196,12 +212,12 @@ async fn introduce(socket: &mut Socket, hello: Value, identity: Value) -> Value 
     next_event(socket).await
 }
 
-#[tokio::test]
-async fn old_and_new_runners_are_served_or_asked_to_update() {
+#[sqlx::test]
+async fn old_and_new_runners_are_served_or_asked_to_update(db: PgPool) {
     let versions = Versions { min: 4, max: 5 };
-    let server = start(test_runners().with_versions(versions)).await;
+    let server = start_on(db, test_runners().with_versions(versions), Router::new()).await;
     let identity = identity();
-    let mut browser = browser::open(server.address, identity.account_id).await;
+    let mut browser = browser::open(&server, identity.account_id).await;
     let who = json!({
         "sum": 5, "runner_id": identity.runner_id, "account_id": identity.account_id
     });

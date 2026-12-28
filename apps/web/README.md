@@ -21,4 +21,4 @@ SolidJS 2 single-page application served by the Rust server in production and Vi
 
 - `pnpm --filter @data2dash/web run check:i18n`: fails on missing keys, unused keys, or mismatches between `en` and `vi`.
 - `pnpm --filter @data2dash/web build`: builds and verifies first-load compressed JavaScript stays under 200 KB.
-- `just test-e2e`: builds the web app and Rust server, starts PostgreSQL, and runs Playwright against the server.
+- `just test-e2e`: builds the web app and Rust server, starts PostgreSQL and Mailpit, and runs Playwright against the server.

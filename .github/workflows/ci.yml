@@ -263,6 +263,8 @@ jobs:
           docker run --detach --name server --network host \
             --env D2D_DATABASE_URL=postgres://data2dash:local-dev-only@127.0.0.1:5432/data2dash \
             --env D2D_PUBLIC_URL=http://localhost:8081 \
+            --env D2D_SMTP_HOST=mail.example.com \
+            --env D2D_SMTP_FROM=no-reply@example.com \
             data2dash-server:ci
           trap 'docker logs server' EXIT
           for _ in $(seq 30); do

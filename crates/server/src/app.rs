@@ -13,8 +13,8 @@ use tower::ServiceBuilder;
 
 use crate::{
     error::ApiError,
-    features::{self, health},
-    http::{client_ip, json_errors, rate_limit, request_log, security_headers, web},
+    features::{self, accounts, health},
+    http::{client_ip, json_errors, origin, rate_limit, request_log, security_headers, web},
     state::AppState,
 };
 
@@ -27,7 +27,7 @@ const API_REPLENISH: Duration = Duration::from_millis(100);
 const DRAIN_LIMIT: Duration = Duration::from_secs(8);
 
 pub fn router(state: AppState) -> Router {
-    let (api, _) = features::routes().split_for_parts();
+    let api = features::api(&state);
     assemble(state, api)
 }
 
@@ -48,7 +48,9 @@ pub fn assemble(state: AppState, api: Router<AppState>) -> Router {
         .layer(
             ServiceBuilder::new()
                 .layer(axum::middleware::map_response(no_store))
-                .layer(rate_limit::per_client(API_REPLENISH, API_BURST)),
+                .layer(rate_limit::per_client(API_REPLENISH, API_BURST))
+                .layer(from_fn_with_state(state.clone(), origin::require))
+                .layer(from_fn(accounts::renew_cookie)),
         );
 
     let mut app = Router::new().merge(api).merge(health::routes());

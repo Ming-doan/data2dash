@@ -66,13 +66,17 @@ fn forget_idle_visitors(config: &GovernorConfig<VisitorKey, NoOpMiddleware>) {
     });
 }
 
+/// The error of every limit on how often something may be done.
+pub fn too_many_requests(retry_after_seconds: u64) -> ApiError {
+    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited")
+        .with_details(json!({ "retry_after_seconds": retry_after_seconds }))
+}
+
 fn refuse(error: GovernorError) -> Response {
     let GovernorError::TooManyRequests { wait_time, headers } = error else {
         return ApiError::from_status(StatusCode::INTERNAL_SERVER_ERROR).into_response();
     };
-    let mut response = ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited")
-        .with_details(json!({ "retry_after_seconds": wait_time }))
-        .into_response();
+    let mut response = too_many_requests(wait_time).into_response();
     response.headers_mut().extend(headers.unwrap_or_default());
     response
 }

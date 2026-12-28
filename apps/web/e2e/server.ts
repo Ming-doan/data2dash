@@ -100,6 +100,12 @@ export async function startServer(options?: {
     D2D_DATABASE_URL: databaseUrl,
     D2D_LISTEN_ADDR: `127.0.0.1:${port}`,
     D2D_PUBLIC_URL: options?.publicOrigin ?? url,
+    // Email goes to Mailpit, which `just test-e2e` starts.
+    D2D_SMTP_HOST: '127.0.0.1',
+    D2D_SMTP_PORT: process.env.D2D_SMTP_PORT ?? '1025',
+    D2D_SMTP_TLS: 'none',
+    D2D_SMTP_FROM: 'no-reply@example.com',
+    D2D_SIGNUP: 'open',
   }
   if (options?.serveWebDir ?? true) {
     env.D2D_WEB_DIR = join(webDir, 'dist')
