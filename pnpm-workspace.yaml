@@ -6,3 +6,6 @@ permissions:
     skills: false
   "@solidjs/web":
     skills: false
+# openapi-typescript 7 still names only TypeScript 5 as its peer. `just gen` works with 6.
+overrides:
+  "openapi-typescript>typescript:peer": "^5.0.0 || ^6.0.0"

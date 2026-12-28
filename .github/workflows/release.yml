@@ -1,0 +1,308 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build images without pushing to GHCR or creating a release
+        type: boolean
+        required: true
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      owner: ${{ steps.meta.outputs.owner }}
+      push: ${{ steps.meta.outputs.push }}
+    steps:
+      - name: Validate release target and publish mode
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          OWNER: ${{ github.repository_owner }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          owner_lower="$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')"
+          echo "owner=${owner_lower}" >> "$GITHUB_OUTPUT"
+
+          is_main=false
+          is_tag=false
+          if [ "$REF" = "refs/heads/main" ]; then
+            is_main=true
+          elif [[ "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            is_tag=true
+          elif [[ "$REF" == refs/tags/* ]]; then
+            echo "Invalid release tag '$REF': expected vX.Y.Z or vX.Y.Z-prerelease." >&2
+            exit 1
+          fi
+          echo "is_tag=${is_tag}" >> "$GITHUB_OUTPUT"
+
+          if [ "$EVENT_NAME" = "push" ] || [ "$DRY_RUN" = "false" ]; then
+            if [ "$is_main" != "true" ] && [ "$is_tag" != "true" ]; then
+              echo "Publishing is only allowed from main or a valid version tag (got '$REF')." >&2
+              exit 1
+            fi
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify tagged commit is on main
+        if: steps.meta.outputs.push == 'true' && steps.meta.outputs.is_tag == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cmp_status="$(gh api "repos/${REPO}/compare/main...${SHA}" --jq '.status')"
+          if [ "$cmp_status" != "identical" ] && [ "$cmp_status" != "behind" ]; then
+            echo "Tagged commit ${SHA} is not on main (compare status: ${cmp_status}); refusing to release." >&2
+            exit 1
+          fi
+
+      - name: Wait for push CI workflow on main
+        if: steps.meta.outputs.push == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 80); do
+            runs_json="$(gh api "repos/${REPO}/actions/runs?head_sha=${SHA}&event=push&per_page=50" \
+              --jq '[.workflow_runs[] | select(.path == ".github/workflows/ci.yml" and .head_branch == "main")]')"
+            total="$(jq 'length' <<< "$runs_json")"
+            if [ "$total" -eq 0 ]; then
+              if [ "$i" -ge 12 ]; then
+                echo "No push CI workflow run on main found for ${SHA}; refusing to publish." >&2
+                exit 1
+              fi
+              sleep 15
+              continue
+            fi
+
+            succeeded="$(jq '[.[] | select(.status == "completed" and .conclusion == "success")] | length' <<< "$runs_json")"
+            if [ "$succeeded" -gt 0 ]; then
+              echo "Push CI workflow on main succeeded for ${SHA}."
+              exit 0
+            fi
+
+            pending="$(jq '[.[] | select(.status != "completed")] | length' <<< "$runs_json")"
+            if [ "$pending" -eq 0 ]; then
+              echo "Push CI workflow on main did not succeed for ${SHA}; refusing to publish." >&2
+              jq -r '.[] | "\(.id): status=\(.status) conclusion=\(.conclusion)"' <<< "$runs_json" >&2
+              exit 1
+            fi
+            sleep 15
+          done
+          echo "Timed out waiting for push CI workflow on main for ${SHA}." >&2
+          exit 1
+
+  build:
+    name: Build (${{ matrix.image }}, ${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [server, runner]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE_REPO: ghcr.io/${{ needs.prepare.outputs.owner }}/data2dash-${{ matrix.image }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        if: needs.prepare.outputs.push == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE_REPO }}
+          tags: |
+            type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push image by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/docker/${{ matrix.image }}/Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: ${{ needs.prepare.outputs.push == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE_REPO) || '' }}
+          provenance: ${{ needs.prepare.outputs.push == 'true' && 'mode=max' || 'false' }}
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
+
+      - name: Export digest
+        if: needs.prepare.outputs.push == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests/${{ matrix.image }}"
+          touch "${RUNNER_TEMP}/digests/${{ matrix.image }}/${DIGEST#sha256:}"
+
+      - name: Upload digest artifact
+        if: needs.prepare.outputs.push == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.image }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.image }}/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Publish multi-arch manifest (${{ matrix.image }})
+    needs: [prepare, build]
+    if: needs.prepare.outputs.push == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [server, runner]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE_REPO: ghcr.io/${{ needs.prepare.outputs.owner }}/data2dash-${{ matrix.image }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download platform digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/digests/${{ matrix.image }}
+          pattern: digests-${{ matrix.image }}-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE_REPO }}
+          tags: |
+            type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Create and push multi-arch manifest
+        id: manifest
+        env:
+          IMAGE_NAME: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          mapfile -t tags < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          if [ "${#tags[@]}" -eq 0 ]; then
+            echo "No tags generated for ref ${GITHUB_REF}."
+            exit 1
+          fi
+
+          tag_args=()
+          for t in "${tags[@]}"; do
+            tag_args+=(-t "$t")
+          done
+
+          src_args=()
+          for f in "${RUNNER_TEMP}/digests/${IMAGE_NAME}"/*; do
+            digest="$(basename "$f")"
+            src_args+=("${IMAGE_REPO}@sha256:${digest}")
+          done
+
+          docker buildx imagetools create "${tag_args[@]}" "${src_args[@]}"
+          primary_tag="${tags[0]}"
+          manifest_digest="$(docker buildx imagetools inspect "$primary_tag" --format '{{.Manifest.Digest}}')"
+          echo "digest=${manifest_digest}" >> "$GITHUB_OUTPUT"
+          docker buildx imagetools inspect "$primary_tag"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_REPO }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+
+  release:
+    name: Create GitHub release
+    needs: [prepare, merge]
+    if: needs.prepare.outputs.push == 'true' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create release for tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            args=(--generate-notes --verify-tag)
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+              args+=(--prerelease)
+            fi
+            gh release create "$GITHUB_REF_NAME" "${args[@]}"
+          fi

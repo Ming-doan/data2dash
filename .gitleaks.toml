@@ -1,0 +1,4 @@
+title = "Data2Dash gitleaks configuration"
+
+[extend]
+useDefault = true

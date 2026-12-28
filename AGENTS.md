@@ -6,6 +6,7 @@ Read the issue you work on. Decisions are in [issue #2](https://github.com/Ming-
 
 - `just setup`, `just dev`, `just check`, `just test`, `just fmt`
 - `just check` and `just test` must pass before a pull request.
+- `just gen` after an API change. `just sqlx-prepare` after a change of a query or a migration. Commit the files they write.
 
 ## Code
 
@@ -15,6 +16,26 @@ Read the issue you work on. Decisions are in [issue #2](https://github.com/Ming-
 - Shared Rust versions and lints go in the root `Cargo.toml`.
 - Dependency licences must be compatible with Apache-2.0.
 - Versions here may be newer than you know. Read the current docs first.
+
+## Add a server feature
+
+A feature is one folder in `crates/server/src/features/<name>/`. See `health` for queries and `about` for a route. More in [crates/server/README.md](crates/server/README.md).
+
+1. Routes: `mod.rs` has `pub fn routes() -> OpenApiRouter<AppState>`. Add `mod <name>;` and `.merge(<name>::routes())` in `features/mod.rs`.
+2. OpenAPI entry: give each handler `#[utoipa::path]` with its full path (`/api/v1/...`) and add it with `.routes(routes!(handler))`. Types derive `ToSchema`. Then run `just gen`.
+3. Queries: in `queries.rs`, with the checked `sqlx::query!` macros. IDs are `Uuid::now_v7()`. Times are `chrono::DateTime<Utc>`.
+4. Migration: a new file in `crates/server/migrations`. Then run `just sqlx-prepare`.
+5. Test: `crates/server/tests/<name>.rs` with `mod support;` and `#[sqlx::test]`. Each test gets its own new database.
+
+- Errors: return `ApiError`. Each new code needs the text `errors.<code>` in `en` and `vi`.
+- Visitor address: `Extension<ClientIp>`. Never read forwarded headers yourself.
+- A stricter rate limit: `.layer(rate_limit::per_client(..))` on your routes. A larger body: `DefaultBodyLimit::max(..)`.
+- Never log headers, bodies, query strings or tokens.
+- Shared state is a field of `AppState`. A setting is a field of `Config`, with the prefix `D2D_`.
+
+## Web pages and the Content-Security-Policy
+
+No inline scripts and no scripts from other sites. A script that must run before first paint, such as the theme, is a file in `apps/web/public` that `index.html` loads in `<head>`, for example `<script src="/theme.js"></script>`.
 
 ## Public repository
 

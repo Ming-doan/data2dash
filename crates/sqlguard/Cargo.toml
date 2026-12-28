@@ -12,9 +12,9 @@ workspace = true
 
 [dependencies]
 sqlparser = "0.64"
-thiserror = "2"
+thiserror = { workspace = true }
 
 [dev-dependencies]
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "mysql", "mysql-rsa", "tls-none"] }
 tokio = { workspace = true, features = ["rt", "macros"] }
