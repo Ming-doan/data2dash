@@ -24,7 +24,8 @@ jobs:
     name: Prepare release metadata
     runs-on: ubuntu-24.04
     permissions:
-      checks: read
+      actions: read
+      contents: read
     outputs:
       owner: ${{ steps.meta.outputs.owner }}
       push: ${{ steps.meta.outputs.push }}
@@ -51,6 +52,7 @@ jobs:
             echo "Invalid release tag '$REF': expected vX.Y.Z or vX.Y.Z-prerelease." >&2
             exit 1
           fi
+          echo "is_tag=${is_tag}" >> "$GITHUB_OUTPUT"
 
           if [ "$EVENT_NAME" = "push" ] || [ "$DRY_RUN" = "false" ]; then
             if [ "$is_main" != "true" ] && [ "$is_tag" != "true" ]; then
@@ -62,7 +64,21 @@ jobs:
             echo "push=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Wait for ci-ok check on commit
+      - name: Verify tagged commit is on main
+        if: steps.meta.outputs.push == 'true' && steps.meta.outputs.is_tag == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cmp_status="$(gh api "repos/${REPO}/compare/main...${SHA}" --jq '.status')"
+          if [ "$cmp_status" != "identical" ] && [ "$cmp_status" != "behind" ]; then
+            echo "Tagged commit ${SHA} is not on main (compare status: ${cmp_status}); refusing to release." >&2
+            exit 1
+          fi
+
+      - name: Wait for push CI workflow on main
         if: steps.meta.outputs.push == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -71,29 +87,33 @@ jobs:
         run: |
           set -euo pipefail
           for i in $(seq 1 80); do
-            json="$(gh api "repos/${REPO}/commits/${SHA}/check-runs?check_name=ci-ok")"
-            count="$(jq -r '.total_count' <<< "$json")"
-            if [ "$count" -eq 0 ]; then
-              if [ "$i" -ge 8 ]; then
-                echo "No ci-ok check run found for ${SHA}; refusing to publish." >&2
+            runs_json="$(gh api "repos/${REPO}/actions/runs?head_sha=${SHA}&event=push&per_page=50" \
+              --jq '[.workflow_runs[] | select(.path == ".github/workflows/ci.yml" and .head_branch == "main")]')"
+            total="$(jq 'length' <<< "$runs_json")"
+            if [ "$total" -eq 0 ]; then
+              if [ "$i" -ge 12 ]; then
+                echo "No push CI workflow run on main found for ${SHA}; refusing to publish." >&2
                 exit 1
               fi
               sleep 15
               continue
             fi
-            status="$(jq -r '.check_runs[0].status' <<< "$json")"
-            conclusion="$(jq -r '.check_runs[0].conclusion' <<< "$json")"
-            if [ "$status" = "completed" ]; then
-              if [ "$conclusion" = "success" ]; then
-                echo "ci-ok passed for ${SHA}."
-                exit 0
-              fi
-              echo "ci-ok concluded with '${conclusion}' for ${SHA}; refusing to publish." >&2
+
+            succeeded="$(jq '[.[] | select(.status == "completed" and .conclusion == "success")] | length' <<< "$runs_json")"
+            if [ "$succeeded" -gt 0 ]; then
+              echo "Push CI workflow on main succeeded for ${SHA}."
+              exit 0
+            fi
+
+            pending="$(jq '[.[] | select(.status != "completed")] | length' <<< "$runs_json")"
+            if [ "$pending" -eq 0 ]; then
+              echo "Push CI workflow on main did not succeed for ${SHA}; refusing to publish." >&2
+              jq -r '.[] | "\(.id): status=\(.status) conclusion=\(.conclusion)"' <<< "$runs_json" >&2
               exit 1
             fi
             sleep 15
           done
-          echo "Timed out waiting for ci-ok on ${SHA}." >&2
+          echo "Timed out waiting for push CI workflow on main for ${SHA}." >&2
           exit 1
 
   build:
