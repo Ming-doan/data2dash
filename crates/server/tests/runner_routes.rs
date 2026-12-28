@@ -34,11 +34,8 @@ async fn a_runner_is_created_renamed_and_revoked(db: PgPool) {
     assert_eq!(renamed["name"], "Server");
     assert_eq!(owner.list().await, [renamed]);
 
-    // A second time is fine, for a browser that missed the answer.
-    for _ in 0..2 {
-        let (status, _) = owner.request(Method::DELETE, &path, None).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
-    }
+    let (status, _) = owner.request(Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(owner.list().await.is_empty());
     let name = json!({ "name": "Again" });
     let (status, _) = owner.request(Method::PATCH, &path, Some(name)).await;

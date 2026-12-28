@@ -563,6 +563,55 @@ async fn a_paired_runner_does_not_read_the_code(db: PgPool) {
 }
 
 #[sqlx::test]
+async fn only_runners_with_keys_leave_a_row_after_a_revoke(db: PgPool) {
+    let server = start(db.clone()).await;
+    let owner = Owner::new(&server).await;
+    let (unpaired, _) = owner.create().await;
+    let (paired, code) = owner.create().await;
+    assert_eq!(Hand::new().pair(&server, &code).await["type"], "welcome");
+
+    for id in [unpaired, paired] {
+        assert_eq!(owner.revoke(id).await, StatusCode::NO_CONTENT);
+    }
+
+    let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM runners")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(left, [paired]);
+    // Again, for a browser that missed the answer.
+    assert_eq!(owner.revoke(paired).await, StatusCode::NO_CONTENT);
+}
+
+#[sqlx::test]
+async fn a_revoke_during_a_pairing_keeps_the_row_and_its_keys(db: PgPool) {
+    let server = start(db.clone()).await;
+    let owner = Owner::new(&server).await;
+    let (id, _) = owner.create().await;
+    let mut pairing = db.begin().await.unwrap();
+    sqlx::query(
+        "UPDATE runners SET paired_at = now(), signing_key = sha256('a'), sealing_key = sha256('b'),
+             sealing_key_signature = sha512('c')",
+    )
+    .execute(&mut *pairing)
+    .await
+    .unwrap();
+
+    let commit = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        pairing.commit().await.unwrap();
+    };
+    let (status, ()) = tokio::join!(owner.revoke(id), commit);
+
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let revoked: Vec<bool> = sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM runners")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(revoked, [true]);
+}
+
+#[sqlx::test]
 async fn a_copied_data_folder_is_shown_to_the_owner(db: PgPool) {
     let server = start(db).await;
     let owner = Owner::new(&server).await;

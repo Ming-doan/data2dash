@@ -115,9 +115,20 @@ pub async fn exists(db: &PgPool, account_id: Uuid, id: Uuid) -> Result<bool, sql
     .await
 }
 
-/// Whether the account had this runner, revoked before or not. So a request that lost its answer
-/// can be sent again.
+/// Whether the account had this runner. A runner without keys is deleted. The row of a paired one
+/// stays, so that its keys can never be paired again, and revoking it twice is fine.
 pub async fn revoke(db: &PgPool, account_id: Uuid, id: Uuid) -> Result<bool, sqlx::Error> {
+    // It waits for a pairing that is under way. Then it finds nothing, and the update does.
+    let deleted = sqlx::query!(
+        "DELETE FROM runners WHERE id = $1 AND account_id = $2 AND paired_at IS NULL",
+        id,
+        account_id
+    )
+    .execute(db)
+    .await?;
+    if deleted.rows_affected() == 1 {
+        return Ok(true);
+    }
     let done = sqlx::query!(
         "UPDATE runners SET revoked_at = coalesce(revoked_at, now())
          WHERE id = $1 AND account_id = $2",
