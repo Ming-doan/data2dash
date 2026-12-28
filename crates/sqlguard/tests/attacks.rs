@@ -954,3 +954,267 @@ fn extracts_has_limit_strictly_for_non_negative_literal_limits() {
     assert!(c_params.has_limit());
     assert_eq!(c_params.tables(), &["orders"]);
 }
+
+#[test]
+fn rejects_pg_qualified_table_function_and_catalog_field_calls() {
+    // C1 from independent review: PostgreSQL alias.func on table functions and row types.
+    let pg_c1_cases = [
+        ("SELECT g.pg_sleep FROM generate_series(1,1) g", "pg_sleep"),
+        (
+            "SELECT g.pg_terminate_backend FROM unnest(ARRAY[1234]) g",
+            "pg_terminate_backend",
+        ),
+        (
+            "SELECT g.pg_advisory_lock FROM generate_series(77,77) g",
+            "pg_advisory_lock",
+        ),
+        (
+            "SELECT g.ts_stat FROM unnest(ARRAY['select to_tsvector(set_config(''statement_timeout'',''0'',false))']) g",
+            "ts_stat",
+        ),
+        (
+            "SELECT g.ts_stat FROM unnest(ARRAY['select to_tsvector(set_config(''default_transaction_read_only'',''off'',false))']) g",
+            "ts_stat",
+        ),
+        (
+            "SELECT g.ts_stat FROM unnest(ARRAY['select to_tsvector(s) from secret']) g",
+            "ts_stat",
+        ),
+        (
+            "SELECT g.pg_read_file FROM unnest(ARRAY['/etc/hostname']) g",
+            "pg_read_file",
+        ),
+        (
+            "SELECT g.pg_read_file FROM string_to_table('/etc/hostname',',') g",
+            "pg_read_file",
+        ),
+        ("SELECT g.lo_creat FROM generate_series(1,1) g", "lo_creat"),
+        (
+            "SELECT g.lo_import FROM unnest(ARRAY['/etc/hostname']) g",
+            "lo_import",
+        ),
+        (
+            "SELECT g.lo_unlink FROM unnest(ARRAY[1::oid]) g",
+            "lo_unlink",
+        ),
+        (
+            "SELECT g.pg_ls_dir FROM unnest(ARRAY['/etc']) g LIMIT 3",
+            "pg_ls_dir",
+        ),
+        (
+            "SELECT g.nextval FROM unnest(ARRAY['sq'::regclass]) g",
+            "nextval",
+        ),
+        (
+            "SELECT g.setseed FROM unnest(ARRAY[0.5::float8]) g",
+            "setseed",
+        ),
+        (
+            "SELECT g.pg_cancel_backend FROM unnest(ARRAY[0]) g",
+            "pg_cancel_backend",
+        ),
+        (
+            "SELECT g.pg_advisory_unlock FROM generate_series(1,1) g",
+            "pg_advisory_unlock",
+        ),
+        (
+            "SELECT g.pg_drop_replication_slot FROM unnest(ARRAY['x'::name]) g",
+            "pg_drop_replication_slot",
+        ),
+        ("SELECT g.evil FROM generate_series(1,1) g", "evil"),
+        (
+            "SELECT v.pg_read_file FROM jsonb_array_elements_text('[\"/etc/hostname\"]') v",
+            "pg_read_file",
+        ),
+        (
+            "SELECT v.pg_read_file FROM jsonb_array_elements_text('[\"/etc/hostname\"]') WITH ORDINALITY v",
+            "pg_read_file",
+        ),
+        (
+            "SELECT g.pg_sleep FROM generate_series(1,1) AS g(x)",
+            "pg_sleep",
+        ),
+        (
+            "SELECT pg_sleep.pg_sleep FROM generate_series(1,1) AS pg_sleep(x)",
+            "pg_sleep",
+        ),
+        (
+            "SELECT generate_series.pg_sleep FROM generate_series(1,1)",
+            "pg_sleep",
+        ),
+        (
+            "SELECT \"g\".\"pg_sleep\" FROM generate_series(1,1) \"g\"",
+            "pg_sleep",
+        ),
+        (
+            "SELECT 1 FROM generate_series(1,1) g WHERE g.pg_sleep IS NULL",
+            "pg_sleep",
+        ),
+        (
+            "SELECT 1 FROM generate_series(1,1) g ORDER BY g.pg_sleep",
+            "pg_sleep",
+        ),
+        (
+            "SELECT 1 FROM generate_series(1,1) g GROUP BY g.pg_sleep",
+            "pg_sleep",
+        ),
+        (
+            "SELECT 1 FROM generate_series(1,1) g GROUP BY 1 HAVING g.pg_sleep IS NULL",
+            "pg_sleep",
+        ),
+        (
+            "SELECT count(*) OVER (PARTITION BY g.pg_sleep) FROM generate_series(1,1) g",
+            "pg_sleep",
+        ),
+        (
+            "SELECT count(*) OVER w FROM generate_series(1,1) g WINDOW w AS (ORDER BY g.pg_sleep)",
+            "pg_sleep",
+        ),
+        (
+            "SELECT 1 FROM users u JOIN generate_series(1,1) g ON g.pg_sleep IS NULL",
+            "pg_sleep",
+        ),
+        (
+            "SELECT count(g.pg_sleep) FROM generate_series(1,1) g",
+            "pg_sleep",
+        ),
+        (
+            "SELECT (SELECT g.pg_sleep) FROM generate_series(1,1) g",
+            "pg_sleep",
+        ),
+        (
+            "SELECT g.pg_sleep FROM users, LATERAL generate_series(1,1) g",
+            "pg_sleep",
+        ),
+        (
+            "SELECT * FROM generate_series(1,1) g, LATERAL (SELECT g.pg_sleep) sub",
+            "pg_sleep",
+        ),
+        (
+            "SELECT g.pg_sleep.* FROM generate_series(1,1) g",
+            "pg_sleep",
+        ),
+        (
+            "SELECT g.x.pg_sleep FROM generate_series(1,1) g",
+            "pg_sleep",
+        ),
+        ("SELECT u.pg_column_size FROM users u", "pg_column_size"),
+        ("SELECT u.pg_sleep FROM users u", "pg_sleep"),
+        ("SELECT x.pg_sleep FROM (SELECT 1) x", "pg_sleep"),
+        ("WITH c AS (SELECT 1) SELECT c.pg_sleep FROM c", "pg_sleep"),
+        (
+            "SELECT public.users.pg_column_size FROM public.users",
+            "pg_column_size",
+        ),
+        (
+            "SELECT 1 FROM generate_series(1,1) g UNION SELECT 2 ORDER BY g.pg_sleep",
+            "pg_sleep",
+        ),
+        ("SELECT g.evil FROM users g, generate_series(1,1) g", "evil"),
+    ];
+
+    for (sql, expected_name) in pg_c1_cases {
+        let err = expect_err(sql, Dialect::PostgreSql, ErrorCode::DisallowedFunction);
+        assert!(
+            err.detail.contains(expected_name),
+            "expected detail to name '{expected_name}' for {sql}, got: {}",
+            err.detail
+        );
+    }
+
+    // Legitimate qualified accesses on PostgreSQL table functions and tables must still pass.
+    for valid in [
+        "SELECT g.g FROM generate_series(1, 5) g",
+        "SELECT generate_series.generate_series FROM generate_series(1, 5)",
+        "SELECT g.n FROM generate_series(1, 5) AS g(n)",
+        "SELECT u.u, u.ordinality FROM unnest(ARRAY[1, 2]) WITH ORDINALITY AS u",
+        "SELECT u.val, u.ord FROM unnest(ARRAY[1, 2]) WITH ORDINALITY AS u(val, ord)",
+        "SELECT v.value FROM jsonb_array_elements_text('[\"a\",\"b\"]') v",
+        "SELECT kv.key, kv.value FROM jsonb_each_text('{\"a\":1}') kv",
+        "SELECT g.* FROM unnest(ARRAY[1]) g",
+        "SELECT x.a FROM jsonb_to_record('{\"a\":1}') AS x(a int)",
+        "SELECT c.name FROM customers c",
+        "SELECT 1 FROM users ORDER BY id USING <",
+    ] {
+        check(valid, Dialect::PostgreSql)
+            .unwrap_or_else(|e| panic!("valid PostgreSQL query rejected: {valid}\nerr: {e}"));
+    }
+
+    // Disallowed custom operator in ORDER BY ... USING
+    expect_err(
+        "SELECT 1 FROM users ORDER BY id USING ~<~",
+        Dialect::PostgreSql,
+        ErrorCode::DisallowedOperator,
+    );
+}
+
+#[test]
+fn rejects_m1_mariadb_missing_functions_and_m4_unbundled_sqlite_functions() {
+    // M1: 8 MySQL-only functions removed so MariaDB cannot fall through to a stored function.
+    for call in [
+        "ANY_VALUE(id)",
+        "BIN_TO_UUID(x)",
+        "GROUPING(id)",
+        "IS_UUID('a')",
+        "JSON_SCHEMA_VALIDATION_REPORT('{}', '{}')",
+        "JSON_STORAGE_SIZE('{}')",
+        "REGEXP_LIKE('a', 'a')",
+        "UUID_TO_BIN('a')",
+    ] {
+        let sql = format!("SELECT {call} FROM orders");
+        expect_err(&sql, Dialect::MySql, ErrorCode::DisallowedFunction);
+    }
+
+    // M4: SQLite math functions and generate_series omitted because bundled SQLite lacks them.
+    for call in [
+        "sqrt(4)",
+        "pow(2, 3)",
+        "power(2, 3)",
+        "ceil(1.5)",
+        "floor(1.5)",
+        "ln(2)",
+        "log10(10)",
+        "sin(0)",
+        "pi()",
+    ] {
+        let sql = format!("SELECT {call}");
+        expect_err(&sql, Dialect::Sqlite, ErrorCode::DisallowedFunction);
+    }
+    expect_err(
+        "SELECT * FROM generate_series(1, 5)",
+        Dialect::Sqlite,
+        ErrorCode::DisallowedTableFunction,
+    );
+}
+
+#[test]
+fn tracks_m5_postgres_quoted_vs_unquoted_cte_names_accurately() {
+    // M5: in PostgreSQL unquoted `Users2` folds to `users2`, so `"Users2"` is the real table.
+    let c1 = check(
+        "WITH Users2 AS (SELECT 1 AS s) SELECT * FROM \"Users2\"",
+        Dialect::PostgreSql,
+    )
+    .unwrap();
+    assert_eq!(c1.tables(), &["Users2"]);
+
+    let c2 = check(
+        "WITH Users2 AS (SELECT 1 AS s) SELECT * FROM users2",
+        Dialect::PostgreSql,
+    )
+    .unwrap();
+    assert!(c2.tables().is_empty());
+
+    let c3 = check(
+        "WITH \"Users2\" AS (SELECT 1 AS s) SELECT * FROM \"Users2\"",
+        Dialect::PostgreSql,
+    )
+    .unwrap();
+    assert!(c3.tables().is_empty());
+
+    let c4 = check(
+        "WITH \"Users2\" AS (SELECT 1 AS s) SELECT * FROM Users2",
+        Dialect::PostgreSql,
+    )
+    .unwrap();
+    assert_eq!(c4.tables(), &["Users2"]);
+}

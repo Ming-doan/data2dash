@@ -122,13 +122,13 @@ SELECT id, {'id': id, 'country': country, 'segment': segment} AS customer_struct
 SELECT id, MAP {'country': country, 'segment': COALESCE(segment, 'none')} AS meta_map FROM customers LIMIT 5;
 -- ===
 -- 042
-SELECT id, LIST_TRANSFORM([1, 2, 3, 4], x -> x * 2) AS doubled FROM customers LIMIT 3;
+SELECT id, LIST_TRANSFORM([1, 2, 3, 4], lambda x: x * 2) AS doubled FROM customers LIMIT 3;
 -- ===
 -- 043
-SELECT id, LIST_FILTER([10, 20, 30, 40], x -> x > 15) AS filtered FROM customers LIMIT 3;
+SELECT id, LIST_FILTER([10, 20, 30, 40], lambda x: x > 15) AS filtered FROM customers LIMIT 3;
 -- ===
 -- 044
-SELECT id, LIST_REDUCE([1, 2, 3, 4], (acc, x) -> acc + x) AS total FROM customers LIMIT 3;
+SELECT id, LIST_REDUCE([1, 2, 3, 4], lambda acc, x: acc + x) AS total FROM customers LIMIT 3;
 -- ===
 -- 045
 WITH paid_orders AS (SELECT id, customer_id, total_cents FROM orders WHERE status = 'paid') SELECT c.country, SUM(po.total_cents) AS paid_rev FROM paid_orders po JOIN customers c ON po.customer_id = c.id GROUP BY c.country;
@@ -251,7 +251,7 @@ SELECT STDDEV_POP(total_cents) AS std_pop, VAR_SAMP(total_cents) AS var_samp FRO
 SELECT ARG_MAX(id, total_cents) AS top_order_id, ARG_MIN(id, total_cents) AS min_order_id FROM orders;
 -- ===
 -- 085
-SELECT id, ordered_at IS DISTINCT FROM NULL AS has_date, segment IS NOT DISTINCT FROM 'enterprise' AS is_ent FROM customers JOIN orders ON orders.customer_id = customers.id;
+SELECT orders.id, ordered_at IS DISTINCT FROM NULL AS has_date, segment IS NOT DISTINCT FROM 'enterprise' AS is_ent FROM customers JOIN orders ON orders.customer_id = customers.id;
 -- ===
 -- 086
 SELECT o.id, o.total_cents FROM orders o TABLESAMPLE BERNOULLI (50 PERCENT);

@@ -11,7 +11,8 @@
 //! SQLite tests run unconditionally using an isolated temporary database file.
 //! PostgreSQL and MySQL tests are `#[ignore]` by default and run against real
 //! containers when `SQLGUARD_TEST_PG_ADMIN_URL` / `SQLGUARD_TEST_PG_RO_URL` and
-//! `SQLGUARD_TEST_MYSQL_ADMIN_URL` / `SQLGUARD_TEST_MYSQL_RO_URL` are set.
+//! `SQLGUARD_TEST_MYSQL_ADMIN_URL` / `SQLGUARD_TEST_MYSQL_RO_URL` are set, and
+//! `MariaDB` with `SQLGUARD_TEST_MARIADB_ADMIN_URL` / `SQLGUARD_TEST_MARIADB_RO_URL`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -230,6 +231,11 @@ fn sqlite_attacks_are_valid_sql_on_real_sqlite() {
         ),
         ("DROP TABLE evil", ErrorCode::DisallowedStatement),
         ("VACUUM", ErrorCode::DisallowedStatement),
+        // One variable token to SQLite, a cast with a string to a parser.
+        (
+            "SELECT $a::b(') , sqlite_version() --')",
+            ErrorCode::TokenizeError,
+        ),
     ];
 
     for (sql, expected_code) in valid_sqlite_attacks {
@@ -329,6 +335,7 @@ async fn postgres_read_only_refuses_writes_and_runs_all_analytic_queries() {
         "REVOKE ALL ON SCHEMA public FROM sqlguard_ro",
         "GRANT USAGE ON SCHEMA public TO sqlguard_ro",
         "GRANT SELECT ON ALL TABLES IN SCHEMA public TO sqlguard_ro",
+        "CREATE OR REPLACE FUNCTION sg_user_fn(int) RETURNS int LANGUAGE sql AS 'SELECT $1'",
     ];
     for sql in setup_stmts {
         sqlx::raw_sql(sql).execute(&admin).await.expect("pg setup");
@@ -380,7 +387,7 @@ async fn postgres_read_only_refuses_writes_and_runs_all_analytic_queries() {
         let _ = tx.rollback().await;
     }
 
-    // Requirement 6: verify review attacks (C2, C3, C4, I1) are genuinely valid SQL
+    // Requirement 6: verify review attacks (C1, C2, C3, C4, I1) are genuinely valid SQL
     // on real PostgreSQL 18 (run safely inside a rolled-back admin transaction).
     let valid_pg_attacks = [
         (
@@ -407,6 +414,33 @@ async fn postgres_read_only_refuses_writes_and_runs_all_analytic_queries() {
             "WITH w AS (UPDATE orders SET total_cents = total_cents RETURNING id) SELECT * FROM w",
             ErrorCode::DisallowedSetExpr,
         ),
+        // Independent review C1 attacks (valid PostgreSQL 18 SQL via table function / row type).
+        (
+            "SELECT g.pg_sleep FROM unnest(ARRAY[0.001::float8]) g",
+            ErrorCode::DisallowedFunction,
+        ),
+        (
+            "SELECT generate_series.pg_sleep FROM generate_series(0, 0)",
+            ErrorCode::DisallowedFunction,
+        ),
+        (
+            "SELECT g.ts_stat FROM unnest(ARRAY['select to_tsvector(''hello'')']) g",
+            ErrorCode::DisallowedFunction,
+        ),
+        (
+            "SELECT u.pg_column_size FROM customers u LIMIT 1",
+            ErrorCode::DisallowedFunction,
+        ),
+        // PostgreSQL resolves these names to the table function.
+        (
+            "(SELECT 1 FROM generate_series(1,1) AS g) ORDER BY g.sg_user_fn",
+            ErrorCode::DisallowedFunction,
+        ),
+        (
+            "SELECT (SELECT g.sg_user_fn FROM (orders AS g CROSS JOIN products) AS j LIMIT 1) \
+             FROM generate_series(1,1) g",
+            ErrorCode::DisallowedFunction,
+        ),
     ];
     for (sql, expected_code) in valid_pg_attacks {
         let guard_err = check(sql, Dialect::PostgreSql)
@@ -420,6 +454,25 @@ async fn postgres_read_only_refuses_writes_and_runs_all_analytic_queries() {
             .unwrap_or_else(|e| panic!("expected attack to be valid PG 18 SQL: {sql}\nerr: {e}"));
         tx.rollback().await.expect("rollback admin tx");
     }
+
+    // The list behind the qualified-name rule covers this server's catalogue.
+    let (names,): (Vec<String>,) = sqlx::query_as(
+        "SELECT array_agg(DISTINCT proname::text) FROM pg_proc
+         WHERE pronamespace = 'pg_catalog'::regnamespace
+           AND pronargs >= 1 AND pronargs - pronargdefaults <= 1",
+    )
+    .fetch_one(&admin)
+    .await
+    .expect("read pg_proc");
+    let listed: std::collections::HashSet<&str> =
+        include_str!("../src/functions/pg_catalog_functions.txt")
+            .lines()
+            .collect();
+    let missing: Vec<_> = names
+        .iter()
+        .filter(|name| !listed.contains(name.as_str()))
+        .collect();
+    assert!(missing.is_empty(), "not in the list: {missing:?}");
 
     // Validate all 100+ analytic queries pass sqlguard AND their cleaned SQL
     // executes on real PostgreSQL 18 inside READ ONLY transaction.
@@ -525,6 +578,8 @@ async fn mysql_read_only_refuses_writes_and_runs_all_analytic_queries() {
         "CREATE USER IF NOT EXISTS 'sqlguard_ro'@'%' IDENTIFIED BY 'ro_test_only'",
         "GRANT SELECT ON sqlguard_test.* TO 'sqlguard_ro'@'%'",
         "FLUSH PRIVILEGES",
+        "DROP FUNCTION IF EXISTS `count`",
+        "CREATE FUNCTION `count`(x INT) RETURNS INT DETERMINISTIC RETURN 4242",
     ];
     for sql in setup_stmts {
         sqlx::raw_sql(sql)
@@ -617,6 +672,8 @@ async fn mysql_read_only_refuses_writes_and_runs_all_analytic_queries() {
             });
     }
 
+    assert_stored_function_spellings_are_refused(&admin).await;
+
     // Validate all 100+ analytic queries pass sqlguard AND their cleaned SQL
     // executes on real MySQL 8.4 inside READ ONLY transaction.
     let queries = load_queries(include_str!("data/mysql.sql"));
@@ -635,6 +692,217 @@ async fn mysql_read_only_refuses_writes_and_runs_all_analytic_queries() {
             .unwrap_or_else(|e| panic!("mysql query #{} failed: {e}\n{sql}", idx + 1));
         sqlx::raw_sql("COMMIT").execute(&mut *conn).await.ok();
     }
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB container (SQLGUARD_TEST_MARIADB_ADMIN_URL / SQLGUARD_TEST_MARIADB_RO_URL)"]
+async fn mariadb_read_only_refuses_writes_and_runs_compatible_analytic_queries() {
+    let (Ok(admin_url), Ok(ro_url)) = (
+        std::env::var("SQLGUARD_TEST_MARIADB_ADMIN_URL"),
+        std::env::var("SQLGUARD_TEST_MARIADB_RO_URL"),
+    ) else {
+        eprintln!(
+            "skipping mariadb_read_only_refuses_writes_and_runs_compatible_analytic_queries: \
+             SQLGUARD_TEST_MARIADB_ADMIN_URL / SQLGUARD_TEST_MARIADB_RO_URL not set"
+        );
+        return;
+    };
+
+    let admin = MySqlPool::connect(&admin_url)
+        .await
+        .expect("connect mariadb admin");
+
+    let setup_stmts = [
+        "DROP TABLE IF EXISTS order_items, orders, events, products, customers, daily_metrics",
+        "CREATE TABLE customers (
+            id INT PRIMARY KEY,
+            name VARCHAR(100) NOT NULL,
+            email VARCHAR(200) NOT NULL,
+            country VARCHAR(16) NOT NULL,
+            segment VARCHAR(64),
+            created_at DATETIME NOT NULL,
+            metadata_json LONGTEXT NOT NULL
+        )",
+        "CREATE TABLE products (
+            id INT PRIMARY KEY,
+            sku VARCHAR(64) NOT NULL,
+            name VARCHAR(100) NOT NULL,
+            category VARCHAR(64) NOT NULL,
+            price_cents BIGINT NOT NULL,
+            attributes_json LONGTEXT NOT NULL
+        )",
+        "CREATE TABLE orders (
+            id INT PRIMARY KEY,
+            customer_id INT NOT NULL,
+            status VARCHAR(32) NOT NULL,
+            total_cents BIGINT NOT NULL,
+            discount_cents BIGINT NOT NULL,
+            ordered_at DATETIME NOT NULL,
+            extra_json LONGTEXT NOT NULL
+        )",
+        "CREATE TABLE order_items (
+            id INT PRIMARY KEY,
+            order_id INT NOT NULL,
+            product_id INT NOT NULL,
+            quantity INT NOT NULL,
+            unit_price_cents BIGINT NOT NULL
+        )",
+        "CREATE TABLE events (
+            id INT PRIMARY KEY,
+            customer_id INT NOT NULL,
+            event_type VARCHAR(64) NOT NULL,
+            occurred_at DATETIME NOT NULL,
+            payload_json LONGTEXT NOT NULL
+        )",
+        "CREATE TABLE daily_metrics (
+            metric_date DATE NOT NULL,
+            country VARCHAR(16) NOT NULL,
+            revenue_cents BIGINT NOT NULL,
+            orders_count INT NOT NULL,
+            active_users INT NOT NULL
+        )",
+        "INSERT INTO customers VALUES
+            (1, 'Alice', 'alice@example.com', 'US', 'enterprise', '2026-01-01 00:00:00', '{\"plan\":\"pro\",\"limits\":{\"seats\":5}}'),
+            (2, 'Binh', 'binh@example.com', 'VN', 'startup', '2026-02-01 00:00:00', '{\"plan\":\"starter\",\"limits\":{\"seats\":2}}')",
+        "INSERT INTO products VALUES
+            (1, 'SKU-100', 'Analytics Pro', 'software', 9900, '{\"color\":\"blue\"}'),
+            (2, 'SKU-200', 'Data Connector', 'addon', 2500, '{\"color\":\"green\"}')",
+        "INSERT INTO orders VALUES
+            (1, 1, 'paid', 12400, 500, '2026-02-10 12:00:00', '{\"priority\":true,\"tags\":[\"vip\"],\"shipping\":{\"country\":\"US\"}}'),
+            (2, 2, 'pending', 2500, 0, '2026-02-11 15:30:00', '{\"priority\":false,\"tags\":[],\"shipping\":{\"country\":\"VN\"}}')",
+        "INSERT INTO order_items VALUES (1, 1, 1, 1, 9900), (2, 1, 2, 1, 2500), (3, 2, 2, 1, 2500)",
+        "INSERT INTO events VALUES
+            (1, 1, 'checkout', '2026-02-10 11:55:00', '{\"source\":\"web\"}'),
+            (2, 2, 'page_view', '2026-02-11 15:00:00', '{\"source\":\"mobile\"}')",
+        "INSERT INTO daily_metrics VALUES ('2026-02-10', 'US', 12400, 1, 10), ('2026-02-11', 'VN', 2500, 1, 5)",
+        "CREATE USER IF NOT EXISTS 'sqlguard_ro'@'%' IDENTIFIED BY 'ro_test_only'",
+        "GRANT SELECT ON sqlguard_test.* TO 'sqlguard_ro'@'%'",
+        "FLUSH PRIVILEGES",
+        "DROP FUNCTION IF EXISTS `count`",
+        "CREATE FUNCTION `count`(x INT) RETURNS INT DETERMINISTIC RETURN 4242",
+    ];
+    for sql in setup_stmts {
+        sqlx::raw_sql(sql)
+            .execute(&admin)
+            .await
+            .expect("mariadb setup");
+    }
+
+    let ro = MySqlPool::connect(&ro_url)
+        .await
+        .expect("connect mariadb ro");
+
+    // Criterion 3: read-only user + START TRANSACTION READ ONLY stops writes on MariaDB.
+    for sql in [
+        "INSERT INTO customers VALUES (99, 'Evil', 'e@example.com', 'US', 'free', '2026-01-01 00:00:00', '{}')",
+        "UPDATE orders SET total_cents = 0 WHERE id = 1",
+        "DELETE FROM orders WHERE id = 1",
+        "CREATE TABLE hacked (id INT)",
+        "DROP TABLE orders",
+    ] {
+        let mut conn = ro.acquire().await.expect("acquire mariadb conn");
+        sqlx::raw_sql("START TRANSACTION READ ONLY")
+            .execute(&mut *conn)
+            .await
+            .expect("start tx read only");
+        let err = sqlx::raw_sql(sql)
+            .execute(&mut *conn)
+            .await
+            .expect_err(&format!("read-only MariaDB unexpectedly accepted: {sql}"));
+        let db_err = err
+            .as_database_error()
+            .unwrap_or_else(|| panic!("expected DatabaseError for {sql}, got {err:?}"));
+        let number = db_err
+            .downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+            .number();
+        assert!(
+            matches!(number, 1792 | 1142 | 1044 | 1045 | 1227 | 1290),
+            "expected MariaDB RO/privilege error number for {sql}, got {number} ({db_err})"
+        );
+        let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
+    }
+
+    // MariaDB-specific attack validity (`/*M!*/` comment, C5 NBSP comment).
+    for (sql, expected_code) in [
+        (
+            "SELECT 1 /*M! , SLEEP(0.001) */",
+            ErrorCode::DisallowedComment,
+        ),
+        (
+            "SELECT 1 --\u{00a0}-SLEEP(0.001)\nFROM (SELECT 1 AS `\u{00a0}`) t",
+            ErrorCode::DisallowedCharacter,
+        ),
+    ] {
+        let guard_err = check(sql, Dialect::MySql)
+            .expect_err(&format!("sqlguard must reject valid MariaDB attack: {sql}"));
+        assert_eq!(guard_err.code, expected_code, "wrong code for {sql}");
+        sqlx::raw_sql(sql)
+            .fetch_all(&admin)
+            .await
+            .unwrap_or_else(|e| panic!("expected attack to be valid MariaDB SQL: {sql}\nerr: {e}"));
+    }
+
+    assert_stored_function_spellings_are_refused(&admin).await;
+
+    // Execute all MariaDB-compatible queries from mysql.sql (4 MySQL-8-only queries use
+    // `->>`, `MEMBER OF`, or `LATERAL`, which MariaDB 11.8 does not support).
+    let queries = load_queries(include_str!("data/mysql.sql"));
+    assert!(queries.len() >= 100);
+    let mut ran_ok = 0_usize;
+    let mut mysql8_only = 0_usize;
+    for (idx, sql) in queries.iter().enumerate() {
+        let checked = check(sql, Dialect::MySql)
+            .unwrap_or_else(|e| panic!("mysql query #{} failed sqlguard: {e}\n{sql}", idx + 1));
+        if sql.contains("->>") || sql.contains("MEMBER OF") || sql.contains("LATERAL") {
+            mysql8_only += 1;
+            continue;
+        }
+        let mut conn = ro.acquire().await.expect("acquire mariadb conn");
+        sqlx::raw_sql("START TRANSACTION READ ONLY")
+            .execute(&mut *conn)
+            .await
+            .expect("start tx read only");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(checked.sql()))
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap_or_else(|e| panic!("mariadb query #{} failed: {e}\n{sql}", idx + 1));
+        sqlx::raw_sql("COMMIT").execute(&mut *conn).await.ok();
+        ran_ok += 1;
+    }
+    assert_eq!(mysql8_only, 4);
+    assert!(
+        ran_ok >= 101,
+        "expected >= 101 queries to run on MariaDB, ran {ran_ok}"
+    );
+}
+
+/// With a stored function `count`, these spellings call it, not the built-in.
+async fn assert_stored_function_spellings_are_refused(admin: &MySqlPool) {
+    let mut conn = admin.acquire().await.expect("acquire admin conn");
+    // `sqlx` connects with `IGNORE_SPACE`; other clients use the server default.
+    sqlx::raw_sql("SET SESSION sql_mode = ''")
+        .execute(&mut *conn)
+        .await
+        .expect("reset sql_mode");
+    for sql in ["SELECT count (1)", "SELECT count\n(1)", "SELECT `count`(1)"] {
+        let (value,): (i32,) = sqlx::query_as(sql)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap_or_else(|e| panic!("expected a stored function call: {sql}\nerr: {e}"));
+        assert_eq!(value, 4242, "{sql} did not reach the stored function");
+        let err = check(sql, Dialect::MySql).expect_err(sql);
+        assert_eq!(
+            err.code,
+            ErrorCode::DisallowedFunction,
+            "wrong code for {sql}"
+        );
+    }
+    sqlx::raw_sql("DROP FUNCTION `count`")
+        .execute(&mut *conn)
+        .await
+        .expect("drop stored function");
+    // The changed session must not serve later queries.
+    conn.close().await.expect("close admin conn");
 }
 
 struct TempFileGuard(PathBuf);
