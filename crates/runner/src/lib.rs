@@ -4,6 +4,12 @@ pub mod client;
 pub mod connect;
 pub mod credentials;
 pub mod features;
+pub mod health;
 pub mod identity;
+pub mod launcher;
+pub mod layout;
+pub mod logging;
+pub mod projects;
+pub mod secrets;
 
 mod backoff;
