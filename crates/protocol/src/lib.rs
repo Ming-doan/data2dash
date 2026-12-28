@@ -1,1 +1,16 @@
-//! Messages shared by the server and the runner.
+//! What the server and the runner say to each other over `/ws/runner`, and the engine that both
+//! use for it. `docs/protocol.md` describes the contract.
+
+pub mod handshake;
+pub mod limits;
+pub mod message;
+pub mod peer;
+pub mod request;
+pub mod transport;
+pub mod version;
+
+mod chunk;
+
+pub use bytes::Bytes;
+pub use peer::{Call, Connection, Handlers, Incoming, Item, Peer};
+pub use request::{CallError, Failure, Never, Request, SendError};

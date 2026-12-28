@@ -54,6 +54,16 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.rate_limited')
     case 'database_unavailable':
       return t('errors.database_unavailable')
+    case 'runner_offline':
+      return t('errors.runner_offline')
+    case 'runner_busy':
+      return t('errors.runner_busy')
+    case 'runner_timeout':
+      return t('errors.runner_timeout')
+    case 'runner_outdated':
+      return t('errors.runner_outdated')
+    case 'runner_error':
+      return t('errors.runner_error')
     case 'network_error':
       return t('errors.network_error')
     default:

@@ -1,0 +1,12 @@
+{"type":"hello","versions":{"min":1,"max":1},"software":"0.1.0"}
+{"type":"auth","data":{"step":1}}
+{"type":"welcome","version":1}
+{"type":"refused","code":"update_runner","versions":{"min":2,"max":3}}
+{"type":"request","id":"01900000-0000-7000-8000-000000000001","kind":"queries.run","params":{"sql":"SELECT 1"},"timeout_ms":30000}
+{"type":"request","id":"01900000-0000-7000-8000-000000000002","kind":"sources.delete","params":{},"timeout_ms":30000,"idempotency_key":"01900000-0000-7000-8000-000000000003"}
+{"type":"event","id":"01900000-0000-7000-8000-000000000001","data":{"rows":10}}
+{"type":"done","id":"01900000-0000-7000-8000-000000000001","answer":{"rows":10}}
+{"type":"failed","id":"01900000-0000-7000-8000-000000000001","error":{"code":"syntax","message":"for the log"}}
+{"type":"failed","id":"01900000-0000-7000-8000-000000000001","error":{"code":"syntax","message":"for the log","details":{"line":3}}}
+{"type":"cancel","id":"01900000-0000-7000-8000-000000000001"}
+{"type":"credit","id":"01900000-0000-7000-8000-000000000001","bytes":524288}
