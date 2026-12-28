@@ -11,7 +11,7 @@ export function ErrorPage(props: ErrorPageProps) {
 
   return (
     <section
-      class="flex flex-col items-start gap-3 border-b border-border p-6"
+      class="flex flex-col items-start gap-3 border-b border-border px-4 py-5"
       role="alert"
       data-testid="error-page"
     >

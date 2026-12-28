@@ -6,7 +6,7 @@ export function NotFoundPage() {
 
   return (
     <section
-      class="flex flex-col items-start gap-3 border-b border-border p-6"
+      class="flex flex-col items-start gap-3 border-b border-border px-4 py-5"
       data-testid="not-found-page"
     >
       <h1 class="m-0 text-lg font-bold text-text">{t('notFound.title')}</h1>

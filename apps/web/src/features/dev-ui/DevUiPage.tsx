@@ -14,7 +14,7 @@ export default function DevUiPage() {
 
   return (
     <div data-testid="dev-ui-page">
-      <div class="border-b border-border p-6">
+      <div class="border-b border-border px-4 py-5">
         <div class="flex flex-wrap items-center gap-3">
           <h1 class="m-0 text-lg font-bold tracking-tight text-text">{t('devUi.title')}</h1>
           <Badge variant="accent">{t('devUi.devBadge')}</Badge>

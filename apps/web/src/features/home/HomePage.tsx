@@ -79,7 +79,7 @@ export default function HomePage() {
 
   return (
     <section class="d2d-grid border-b border-border" data-testid="home-page">
-      <div class="p-6">
+      <div class="px-4 py-5">
         <h1 class="m-0 text-lg font-bold tracking-tight text-text">{t('home.title')}</h1>
         <p class="m-0 mt-1 text-sm text-text-muted">{t('home.subtitle')}</p>
       </div>

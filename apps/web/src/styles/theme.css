@@ -1,6 +1,9 @@
 @import "./fonts.css";
 @import "./tokens.css";
 
+/* The test fixtures must not add classes to the styles of the app. */
+@source not "../../e2e";
+
 @layer base {
   html,
   body {
@@ -8,9 +11,13 @@
     background-color: var(--color-bg);
     color: var(--color-text);
     font-family: var(--font-sans);
-    font-size: var(--text-sm);
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
+  }
+
+  /* Not on `html`: 1rem stays the size of the browser, which the user can set. */
+  body {
+    font-size: var(--text-sm);
   }
 
   code,
@@ -71,8 +78,12 @@
   *,
   *::before,
   *::after {
+    /*
+     * Not a very short duration: `transition-property` is `all` by default, so every change,
+     * such as the position of a popup, would be drawn a frame late.
+     */
     /* biome-ignore lint/complexity/noImportantStyles: must win over every utility. */
-    transition-duration: 0.01ms !important;
+    transition: none !important;
     /* biome-ignore lint/complexity/noImportantStyles: must win over every utility. */
     animation-duration: 0.01ms !important;
     /* biome-ignore lint/complexity/noImportantStyles: must win over every utility. */
