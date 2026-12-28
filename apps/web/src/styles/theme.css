@@ -1,228 +1,94 @@
-:root,
-:root[data-theme="light"] {
-  --d2d-bg: #ffffff;
-  --d2d-surface: #f7f7f7;
-  --d2d-border: #e2e2e2;
-  --d2d-text: #0a0a0a;
-  --d2d-text-muted: #525252;
-  --d2d-accent: #ff4d00;
-  --d2d-accent-text: #0a0a0a;
-  --d2d-accent-fg: #c73a00;
-  --d2d-status-ok: #15803d;
-  --d2d-status-warn: #b45309;
-  --d2d-status-err: #b91c1c;
+@import "./fonts.css";
+@import "./tokens.css";
+
+/* The test fixtures must not add classes to the styles of the app. */
+@source not "../../e2e";
+
+@layer base {
+  html,
+  body {
+    min-height: 100%;
+    background-color: var(--color-bg);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Not on `html`: 1rem stays the size of the browser, which the user can set. */
+  body {
+    font-size: var(--text-sm);
+  }
+
+  code,
+  pre,
+  kbd,
+  samp,
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  button:not(:disabled, [aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-focus-ring);
+    outline-offset: 2px;
+  }
 }
 
-:root[data-theme="dark"] {
-  --d2d-bg: #0a0a0a;
-  --d2d-surface: #141414;
-  --d2d-border: #2a2a2a;
-  --d2d-text: #f5f5f5;
-  --d2d-text-muted: #a3a3a3;
-  --d2d-accent: #ff4d00;
-  --d2d-accent-text: #0a0a0a;
-  --d2d-accent-fg: #ff6b2b;
-  --d2d-status-ok: #4ade80;
-  --d2d-status-warn: #fbbf24;
-  --d2d-status-err: #f87171;
+@layer components {
+  .d2d-shell {
+    min-height: 100vh;
+    display: grid;
+    grid-template-rows: auto 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+  }
+
+  /* Cells share 1px lines. There are no gaps and no shadows between them. */
+  .d2d-grid > * {
+    min-width: 0;
+    background-color: var(--color-bg);
+  }
+
+  /* After the cell rule, so a grid inside a grid keeps its lines. */
+  .d2d-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1px;
+    background-color: var(--color-border);
+  }
+
+  .d2d-pulse {
+    background-color: var(--color-surface-active);
+    animation: d2d-pulse 1.6s ease-in-out infinite;
+  }
 }
 
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
+@keyframes d2d-pulse {
+  50% {
+    opacity: 0.48;
+  }
 }
 
-html,
-body {
-  margin: 0;
-  padding: 0;
-  min-height: 100%;
-  background-color: var(--d2d-bg);
-  color: var(--d2d-text);
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  line-height: 1.5;
-  -webkit-font-smoothing: antialiased;
-}
-
-a {
-  color: inherit;
-}
-
-.d2d-shell {
-  min-height: 100vh;
-  display: grid;
-  grid-template-rows: auto 1fr;
-}
-
-.d2d-header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 1rem;
-  padding: 0.75rem 1.25rem;
-  border-bottom: 1px solid var(--d2d-border);
-  background-color: var(--d2d-bg);
-}
-
-.d2d-brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  text-decoration: none;
-}
-
-.d2d-brand-mark {
-  display: inline-block;
-  width: 0.75rem;
-  height: 0.75rem;
-  background-color: var(--d2d-accent);
-}
-
-.d2d-nav {
-  display: flex;
-  align-items: center;
-  gap: 1rem;
-}
-
-.d2d-nav a {
-  text-decoration: none;
-  color: var(--d2d-text-muted);
-  font-size: 0.9375rem;
-}
-
-.d2d-nav a[aria-current="page"],
-.d2d-nav a[data-active] {
-  color: var(--d2d-accent-fg);
-  font-weight: 600;
-}
-
-.d2d-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.75rem;
-}
-
-.d2d-control {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.375rem;
-  font-size: 0.875rem;
-}
-
-.d2d-control-label {
-  color: var(--d2d-text-muted);
-}
-
-.d2d-select,
-.d2d-button {
-  font: inherit;
-  font-size: 0.875rem;
-  color: var(--d2d-text);
-  background-color: var(--d2d-surface);
-  border: 1px solid var(--d2d-border);
-  border-radius: 2px;
-  padding: 0.375rem 0.625rem;
-  cursor: pointer;
-}
-
-.d2d-button-primary {
-  background-color: var(--d2d-accent);
-  color: var(--d2d-accent-text);
-  border-color: var(--d2d-accent);
-  font-weight: 600;
-}
-
-.d2d-main {
-  padding: 1.5rem 1.25rem;
-  max-width: 64rem;
-  width: 100%;
-  margin: 0 auto;
-}
-
-.d2d-card {
-  border: 1px solid var(--d2d-border);
-  background-color: var(--d2d-surface);
-  padding: 1.25rem;
-  border-radius: 2px;
-}
-
-.d2d-card h1,
-.d2d-card h2 {
-  margin: 0 0 0.5rem;
-  font-size: 1.25rem;
-}
-
-.d2d-card p {
-  margin: 0 0 0.75rem;
-  color: var(--d2d-text-muted);
-}
-
-.d2d-meta {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
-  gap: 0.75rem;
-  margin-top: 1rem;
-}
-
-.d2d-meta-item {
-  border: 1px solid var(--d2d-border);
-  background-color: var(--d2d-bg);
-  padding: 0.75rem;
-  border-radius: 2px;
-}
-
-.d2d-meta-label {
-  font-size: 0.75rem;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--d2d-text-muted);
-  margin-bottom: 0.25rem;
-}
-
-.d2d-meta-value {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.875rem;
-}
-
-.d2d-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.375rem;
-  padding: 0.25rem 0.5rem;
-  border: 1px solid var(--d2d-border);
-  background-color: var(--d2d-surface);
-  border-radius: 2px;
-  font-size: 0.8125rem;
-}
-
-.d2d-badge-dot {
-  width: 0.5rem;
-  height: 0.5rem;
-  border-radius: 9999px;
-  background-color: var(--d2d-text-muted);
-}
-
-.d2d-badge[data-state="connected"] .d2d-badge-dot {
-  background-color: var(--d2d-status-ok);
-}
-
-.d2d-badge[data-state="connecting"] .d2d-badge-dot,
-.d2d-badge[data-state="reconnecting"] .d2d-badge-dot {
-  background-color: var(--d2d-status-warn);
-}
-
-.d2d-badge[data-state="disconnected"] .d2d-badge-dot {
-  background-color: var(--d2d-status-err);
-}
-
-.d2d-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.75rem;
-  margin-top: 1rem;
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    /*
+     * Not a very short duration: `transition-property` is `all` by default, so every change,
+     * such as the position of a popup, would be drawn a frame late.
+     */
+    /* biome-ignore lint/complexity/noImportantStyles: must win over every utility. */
+    transition: none !important;
+    /* biome-ignore lint/complexity/noImportantStyles: must win over every utility. */
+    animation-duration: 0.01ms !important;
+    /* biome-ignore lint/complexity/noImportantStyles: must win over every utility. */
+    animation-iteration-count: 1 !important;
+    /* biome-ignore lint/complexity/noImportantStyles: must win over every utility. */
+    scroll-behavior: auto !important;
+  }
 }

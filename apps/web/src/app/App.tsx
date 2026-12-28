@@ -4,7 +4,7 @@ import type { LiveSocketOptions } from '../api/ws'
 import { LiveSocketProvider } from '../api/wsContext'
 import { I18nProvider } from '../i18n/context'
 import { ThemeProvider } from '../theme/context'
-import { ErrorPage } from './ErrorPage'
+import { OuterErrorPage } from './OuterErrorPage'
 import { createAppRouter } from './routes'
 
 export interface AppProps {
@@ -19,13 +19,7 @@ export function App(props: AppProps) {
   return (
     <ThemeProvider>
       <I18nProvider>
-        <Errored
-          fallback={(_err, reset) => (
-            <main class="d2d-main">
-              <ErrorPage onReset={reset} />
-            </main>
-          )}
-        >
+        <Errored fallback={(_err, reset) => <OuterErrorPage onReset={reset} />}>
           <LiveSocketProvider
             options={props.liveSocketOptions}
             autoConnect={props.autoConnectSocket}

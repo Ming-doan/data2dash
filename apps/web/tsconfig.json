@@ -6,7 +6,7 @@
     "moduleResolution": "bundler",
     "jsx": "preserve",
     "jsxImportSource": "@solidjs/web",
-    "types": ["vite/client"],
+    "types": ["vite/client", "unplugin-icons/types/solid2"],
     "noEmit": true,
     "strict": true,
     "noUncheckedIndexedAccess": true,
@@ -19,5 +19,5 @@
     "verbatimModuleSyntax": true,
     "erasableSyntaxOnly": true
   },
-  "include": ["src"]
+  "include": ["src", "e2e/fixtures"]
 }

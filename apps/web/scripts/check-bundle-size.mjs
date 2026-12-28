@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { brotliCompressSync, gzipSync } from 'node:zlib'
@@ -63,6 +63,19 @@ function collectStaticImports(entryFiles) {
 
   return [...visited].sort()
 }
+
+// The page with every component is for development only. Its code, texts and route must be gone.
+const DEV_ONLY_MARKERS = ['dev-ui-page', 'devUi', '/dev/ui']
+for (const entry of readdirSync(distDir, { recursive: true, withFileTypes: true })) {
+  if (!entry.isFile() || !/\.(js|css|html)$/.test(entry.name)) continue
+  const content = readFileSync(join(entry.parentPath, entry.name), 'utf8')
+  const found = DEV_ONLY_MARKERS.filter((marker) => content.includes(marker))
+  if (found.length > 0) {
+    console.error(`Bundle check failed: ${entry.name} contains ${found.join(', ')}.`)
+    process.exit(1)
+  }
+}
+console.log('No /dev/ui code in the build.')
 
 const html = readFileSync(indexPath, 'utf8')
 const initialEntries = collectInitialScripts(html)
