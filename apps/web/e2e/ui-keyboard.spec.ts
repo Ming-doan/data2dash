@@ -38,6 +38,29 @@ test('icon buttons and tooltips open their tooltip on keyboard focus', async ({ 
   await expect(page.getByRole('tooltip')).toContainText('keyboard focus')
 })
 
+/** Waits until the browser has reported a scroll, which it does with the next frame. */
+async function nextFrame(page: Page) {
+  await page.evaluate(
+    () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+  )
+}
+
+test('a tooltip opens when Tab scrolls its trigger into view', async ({ page }) => {
+  for (const trigger of [
+    page.getByRole('button', { name: 'Add query' }).first(),
+    page.getByTestId('dev-tooltip-trigger'),
+  ]) {
+    await trigger.focus()
+    await page.keyboard.press('Shift+Tab')
+    await page.evaluate(() => window.scrollTo(0, 0))
+    await nextFrame(page)
+    await page.keyboard.press('Tab')
+    await expect(trigger).toBeFocused()
+    await nextFrame(page)
+    await expect(page.getByRole('tooltip')).toBeVisible()
+  }
+})
+
 for (const [trigger, inside] of [
   ['dev-dialog-trigger', 'textbox'],
   ['dev-right-panel-trigger', 'dialog'],
