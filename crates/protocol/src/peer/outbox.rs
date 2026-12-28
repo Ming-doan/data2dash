@@ -42,6 +42,11 @@ impl Outbox {
 
     /// Waits for room. The frame is queued exactly when this returns `Ok`.
     pub async fn send(&self, frame: Frame) -> Result<(), SendError> {
+        self.send_after(frame, || {}).await
+    }
+
+    /// Like `send`, and calls `before` when there is room, right before the frame is queued.
+    pub async fn send_after(&self, frame: Frame, before: impl FnOnce()) -> Result<(), SendError> {
         let bytes = match &frame {
             Frame::Text(text) => text.len(),
             Frame::Binary(data) => data.len(),
@@ -52,6 +57,7 @@ impl Outbox {
             .acquire_many_owned((bytes + FRAME_COST) as u32)
             .await
             .map_err(|_| SendError::Ended)?;
+        before();
         self.queue(frame, Some(room));
         Ok(())
     }
@@ -76,5 +82,33 @@ impl Outbox {
     /// Nothing is written any more. Wakes everyone who waits for room.
     pub fn close(&self) {
         self.room.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_place_is_freed_when_there_is_room_and_before_the_frame_leaves() {
+        let (outbox, mut queued) = Outbox::new();
+        let large = || Frame::Text("x".repeat(ROOM - FRAME_COST));
+        outbox.send(large()).await.unwrap();
+
+        let mut queued_before = None;
+        let mut free = |queued: &mut mpsc::Receiver<Queued>| {
+            queued_before = Some(queued.try_recv().is_ok());
+        };
+        // Nothing is freed while the answer waits for room.
+        let waiting = outbox.send_after(large(), || unreachable!("there is no room"));
+        assert!(waiting.now_or_never().is_none());
+
+        drop(queued.recv().await);
+        let sending = outbox.send_after(large(), || free(&mut queued));
+        sending.await.unwrap();
+        assert_eq!(queued_before, Some(false));
+        assert!(queued.try_recv().is_ok());
     }
 }

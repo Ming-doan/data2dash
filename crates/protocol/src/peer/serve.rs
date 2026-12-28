@@ -104,12 +104,12 @@ async fn serve(open: Open, incoming: RawIncoming) {
         error = result.as_ref().err().map(|error| &*error.code),
         "a request ended"
     );
-    // The place in the table is free only now, so the other side cannot pile up answers.
-    let _ = shared
-        .outbox
-        .send(Frame::Text(last_message(id, result)))
-        .await;
-    shared.table().served(id);
+    // The place in the table is free only when there is room for the answer, so the other side
+    // cannot pile up answers. It is free before the answer leaves, because the next request may
+    // follow at once.
+    let last = Frame::Text(last_message(id, result));
+    let free = || shared.table().served(id);
+    let _ = shared.outbox.send_after(last, free).await;
 }
 
 /// Returns when a handler was told to stop and did not end in time.
