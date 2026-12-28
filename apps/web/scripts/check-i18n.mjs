@@ -163,8 +163,17 @@ function collectSourceUsage(files) {
   return { used, dynamicCalls, hardcodedJsx }
 }
 
-function collectServerErrorCodes() {
-  const rustFiles = walkFiles(serverSrcRoot, (name) => name.endsWith('.rs'))
+export function extractApiErrorCodesFromRust(content) {
+  const codes = []
+  const apiErrorRe = /ApiError::new\(\s*(?:[^,()]|\([^)]*\))+,\s*"([a-z0-9_]+)"\s*,?\s*\)/g
+  for (const match of content.matchAll(apiErrorRe)) {
+    if (match[1]) codes.push(match[1])
+  }
+  return codes
+}
+
+export function collectServerErrorCodes(dir = serverSrcRoot) {
+  const rustFiles = walkFiles(dir, (name) => name.endsWith('.rs'))
   const codes = new Set([
     'not_found',
     'method_not_allowed',
@@ -172,85 +181,90 @@ function collectServerErrorCodes() {
     'invalid_request',
     'internal_error',
   ])
-  const apiErrorRe = /ApiError::new\(\s*[^,]+,\s*"([a-z0-9_]+)"\s*\)/g
   for (const filePath of rustFiles) {
     const content = readFileSync(filePath, 'utf8')
-    for (const match of content.matchAll(apiErrorRe)) {
-      if (match[1]) codes.add(match[1])
+    for (const code of extractApiErrorCodesFromRust(content)) {
+      codes.add(code)
     }
   }
   return codes
 }
 
-const errors = []
-const { en, vi } = await loadDictionaries()
+async function main() {
+  const errors = []
+  const { en, vi } = await loadDictionaries()
 
-for (const [key, enText] of en) {
-  if (enText.trim().length === 0) {
-    errors.push(`Empty English translation for "${key}"`)
+  for (const [key, enText] of en) {
+    if (enText.trim().length === 0) {
+      errors.push(`Empty English translation for "${key}"`)
+    }
+    const viText = vi.get(key)
+    if (viText === undefined) {
+      errors.push(`Missing Vietnamese translation for "${key}"`)
+      continue
+    }
+    if (viText.trim().length === 0) {
+      errors.push(`Empty Vietnamese translation for "${key}"`)
+    }
+    const enPlaceholders = extractPlaceholders(enText)
+    const viPlaceholders = extractPlaceholders(viText)
+    if (JSON.stringify(enPlaceholders) !== JSON.stringify(viPlaceholders)) {
+      errors.push(
+        `Placeholder mismatch for "${key}": en=[${enPlaceholders.join(', ')}] vs vi=[${viPlaceholders.join(', ')}]`,
+      )
+    }
   }
-  const viText = vi.get(key)
-  if (viText === undefined) {
-    errors.push(`Missing Vietnamese translation for "${key}"`)
-    continue
+
+  for (const key of vi.keys()) {
+    if (!en.has(key)) {
+      errors.push(`Extra Vietnamese translation not present in English: "${key}"`)
+    }
   }
-  if (viText.trim().length === 0) {
-    errors.push(`Empty Vietnamese translation for "${key}"`)
+
+  const sourceFiles = walkFiles(
+    srcRoot,
+    (name) => /\.(ts|tsx)$/.test(name) && !/\.test\.(ts|tsx)$/.test(name) && name !== 'schema.d.ts',
+  )
+  const { used, dynamicCalls, hardcodedJsx } = collectSourceUsage(sourceFiles)
+
+  for (const location of dynamicCalls) {
+    errors.push(`Dynamic translation key is not allowed at ${location}`)
   }
-  const enPlaceholders = extractPlaceholders(enText)
-  const viPlaceholders = extractPlaceholders(viText)
-  if (JSON.stringify(enPlaceholders) !== JSON.stringify(viPlaceholders)) {
-    errors.push(
-      `Placeholder mismatch for "${key}": en=[${enPlaceholders.join(', ')}] vs vi=[${viPlaceholders.join(', ')}]`,
-    )
+
+  for (const location of hardcodedJsx) {
+    errors.push(`Hardcoded JSX text is not allowed at ${location}`)
   }
+
+  for (const key of used) {
+    if (!en.has(key)) {
+      errors.push(`Missing translation key used in source: "${key}"`)
+    }
+  }
+
+  for (const key of en.keys()) {
+    if (!used.has(key)) {
+      errors.push(`Unused translation key in dictionary: "${key}"`)
+    }
+  }
+
+  for (const code of collectServerErrorCodes()) {
+    const key = `errors.${code}`
+    if (!en.has(key)) {
+      errors.push(`Missing translation for server error code "${code}" (${key})`)
+    }
+  }
+
+  if (errors.length > 0) {
+    console.error('i18n check failed:')
+    for (const error of errors) {
+      console.error(`  - ${error}`)
+    }
+    process.exit(1)
+  }
+
+  console.log(`i18n check passed: ${en.size} keys verified across en and vi.`)
 }
 
-for (const key of vi.keys()) {
-  if (!en.has(key)) {
-    errors.push(`Extra Vietnamese translation not present in English: "${key}"`)
-  }
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main()
 }
-
-const sourceFiles = walkFiles(
-  srcRoot,
-  (name) => /\.(ts|tsx)$/.test(name) && !/\.test\.(ts|tsx)$/.test(name) && name !== 'schema.d.ts',
-)
-const { used, dynamicCalls, hardcodedJsx } = collectSourceUsage(sourceFiles)
-
-for (const location of dynamicCalls) {
-  errors.push(`Dynamic translation key is not allowed at ${location}`)
-}
-
-for (const location of hardcodedJsx) {
-  errors.push(`Hardcoded JSX text is not allowed at ${location}`)
-}
-
-for (const key of used) {
-  if (!en.has(key)) {
-    errors.push(`Missing translation key used in source: "${key}"`)
-  }
-}
-
-for (const key of en.keys()) {
-  if (!used.has(key)) {
-    errors.push(`Unused translation key in dictionary: "${key}"`)
-  }
-}
-
-for (const code of collectServerErrorCodes()) {
-  const key = `errors.${code}`
-  if (!en.has(key)) {
-    errors.push(`Missing translation for server error code "${code}" (${key})`)
-  }
-}
-
-if (errors.length > 0) {
-  console.error('i18n check failed:')
-  for (const error of errors) {
-    console.error(`  - ${error}`)
-  }
-  process.exit(1)
-}
-
-console.log(`i18n check passed: ${en.size} keys verified across en and vi.`)
