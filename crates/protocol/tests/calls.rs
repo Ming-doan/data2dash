@@ -94,6 +94,32 @@ async fn input_of_any_size_reaches_the_handler() {
 }
 
 #[tokio::test]
+async fn input_after_its_end_is_refused_without_harm() {
+    let handlers = Handlers::new().on(async |_: Total, incoming: Incoming<Total>| {
+        let mut total = 0;
+        while let Some(data) = incoming.receive().await? {
+            total += data.len() as u64;
+        }
+        incoming.stop().cancelled().await;
+        Ok(total)
+    });
+    let sides = asking(handlers.on(|request: Double, _| double(request)));
+    let call = sides.left.call(Total::default(), MINUTE).await.unwrap();
+
+    // The end waits for the data before it, also when both are sent at the same time.
+    let data = Bytes::from(vec![0; 5_000_000]);
+    let (sent, ended) = tokio::join!(call.send(data), call.end_input());
+    assert_eq!((sent, ended), (Ok(()), Ok(())));
+    assert_eq!(call.end_input().await, Err(SendError::Ended));
+    let more = call.send(Bytes::from_static(b"more")).await;
+    assert_eq!(more, Err(SendError::Ended));
+
+    let other = sides.left.call(Double::default(), MINUTE).await.unwrap();
+    assert_eq!(other.answer().await, Ok(0));
+    assert!(!sides.right_ended.is_finished());
+}
+
+#[tokio::test]
 async fn an_early_answer_ends_the_input() {
     let handlers = Handlers::new().on(async |_: Total, _| Ok(1));
     let sides = asking(handlers);

@@ -2,7 +2,7 @@ use std::{marker::PhantomData, sync::Arc};
 
 use bytes::Bytes;
 use tokio::{
-    sync::Semaphore,
+    sync::{Mutex, Semaphore},
     time::{Instant, timeout_at},
 };
 use uuid::Uuid;
@@ -27,6 +27,9 @@ pub struct Call<R: Request> {
     id: Uuid,
     credit: Arc<Semaphore>,
     deadline: Instant,
+    /// Held while input is sent, so that nothing can follow the end of the input. That would end
+    /// the whole connection.
+    input_ended: Mutex<bool>,
     kind: PhantomData<fn() -> R>,
 }
 
@@ -49,6 +52,7 @@ impl<R: Request> Call<R> {
             id,
             credit,
             deadline,
+            input_ended: Mutex::new(false),
             kind: PhantomData,
         }
     }
@@ -93,10 +97,17 @@ impl<R: Request> Call<R> {
         }
     }
 
-    /// Sends input. `Ended` means that the other side needs no more; `answer` says why.
+    /// Sends input. `Ended` means that the other side needs no more, and `answer` says why, or
+    /// that `end_input` was called before.
     pub async fn send(&self, data: Bytes) -> Result<(), SendError> {
-        self.before_deadline(self.shared.send_data(&self.credit, self.id, data))
-            .await
+        self.before_deadline(async {
+            let input_ended = self.input_ended.lock().await;
+            if *input_ended {
+                return Err(SendError::Ended);
+            }
+            self.shared.send_data(&self.credit, self.id, data).await
+        })
+        .await
     }
 
     /// Tells the other side that the input is complete.
@@ -107,8 +118,16 @@ impl<R: Request> Call<R> {
             data: Bytes::new(),
         };
         let frame = Frame::Binary(end.encode());
-        self.before_deadline(self.shared.send_item(&self.credit, 0, frame))
-            .await
+        self.before_deadline(async {
+            let mut input_ended = self.input_ended.lock().await;
+            if *input_ended {
+                return Err(SendError::Ended);
+            }
+            self.shared.send_item(&self.credit, 0, frame).await?;
+            *input_ended = true;
+            Ok(())
+        })
+        .await
     }
 
     async fn receive(&self) -> Result<Received, Outcome> {
