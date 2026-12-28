@@ -148,3 +148,44 @@ async fn large_bodies_are_refused(db: PgPool) {
     assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(support::json(too_large).await["code"], "payload_too_large");
 }
+
+#[sqlx::test]
+async fn landing_and_legal_pages_serve_when_present_while_app_routes_open_index(db: PgPool) {
+    let dir = TestFolder::new();
+    std::fs::create_dir(dir.join("assets")).unwrap();
+    std::fs::create_dir(dir.join("vi")).unwrap();
+    std::fs::write(dir.join("index.html"), "<title>app</title>").unwrap();
+    std::fs::write(dir.join("landing.html"), "<title>landing-en</title>").unwrap();
+    std::fs::write(dir.join("vi.html"), "<title>landing-vi</title>").unwrap();
+    std::fs::write(dir.join("privacy.html"), "<title>privacy-en</title>").unwrap();
+    std::fs::write(dir.join("terms.html"), "<title>terms-en</title>").unwrap();
+    std::fs::write(dir.join("vi/privacy.html"), "<title>privacy-vi</title>").unwrap();
+    std::fs::write(dir.join("vi/terms.html"), "<title>terms-vi</title>").unwrap();
+    std::fs::write(dir.join("sitemap.xml"), "<urlset />").unwrap();
+
+    let config = support::config(&[
+        ("D2D_PUBLIC_URL", support::PUBLIC_URL),
+        ("D2D_WEB_DIR", dir.to_str().unwrap()),
+    ]);
+    let app = app::router(AppState::new(db, config));
+
+    for (path, expected) in [
+        ("/", "<title>landing-en</title>"),
+        ("/vi", "<title>landing-vi</title>"),
+        ("/vi/", "<title>landing-vi</title>"),
+        ("/privacy", "<title>privacy-en</title>"),
+        ("/terms", "<title>terms-en</title>"),
+        ("/vi/privacy", "<title>privacy-vi</title>"),
+        ("/vi/terms", "<title>terms-vi</title>"),
+        ("/sitemap.xml", "<urlset />"),
+        ("/app", "<title>app</title>"),
+        ("/login", "<title>app</title>"),
+        ("/register", "<title>app</title>"),
+    ] {
+        let response = support::get(&app, path).await;
+
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(response.headers()["cache-control"], "no-cache", "{path}");
+        assert_eq!(support::text(response).await, expected, "{path}");
+    }
+}

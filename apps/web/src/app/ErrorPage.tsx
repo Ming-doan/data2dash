@@ -25,7 +25,7 @@ export function ErrorPage(props: ErrorPageProps) {
             </Button>
           )}
         </Show>
-        <Button variant="secondary" href="/">
+        <Button variant="secondary" href="/app">
           {t('errorPage.goHome')}
         </Button>
       </div>

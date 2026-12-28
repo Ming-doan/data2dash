@@ -9,7 +9,7 @@ export function OuterErrorPage(props: ErrorPageProps) {
   return (
     <div class="d2d-shell">
       <TopBar
-        back={{ label: t('shell.back'), onClick: () => window.location.assign('/') }}
+        back={{ label: t('shell.back'), onClick: () => window.location.assign('/app') }}
         wordmark={t('shell.brand')}
       />
       <main class="min-w-0">

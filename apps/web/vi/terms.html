@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Điều khoản sử dụng (Bản nháp) — Data2Dash</title>
+    <meta
+      name="description"
+      content="Bản nháp điều khoản sử dụng cho Data2Dash về runner mã nguồn mở, tài khoản nền tảng, sử dụng nhà cung cấp AI và liên kết dashboard công khai."
+    />
+    <link rel="icon" type="image/svg+xml" href="/data2dash-logo.svg" />
+    <link rel="canonical" href="https://data2dash.mingdoan.id.vn/vi/terms" />
+    <link rel="alternate" hreflang="en" href="https://data2dash.mingdoan.id.vn/terms" />
+    <link rel="alternate" hreflang="vi" href="https://data2dash.mingdoan.id.vn/vi/terms" />
+    <link
+      rel="preload"
+      href="/fonts/inter/inter-vietnamese-wght-normal.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      href="/fonts/inter/inter-latin-wght-normal.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <script src="/theme.js"></script>
+    <script type="module" src="/src/landing/main.ts"></script>
+  </head>
+  <body>
+    <div class="d2d-page">
+      <a href="#main-content" class="d2d-skip-link">Chuyển tới nội dung chính</a>
+
+      <header class="d2d-header">
+        <div class="d2d-container d2d-header-inner">
+          <a href="/vi" class="d2d-brand">
+            <img
+              src="/data2dash-logo.svg"
+              alt=""
+              width="24"
+              height="24"
+              class="d2d-brand-img"
+            />
+            <span>Data2Dash</span>
+          </a>
+          <div class="d2d-header-actions">
+            <a href="/vi" class="d2d-btn d2d-btn-sm d2d-btn-ghost">Trang chủ</a>
+            <a href="/terms" class="d2d-btn d2d-btn-sm d2d-btn-ghost" lang="en" hreflang="en">
+              English
+            </a>
+            <button
+              type="button"
+              class="d2d-btn d2d-btn-sm d2d-btn-ghost"
+              data-theme-toggle
+              data-text-light="Tối"
+              data-text-dark="Sáng"
+              data-label-to-dark="Chuyển sang giao diện tối"
+              data-label-to-light="Chuyển sang giao diện sáng"
+              aria-label="Chuyển sang giao diện tối"
+              aria-pressed="false"
+            >
+              <span data-theme-text>Tối</span>
+            </button>
+            <a href="/register" class="d2d-btn d2d-btn-sm d2d-btn-primary">Bắt đầu</a>
+          </div>
+        </div>
+      </header>
+
+      <main id="main-content" class="d2d-container">
+        <article class="d2d-legal-wrap">
+          <div class="d2d-draft-banner" role="note">
+            <strong>Bản nháp chờ duyệt:</strong> Điều khoản này là bản nháp chờ chủ sở hữu phê
+            duyệt trước khi ra mắt. Các giá trị trong ngoặc vuông như
+            <span class="d2d-placeholder">[operator-name]</span> sẽ được điền trước khi phát hành.
+          </div>
+
+          <div class="d2d-kicker">Bản nháp pháp lý · Điều khoản</div>
+          <h1 class="d2d-section-title">Điều khoản sử dụng (Bản nháp)</h1>
+          <p class="d2d-cell-body">
+            Ngày hiệu lực: <span class="d2d-placeholder">[effective-date]</span> · Đơn vị vận hành:
+            <span class="d2d-placeholder">[operator-name]</span> · Địa chỉ:
+            <span class="d2d-placeholder">[company-address]</span>
+          </p>
+
+          <section class="d2d-legal-section">
+            <h2>1. Phạm vi và giấy phép mã nguồn mở</h2>
+            <p>
+              Mã nguồn Data2Dash được phát hành theo giấy phép Apache-2.0. Các điều khoản này áp
+              dụng cho việc bạn sử dụng nền tảng Data2Dash do
+              <span class="d2d-placeholder">[operator-name]</span> vận hành khi kết nối Docker
+              runner của riêng bạn. Việc tự triển khai tuân theo trách nhiệm của bạn và giấy phép
+              Apache-2.0.
+            </p>
+          </section>
+
+          <section class="d2d-legal-section">
+            <h2>2. Runner, cơ sở dữ liệu và tài khoản AI của bạn</h2>
+            <ul class="d2d-list">
+              <li>Bạn chịu trách nhiệm bảo mật máy chạy runner, cấp quyền cơ sở dữ liệu chỉ đọc khi cần và cập nhật runner.</li>
+              <li>Bạn kết nối tác tử AI riêng (Claude Code hoặc Codex) bằng đăng nhập hoặc API key của chính bạn và tuân thủ điều khoản của nhà cung cấp AI đó.</li>
+              <li>Trong dự án dùng chung, người biên tập không được phép sử dụng chung gói AI cá nhân của chủ dự án.</li>
+            </ul>
+          </section>
+
+          <section class="d2d-legal-section">
+            <h2>3. Dashboard công khai và sử dụng hợp lệ</h2>
+            <p>
+              Khi bạn tạo liên kết công khai cho dashboard, bất kỳ ai có liên kết đều có thể xem kết
+              quả biểu đồ và bản tóm tắt mới nhất được lưu. Không công bố dữ liệu mật khi bạn chưa
+              được phép chia sẻ, và không tìm cách làm gián đoạn hoặc vượt qua cơ chế kiểm soát truy
+              cập của máy chủ nền tảng.
+            </p>
+          </section>
+
+          <section class="d2d-legal-section">
+            <h2>4. Tính khả dụng và miễn trừ</h2>
+            <p>
+              Dịch vụ và phần mềm được cung cấp theo nguyên trạng ("nguyên bản" và "khi sẵn sàng")
+              không kèm bảo đảm nào trong phạm vi pháp luật
+              <span class="d2d-placeholder">[governing-law]</span> cho phép. Luôn kiểm tra lại câu
+              SQL được tạo trước khi dựa vào kết quả cho quyết định quan trọng.
+            </p>
+          </section>
+
+          <section class="d2d-legal-section">
+            <h2>5. Liên hệ</h2>
+            <p>
+              Mọi câu hỏi về điều khoản này xin gửi về
+              <span class="d2d-placeholder">[contact-email]</span>.
+            </p>
+          </section>
+        </article>
+      </main>
+
+      <footer class="d2d-footer">
+        <div class="d2d-container d2d-footer-grid">
+          <div class="d2d-footer-col">
+            <span class="d2d-cell-body">Data2Dash · Apache-2.0</span>
+          </div>
+          <div class="d2d-footer-col">
+            <a href="/vi" class="d2d-footer-link">Quay về trang giới thiệu</a>
+          </div>
+          <div class="d2d-footer-col">
+            <a href="/vi/privacy" class="d2d-footer-link">Chính sách riêng tư (Bản nháp)</a>
+          </div>
+        </div>
+      </footer>
+    </div>
+  </body>
+</html>

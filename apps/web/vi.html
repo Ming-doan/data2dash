@@ -1,0 +1,633 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Data2Dash — Cách hỏi dữ liệu miễn phí, nhanh chóng, an toàn</title>
+    <meta
+      name="description"
+      content="Kết nối PostgreSQL, MySQL, SQLite, CSV, Excel và Parquet. Đặt câu hỏi bằng tiếng Việt hoặc tiếng Anh qua tác tử AI trên runner của riêng bạn và biến kết quả thành dashboard."
+    />
+    <link rel="icon" type="image/svg+xml" href="/data2dash-logo.svg" />
+    <link rel="canonical" href="https://data2dash.mingdoan.id.vn/vi" />
+    <link rel="alternate" hreflang="en" href="https://data2dash.mingdoan.id.vn/" />
+    <link rel="alternate" hreflang="vi" href="https://data2dash.mingdoan.id.vn/vi" />
+    <link rel="alternate" hreflang="x-default" href="https://data2dash.mingdoan.id.vn/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Data2Dash" />
+    <meta property="og:locale" content="vi_VN" />
+    <meta property="og:title" content="Data2Dash — Cách hỏi dữ liệu miễn phí, nhanh chóng, an toàn" />
+    <meta
+      property="og:description"
+      content="Đặt câu hỏi bằng ngôn ngữ tự nhiên trên cơ sở dữ liệu và tệp tin. Mật khẩu và dữ liệu thô luôn nằm trên Docker runner của bạn."
+    />
+    <meta property="og:url" content="https://data2dash.mingdoan.id.vn/vi" />
+    <meta property="og:image" content="https://data2dash.mingdoan.id.vn/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Data2Dash — Cách hỏi dữ liệu miễn phí, nhanh chóng, an toàn" />
+    <meta
+      name="twitter:description"
+      content="Đặt câu hỏi bằng ngôn ngữ tự nhiên trên cơ sở dữ liệu và tệp tin. Mật khẩu và dữ liệu thô luôn nằm trên Docker runner của bạn."
+    />
+    <meta name="twitter:image" content="https://data2dash.mingdoan.id.vn/og-image.png" />
+    <link
+      rel="preload"
+      href="/fonts/inter/inter-vietnamese-wght-normal.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      href="/fonts/inter/inter-latin-wght-normal.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      href="/fonts/jetbrains-mono/jetbrains-mono-latin-wght-normal.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <script src="/theme.js"></script>
+    <script type="module" src="/src/landing/main.ts"></script>
+  </head>
+  <body>
+    <div class="d2d-page">
+      <a href="#main-content" class="d2d-skip-link">Chuyển tới nội dung chính</a>
+
+      <header class="d2d-header">
+        <div class="d2d-container d2d-header-inner">
+          <a href="/vi" class="d2d-brand">
+            <img
+              src="/data2dash-logo.svg"
+              alt=""
+              width="24"
+              height="24"
+              class="d2d-brand-img"
+            />
+            <span>Data2Dash</span>
+          </a>
+
+          <nav class="d2d-nav" aria-label="Điều hướng chính">
+            <a href="#how-it-works" class="d2d-nav-link">Cách hoạt động</a>
+            <a href="#sources" class="d2d-nav-link">Nguồn dữ liệu</a>
+            <a href="#security" class="d2d-nav-link">Bảo mật runner</a>
+            <a href="#dashboards" class="d2d-nav-link">Dashboard</a>
+            <a href="#open-source" class="d2d-nav-link">Mã nguồn mở</a>
+          </nav>
+
+          <div class="d2d-header-actions">
+            <a href="/" class="d2d-btn d2d-btn-sm d2d-btn-ghost" lang="en" hreflang="en">
+              English
+            </a>
+            <button
+              type="button"
+              class="d2d-btn d2d-btn-sm d2d-btn-ghost"
+              data-theme-toggle
+              data-text-light="Tối"
+              data-text-dark="Sáng"
+              data-label-to-dark="Chuyển sang giao diện tối"
+              data-label-to-light="Chuyển sang giao diện sáng"
+              aria-label="Chuyển sang giao diện tối"
+              aria-pressed="false"
+            >
+              <span data-theme-text>Tối</span>
+            </button>
+            <a href="/login" class="d2d-btn d2d-btn-sm">Đăng nhập</a>
+            <a href="/register" class="d2d-btn d2d-btn-sm d2d-btn-primary">Bắt đầu</a>
+          </div>
+        </div>
+      </header>
+
+      <main id="main-content" class="d2d-container">
+        <!-- 01 / HEADLINE -->
+        <section class="d2d-band d2d-hero" aria-labelledby="hero-heading">
+          <div class="d2d-hero-copy">
+            <div>
+              <div class="d2d-kicker">Không gian dữ liệu mã nguồn mở</div>
+              <h1 id="hero-heading" class="d2d-hero-title">
+                Cách hỏi dữ liệu
+                <span class="d2d-sr-only">miễn phí, nhanh chóng và an toàn</span>
+                <span
+                  class="d2d-slogan-slot"
+                  aria-hidden="true"
+                  data-slogan-rotator
+                  data-motion="animated"
+                >
+                  <span class="d2d-slogan-word" data-slogan-word data-state="active">miễn phí</span>
+                  <span class="d2d-slogan-word" data-slogan-word data-state="idle">nhanh chóng</span>
+                  <span class="d2d-slogan-word" data-slogan-word data-state="idle">an toàn</span>
+                </span>
+              </h1>
+              <p class="d2d-hero-sub">
+                Kết nối cơ sở dữ liệu và tệp tin, đặt câu hỏi bằng tiếng Việt hoặc tiếng Anh, và
+                biến kết quả SQL đã kiểm tra thành dashboard trực quan. Tác tử AI chạy ngay trong
+                Docker runner của bạn, nên mật khẩu và toàn bộ dữ liệu gốc luôn ở lại máy bạn.
+              </p>
+            </div>
+
+            <div class="d2d-hero-actions">
+              <a href="/register" class="d2d-btn d2d-btn-primary">Tạo tài khoản miễn phí</a>
+              <a
+                href="https://github.com/Ming-doan/data2dash"
+                class="d2d-btn"
+                rel="noopener noreferrer"
+              >
+                Xem trên GitHub
+              </a>
+            </div>
+
+            <div class="d2d-hero-facts">
+              <div class="d2d-hero-fact">
+                <div class="d2d-hero-fact-label">Tác tử AI</div>
+                <div class="d2d-hero-fact-value">Claude Code &amp; Codex</div>
+              </div>
+              <div class="d2d-hero-fact">
+                <div class="d2d-hero-fact-label">Truy vấn</div>
+                <div class="d2d-hero-fact-value">SQL chỉ đọc + DuckDB</div>
+              </div>
+              <div class="d2d-hero-fact">
+                <div class="d2d-hero-fact-label">Giấy phép</div>
+                <div class="d2d-hero-fact-value">Apache-2.0</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="d2d-hero-visual" data-flow-root data-active-source="postgres">
+            <div class="d2d-flow-bar">
+              <fieldset class="d2d-flow-tabs">
+                <legend class="d2d-sr-only">Chọn nguồn dữ liệu</legend>
+                <button
+                  type="button"
+                  class="d2d-source-btn"
+                  aria-pressed="true"
+                  data-source-btn="postgres"
+                  data-question="Doanh thu hàng tháng theo từng gói dịch vụ là bao nhiêu?"
+                  data-short-question="Doanh thu theo gói?"
+                  data-sql="SELECT month, SUM(net_amount) FROM orders GROUP BY 1 ORDER BY 1"
+                  data-metric="3,5 tỷ đ"
+                  data-bars="44,58,72,95,84"
+                  data-bar-labels="Th8,Th9,Th10,Th11,Th12"
+                >
+                  PostgreSQL
+                </button>
+                <button
+                  type="button"
+                  class="d2d-source-btn"
+                  aria-pressed="false"
+                  data-source-btn="mysql"
+                  data-question="Chi nhánh nào xử lý đơn hàng nhanh nhất?"
+                  data-short-question="Tốc độ xử lý theo kho?"
+                  data-sql="SELECT store_code, AVG(hours_to_ship) FROM shipments GROUP BY 1"
+                  data-metric="4,2 giờ"
+                  data-bars="88,70,52,38,64"
+                  data-bar-labels="HN,HCM,ĐN,HP,CT"
+                >
+                  MySQL
+                </button>
+                <button
+                  type="button"
+                  class="d2d-source-btn"
+                  aria-pressed="false"
+                  data-source-btn="files"
+                  data-question="So sánh biên lợi nhuận quý 4 từ bảng tính tài chính."
+                  data-short-question="Biên lợi nhuận quý 4?"
+                  data-sql="SELECT category, ROUND(AVG(margin_pct), 1) FROM 'q4_sales.xlsx' GROUP BY 1"
+                  data-metric="38,4%"
+                  data-bars="36,62,80,91,55"
+                  data-bar-labels="Core,API,Sync,Pro,Add"
+                >
+                  CSV / Excel
+                </button>
+                <button
+                  type="button"
+                  class="d2d-source-btn"
+                  aria-pressed="false"
+                  data-source-btn="parquet"
+                  data-question="Ghép bảng khách hàng Postgres với nhật ký sự kiện Parquet bằng DuckDB."
+                  data-short-question="Ghép Postgres + Parquet?"
+                  data-sql="SELECT week, COUNT(DISTINCT user_id) FROM pg_users JOIN 'events.parquet' USING (id)"
+                  data-metric="18,4k người"
+                  data-bars="30,48,66,79,96"
+                  data-bar-labels="T1,T2,T3,T4,T5"
+                >
+                  Parquet
+                </button>
+              </fieldset>
+              <span
+                class="d2d-flow-status"
+                data-flow-status
+                data-running-label="LUỒNG: CHẠY"
+                data-paused-label="LUỒNG: TẠM DỪNG"
+              >
+                LUỒNG: CHẠY
+              </span>
+            </div>
+
+            <div class="d2d-flow-stage">
+              <svg
+                class="d2d-flow-svg"
+                viewBox="0 0 720 340"
+                aria-hidden="true"
+                data-flow-svg
+                data-active-source="postgres"
+                data-animation-state="running"
+              >
+                <path class="d2d-flow-path-base" d="M 172 51 C 216 51, 204 170, 248 170" />
+                <path class="d2d-flow-path-base" d="M 172 129 C 212 129, 208 170, 248 170" />
+                <path class="d2d-flow-path-base" d="M 172 207 C 212 207, 208 170, 248 170" />
+                <path class="d2d-flow-path-base" d="M 172 285 C 216 285, 204 170, 248 170" />
+                <path class="d2d-flow-path-base" d="M 454 170 L 524 170" />
+
+                <path
+                  class="d2d-flow-path-animated"
+                  data-flow-in="postgres"
+                  data-active="true"
+                  d="M 172 51 C 216 51, 204 170, 248 170"
+                />
+                <path
+                  class="d2d-flow-path-animated"
+                  data-flow-in="mysql"
+                  data-active="false"
+                  d="M 172 129 C 212 129, 208 170, 248 170"
+                />
+                <path
+                  class="d2d-flow-path-animated"
+                  data-flow-in="files"
+                  data-active="false"
+                  d="M 172 207 C 212 207, 208 170, 248 170"
+                />
+                <path
+                  class="d2d-flow-path-animated"
+                  data-flow-in="parquet"
+                  data-active="false"
+                  d="M 172 285 C 216 285, 204 170, 248 170"
+                />
+                <path
+                  class="d2d-flow-path-animated"
+                  data-flow-out
+                  data-active="true"
+                  d="M 454 170 L 524 170"
+                />
+
+                <g class="d2d-svg-source" data-svg-source="postgres" data-active="true">
+                  <rect class="d2d-svg-box" x="16" y="24" width="156" height="54" rx="2" />
+                  <text class="d2d-svg-label" x="28" y="47">PostgreSQL</text>
+                  <text class="d2d-svg-muted" x="28" y="65">orders · customers</text>
+                </g>
+                <g class="d2d-svg-source" data-svg-source="mysql" data-active="false">
+                  <rect class="d2d-svg-box" x="16" y="102" width="156" height="54" rx="2" />
+                  <text class="d2d-svg-label" x="28" y="125">MySQL / MariaDB</text>
+                  <text class="d2d-svg-muted" x="28" y="143">shipments · stores</text>
+                </g>
+                <g class="d2d-svg-source" data-svg-source="files" data-active="false">
+                  <rect class="d2d-svg-box" x="16" y="180" width="156" height="54" rx="2" />
+                  <text class="d2d-svg-label" x="28" y="203">CSV / TSV / Excel</text>
+                  <text class="d2d-svg-muted" x="28" y="221">q4_sales.xlsx</text>
+                </g>
+                <g class="d2d-svg-source" data-svg-source="parquet" data-active="false">
+                  <rect class="d2d-svg-box" x="16" y="258" width="156" height="54" rx="2" />
+                  <text class="d2d-svg-label" x="28" y="281">Parquet + SQLite</text>
+                  <text class="d2d-svg-muted" x="28" y="299">events.parquet</text>
+                </g>
+
+                <g>
+                  <rect class="d2d-svg-box-strong" x="248" y="86" width="206" height="168" rx="2" />
+                  <text class="d2d-svg-accent-text" x="264" y="112">RUNNER CỦA BẠN · CỤC BỘ</text>
+                  <text class="d2d-svg-label" x="264" y="138" data-svg-question>
+                    Doanh thu theo gói?
+                  </text>
+                  <rect class="d2d-svg-box" x="264" y="156" width="174" height="34" rx="2" />
+                  <text class="d2d-svg-muted" x="274" y="177">AI: Claude Code / Codex</text>
+                  <rect class="d2d-svg-box" x="264" y="200" width="174" height="34" rx="2" />
+                  <text class="d2d-svg-muted" x="274" y="221">Kiểm tra: Chỉ đọc + DuckDB</text>
+                </g>
+
+                <g>
+                  <rect class="d2d-svg-box-strong" x="524" y="44" width="180" height="256" rx="2" />
+                  <text class="d2d-svg-muted" x="540" y="70">BIỂU ĐỒ DASHBOARD</text>
+                  <text class="d2d-svg-label" x="540" y="92" data-svg-metric>3,5 tỷ đ</text>
+                  <line class="d2d-flow-path-base" x1="540" y1="278" x2="688" y2="278" />
+                  <rect class="d2d-svg-bar" data-chart-bar x="546" y="229" width="22" height="49" rx="1" />
+                  <rect class="d2d-svg-bar" data-chart-bar x="574" y="213" width="22" height="65" rx="1" />
+                  <rect class="d2d-svg-bar" data-chart-bar x="602" y="197" width="22" height="81" rx="1" />
+                  <rect
+                    class="d2d-svg-bar-highlight"
+                    data-chart-bar
+                    x="630"
+                    y="172"
+                    width="22"
+                    height="106"
+                    rx="1"
+                  />
+                  <rect class="d2d-svg-bar" data-chart-bar x="658" y="184" width="22" height="94" rx="1" />
+                  <text class="d2d-svg-muted" data-chart-label x="547" y="293">Th8</text>
+                  <text class="d2d-svg-muted" data-chart-label x="575" y="293">Th9</text>
+                  <text class="d2d-svg-muted" data-chart-label x="603" y="293">Th10</text>
+                  <text class="d2d-svg-muted" data-chart-label x="631" y="293">Th11</text>
+                  <text class="d2d-svg-muted" data-chart-label x="659" y="293">Th12</text>
+                </g>
+              </svg>
+
+              <div class="d2d-flow-caption">
+                <div class="d2d-flow-caption-cell">
+                  <div class="d2d-flow-caption-label">Câu hỏi bằng ngôn ngữ tự nhiên</div>
+                  <div class="d2d-flow-caption-value" data-flow-question>
+                    Doanh thu hàng tháng theo từng gói dịch vụ là bao nhiêu?
+                  </div>
+                </div>
+                <div class="d2d-flow-caption-cell">
+                  <div class="d2d-flow-caption-label">SQL chỉ đọc đã được kiểm tra</div>
+                  <div class="d2d-flow-caption-value" data-flow-sql>
+                    SELECT month, SUM(net_amount) FROM orders GROUP BY 1 ORDER BY 1
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 02 / HOW IT WORKS -->
+        <section id="how-it-works" class="d2d-band" aria-labelledby="how-heading">
+          <div class="d2d-section-head">
+            <div>
+              <div class="d2d-kicker">01 / Cách hoạt động</div>
+              <h2 id="how-heading" class="d2d-section-title">Từ nguồn dữ liệu thô tới dashboard trong bốn bước</h2>
+            </div>
+            <p class="d2d-section-lead">
+              Ghép một Docker runner với tài khoản của bạn, mô tả ý nghĩa các bảng và đặt câu hỏi bằng lời tự nhiên.
+            </p>
+          </div>
+          <div class="d2d-grid-4">
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">BƯỚC 01</div>
+              <h3 class="d2d-cell-title">Khởi chạy Docker runner</h3>
+              <p class="d2d-cell-body">
+                Chạy trình cài đặt một dòng. Đăng nhập một lần vào Claude Code hoặc Codex (bằng tài khoản hoặc API key riêng của bạn) trong container.
+              </p>
+            </article>
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">BƯỚC 02</div>
+              <h3 class="d2d-cell-title">Kết nối cơ sở dữ liệu và tệp</h3>
+              <p class="d2d-cell-body">
+                Thêm PostgreSQL, MySQL, SQLite hoặc tệp CSV, TSV, Excel, Parquet. Thông tin đăng nhập được mã hóa trực tiếp từ trình duyệt tới runner.
+              </p>
+            </article>
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">BƯỚC 03</div>
+              <h3 class="d2d-cell-title">Hỏi bằng tiếng Việt hoặc Anh</h3>
+              <p class="d2d-cell-body">
+                Tìm kiếm ngữ nghĩa xác định đúng cột liên quan, còn bộ lọc SQL chỉ đọc kiểm tra mọi câu truy vấn trước khi chạy.
+              </p>
+            </article>
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">BƯỚC 04</div>
+              <h3 class="d2d-cell-title">Ghim lên dashboard và chia sẻ</h3>
+              <p class="d2d-cell-body">
+                Sắp xếp biểu đồ, bảng và tóm tắt AI trên lưới tùy biến. Xem lại câu SQL sau mỗi biểu đồ hoặc chia sẻ liên kết công khai chỉ đọc.
+              </p>
+            </article>
+          </div>
+        </section>
+
+        <!-- 03 / SOURCES -->
+        <section id="sources" class="d2d-band" aria-labelledby="sources-heading">
+          <div class="d2d-section-head">
+            <div>
+              <div class="d2d-kicker">02 / Nguồn dữ liệu</div>
+              <h2 id="sources-heading" class="d2d-section-title">Truy vấn cơ sở dữ liệu và bảng tính cạnh nhau</h2>
+            </div>
+            <p class="d2d-section-lead">
+              Mọi nguồn trong bản MVP hoạt động ngay lập tức mà không cần xin cấp phép từ ứng dụng bên thứ ba.
+            </p>
+          </div>
+          <div class="d2d-grid-3">
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">CƠ SỞ DỮ LIỆU QUAN HỆ</div>
+              <h3 class="d2d-cell-title">PostgreSQL &amp; MySQL / MariaDB</h3>
+              <p class="d2d-cell-body">
+                Kết nối bằng tài khoản cơ sở dữ liệu chỉ đọc. Data2Dash lập chỉ mục tên và mô tả cột để AI viết truy vấn chính xác hơn.
+              </p>
+              <div class="d2d-tag-row">
+                <span class="d2d-tag">PostgreSQL</span>
+                <span class="d2d-tag">MySQL</span>
+                <span class="d2d-tag">MariaDB</span>
+              </div>
+            </article>
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">TỆP TIN CỤC BỘ</div>
+              <h3 class="d2d-cell-title">SQLite, CSV/TSV, Excel &amp; Parquet</h3>
+              <p class="d2d-cell-body">
+                Phân tích bảng tính và tệp dữ liệu trực tiếp trên runner của bạn mà không cần dựng đường ống ETL trước.
+              </p>
+              <div class="d2d-tag-row">
+                <span class="d2d-tag">SQLite</span>
+                <span class="d2d-tag">CSV / TSV</span>
+                <span class="d2d-tag">Excel</span>
+                <span class="d2d-tag">Parquet</span>
+              </div>
+            </article>
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">GHÉP NHIỀU NGUỒN</div>
+              <h3 class="d2d-cell-title">Liên kết cục bộ qua DuckDB</h3>
+              <p class="d2d-cell-body">
+                Mỗi nguồn chạy truy vấn SQL chỉ đọc riêng, sau đó DuckDB ghép kết quả trong tiến trình worker cô lập ngay trên runner.
+              </p>
+              <div class="d2d-tag-row">
+                <span class="d2d-tag">DuckDB 2</span>
+                <span class="d2d-tag">sqlparser-rs</span>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- 04 / YOUR DATA STAYS ON YOUR RUNNER -->
+        <section id="security" class="d2d-band" aria-labelledby="security-heading">
+          <div class="d2d-section-head">
+            <div>
+              <div class="d2d-kicker">03 / Dữ liệu ở lại trên runner của bạn</div>
+              <h2 id="security-heading" class="d2d-section-title">Mật khẩu và bảng dữ liệu gốc không rời khỏi tầm kiểm soát của bạn</h2>
+            </div>
+            <p class="d2d-section-lead">
+              Máy chủ nền tảng điều phối hội thoại và dashboard. Docker runner của bạn giữ bí mật và thực thi mọi truy vấn.
+            </p>
+          </div>
+          <div class="d2d-grid-2">
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">TRÊN MÁY BẠN · DOCKER RUNNER</div>
+              <h3 class="d2d-cell-title">Những gì ở lại trong mạng của bạn</h3>
+              <ul class="d2d-list">
+                <li>Mật khẩu và chuỗi kết nối cơ sở dữ liệu (mã hóa HPKE từ trình duyệt tới runner, lưu bằng XChaCha20-Poly1305).</li>
+                <li>Các tệp CSV, TSV, Excel, SQLite, Parquet và toàn bộ dữ liệu bảng gốc.</li>
+                <li>Bộ bảo vệ SQL chỉ đọc bốn lớp: mọi lệnh ghi, sửa cấu trúc hoặc không an toàn đều bị từ chối.</li>
+                <li>Chỉ mở kết nối WebSocket đi ra — không cần mở cổng tường lửa đi vào.</li>
+              </ul>
+            </article>
+            <article class="d2d-cell d2d-cell-surface">
+              <div class="d2d-cell-index">MÁY CHỦ NỀN TẢNG &amp; NHÀ CUNG CẤP AI</div>
+              <h3 class="d2d-cell-title">Những gì được đồng bộ và lý do</h3>
+              <ul class="d2d-list">
+                <li>Máy chủ nền tảng lưu tài khoản, vai trò nhóm (chủ sở hữu, biên tập, người xem), danh mục cột, lịch sử chat và kết quả biểu đồ mới nhất.</li>
+                <li>Lưu kết quả mới nhất giúp hội thoại cũ và liên kết công khai vẫn xem được ngay cả khi bạn tắt runner.</li>
+                <li>Nhà cung cấp AI bạn chọn (Claude Code hoặc Codex / Azure OpenAI) chỉ nhận ngữ cảnh lược đồ và mẫu dòng cần thiết cho câu hỏi, bằng khóa/đăng nhập của bạn.</li>
+                <li>Chia sẻ dự án an toàn: người biên tập dùng API key hoặc nhà cung cấp riêng, không bao giờ dùng chung gói cá nhân của chủ dự án.</li>
+              </ul>
+            </article>
+          </div>
+        </section>
+
+        <!-- 05 / DASHBOARDS -->
+        <section id="dashboards" class="d2d-band" aria-labelledby="dashboards-heading">
+          <div class="d2d-section-head">
+            <div>
+              <div class="d2d-kicker">04 / Dashboard</div>
+              <h2 id="dashboards-heading" class="d2d-section-title">Biểu đồ minh bạch, tóm tắt AI và liên kết xem ngay cả khi tắt runner</h2>
+            </div>
+            <p class="d2d-section-lead">
+              Xây dựng trên ECharts và lưới Swiss 1px để số liệu luôn sắc nét ở cả chế độ sáng và tối.
+            </p>
+          </div>
+          <div class="d2d-grid-3">
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">LƯỚI LINH HOẠT</div>
+              <h3 class="d2d-cell-title">Thay đổi kích thước và phụ thuộc dữ liệu</h3>
+              <p class="d2d-cell-body">
+                Sắp xếp biểu đồ, bảng và khối chỉ số. Các thành phần có thể chờ đầu ra của thành phần khác để thẻ tóm tắt AI tổng hợp số liệu chính xác.
+              </p>
+            </article>
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">MINH BẠCH TUYỆT ĐỐI</div>
+              <h3 class="d2d-cell-title">Kiểm tra SQL phía sau mỗi biểu đồ</h3>
+              <p class="d2d-cell-body">
+                Mọi biểu đồ đều đính kèm chính xác câu truy vấn chỉ đọc đã tạo ra nó để bạn đối chiếu phép nối, bộ lọc và công thức chỉ bằng một lần bấm.
+              </p>
+            </article>
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">LIÊN KẾT CÔNG KHAI</div>
+              <h3 class="d2d-cell-title">Mở không cần đăng nhập, kể cả khi runner tắt</h3>
+              <p class="d2d-cell-body">
+                Gửi liên kết dashboard cho đồng nghiệp hoặc đối tác mà không cần tạo tài khoản. Người xem thấy ngay kết quả lưu gần nhất và tự làm mới khi quá hạn.
+              </p>
+            </article>
+          </div>
+        </section>
+
+        <!-- 06 / OPEN SOURCE -->
+        <section id="open-source" class="d2d-band" aria-labelledby="oss-heading">
+          <div class="d2d-section-head">
+            <div>
+              <div class="d2d-kicker">05 / Mã nguồn mở</div>
+              <h2 id="oss-heading" class="d2d-section-title">Giấy phép Apache-2.0, viết bằng Rust và SolidJS</h2>
+            </div>
+            <p class="d2d-section-lead">
+              Tự kiểm tra mã bảo vệ SQL, giao thức runner và mã hóa đầu cuối, hoặc tự vận hành toàn bộ hệ thống với Docker Compose.
+            </p>
+          </div>
+          <div class="d2d-grid-2">
+            <article class="d2d-cell">
+              <div class="d2d-cell-index">TỰ VẬN HÀNH HOẶC ĐÓNG GÓP</div>
+              <h3 class="d2d-cell-title">Kiến trúc minh bạch từ máy chủ tới giao diện</h3>
+              <p class="d2d-cell-body">
+                Máy chủ và runner viết bằng Rust với Axum, PostgreSQL, sqlx, DuckDB và sqlparser-rs. Giao diện web dùng SolidJS 2, Vite và ECharts, hỗ trợ đầy đủ tiếng Việt và tiếng Anh.
+              </p>
+              <div class="d2d-tag-row">
+                <span class="d2d-tag">Apache-2.0</span>
+                <span class="d2d-tag">Rust + Axum</span>
+                <span class="d2d-tag">SolidJS 2</span>
+                <span class="d2d-tag">VI + EN</span>
+              </div>
+            </article>
+            <article class="d2d-cell d2d-cell-surface">
+              <div class="d2d-cell-index">CHẠY CỤC BỘ NHANH</div>
+              <h3 class="d2d-cell-title">Khởi động trên máy cá nhân hoặc máy chủ Linux</h3>
+              <pre class="d2d-code-block"><code>git clone https://github.com/Ming-doan/data2dash.git
+cd data2dash
+just setup &amp;&amp; just dev</code></pre>
+              <p class="d2d-cell-body">
+                Trang tài liệu: <span class="d2d-placeholder">[docs-url]</span> · Cộng đồng: <span class="d2d-placeholder">[community-url]</span>
+              </p>
+            </article>
+          </div>
+        </section>
+
+        <!-- 07 / CALL TO ACTION -->
+        <section class="d2d-band d2d-cta-band" aria-labelledby="cta-heading">
+          <div>
+            <div class="d2d-kicker">06 / Bắt đầu ngay</div>
+            <h2 id="cta-heading" class="d2d-cta-title">Đặt câu hỏi đầu tiên với runner của riêng bạn</h2>
+            <p class="d2d-hero-sub">
+              Miễn phí khi dùng Docker runner cùng tài khoản hoặc API key AI của bạn. Hỗ trợ đăng nhập bằng email, Google và GitHub.
+            </p>
+          </div>
+          <div class="d2d-hero-actions">
+            <a href="/register" class="d2d-btn d2d-btn-primary">Tạo tài khoản miễn phí</a>
+            <a href="/login" class="d2d-btn">Đăng nhập</a>
+            <a
+              href="https://github.com/Ming-doan/data2dash"
+              class="d2d-btn"
+              rel="noopener noreferrer"
+            >
+              Mã nguồn GitHub
+            </a>
+          </div>
+        </section>
+      </main>
+
+      <footer class="d2d-footer">
+        <div class="d2d-container d2d-footer-grid">
+          <div class="d2d-footer-col">
+            <div class="d2d-brand">
+              <img
+                src="/data2dash-logo.svg"
+                alt=""
+                width="24"
+                height="24"
+                class="d2d-brand-img"
+              />
+              <span>Data2Dash</span>
+            </div>
+            <p class="d2d-cell-body">
+              Phân tích dữ liệu mã nguồn mở chạy trên runner của bạn. Giấy phép Apache-2.0.
+            </p>
+            <p class="d2d-cell-body">
+              Đơn vị vận hành: <span class="d2d-placeholder">[operator-name]</span> · Liên hệ: <span class="d2d-placeholder">[contact-email]</span>
+            </p>
+          </div>
+
+          <div class="d2d-footer-col">
+            <h2 class="d2d-footer-heading">Sản phẩm &amp; Ngôn ngữ</h2>
+            <ul class="d2d-footer-links">
+              <li><a href="/register" class="d2d-footer-link">Tạo tài khoản</a></li>
+              <li><a href="/login" class="d2d-footer-link">Đăng nhập</a></li>
+              <li><a href="/" class="d2d-footer-link" lang="en" hreflang="en">English (/)</a></li>
+              <li><a href="/vi" class="d2d-footer-link">Tiếng Việt (/vi)</a></li>
+            </ul>
+          </div>
+
+          <div class="d2d-footer-col">
+            <h2 class="d2d-footer-heading">Pháp lý &amp; Dự án</h2>
+            <ul class="d2d-footer-links">
+              <li><a href="/vi/privacy" class="d2d-footer-link">Chính sách riêng tư (Bản nháp)</a></li>
+              <li><a href="/vi/terms" class="d2d-footer-link">Điều khoản sử dụng (Bản nháp)</a></li>
+              <li>
+                <a
+                  href="https://github.com/Ming-doan/data2dash"
+                  class="d2d-footer-link"
+                  rel="noopener noreferrer"
+                >
+                  GitHub (Ming-doan/data2dash)
+                </a>
+              </li>
+              <li><span class="d2d-cell-body">Mạng xã hội: <span class="d2d-placeholder">[social-handle]</span></span></li>
+            </ul>
+          </div>
+        </div>
+      </footer>
+    </div>
+  </body>
+</html>
