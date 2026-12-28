@@ -37,10 +37,6 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use support::folder::TestFolder;
 use tokio::{sync::Notify, time::timeout};
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{Error, client::IntoClientRequest},
-};
 use uuid::Uuid;
 
 fn is_refused(decision: &Value, code: &str) -> bool {
@@ -516,30 +512,6 @@ async fn a_flood_of_wrong_codes_keeps_nobody_from_pairing(db: PgPool) {
     tokio::select! {
         _ = flood => unreachable!("it never ends"),
         () = pairing => {}
-    }
-}
-
-#[sqlx::test]
-async fn no_web_page_can_open_the_websocket_of_runners(db: PgPool) {
-    let server = start(db).await;
-
-    for origin in [
-        &server.state.config.public_origin,
-        "https://evil.example.com",
-        "null",
-    ] {
-        let url = format!("ws://{}/ws/runner", server.address);
-        let mut request = url.into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert("origin", origin.parse().unwrap());
-
-        let refused = connect_async(request).await;
-
-        assert!(
-            matches!(&refused, Err(Error::Http(answer)) if answer.status() == 403),
-            "{origin}"
-        );
     }
 }
 

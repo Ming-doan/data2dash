@@ -10,7 +10,7 @@ use data2dash_server::app;
 use sqlx::PgPool;
 use tokio_tungstenite::{
     connect_async,
-    tungstenite::{client::IntoClientRequest, http::HeaderValue},
+    tungstenite::{Error, client::IntoClientRequest, http::HeaderValue},
 };
 
 /// Every address of the API that changes data.
@@ -23,20 +23,31 @@ fn writes() -> Vec<(Method, String)> {
         .collect()
 }
 
-/// Runners are programs, not pages. They send no `Origin`, and another one does not matter.
+/// Runners are programs, not pages. They send no `Origin`, and any `Origin` is refused so a web
+/// page cannot let its visitors try pairing codes on `/ws/runner`.
 #[sqlx::test]
 async fn the_websocket_of_runners_asks_for_no_origin(db: PgPool) {
     let server = support::start(support::state(db)).await;
+    let url = format!("ws://{}/ws/runner", server.address);
 
-    for origin in [None, Some("https://evil.example.com")] {
-        let url = format!("ws://{}/ws/runner", server.address);
-        let mut request = url.into_client_request().unwrap();
-        if let Some(origin) = origin {
-            let origin = HeaderValue::from_static(origin);
-            request.headers_mut().insert(header::ORIGIN, origin);
-        }
+    assert!(connect_async(&url).await.is_ok());
 
-        assert!(connect_async(request).await.is_ok(), "{origin:?}");
+    for origin in [
+        server.state.config.public_origin.as_str(),
+        "https://evil.example.com",
+        "null",
+    ] {
+        let mut request = url.as_str().into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, HeaderValue::from_str(origin).unwrap());
+
+        let refused = connect_async(request).await;
+
+        assert!(
+            matches!(&refused, Err(Error::Http(answer)) if answer.status() == 403),
+            "{origin}"
+        );
     }
 }
 
