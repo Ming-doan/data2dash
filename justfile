@@ -59,8 +59,19 @@ _query-database: db
     cargo sqlx --version >/dev/null 2>&1 || cargo install --locked sqlx-cli@0.9.1 --no-default-features --features postgres,rustls
     cargo sqlx migrate run --source crates/server/migrations --ignore-missing
 
+# Lint the shell scripts, with the installed shellcheck or else its container image
+shellcheck:
+    #!/usr/bin/env sh
+    set -eu
+    if command -v shellcheck >/dev/null; then
+        lint=shellcheck
+    else
+        lint='docker run --rm -v .:/mnt:ro -w /mnt koalaman/shellcheck:v0.11.0'
+    fi
+    git ls-files -z '*.sh' | xargs -0 $lint --external-sources
+
 # Format and lint everything, check types and dependencies
-check: gen-check
+check: gen-check shellcheck
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
     pnpm exec biome ci
