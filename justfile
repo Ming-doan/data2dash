@@ -43,10 +43,17 @@ db:
 gen: (_generate openapi_file types_file)
 
 # Refresh the committed query data after a change of a query or a migration
-sqlx-prepare: db
+sqlx-prepare: _query-database
+    cd crates/server && SQLX_OFFLINE=false cargo sqlx prepare -- --all-targets
+
+# Fail when the committed query data does not match the queries and the migrations
+sqlx-check: _query-database
+    cd crates/server && SQLX_OFFLINE=false cargo sqlx prepare --check -- --all-targets
+
+# The database with all migrations, and the tool that reads it
+_query-database: db
     cargo sqlx --version >/dev/null 2>&1 || cargo install --locked sqlx-cli@0.9.1 --no-default-features --features postgres,rustls
     cargo sqlx migrate run --source crates/server/migrations --ignore-missing
-    cd crates/server && SQLX_OFFLINE=false cargo sqlx prepare -- --all-targets
 
 # Format and lint everything, check types and dependencies
 check: gen-check

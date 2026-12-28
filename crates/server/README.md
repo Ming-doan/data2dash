@@ -28,7 +28,7 @@ The peer is what the server sees. With a proxy on the host and the server in Doc
 ## Probes and stopping
 
 - `/healthz`: the process runs.
-- `/readyz`: the database answers. Otherwise status 503.
+- `/readyz`: the database answers. Otherwise status 503. The health check of the container image asks this.
 - On SIGTERM or SIGINT the server takes no new connections, closes websockets with code 1001 and finishes open requests, for 8 seconds at most.
 
 ## Limits
@@ -49,7 +49,7 @@ Styles may be inline, because editor and chart libraries add them while they run
 ## Generated files
 
 - `openapi.json` and `apps/web/src/api/schema.d.ts`: `just gen` writes them, `just gen-check` fails when they are out of date.
-- `.sqlx`: query data, so that a build needs no database. `just sqlx-prepare` writes it.
+- `.sqlx`: query data, so that a build needs no database. `just sqlx-prepare` writes it, `just sqlx-check` fails when it is out of date.
 
 ## Tests
 
