@@ -27,7 +27,8 @@ pub enum Outdated {
 
 /// The newest version that both speak, or who has to update.
 pub fn negotiate(server: Versions, runner: Versions) -> Result<u32, Outdated> {
-    if runner.max < server.min {
+    // A runner with an empty range is broken. A newer one may work.
+    if runner.max < server.min || runner.max < runner.min {
         Err(Outdated::Runner)
     } else if server.max < runner.min {
         Err(Outdated::Server)
@@ -65,6 +66,10 @@ mod tests {
     fn nonsense_from_the_other_side_is_harmless() {
         assert_eq!(
             negotiate(versions(4, 5), versions(u32::MAX, 0)),
+            Err(Outdated::Runner)
+        );
+        assert_eq!(
+            negotiate(versions(1, 2), versions(2, 1)),
             Err(Outdated::Runner)
         );
     }
