@@ -13,7 +13,7 @@ use std::{
 };
 
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     time::timeout,
 };
@@ -113,8 +113,33 @@ impl Launcher {
         spec: LaunchSpec,
         cancel: CancellationToken,
     ) -> Result<RunOutput, LaunchError> {
+        self.run_with_optional_stdin(spec, None, cancel).await
+    }
+
+    /// Runs a child process to completion while feeding `stdin_bytes` to its standard input.
+    pub async fn run_with_stdin(
+        &self,
+        spec: LaunchSpec,
+        stdin_bytes: &[u8],
+        cancel: CancellationToken,
+    ) -> Result<RunOutput, LaunchError> {
+        self.run_with_optional_stdin(spec, Some(stdin_bytes), cancel)
+            .await
+    }
+
+    async fn run_with_optional_stdin(
+        &self,
+        spec: LaunchSpec,
+        stdin_bytes: Option<&[u8]>,
+        cancel: CancellationToken,
+    ) -> Result<RunOutput, LaunchError> {
         let wall_time = spec.limits.wall_time;
         let mut handle = self.spawn(spec)?;
+
+        if let (Some(bytes), Some(mut stdin)) = (stdin_bytes, handle.stdin()) {
+            let _ = stdin.write_all(bytes).await;
+            let _ = stdin.shutdown().await;
+        }
 
         let stdout_task = handle.stdout().map(|mut out| {
             tokio::spawn(async move {
@@ -163,6 +188,28 @@ impl Launcher {
             timed_out,
             cancelled,
         })
+    }
+
+    /// Runs an interactive child process inheriting the caller's terminal directly.
+    pub async fn run_interactive(&self, spec: LaunchSpec) -> Result<ExitStatus, LaunchError> {
+        let request = self.build_request(spec)?;
+        let (helper, same_user) = self.resolve_helper()?;
+        let payload =
+            Zeroizing::new(serde_json::to_string(&request).map_err(|_| LaunchError::Serialize)?);
+
+        let mut cmd = Command::new(&helper);
+        cmd.args(["run", "--foreground"]);
+        if same_user {
+            cmd.arg("--same-user");
+        }
+        cmd.env_clear()
+            .env(EXEC_SPEC_ENV, payload.as_str())
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+
+        let mut child = cmd.spawn()?;
+        Ok(child.wait().await?)
     }
 
     fn resolve_helper(&self) -> Result<(PathBuf, bool), LaunchError> {

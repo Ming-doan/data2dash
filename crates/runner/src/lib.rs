@@ -11,5 +11,6 @@ pub mod layout;
 pub mod logging;
 pub mod projects;
 pub mod secrets;
+pub mod wizard;
 
 mod backoff;

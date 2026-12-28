@@ -43,18 +43,32 @@ fn main() -> ExitCode {
 
 fn dispatch(args: &[String]) -> Result<(), String> {
     match args {
-        [cmd] if cmd == "run" => cmd_run(false),
-        [cmd, flag] if cmd == "run" && flag == "--same-user" => cmd_run(true),
+        [cmd, rest @ ..] if cmd == "run" => {
+            let mut same_user = false;
+            let mut foreground = false;
+            for flag in rest {
+                match flag.as_str() {
+                    "--same-user" => same_user = true,
+                    "--foreground" => foreground = true,
+                    _ => return Err(usage()),
+                }
+            }
+            cmd_run(same_user, foreground)
+        }
         [cmd, pid, sig] if cmd == "kill" => cmd_kill(pid, sig),
         [cmd, data_dir] if cmd == "init-layout" => cmd_init_layout(Path::new(data_dir)),
         [cmd, data_dir, project_uuid, project_gid] if cmd == "prepare-project" => {
             cmd_prepare_project(Path::new(data_dir), project_uuid, project_gid)
         }
-        _ => Err("usage: data2dash-exec <run [--same-user] | kill <pid> <term|kill> | init-layout <dir> | prepare-project <dir> <uuid> <gid>>".to_owned()),
+        _ => Err(usage()),
     }
 }
 
-fn cmd_run(same_user: bool) -> Result<(), String> {
+fn usage() -> String {
+    "usage: data2dash-exec <run [--same-user] [--foreground] | kill <pid> <term|kill> | init-layout <dir> | prepare-project <dir> <uuid> <gid>>".to_owned()
+}
+
+fn cmd_run(same_user: bool, foreground: bool) -> Result<(), String> {
     let caller_uid = getuid().as_raw();
     let caps = capabilities(None).map_err(|e| format!("capget failed: {e}"))?;
 
@@ -95,7 +109,7 @@ fn cmd_run(same_user: bool) -> Result<(), String> {
         }
     }
 
-    if getpgrp() != getpid() {
+    if !foreground && getpgrp() != getpid() {
         setpgid(None, None).map_err(|e| format!("setpgid failed: {e}"))?;
     }
 
