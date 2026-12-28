@@ -39,6 +39,24 @@ test:
     cargo test --workspace --locked
     pnpm --recursive test
 
+# Run integration tests (Docker / testcontainers)
+test-integration:
+    cargo test --workspace --locked -- --ignored
+
+# Run end-to-end Playwright tests when configured
+test-e2e:
+    #!/usr/bin/env sh
+    set -eu
+    if [ -f playwright.config.ts ] || [ -f apps/web/playwright.config.ts ] || [ -f e2e/playwright.config.ts ]; then
+        pnpm exec playwright test
+    else
+        echo "No Playwright configuration found yet; skipping."
+    fi
+
+# Verify generated API client types and offline query data match source (#5 fills this)
+gen-check:
+    @echo "No codegen targets configured yet (to be filled by #5)."
+
 # Format the code
 fmt:
     cargo fmt --all
