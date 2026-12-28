@@ -8,6 +8,10 @@ use axum::{
 };
 use data2dash_server::app;
 use sqlx::PgPool;
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, http::HeaderValue},
+};
 
 /// Every address of the API that changes data.
 fn writes() -> Vec<(Method, String)> {
@@ -17,6 +21,23 @@ fn writes() -> Vec<(Method, String)> {
         .filter(|(method, _)| method != Method::GET)
         .map(|(method, path)| (method, path.replace("{id}", &nil)))
         .collect()
+}
+
+/// Runners are programs, not pages. They send no `Origin`, and another one does not matter.
+#[sqlx::test]
+async fn the_websocket_of_runners_asks_for_no_origin(db: PgPool) {
+    let server = support::start(support::state(db)).await;
+
+    for origin in [None, Some("https://evil.example.com")] {
+        let url = format!("ws://{}/ws/runner", server.address);
+        let mut request = url.into_client_request().unwrap();
+        if let Some(origin) = origin {
+            let origin = HeaderValue::from_static(origin);
+            request.headers_mut().insert(header::ORIGIN, origin);
+        }
+
+        assert!(connect_async(request).await.is_ok(), "{origin:?}");
+    }
 }
 
 #[sqlx::test]

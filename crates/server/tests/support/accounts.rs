@@ -30,12 +30,21 @@ pub fn cookie(token: &str) -> String {
 /// Puts an account with a session into the database, without the steps that lead there.
 pub async fn sign_in(db: &PgPool, token: &str) -> Uuid {
     let user_id = Uuid::now_v7();
-    sqlx::query("INSERT INTO users (id, email, email_verified_at) VALUES ($1, $2, now())")
-        .bind(user_id)
-        .bind(new_address())
-        .execute(db)
-        .await
-        .unwrap();
+    sign_in_as(db, user_id, token).await;
+    user_id
+}
+
+/// The same for an account that has an ID already, such as the owner of a runner.
+pub async fn sign_in_as(db: &PgPool, user_id: Uuid, token: &str) {
+    sqlx::query(
+        "INSERT INTO users (id, email, email_verified_at) VALUES ($1, $2, now())
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(new_address())
+    .execute(db)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO sessions (id, user_id, token_hash, user_agent, expires_at)
          VALUES ($1, $2, $3, 'test', now() + interval '1 day')",
@@ -46,7 +55,6 @@ pub async fn sign_in(db: &PgPool, token: &str) -> Uuid {
     .execute(db)
     .await
     .unwrap();
-    user_id
 }
 
 pub struct Api {
