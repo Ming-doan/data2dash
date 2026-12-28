@@ -250,10 +250,41 @@ jobs:
           file: deploy/docker/${{ matrix.image }}/Dockerfile
           platforms: ${{ matrix.platform }}
           push: false
-          load: ${{ matrix.image == 'server' }}
+          load: true
           tags: data2dash-${{ matrix.image }}:ci
           cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
           cache-to: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope={0}-{1}', matrix.image, matrix.arch) || '' }}
+
+      - name: Verify runner image users, capabilities, and isolation
+        if: matrix.image == 'runner'
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/sh data2dash-runner:ci -c '
+            set -eu
+            test "$(id -u)" = "10001"
+            test "$(id -u agent)" = "10002"
+            test "$(id -u sandbox)" = "10003"
+            for bin in claude codex agy; do
+              if command -v "$bin" >/dev/null 2>&1; then
+                echo "unexpected AI binary: $bin" >&2
+                exit 1
+              fi
+            done
+            setuid_files=$(find / -xdev -perm /6000 -type f 2>/dev/null || true)
+            test -z "$setuid_files"
+            grep -q "CapEff:	0000000000000000" /proc/self/status
+          '
+          docker run --rm --entrypoint /bin/sh data2dash-runner:ci -c '
+            set -eu
+            /usr/local/libexec/data2dash-exec init-layout "$D2D_DATA_DIR"
+            if /usr/local/libexec/data2dash-exec run --same-user >/dev/null 2>&1; then
+              echo "expected --same-user refusal" >&2
+              exit 1
+            fi
+            export D2D_EXEC_SPEC='\''{"uid":10002,"gid":10002,"umask":63,"program":"/usr/bin/id","args":["-u"],"cwd":"/var/lib/data2dash/agent/empty","env":[],"cpu_seconds":10,"memory_bytes":null,"max_processes":16,"max_open_files":64,"max_file_bytes":null}'\''
+            out=$(/usr/local/libexec/data2dash-exec run)
+            test "$out" = "10002"
+          '
 
       - name: Check that the server image becomes healthy
         if: matrix.image == 'server'

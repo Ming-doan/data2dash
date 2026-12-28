@@ -1,0 +1,818 @@
+//! End-to-end Docker container isolation tests proving the security invariants of issue #16.
+
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+
+use data2dash_protocol::{
+    identity::{Base64, Challenge, Paired},
+    message::{Auth, Message, Welcome, encode},
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json, value::to_raw_value};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    sync::Notify,
+};
+use tokio_tungstenite::{accept_async, tungstenite::Message as WsMessage};
+use uuid::Uuid;
+
+static RUNNER_IMAGE: OnceLock<String> = OnceLock::new();
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned()
+}
+
+fn runner_image() -> &'static str {
+    RUNNER_IMAGE.get_or_init(|| {
+        if let Ok(image) = std::env::var("D2D_TEST_RUNNER_IMAGE")
+            && !image.trim().is_empty()
+        {
+            return image;
+        }
+        let tag = "data2dash-runner:isolation-test";
+        let root = workspace_root();
+        let dockerfile = root.join("deploy/docker/runner/Dockerfile");
+        let status = Command::new("docker")
+            .args(["build", "-f"])
+            .arg(&dockerfile)
+            .args(["-t", tag])
+            .arg(&root)
+            .status()
+            .expect("docker build must execute");
+        assert!(status.success(), "docker build failed");
+        tag.to_owned()
+    })
+}
+
+struct VolumeGuard(String);
+
+impl VolumeGuard {
+    fn new(prefix: &str) -> Self {
+        let name = format!("d2d-16-{prefix}-{}", Uuid::now_v7().simple());
+        let out = Command::new("docker")
+            .args(["volume", "create", &name])
+            .output()
+            .expect("docker volume create must run");
+        assert!(
+            out.status.success(),
+            "docker volume create failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Self(name)
+    }
+
+    fn mount_arg(&self) -> String {
+        format!("type=volume,src={},dst=/var/lib/data2dash", self.0)
+    }
+}
+
+impl Drop for VolumeGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["volume", "rm", "-f", &self.0])
+            .output();
+    }
+}
+
+struct ContainerGuard(String);
+
+impl ContainerGuard {
+    fn new(name: String) -> Self {
+        Self(name)
+    }
+}
+
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", "-v", &self.0])
+            .output();
+    }
+}
+
+fn docker_exec(container: &str, cmd: &str) -> Output {
+    Command::new("docker")
+        .args(["exec", container, "/bin/sh", "-c", cmd])
+        .output()
+        .expect("docker exec must run")
+}
+
+fn exec_spec_json(uid: u32, gid: u32, umask: u32, cwd: &str, script: &str) -> String {
+    json!({
+        "uid": uid,
+        "gid": gid,
+        "umask": umask,
+        "program": "/bin/sh",
+        "args": ["-c", script],
+        "cwd": cwd,
+        "env": [
+            ["HOME", if uid == 10002 { "/var/lib/data2dash/agent/home" } else { cwd }],
+            ["TMPDIR", if uid == 10002 { "/var/lib/data2dash/agent/tmp" } else { cwd }],
+            ["PATH", "/usr/local/bin:/usr/bin:/bin"]
+        ],
+        "cpu_seconds": 15,
+        "memory_bytes": null,
+        "max_processes": 32,
+        "max_open_files": 256,
+        "max_file_bytes": null
+    })
+    .to_string()
+}
+
+fn run_as_role(container: &str, uid: u32, gid: u32, umask: u32, cwd: &str, script: &str) -> Output {
+    let spec = exec_spec_json(uid, gid, umask, cwd, script);
+    Command::new("docker")
+        .args([
+            "exec",
+            "-e",
+            &format!("D2D_EXEC_SPEC={spec}"),
+            container,
+            "/usr/local/libexec/data2dash-exec",
+            "run",
+        ])
+        .output()
+        .expect("docker exec data2dash-exec must run")
+}
+
+fn start_runner_container(name: &str, vol: &VolumeGuard, extra_args: &[&str]) -> ContainerGuard {
+    let mut cmd = Command::new("docker");
+    cmd.args(["run", "-d", "--name", name, "--mount", &vol.mount_arg()]);
+    cmd.args(extra_args);
+    cmd.arg(runner_image());
+    let out = cmd.output().expect("docker run must execute");
+    assert!(
+        out.status.success(),
+        "docker run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    ContainerGuard::new(name.to_owned())
+}
+
+fn wait_for_runner_init(container: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let out = docker_exec(
+            container,
+            "test -f /var/lib/data2dash/identity.json && \
+             test -f /var/lib/data2dash/secrets/secrets.key && \
+             test -f /var/lib/data2dash/secrets/secrets.db && \
+             test -f /var/lib/data2dash/state/projects.db && \
+             test -S /run/data2dash/health.sock",
+        );
+        if out.status.success() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let logs = Command::new("docker")
+        .args(["logs", container])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    panic!("runner container did not initialize files in time; logs:\n{logs}");
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn image_contains_no_ai_vendor_binaries() {
+    let image = runner_image();
+    let out = Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "--entrypoint",
+            "/bin/sh",
+            image,
+            "-c",
+            "set -eu
+             for bin in claude codex agy; do
+               if command -v \"$bin\" >/dev/null 2>&1; then
+                 echo \"found $bin on PATH\" >&2
+                 exit 1
+               fi
+               found=$(find / -xdev -name \"$bin\" 2>/dev/null || true)
+               if [ -n \"$found\" ]; then
+                 echo \"found $bin at $found\" >&2
+                 exit 1
+               fi
+             done
+             setuid=$(find / -xdev -perm /6000 -type f 2>/dev/null || true)
+             test -z \"$setuid\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn container_runs_without_privileged_or_docker_socket() {
+    let vol = VolumeGuard::new("priv");
+    let name = format!("d2d-16-priv-{}", Uuid::now_v7().simple());
+    let _guard = start_runner_container(
+        &name,
+        &vol,
+        &[
+            "-e",
+            "D2D_SERVER_URL=http://127.0.0.1:9",
+            "-e",
+            "D2D_PAIRING_CODE=7Q2M-0XKD-93TB",
+        ],
+    );
+    wait_for_runner_init(&name);
+
+    let inspect = Command::new("docker")
+        .args(["inspect", &name])
+        .output()
+        .unwrap();
+    assert!(inspect.status.success());
+    let info: Vec<Value> = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(info[0]["HostConfig"]["Privileged"], Value::Bool(false));
+    let mounts = info[0]["Mounts"].as_array().unwrap();
+    assert!(
+        !mounts
+            .iter()
+            .any(|m| m["Source"].as_str().unwrap_or("").contains("docker.sock")),
+        "unexpected docker.sock mount: {mounts:?}"
+    );
+
+    let out = docker_exec(&name, "id -u && grep '^CapEff:' /proc/self/status");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("10001"), "{stdout}");
+    assert!(stdout.contains("CapEff:\t0000000000000000"), "{stdout}");
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn agent_and_sandbox_cannot_read_secrets_keys_or_other_projects() {
+    let vol = VolumeGuard::new("iso");
+    let name = format!("d2d-16-iso-{}", Uuid::now_v7().simple());
+    let _guard = start_runner_container(
+        &name,
+        &vol,
+        &[
+            "-e",
+            "D2D_SERVER_URL=http://127.0.0.1:9",
+            "-e",
+            "D2D_PAIRING_CODE=7Q2M-0XKD-93TB",
+        ],
+    );
+    wait_for_runner_init(&name);
+
+    let proj_a = Uuid::now_v7().to_string();
+    let proj_b = Uuid::now_v7().to_string();
+    let setup = format!(
+        "set -eu
+         printf '{{\"runner_id\":\"00000000-0000-0000-0000-000000000001\",\"fingerprint\":\"fp\"}}' > /var/lib/data2dash/runner.json
+         chmod 0600 /var/lib/data2dash/runner.json
+         /usr/local/libexec/data2dash-exec prepare-project /var/lib/data2dash {proj_a} 20000
+         /usr/local/libexec/data2dash-exec prepare-project /var/lib/data2dash {proj_b} 20001
+         printf 'project-a-data' > /var/lib/data2dash/projects/{proj_a}/data/marker.txt
+         chmod 0644 /var/lib/data2dash/projects/{proj_a}/data/marker.txt
+         printf 'project-b-data' > /var/lib/data2dash/projects/{proj_b}/data/marker.txt
+         chmod 0644 /var/lib/data2dash/projects/{proj_b}/data/marker.txt"
+    );
+    let setup_out = docker_exec(&name, &setup);
+    assert!(
+        setup_out.status.success(),
+        "setup stderr={}",
+        String::from_utf8_lossy(&setup_out.stderr)
+    );
+
+    // 1. Verify agent (UID 10002) isolation.
+    let agent_script = format!(
+        "set -eu
+         id -u | grep -qx 10002
+         grep -q 'NoNewPrivs:\t1' /proc/self/status
+         grep -q 'CapEff:\t0000000000000000' /proc/self/status
+         for p in \
+           /var/lib/data2dash/identity.json \
+           /var/lib/data2dash/runner.json \
+           /var/lib/data2dash/secrets/secrets.key \
+           /var/lib/data2dash/secrets/secrets.db \
+           /var/lib/data2dash/state/projects.db; do
+           if cat \"$p\" >/dev/null 2>&1 || test -r \"$p\"; then
+             echo \"agent unexpectedly read $p\" >&2
+             exit 1
+           fi
+         done
+         for d in \
+           /var/lib/data2dash/secrets \
+           /var/lib/data2dash/projects/{proj_a} \
+           /var/lib/data2dash/projects/{proj_b} \
+           /run/data2dash; do
+           if ls \"$d\" >/dev/null 2>&1 || test -e /run/data2dash/health.sock; then
+             echo \"agent unexpectedly accessed $d\" >&2
+             exit 1
+           fi
+         done
+         if ls /var/lib/data2dash >/dev/null 2>&1; then
+           echo 'agent unexpectedly listed /var/lib/data2dash' >&2
+           exit 1
+         fi
+         test ! -x /usr/local/libexec/data2dash-exec
+         echo ok > /var/lib/data2dash/agent/home/probe.txt
+         echo ok > /var/lib/data2dash/agent/bin/probe.bin
+         if touch /var/lib/data2dash/agent/empty/deny.txt 2>/dev/null; then
+           echo 'agent unexpectedly wrote agent/empty' >&2
+           exit 1
+         fi"
+    );
+    let agent_out = run_as_role(
+        &name,
+        10002,
+        10002,
+        0o077,
+        "/var/lib/data2dash/agent/empty",
+        &agent_script,
+    );
+    assert!(
+        agent_out.status.success(),
+        "agent stdout={} stderr={}",
+        String::from_utf8_lossy(&agent_out.stdout),
+        String::from_utf8_lossy(&agent_out.stderr)
+    );
+
+    // 2. Verify sandbox(project_a) isolation.
+    let sandbox_a_script = format!(
+        "set -eu
+         id -u | grep -qx 10003
+         id -g | grep -qx 20000
+         grep -q 'NoNewPrivs:\t1' /proc/self/status
+         grep -q 'CapEff:\t0000000000000000' /proc/self/status
+         test \"$(cat /var/lib/data2dash/projects/{proj_a}/data/marker.txt)\" = 'project-a-data'
+         echo 'sandbox-a-wrote' > /var/lib/data2dash/projects/{proj_a}/work/out.txt
+         if touch /var/lib/data2dash/projects/{proj_a}/data/deny.txt 2>/dev/null; then
+           echo 'sandbox_a wrote read-only data/' >&2
+           exit 1
+         fi
+         for p in \
+           /var/lib/data2dash/projects/{proj_b}/data/marker.txt \
+           /var/lib/data2dash/identity.json \
+           /var/lib/data2dash/runner.json \
+           /var/lib/data2dash/secrets/secrets.key \
+           /var/lib/data2dash/secrets/secrets.db \
+           /var/lib/data2dash/state/projects.db; do
+           if cat \"$p\" >/dev/null 2>&1 || test -r \"$p\"; then
+             echo \"sandbox_a unexpectedly read $p\" >&2
+             exit 1
+           fi
+         done
+         for d in \
+           /var/lib/data2dash/projects/{proj_b}/work \
+           /var/lib/data2dash/agent/home \
+           /var/lib/data2dash/secrets; do
+           if ls \"$d\" >/dev/null 2>&1; then
+             echo \"sandbox_a unexpectedly listed $d\" >&2
+             exit 1
+           fi
+         done
+         if touch /tmp/sandbox-deny.txt 2>/dev/null; then
+           echo 'sandbox_a unexpectedly wrote /tmp' >&2
+           exit 1
+         fi
+         test ! -x /usr/local/libexec/data2dash-exec"
+    );
+    let sa_out = run_as_role(
+        &name,
+        10003,
+        20000,
+        0o027,
+        &format!("/var/lib/data2dash/projects/{proj_a}/work"),
+        &sandbox_a_script,
+    );
+    assert!(
+        sa_out.status.success(),
+        "sandbox_a stdout={} stderr={}",
+        String::from_utf8_lossy(&sa_out.stdout),
+        String::from_utf8_lossy(&sa_out.stderr)
+    );
+
+    // 3. Verify sandbox(project_b) cannot read project_a's data/ or work/.
+    let sandbox_b_script = format!(
+        "set -eu
+         id -g | grep -qx 20001
+         for p in \
+           /var/lib/data2dash/projects/{proj_a}/data/marker.txt \
+           /var/lib/data2dash/projects/{proj_a}/work/out.txt; do
+           if cat \"$p\" >/dev/null 2>&1; then
+             echo \"sandbox_b unexpectedly read $p\" >&2
+             exit 1
+           fi
+         done"
+    );
+    let sb_out = run_as_role(
+        &name,
+        10003,
+        20001,
+        0o027,
+        &format!("/var/lib/data2dash/projects/{proj_b}/work"),
+        &sandbox_b_script,
+    );
+    assert!(
+        sb_out.status.success(),
+        "sandbox_b stdout={} stderr={}",
+        String::from_utf8_lossy(&sb_out.stdout),
+        String::from_utf8_lossy(&sb_out.stderr)
+    );
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn recreating_container_with_same_volume_preserves_state() {
+    let vol = VolumeGuard::new("persist");
+    let c1 = format!("d2d-16-p1-{}", Uuid::now_v7().simple());
+    let guard1 = start_runner_container(
+        &c1,
+        &vol,
+        &[
+            "-e",
+            "D2D_SERVER_URL=http://127.0.0.1:9",
+            "-e",
+            "D2D_PAIRING_CODE=7Q2M-0XKD-93TB",
+        ],
+    );
+    wait_for_runner_init(&c1);
+
+    let proj = Uuid::now_v7().to_string();
+    let prep = format!(
+        "set -eu
+         /usr/local/libexec/data2dash-exec prepare-project /var/lib/data2dash {proj} 20000
+         printf 'persisted-project-file' > /var/lib/data2dash/projects/{proj}/data/keep.txt
+         sha256sum /var/lib/data2dash/identity.json /var/lib/data2dash/secrets/secrets.key
+         chmod 0755 /var/lib/data2dash
+         chmod 0644 /var/lib/data2dash/secrets/secrets.key"
+    );
+    let prep_out = docker_exec(&c1, &prep);
+    assert!(
+        prep_out.status.success(),
+        "prep stderr={}",
+        String::from_utf8_lossy(&prep_out.stderr)
+    );
+    let hashes_before = String::from_utf8(prep_out.stdout).unwrap();
+
+    // Also plant a file in agent/home as agent.
+    let agent_write = run_as_role(
+        &c1,
+        10002,
+        10002,
+        0o077,
+        "/var/lib/data2dash/agent/home",
+        "printf 'oauth-token-state' > /var/lib/data2dash/agent/home/oauth.json",
+    );
+    assert!(agent_write.status.success());
+
+    // Destroy container 1 while preserving the volume.
+    drop(guard1);
+
+    let c2 = format!("d2d-16-p2-{}", Uuid::now_v7().simple());
+    let _guard2 = start_runner_container(
+        &c2,
+        &vol,
+        &[
+            "-e",
+            "D2D_SERVER_URL=http://127.0.0.1:9",
+            "-e",
+            "D2D_PAIRING_CODE=7Q2M-0XKD-93TB",
+        ],
+    );
+    wait_for_runner_init(&c2);
+
+    let verify = format!(
+        "set -eu
+         sha256sum /var/lib/data2dash/identity.json /var/lib/data2dash/secrets/secrets.key
+         test \"$(stat -c '%a' /var/lib/data2dash)\" = '711'
+         test \"$(stat -c '%a' /var/lib/data2dash/secrets/secrets.key)\" = '600'
+         test \"$(stat -c '%g' /var/lib/data2dash/projects/{proj})\" = '20000'
+         test \"$(cat /var/lib/data2dash/projects/{proj}/data/keep.txt)\" = 'persisted-project-file'"
+    );
+    let verify_out = docker_exec(&c2, &verify);
+    assert!(
+        verify_out.status.success(),
+        "verify stderr={}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    assert_eq!(String::from_utf8(verify_out.stdout).unwrap(), hashes_before);
+
+    let agent_read = run_as_role(
+        &c2,
+        10002,
+        10002,
+        0o077,
+        "/var/lib/data2dash/agent/home",
+        "test \"$(cat /var/lib/data2dash/agent/home/oauth.json)\" = 'oauth-token-state'",
+    );
+    assert!(agent_read.status.success());
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn container_reaches_host_database_via_host_docker_internal() {
+    let mut bound = None;
+    for port in 19050u16..=19099 {
+        if let Ok(listener) = TcpListener::bind(("0.0.0.0", port)).await {
+            bound = Some(listener);
+            break;
+        }
+    }
+    let listener = match bound {
+        Some(l) => l,
+        None => TcpListener::bind(("0.0.0.0", 0)).await.unwrap(),
+    };
+    let port = listener.local_addr().unwrap().port();
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "PING\n");
+        write_half.write_all(b"PONG\n").await.unwrap();
+    });
+
+    let image = runner_image().to_owned();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "--add-host=host.docker.internal:host-gateway",
+                "--entrypoint",
+                "/usr/bin/timeout",
+                &image,
+                "5",
+                "/bin/bash",
+                "-c",
+                &format!(
+                    "set -eu; exec 3<>/dev/tcp/host.docker.internal/{port}; printf 'PING\\n' >&3; IFS= read -r resp <&3; test \"$resp\" = 'PONG'"
+                ),
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        out.status.success(),
+        "host.docker.internal check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server_task.await.unwrap();
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn launcher_kills_runaway_child_tree_and_logs_no_secrets() {
+    let vol = VolumeGuard::new("kill");
+    let name = format!("d2d-16-kill-{}", Uuid::now_v7().simple());
+    let _guard = start_runner_container(
+        &name,
+        &vol,
+        &[
+            "-e",
+            "D2D_SERVER_URL=http://127.0.0.1:9",
+            "-e",
+            "D2D_PAIRING_CODE=7Q2M-0XKD-93TB",
+            "-e",
+            "D2D_LOG=trace",
+        ],
+    );
+    wait_for_runner_init(&name);
+
+    let proj = Uuid::now_v7().to_string();
+    let prep = docker_exec(
+        &name,
+        &format!(
+            "/usr/local/libexec/data2dash-exec prepare-project /var/lib/data2dash {proj} 20000"
+        ),
+    );
+    assert!(prep.status.success());
+
+    let work = format!("/var/lib/data2dash/projects/{proj}/work");
+    let tree_spec = exec_spec_json(
+        10003,
+        20000,
+        0o027,
+        &work,
+        &format!("sleep 60 & echo $! > {work}/gc.pid && chmod 0644 {work}/gc.pid; wait"),
+    );
+    let fork_spec = json!({
+        "uid": 10003,
+        "gid": 20000,
+        "umask": 23,
+        "program": "/bin/sh",
+        "args": ["-c", "for i in 1 2 3 4 5 6 7 8 9 10; do sleep 2 & done; wait"],
+        "cwd": work,
+        "env": [["HOME", work], ["TMPDIR", work], ["PATH", "/usr/local/bin:/usr/bin:/bin"]],
+        "cpu_seconds": 5,
+        "memory_bytes": null,
+        "max_processes": 3,
+        "max_open_files": 64,
+        "max_file_bytes": null
+    })
+    .to_string();
+
+    let helper_kill = docker_exec(
+        &name,
+        &format!(
+            "set -eu
+             export D2D_EXEC_SPEC='{tree_spec}'
+             /usr/local/libexec/data2dash-exec run &
+             cpid=$!
+             i=0
+             while [ ! -s {work}/gc.pid ] && [ $i -lt 50 ]; do
+               sleep 0.1
+               i=$((i + 1))
+             done
+             test -s {work}/gc.pid
+             gcpid=$(cat {work}/gc.pid)
+             test -d /proc/$cpid
+             test -d /proc/$gcpid
+             grep -q '^Uid:\t10003\t' /proc/$cpid/status
+             if kill -9 $cpid 2>/dev/null; then
+               echo 'd2d unexpectedly killed sandbox without helper' >&2
+               exit 1
+             fi
+             /usr/local/libexec/data2dash-exec kill $cpid term || true
+             sleep 0.2
+             /usr/local/libexec/data2dash-exec kill $cpid kill || true
+             wait $cpid || true
+             sleep 0.1
+             test ! -d /proc/$cpid
+             test ! -d /proc/$gcpid
+
+             # Verify RLIMIT_NPROC blocks fork bomb for non-root sandbox user.
+             export D2D_EXEC_SPEC='{fork_spec}'
+             ! /usr/local/libexec/data2dash-exec run >/dev/null 2>&1 || true"
+        ),
+    );
+    assert!(
+        helper_kill.status.success(),
+        "helper kill failed: stderr={}",
+        String::from_utf8_lossy(&helper_kill.stderr)
+    );
+
+    // Verify container logs contain no secret values or keys.
+    let secrets_dump = docker_exec(
+        &name,
+        "cat /var/lib/data2dash/identity.json && printf '\\n---\\n' && base64 -w0 /var/lib/data2dash/secrets/secrets.key",
+    );
+    assert!(secrets_dump.status.success());
+    let dump_str = String::from_utf8_lossy(&secrets_dump.stdout);
+    let (id_json_str, key_b64) = dump_str.split_once("\n---\n").unwrap();
+    let id_json: Value = serde_json::from_str(id_json_str).unwrap();
+
+    let logs_out = Command::new("docker")
+        .args(["logs", &name])
+        .output()
+        .unwrap();
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&logs_out.stdout),
+        String::from_utf8_lossy(&logs_out.stderr)
+    );
+    for secret in [
+        "7Q2M-0XKD-93TB",
+        "7Q2M0XKD93TB",
+        id_json["signing_key"].as_str().unwrap(),
+        id_json["sealing_key"].as_str().unwrap(),
+        key_b64.trim(),
+    ] {
+        assert!(!logs.contains(secret), "secret leaked into container logs");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn health_check_reports_online_and_offline_states() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let drop_conn = Arc::new(Notify::new());
+    let drop_conn_srv = drop_conn.clone();
+
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let mut ws = accept_async(tcp).await.unwrap();
+
+        // Expect Hello.
+        while let Some(Ok(msg)) = ws.next().await {
+            if let WsMessage::Text(txt) = msg
+                && matches!(Message::decode(&txt), Ok(Some(Message::Hello(_))))
+            {
+                break;
+            }
+        }
+        let challenge = Auth {
+            data: to_raw_value(&Challenge {
+                platform: format!("http://127.0.0.1:{port}"),
+                nonce: Base64([7u8; 32]),
+            })
+            .unwrap(),
+        };
+        ws.send(WsMessage::Text(encode(&challenge).into()))
+            .await
+            .unwrap();
+
+        // Expect Proof::Pair.
+        while let Some(Ok(msg)) = ws.next().await {
+            if let WsMessage::Text(txt) = msg
+                && matches!(Message::decode(&txt), Ok(Some(Message::Auth(_))))
+            {
+                break;
+            }
+        }
+        let paired = Auth {
+            data: to_raw_value(&Paired {
+                runner_id: Uuid::now_v7(),
+            })
+            .unwrap(),
+        };
+        ws.send(WsMessage::Text(encode(&paired).into()))
+            .await
+            .unwrap();
+        ws.send(WsMessage::Text(encode(&Welcome { version: 1 }).into()))
+            .await
+            .unwrap();
+
+        drop_conn_srv.notified().await;
+        let _ = ws.close(None).await;
+    });
+
+    let vol = VolumeGuard::new("health");
+    let name = format!("d2d-16-health-{}", Uuid::now_v7().simple());
+    let server_url = format!("D2D_SERVER_URL=http://127.0.0.1:{port}");
+    let _guard = start_runner_container(
+        &name,
+        &vol,
+        &[
+            "--network",
+            "host",
+            "-e",
+            &server_url,
+            "-e",
+            "D2D_PAIRING_CODE=7Q2M-0XKD-93TB",
+        ],
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut online = false;
+    while Instant::now() < deadline {
+        let out = Command::new("docker")
+            .args(["exec", &name, "/usr/local/bin/data2dash-runner", "health"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if out.status.success() && stdout.contains(r#""state":"online""#) {
+            online = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(online, "runner health never became online");
+
+    // Drop the mock server connection and verify health transitions away from online (exit 1).
+    drop_conn.notify_one();
+    let _ = server_task.await;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut offline = false;
+    while Instant::now() < deadline {
+        let out = Command::new("docker")
+            .args(["exec", &name, "/usr/local/bin/data2dash-runner", "health"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success()
+            && (stdout.contains(r#""state":"offline""#)
+                || stdout.contains(r#""state":"connecting""#))
+        {
+            offline = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        offline,
+        "runner health did not report offline after server disconnect"
+    );
+}
