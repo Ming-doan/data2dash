@@ -10,6 +10,7 @@ use crate::{
         accounts::Accounts,
         live::Hub,
         runners::{PairedRunners, Runners},
+        sources::Sources,
     },
     http::connection_limit::{ConnectionLimits, Limit},
     mail::Mailer,
@@ -32,6 +33,7 @@ pub struct AppState {
     pub live: Hub,
     /// The connected runners.
     pub runners: Runners,
+    pub sources: Sources,
     pub accounts: Accounts,
     pub mailer: Mailer,
 }
@@ -51,6 +53,7 @@ impl AppState {
             runner_sockets,
             live: Hub::default(),
             runners: Runners::new(paired),
+            sources: Sources::default(),
             app_sockets_per_account: Limit::new(config.app_sockets_max_per_account),
             accounts: Accounts::new(config.password_hashes_max),
             mailer: Mailer::new(&config.mail),
