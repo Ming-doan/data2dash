@@ -68,6 +68,10 @@ export function AuthProvider(props: ParentProps) {
     setUser(account)
     setChecked(true)
     setSessionExpired(false)
+    if (liveSocket.state() === 'reconnecting' || liveSocket.state() === 'connecting') {
+      liveSocket.disconnect()
+      liveSocket.connect()
+    }
   }
 
   const clearSessionExpired = () => {

@@ -76,8 +76,12 @@ test('renders split layout with logo and animated SVG, hides graphic below 900px
   const errors: string[] = []
   page.on('pageerror', (err) => errors.push(err.message))
   page.on('console', (msg) => {
-    // LiveSocket attempts /ws/app before login, which responds 401 when unauthenticated.
-    if (msg.type() === 'error' && !msg.text().includes('/ws/app')) {
+    // Unauthenticated pages probe /api/v1/auth/me and /ws/app, which return 401 before login.
+    if (
+      msg.type() === 'error' &&
+      !msg.text().includes('/ws/app') &&
+      !msg.text().includes('status of 401')
+    ) {
       errors.push(msg.text())
     }
   })
@@ -317,6 +321,43 @@ test('logs in with keyboard only, refuses wrong password, and completes forgot/r
   await expect(page.getByTestId('auth-error')).toContainText(
     'This link was already used or has expired',
   )
+})
+
+test('hydrates signed-in account when reloading /login directly or opening /login?error=...', async ({
+  page,
+}) => {
+  server = await startServer()
+  const email = `e2e-${randomUUID()}@example.com`
+  const password = 'a long password for reload test'
+
+  await page.goto(`${server.url}/register`)
+  await page.getByTestId('register-email').fill(email)
+  await page.getByTestId('register-submit').click()
+  const { token } = await waitForMailToken(email, 'verify')
+  await page.goto(`${server.url}/verify#token=${token}`)
+  await page.getByTestId('verify-password').fill(password)
+  await page.getByTestId('verify-confirm-password').fill(password)
+  await page.getByTestId('verify-submit').click()
+  await expect(page.getByTestId('verify-signed-in')).toBeVisible()
+
+  // Direct load and reload of /login should hydrate the active session.
+  await page.goto(`${server.url}/login`)
+  await expect(page.getByTestId('login-already-signed-in')).toContainText(email)
+  await expect(page.getByTestId('topbar-account-email')).toHaveText(email)
+
+  await page.reload()
+  await expect(page.getByTestId('login-already-signed-in')).toContainText(email)
+  await expect(page.getByTestId('topbar-account-email')).toHaveText(email)
+
+  // Direct load of /login?error=... while signed in shows both the error and account banner.
+  await page.goto(`${server.url}/login?error=oauth_account_exists`)
+  await expect(page.getByTestId('auth-error')).toContainText('This email already has an account')
+  await expect(page.getByTestId('login-already-signed-in')).toContainText(email)
+  await expect(page.getByTestId('topbar-account-email')).toHaveText(email)
+
+  await page.getByTestId('login-current-logout').click()
+  await expect(page.getByTestId('login-already-signed-in')).toHaveCount(0)
+  await expect(page.getByTestId('topbar-account')).toHaveCount(0)
 })
 
 test('redirects to login when the session expires on the server', async ({ page, browser }) => {

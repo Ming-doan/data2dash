@@ -1,5 +1,5 @@
 import { type RouteSectionProps, useInRouter, useNavigate } from '@solidjs/router'
-import { createEffect, createMemo, Errored, Loading, Show } from 'solid-js'
+import { createEffect, createMemo, Errored, Loading, onSettled, Show } from 'solid-js'
 import type { WsConnectionState } from '../api/ws'
 import { useLiveSocket } from '../api/wsContext'
 import { translateSocketState } from '../api/wsLabel'
@@ -32,6 +32,10 @@ export function AppLayout(props: RouteSectionProps) {
   const navigate = useInRouter() ? useNavigate() : undefined
 
   const isAuthRoute = createMemo(() => AUTH_PATHS.has(props.location.pathname))
+
+  onSettled(() => {
+    void auth?.ensureLoaded()
+  })
 
   createEffect(
     () => auth?.sessionExpired(),

@@ -295,4 +295,124 @@ describe('auth feature screens', () => {
       dispose()
     }
   })
+
+  it('hydrates active session on direct load of /login?error=... and shows account controls', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = requestUrl(input)
+      if (url.endsWith('/api/v1/auth/me')) {
+        return jsonResponse({
+          id: '01950000-0000-7000-8000-000000000002',
+          email: 'ada@example.com',
+        })
+      }
+      if (url.endsWith('/api/v1/auth/providers')) {
+        return jsonResponse({ providers: [] })
+      }
+      return jsonResponse({}, 404)
+    }) as typeof fetch
+
+    const { container, dispose } = mountApp(() => (
+      <App history={memoryHistory('/login?error=oauth_account_exists')} autoConnectSocket={false} />
+    ))
+
+    try {
+      const banner = await waitForSelector(container, '[data-testid="login-already-signed-in"]')
+      expect(banner.textContent).toContain('ada@example.com')
+      const topbarEmail = await waitForSelector(container, '[data-testid="topbar-account-email"]')
+      expect(topbarEmail.textContent).toBe('ada@example.com')
+      const errorAlert = await waitForSelector(container, '[data-testid="auth-error"]')
+      expect(errorAlert.textContent).toContain('This email already has an account')
+    } finally {
+      dispose()
+    }
+  })
+
+  it('reconnects a reconnecting live socket immediately when logging in', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = requestUrl(input)
+      const method = requestMethod(input, init)
+      if (url.endsWith('/api/v1/auth/login') && method === 'POST') {
+        return jsonResponse({
+          id: '01950000-0000-7000-8000-000000000003',
+          email: 'ada@example.com',
+        })
+      }
+      if (url.endsWith('/api/v1/auth/me')) {
+        return jsonResponse(
+          { code: 'not_logged_in', message_key: 'errors.not_logged_in', details: null },
+          401,
+        )
+      }
+      if (url.endsWith('/api/v1/auth/providers')) {
+        return jsonResponse({ providers: [] })
+      }
+      return jsonResponse({}, 404)
+    }) as typeof fetch
+
+    const sockets: Array<WebSocketLike & { emitClose: () => void }> = []
+    const { container, dispose } = mountApp(() => (
+      <App
+        history={memoryHistory('/login')}
+        liveSocketOptions={{
+          url: 'ws://example.com/ws/app',
+          heartbeatTimeoutMs: 0,
+          connectTimeoutMs: 0,
+          reconnect: { baseDelayMs: 30_000, maxDelayMs: 30_000, jitterRatio: 0 },
+          createWebSocket: () => {
+            let readyState = 0
+            const ws = {
+              get readyState() {
+                return readyState
+              },
+              onopen: null as ((event: Event) => void) | null,
+              onclose: null as ((event: CloseEvent) => void) | null,
+              onerror: null as ((event: Event) => void) | null,
+              onmessage: null as ((event: MessageEvent<unknown>) => void) | null,
+              send: () => {},
+              close: () => {
+                readyState = 3
+              },
+              emitClose: () => {
+                readyState = 3
+                ws.onclose?.(new CloseEvent('close'))
+              },
+            }
+            sockets.push(ws)
+            return ws
+          },
+        }}
+      />
+    ))
+
+    try {
+      const emailInput = await waitForSelector<HTMLInputElement>(
+        container,
+        '[data-testid="login-email"]',
+      )
+      const pwInput = await waitForSelector<HTMLInputElement>(
+        container,
+        '[data-testid="login-password"]',
+      )
+      // Simulate initial unauthenticated /ws/app close leaving socket in reconnecting backoff.
+      sockets[0]?.emitClose()
+      flush()
+      expect(container.querySelector('[data-testid="ws-status"]')?.getAttribute('data-state')).toBe(
+        'reconnecting',
+      )
+
+      setInputValue(emailInput, 'ada@example.com')
+      setInputValue(pwInput, 'a valid login password')
+      const submit = await waitForSelector<HTMLButtonElement>(
+        container,
+        '[data-testid="login-submit"]',
+      )
+      submit.click()
+
+      await vi.waitFor(() => {
+        expect(sockets.length).toBeGreaterThanOrEqual(2)
+      })
+    } finally {
+      dispose()
+    }
+  })
 })
