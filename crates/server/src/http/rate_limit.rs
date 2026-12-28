@@ -60,6 +60,8 @@ fn forget_idle_visitors(config: &GovernorConfig<VisitorKey, NoOpMiddleware>) {
                 break;
             };
             limiter.retain_recent();
+            // Dropping entries alone keeps the table at the size of the largest burst.
+            limiter.shrink_to_fit();
         }
     });
 }
