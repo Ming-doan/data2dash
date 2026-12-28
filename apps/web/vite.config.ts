@@ -1,5 +1,7 @@
 import { fileURLToPath } from 'node:url'
 import solid from '@solidjs/vite-plugin'
+import tailwindcss from '@tailwindcss/vite'
+import Icons from 'unplugin-icons/vite'
 import { loadEnv } from 'vite'
 import { defineConfig } from 'vitest/config'
 
@@ -11,7 +13,7 @@ export default defineConfig(({ mode }) => {
   const platformServer = `http://${env.D2D_LISTEN_ADDR ?? '127.0.0.1:8081'}`
 
   return {
-    plugins: [solid()],
+    plugins: [Icons({ compiler: 'solid' }), tailwindcss(), solid()],
     server: {
       host: publicUrl.hostname,
       port: Number(publicUrl.port || 80),
@@ -24,6 +26,9 @@ export default defineConfig(({ mode }) => {
     },
     test: {
       environment: 'jsdom',
+      setupFiles: ['src/test/setup.ts'],
+      // The palette test reads the token values.
+      css: { include: [/tokens\.css/] },
       exclude: ['e2e/**', 'node_modules/**'],
     },
   }
