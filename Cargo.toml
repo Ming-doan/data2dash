@@ -11,11 +11,18 @@ publish = false
 
 [workspace.dependencies]
 axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+fastrand = "2"
 futures-util = { version = "0.3", features = ["sink"] }
 governor = "0.10"
 ipnet = "2"
+percent-encoding = "2"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 sqlx = { version = "0.9", default-features = false, features = [
     "macros",
     "migrate",
@@ -26,6 +33,7 @@ sqlx = { version = "0.9", default-features = false, features = [
 ] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-tungstenite = "0.29"
 tokio-util = { version = "0.7", features = ["rt"] }
 tower = { version = "0.5", features = ["util"] }
@@ -36,7 +44,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
 utoipa = "6"
 utoipa-axum = "0.3"
-uuid = { version = "1", features = ["v7"] }
+uuid = { version = "1", features = ["serde", "v7"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
