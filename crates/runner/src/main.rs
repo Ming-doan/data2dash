@@ -2,13 +2,15 @@ use std::{
     error::Error,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
 };
 
 use data2dash_runner::{
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
+    connectors::ConnectorRegistry,
     credentials::StoredCredentials,
-    features,
+    features::{self, FeatureContext},
     health::{HealthServer, HealthState, check_health},
     identity::IdentityFiles,
     layout::DataLayout,
@@ -85,15 +87,23 @@ async fn run() -> Result<(), Box<dyn Error>> {
         "the app must show the same fingerprint for this runner"
     );
 
-    let _secrets = SecretStore::open(&layout.secrets_dir())?;
-    let _projects = ProjectRegistry::open(&layout, helper)?;
+    let identity = credentials.identity_arc();
+    let secrets = Arc::new(SecretStore::open(&layout.secrets_dir())?);
+    let projects = Arc::new(ProjectRegistry::open(&layout, helper)?);
+    let connectors = Arc::new(ConnectorRegistry::new());
 
     let (status_tx, status_rx) = watch::channel(Status::Connecting);
     let _health_server = health_socket
         .map(|path| HealthServer::bind(&path, status_rx, fingerprint))
         .transpose()?;
 
-    let client = Client::new(server, network, credentials, features::handlers());
+    let handlers = features::handlers(FeatureContext {
+        identity,
+        secrets,
+        projects,
+        connectors,
+    });
+    let client = Client::new(server, network, credentials, handlers);
 
     let stop = CancellationToken::new();
     let mut interrupt = signal(SignalKind::interrupt())?;

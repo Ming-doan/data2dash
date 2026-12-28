@@ -2,18 +2,26 @@
 //! never leave the data folder.
 
 mod files;
+mod sealing;
 
 use std::{fmt, path::Path};
 
-use data2dash_protocol::identity::{Base64, PublicKeys};
+use data2dash_protocol::{
+    identity::{Base64, PublicKeys},
+    sources::SealedSecret,
+};
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
-pub use self::files::FileError;
 use self::files::Folder;
+pub use self::{
+    files::FileError,
+    sealing::{HPKE_INFO, SealedOpenError},
+};
+use crate::secrets::SecretBytes;
 
 /// Both private keys. It is written once and never changed.
 const KEYS: &str = "identity.json";
@@ -63,6 +71,15 @@ impl Identity {
 
     pub fn public(&self) -> &PublicKeys {
         &self.public
+    }
+
+    /// Decrypts a browser-sealed HPKE envelope bound to `aad` using this runner's X25519 private key.
+    pub fn open_sealed(
+        &self,
+        envelope: &SealedSecret,
+        aad: &[u8],
+    ) -> Result<SecretBytes, SealedOpenError> {
+        sealing::open_sealed(&self.sealing, envelope, aad)
     }
 
     fn to_file(&self) -> KeysFile {
