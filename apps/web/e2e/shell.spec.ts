@@ -40,8 +40,8 @@ test('serves built shell under CSP, loads server info, excludes /dev/ui, and sta
   expect(response?.status()).toBe(200)
   expect(response?.headers()['content-security-policy']).toContain("script-src 'self'")
 
-  await expect(page.getByTestId('home-page')).toBeVisible()
-  await expect(page.getByTestId('server-status')).toContainText('data2dash')
+  await expect(page.getByTestId('projects-page')).toBeVisible()
+  await expect(page.getByTestId('projects-empty')).toBeVisible()
   await expect(page.getByTestId('ws-status')).toHaveAttribute('data-state', 'connected')
   await page.waitForLoadState('networkidle')
 
@@ -76,8 +76,8 @@ test('opens from Vite dev server with zero console or page errors', async ({ pag
   })
 
   await page.goto(server.url)
-  await expect(page.getByTestId('home-page')).toBeVisible()
-  await expect(page.getByTestId('server-status')).toContainText('data2dash')
+  await expect(page.getByTestId('projects-page')).toBeVisible()
+  await expect(page.getByTestId('projects-empty')).toBeVisible()
   await expect(page.getByTestId('ws-status')).toHaveAttribute('data-state', 'connected')
 
   await page.goto(`${server.url}/missing/route`)
@@ -87,9 +87,10 @@ test('opens from Vite dev server with zero console or page errors', async ({ pag
 
 test('switches theme and language without reload or flash', async ({ page }) => {
   server = await startServer()
+  await signIn(page, server.url)
 
   await page.goto(server.url)
-  await expect(page.getByTestId('home-page')).toBeVisible()
+  await expect(page.getByTestId('projects-page')).toBeVisible()
 
   await page.evaluate(() => {
     ;(window as unknown as { __sameDoc: boolean }).__sameDoc = true
@@ -104,7 +105,7 @@ test('switches theme and language without reload or flash', async ({ page }) => 
   await page.getByTestId('locale-select').click()
   await page.getByRole('option', { name: 'Vietnamese' }).click()
   await expect(page.locator('html')).toHaveAttribute('lang', 'vi')
-  await expect(page.getByTestId('home-page').locator('h1')).toHaveText('Khung ứng dụng')
+  await expect(page.getByTestId('projects-page').locator('h1')).toHaveText('Dự án')
 
   const stillSameDoc = await page.evaluate(
     () => (window as unknown as { __sameDoc?: boolean }).__sameDoc === true,
@@ -133,7 +134,7 @@ test('switches theme and language without reload or flash', async ({ page }) => 
   // Unblock the app bundle and verify saved preferences render in Vietnamese with dark theme.
   await page.unroute('**/assets/index-*.js')
   await page.reload()
-  await expect(page.getByTestId('home-page').locator('h1')).toHaveText('Khung ứng dụng')
+  await expect(page.getByTestId('projects-page').locator('h1')).toHaveText('Dự án')
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
   await expect(page.locator('html')).toHaveAttribute('lang', 'vi')
 })

@@ -2,7 +2,7 @@
 import { shellVi } from '../app/i18n/vi'
 import { uiVi } from '../components/i18n/vi'
 import { devUiVi } from '../features/dev-ui/i18n/vi'
-import { homeVi } from '../features/home/i18n/vi'
+import { projectsVi } from '../features/projects/i18n/vi'
 import type { enDict } from './en'
 import type { MatchDictionary } from './types'
 
@@ -11,6 +11,6 @@ const includeDevUi = typeof import.meta.env === 'undefined' ? true : import.meta
 export const viDict: MatchDictionary<typeof enDict> = {
   ...shellVi,
   ...uiVi,
-  ...homeVi,
+  ...projectsVi,
   ...(includeDevUi ? devUiVi : ({} as typeof devUiVi)),
 }

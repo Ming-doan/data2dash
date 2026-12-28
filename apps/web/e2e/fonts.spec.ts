@@ -32,7 +32,8 @@ for (const locale of ['en', 'vi']) {
     // With a session the live channel connects, so only the fonts can move the page.
     await signIn(page, server.url)
     await page.goto(server.url)
-    await expect(page.getByTestId('home-page')).toBeVisible()
+    await expect(page.getByTestId('projects-page')).toBeVisible()
+    await expect(page.getByTestId('projects-empty')).toBeVisible()
     const loaded = await page.evaluate(async () => {
       await document.fonts.ready
       await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))

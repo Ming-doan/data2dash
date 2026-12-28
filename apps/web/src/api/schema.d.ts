@@ -314,6 +314,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists all projects accessible to the logged-in user, newest first. */
+        get: operations["list_projects"];
+        put?: never;
+        /** Creates a project owned by the logged-in user. */
+        post: operations["create_project"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns one project if the user has view access. */
+        get: operations["get_project"];
+        put?: never;
+        post?: never;
+        /** Deletes a project after confirming its current name. */
+        delete: operations["delete_project"];
+        options?: never;
+        head?: never;
+        /** Updates a project's name or runner attachment. */
+        patch: operations["update_project"];
+        trace?: never;
+    };
     "/api/v1/runners": {
         parameters: {
             query?: never;
@@ -384,9 +421,19 @@ export interface components {
         Authorize: {
             url: string;
         };
+        CreateProject: {
+            /** @description 1 to 80 characters after trimming. Omit to generate a random adjective-noun name. */
+            name?: string | null;
+            /** Format: uuid */
+            runner_id?: string | null;
+        };
         Credentials: {
             email: string;
             password: string;
+        };
+        DeleteProject: {
+            /** @description Must match the project's current name. */
+            confirm_name: string;
         };
         EmailAddress: {
             email: string;
@@ -428,6 +475,18 @@ export interface components {
         PasswordChange: {
             current_password: string;
             new_password: string;
+        };
+        Project: {
+            /** Format: date-time */
+            created_at: string;
+            gradient_seed: string;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /** Format: uuid */
+            runner_id: string | null;
+            /** Format: date-time */
+            updated_at: string;
         };
         /** @enum {string} */
         Provider: "google" | "github";
@@ -503,6 +562,15 @@ export interface components {
         UnlinkRequest: {
             /** @description Needed when the account has a password. */
             password?: string | null;
+        };
+        UpdateProject: {
+            /** @description 1 to 80 characters after trimming. */
+            name?: string | null;
+            /**
+             * Format: uuid
+             * @description Runner attachment. Send `null` to detach.
+             */
+            runner_id?: string | null;
         };
     };
     responses: never;
@@ -1025,6 +1093,157 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Account"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_projects: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"][];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    create_project: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateProject"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_project: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    delete_project: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeleteProject"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    update_project: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateProject"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"];
                 };
             };
             "4XX": {

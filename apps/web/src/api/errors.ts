@@ -106,6 +106,16 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.reauthentication_required')
     case 'last_login_method':
       return t('errors.last_login_method')
+    case 'forbidden':
+      return t('errors.forbidden')
+    case 'project_name_invalid':
+      return t('errors.project_name_invalid')
+    case 'project_name_mismatch':
+      return t('errors.project_name_mismatch')
+    case 'runner_not_found':
+      return t('errors.runner_not_found')
+    case 'too_many_projects':
+      return t('errors.too_many_projects')
     case 'network_error':
       return t('errors.network_error')
     default:

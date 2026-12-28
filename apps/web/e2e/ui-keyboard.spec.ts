@@ -226,7 +226,7 @@ test('the back control goes home with the keyboard and stays in place there', as
   const before = await logo.boundingBox()
   await page.getByTestId('topbar-back').focus()
   await page.keyboard.press('Enter')
-  await expect(page.getByTestId('home-page')).toBeVisible()
+  await expect(page.getByTestId('projects-page')).toBeVisible()
   await expect(page.getByTestId('topbar-back')).toHaveAttribute('aria-disabled', 'true')
   expect(await logo.boundingBox()).toEqual(before)
 })
