@@ -95,6 +95,7 @@ The sealing key is an X25519 key for HPKE. Before the browser uses it:
 
 1. Check `sealing_key_signature` with `signing_key`. Stop when it is wrong.
 2. Show the fingerprint of the two keys that are really used, calculated in the browser.
+3. Expect that HPKE fails. The server does not check whether a runner signed a sealing key that is useless, such as one with only zeros.
 
 ## What is stored
 
