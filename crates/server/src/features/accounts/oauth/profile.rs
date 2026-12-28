@@ -1,9 +1,13 @@
 //! Who logged in at a provider: the stable ID and the verified address.
 
+use axum::http::StatusCode;
 use reqwest::header::ACCEPT;
 use serde::{Deserialize, de::DeserializeOwned};
 
-use super::Provider;
+use super::{
+    Provider,
+    answer::{self, AnswerError},
+};
 
 pub struct Profile {
     /// The ID of the person at the provider. It never changes, unlike the address.
@@ -38,7 +42,7 @@ pub async fn read(
     provider: Provider,
     api: &str,
     token: &str,
-) -> Result<Profile, reqwest::Error> {
+) -> Result<Profile, AnswerError> {
     match provider {
         Provider::Google => {
             let user: GoogleUser = get(http, &format!("{api}/userinfo"), token).await?;
@@ -67,13 +71,16 @@ async fn get<T: DeserializeOwned>(
     http: &reqwest::Client,
     url: &str,
     token: &str,
-) -> Result<T, reqwest::Error> {
-    http.get(url)
+) -> Result<T, AnswerError> {
+    let request = http
+        .get(url)
         .bearer_auth(token)
         .header(ACCEPT, "application/json")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await
+        .build()?;
+    let answer = answer::send(http.clone(), request).await?;
+    // Also a redirect, which the client does not follow, is no profile.
+    if answer.status() != StatusCode::OK {
+        return Err(AnswerError::Status(answer.status()));
+    }
+    serde_json::from_slice(answer.body()).map_err(|_| AnswerError::Unreadable)
 }

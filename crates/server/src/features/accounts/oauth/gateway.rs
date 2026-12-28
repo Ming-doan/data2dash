@@ -5,12 +5,12 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use oauth2::{
     AuthType, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointNotSet,
-    EndpointSet, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RequestTokenError, Scope,
-    TokenResponse, TokenUrl, basic::BasicClient,
+    EndpointSet, HttpRequest, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RequestTokenError,
+    Scope, TokenResponse, TokenUrl, basic::BasicClient,
 };
 use serde_json::Value;
 
-use super::{Provider, config::Client, profile, profile::Profile};
+use super::{Provider, answer, config::Client, profile, profile::Profile};
 use crate::error::ApiError;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -140,18 +140,24 @@ impl Gateway {
         code: String,
         pkce_verifier: String,
     ) -> Result<Profile, ApiError> {
+        let send = |request: HttpRequest| {
+            let http = self.http.clone();
+            async move { answer::send(http, request.try_into()?).await }
+        };
         let tokens = self
             .client(provider, client, origin)?
             .exchange_code(AuthorizationCode::new(code))
             .set_pkce_verifier(PkceCodeVerifier::new(pkce_verifier))
-            .request_async(&self.http)
+            .request_async(&send)
             .await
             .map_err(|error| {
                 // Never the whole error: an answer that cannot be read may hold a token.
                 let cause = match &error {
-                    RequestTokenError::ServerResponse(answer) => answer.error().to_string(),
-                    RequestTokenError::Parse(_, body) => error_code(body),
-                    RequestTokenError::Request(_) => "no answer".into(),
+                    RequestTokenError::ServerResponse(refusal) => {
+                        code_of(Some(refusal.error().as_ref()))
+                    }
+                    RequestTokenError::Parse(_, body) => code_in(body),
+                    RequestTokenError::Request(error) => error.to_string(),
                     RequestTokenError::Other(_) => "not usable".into(),
                 };
                 let provider = provider.name();
@@ -164,24 +170,29 @@ impl Gateway {
             .await
             .map_err(|error| {
                 let provider = provider.name();
-                let error = error.without_url();
                 tracing::warn!(provider, %error, "the provider gave no profile");
                 failed()
             })
     }
 }
 
-/// The `error` field of an answer, if it looks like a code and nothing else. GitHub refuses a
-/// code with status 200, so its reason is only found here.
-fn error_code(body: &[u8]) -> String {
+/// A reason of the provider, only if it looks like a code and nothing else, because it goes to
+/// the log.
+fn code_of(reason: Option<&str>) -> String {
     let is_code = |code: &&str| {
         code.len() <= 40
             && code
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
     };
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|answer| answer["error"].as_str().filter(is_code).map(str::to_owned))
-        .unwrap_or_else(|| "not readable".into())
+    reason
+        .filter(is_code)
+        .map_or_else(|| "not readable".into(), str::to_owned)
+}
+
+/// The reason in an answer that is not the expected one. GitHub refuses a code with status 200,
+/// so its reason is only found here.
+fn code_in(body: &[u8]) -> String {
+    let answer = serde_json::from_slice::<Value>(body).ok();
+    code_of(answer.as_ref().and_then(|answer| answer["error"].as_str()))
 }

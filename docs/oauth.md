@@ -78,6 +78,7 @@ The provider sends the browser to the callback, and the server redirects into th
 
 - The authorization code flow with PKCE, for both providers.
 - `state` is the hash of a random value in a cookie of the browser. It works once, for 10 minutes, and is checked before anything else.
+- An answer of a provider may have 64 KiB at most and has 10 seconds, its body included. A redirect is no answer.
 - The tokens of a provider are used to read the ID and the address, then dropped. They are neither stored nor logged.
 - Google: the server reads the ID and the address from the `userinfo` endpoint with the token that it got itself. It does not use the ID token.
 - The provider addresses are fixed in the program. No setting changes them.

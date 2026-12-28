@@ -5,13 +5,14 @@ mod support;
 
 use std::sync::{Arc, Mutex};
 
+use axum::http::StatusCode;
 use data2dash_server::logging;
 use serde_json::json;
 use sqlx::PgPool;
 use support::{
     accounts::new_address,
     oauth::{self, PROVIDERS, arrive, start},
-    provider::{CLIENT_SECRET, Person},
+    provider::{CLIENT_SECRET, Fault, Person},
 };
 use tracing_subscriber::{EnvFilter, util::SubscriberInitExt};
 
@@ -56,7 +57,21 @@ async fn provider_secrets_never_reach_the_logs(db: PgPool) {
             .unwrap();
         arrive(&api, &callback, &[&trip.cookie]).await;
     }
-    fake.break_profile();
+    // A refusal and a profile that hold text of their own, which must not be written either.
+    let refusal = r#"{"error":"Text-of-a-refusal"}"#;
+    fake.fault(
+        "token",
+        Fault::Instead(StatusCode::BAD_REQUEST, refusal.into()),
+    );
+    oauth::login(&api, &fake, "google", &person).await;
+    let (api_two, fake_two) = oauth::setup(db.clone()).await;
+    let profile = r#"{"id":"Text-of-a-profile"}"#;
+    fake_two.fault("user", Fault::Instead(StatusCode::OK, profile.into()));
+    oauth::login(&api_two, &fake_two, "github", &person).await;
+    secrets.extend(["Text-of-a-refusal", "Text-of-a-profile"].map(String::from));
+    secrets.extend(fake_two.secrets());
+
+    fake.fault("token", Fault::Padded { bytes: 100_000 });
     oauth::login(&api, &fake, "google", &person).await;
     secrets.extend(fake.secrets());
 
@@ -68,6 +83,8 @@ async fn provider_secrets_never_reach_the_logs(db: PgPool) {
     assert!(logs.contains("the provider refused a code"), "{logs}");
     assert!(logs.contains("invalid_grant"), "{logs}");
     assert!(logs.contains("the provider gave no profile"), "{logs}");
+    assert!(logs.contains("the answer is not readable"), "{logs}");
+    assert!(logs.contains("the answer is too large"), "{logs}");
     for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
         assert!(
             !logs.contains(secret.as_str()),

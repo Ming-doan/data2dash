@@ -4,6 +4,8 @@
 
 use std::{
     collections::HashMap,
+    convert::Infallible,
+    io::Write,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
@@ -12,11 +14,16 @@ use std::{
 
 use axum::{
     Form, Json, Router,
-    extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    body::{Body, to_bytes},
+    extract::{Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use bytes::Bytes;
+use flate2::{Compression, write::GzEncoder};
+use futures_util::{StreamExt, stream};
 use oauth2::{PkceCodeChallenge, PkceCodeVerifier};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -25,6 +32,23 @@ use uuid::Uuid;
 
 pub const CLIENT_ID: &str = "fake-client-id";
 pub const CLIENT_SECRET: &str = "fake-client-secret";
+
+/// What a broken or hostile provider does with an answer. A real one does none of it.
+#[derive(Clone)]
+pub enum Fault {
+    /// Spaces after the JSON until the answer has this many bytes.
+    Padded { bytes: usize },
+    /// The same, compressed.
+    Compressed { bytes: usize },
+    /// Spaces after the JSON without an end and without a `Content-Length`.
+    Endless,
+    /// The headers and half of the body, then nothing more.
+    Stalled,
+    /// Status 302 with the body of a good answer.
+    Redirected,
+    /// Another answer.
+    Instead(StatusCode, String),
+}
 
 #[derive(Clone)]
 pub struct Address {
@@ -83,6 +107,8 @@ struct Inner {
     /// Every code, verifier and token that passed, none of which may reach a log.
     secrets: Vec<String>,
     profile_is_down: bool,
+    /// By the last part of the path: `token`, `userinfo`, `user` or `emails`.
+    faults: HashMap<String, Fault>,
 }
 
 #[derive(Clone, Default)]
@@ -108,6 +134,7 @@ impl FakeProvider {
             .route("/google/userinfo", get(google_user))
             .route("/github/user", get(github_user))
             .route("/github/user/emails", get(github_emails))
+            .layer(from_fn_with_state(shared.clone(), misbehave))
             .with_state(shared.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -162,6 +189,57 @@ impl FakeProvider {
     pub fn break_profile(&self) {
         self.shared.lock().profile_is_down = true;
     }
+
+    /// From now on, the answers of `endpoint` have this fault.
+    pub fn fault(&self, endpoint: &str, fault: Fault) {
+        self.shared.lock().faults.insert(endpoint.into(), fault);
+    }
+}
+
+async fn misbehave(State(shared): State<Shared>, request: Request, next: Next) -> Response {
+    let endpoint = request.uri().path().rsplit('/').next().unwrap().to_owned();
+    let answer = next.run(request).await;
+    let fault = shared.lock().faults.get(&endpoint).cloned();
+    let Some(fault) = fault else {
+        return answer;
+    };
+    let (mut head, body) = answer.into_parts();
+    head.headers.remove(header::CONTENT_LENGTH);
+    let mut body = to_bytes(body, usize::MAX).await.unwrap().to_vec();
+    let piece = |bytes: Vec<u8>| Ok::<_, Infallible>(Bytes::from(bytes));
+    let body = match fault {
+        Fault::Padded { bytes } => {
+            body.resize(bytes, b' ');
+            Body::from(body)
+        }
+        Fault::Compressed { bytes } => {
+            body.resize(bytes, b' ');
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(&body).unwrap();
+            let gzip = HeaderValue::from_static("gzip");
+            head.headers.insert(header::CONTENT_ENCODING, gzip);
+            Body::from(encoder.finish().unwrap())
+        }
+        Fault::Endless => {
+            let spaces = stream::repeat_with(move || piece(vec![b' '; 4096]));
+            Body::from_stream(stream::iter([piece(body)]).chain(spaces))
+        }
+        Fault::Stalled => {
+            body.truncate(body.len() / 2);
+            Body::from_stream(stream::iter([piece(body)]).chain(stream::pending()))
+        }
+        Fault::Redirected => {
+            head.status = StatusCode::FOUND;
+            let elsewhere = HeaderValue::from_static("https://provider.example.com/");
+            head.headers.insert(header::LOCATION, elsewhere);
+            Body::from(body)
+        }
+        Fault::Instead(status, other) => {
+            head.status = status;
+            Body::from(other)
+        }
+    };
+    Response::from_parts(head, body)
 }
 
 fn browser() -> reqwest::Client {
