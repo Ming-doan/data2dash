@@ -23,7 +23,7 @@ A feature is one folder in `crates/server/src/features/<name>/`. See `health` fo
 
 1. Routes: `mod.rs` has `pub fn routes() -> OpenApiRouter<AppState>`. Add `mod <name>;` and `.merge(<name>::routes())` in `features/mod.rs`.
 2. OpenAPI entry: give each handler `#[utoipa::path]` with its full path (`/api/v1/...`) and add it with `.routes(routes!(handler))`. Types derive `ToSchema`. Then run `just gen`.
-3. Queries: in `queries.rs`, with the checked `sqlx::query!` macros. IDs are `Uuid::now_v7()`. Times are `chrono::DateTime<Utc>`.
+3. Queries: in `queries.rs`, with the checked `sqlx::query!` macros. IDs are `Uuid::now_v7()`. Times are `time::OffsetDateTime`, RFC 3339 in JSON.
 4. Migration: a new file in `crates/server/migrations`. Then run `just sqlx-prepare`.
 5. Test: `crates/server/tests/<name>.rs` with `mod support;` and `#[sqlx::test]`. Each test gets its own new database.
 

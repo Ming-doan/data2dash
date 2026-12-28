@@ -1,6 +1,7 @@
 # Licences on this list are compatible with Apache-2.0. Check a new one before you add it.
 [licenses]
 allow = [
+    "0BSD",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
