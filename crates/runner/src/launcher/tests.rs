@@ -123,6 +123,7 @@ async fn cancel_and_timeout_kill_entire_child_process_group() {
     // 1. Wall-clock timeout kills parent + grandchild quickly.
     let mut limits = ResourceLimits::sandbox_default();
     limits.wall_time = Duration::from_millis(250);
+    limits.max_processes = 4096;
     let started = Instant::now();
     let out = launcher
         .run_output(
@@ -159,6 +160,8 @@ async fn cancel_and_timeout_kill_entire_child_process_group() {
         cancel_trigger.cancel();
     });
 
+    let mut cancel_limits = ResourceLimits::sandbox_default();
+    cancel_limits.max_processes = 4096;
     let started = Instant::now();
     let out = launcher
         .run_output(
@@ -168,7 +171,7 @@ async fn cancel_and_timeout_kill_entire_child_process_group() {
                 args: vec!["-c".into(), script],
                 cwd: layout.agent_tmp_dir(),
                 env: vec![],
-                limits: ResourceLimits::sandbox_default(),
+                limits: cancel_limits,
             },
             cancel,
         )
