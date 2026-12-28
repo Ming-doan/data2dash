@@ -4,6 +4,7 @@ import IconChevronRight from '~icons/lucide/chevron-right'
 import IconLoaderCircle from '~icons/lucide/loader-circle'
 import { useI18n } from '../../i18n/context'
 import { EmptyState } from '../EmptyState/EmptyState'
+import { byId } from '../keys'
 import { Skeleton } from '../Skeleton/Skeleton'
 import { clampRange, type IndexRange } from '../virtual'
 import { type FlatTreeItem, flattenTree, type TreeNode } from './flattenTree'
@@ -203,7 +204,7 @@ export function Tree(props: TreeProps) {
       <Show when={props.error}>
         <div
           role="alert"
-          class="border-b border-border bg-status-err-bg px-3 py-2 text-xs font-medium text-status-err"
+          class="border-b border-border bg-status-err-bg px-3 py-2 text-xs font-medium text-status-err last:border-b-0"
         >
           {props.error}
         </div>
@@ -233,8 +234,7 @@ export function Tree(props: TreeProps) {
             aria-label={props.label}
           >
             {spacer(range().start)}
-            {/* Keyed by ID, so a row keeps the focus when the list is built again. */}
-            <For each={visibleItems()} keyed={(item) => item.node.id}>
+            <For each={visibleItems()} keyed={(item) => byId(item.node)}>
               {row}
             </For>
             {spacer(items().length - range().end)}

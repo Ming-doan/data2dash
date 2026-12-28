@@ -5,6 +5,7 @@ import { DEMO_ROWS, DEMO_TREE, type DemoRow } from '../demoData'
 import { Cell, Section } from '../Section'
 
 const OPEN_NODES = ['postgres', 'public', 'orders']
+const rowId = (row: DemoRow) => row.id
 
 export function DataSection() {
   const { t } = useI18n()
@@ -57,7 +58,7 @@ export function DataSection() {
           label={t('devUi.labels.tableData')}
           rows={rows()}
           columns={columns()}
-          getRowId={(row) => row.id}
+          getRowId={rowId}
           sort={sort()}
           onSortChange={setSort}
           copyable
@@ -65,18 +66,30 @@ export function DataSection() {
         />
       </Cell>
       <Cell title={t('devUi.labels.loading')}>
-        <Table label={t('devUi.labels.loading')} rows={[]} columns={columns()} loading />
+        <Table
+          label={t('devUi.labels.loading')}
+          rows={[]}
+          getRowId={rowId}
+          columns={columns()}
+          loading
+        />
       </Cell>
       <Cell title={t('devUi.labels.errorState')}>
         <Table
           label={t('devUi.labels.errorState')}
           rows={[]}
+          getRowId={rowId}
           columns={columns()}
           error={t('devUi.labels.offline')}
         />
       </Cell>
       <Cell title={t('devUi.labels.emptyState')} wide>
-        <Table label={t('devUi.labels.emptyState')} rows={[]} columns={columns()} />
+        <Table
+          label={t('devUi.labels.emptyState')}
+          rows={[]}
+          getRowId={rowId}
+          columns={columns()}
+        />
       </Cell>
 
       <Cell title={t('devUi.labels.treeData')}>

@@ -20,6 +20,8 @@ const rows: DemoRow[] = Array.from({ length: 100 }, (_, index) => ({
   revenue: String(index * 1000),
 }))
 
+const rowId = (row: DemoRow) => row.name
+
 function press(element: Element | null | undefined, key: string, init: KeyboardEventInit = {}) {
   element?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, ...init }))
   flush()
@@ -47,6 +49,7 @@ describe('Table', () => {
       <Table<DemoRow>
         label="Sales"
         rows={rows.slice(0, 3)}
+        getRowId={rowId}
         columns={COLUMNS}
         sort={sort()}
         onSortChange={setSort}
@@ -83,6 +86,7 @@ describe('Table', () => {
       <Table<DemoRow>
         label="Sales"
         rows={rows}
+        getRowId={rowId}
         columns={COLUMNS}
         rowRange={range()}
         onScrollToCell={onScrollToCell}
@@ -107,9 +111,9 @@ describe('Table', () => {
   it('shows loading, error and empty states', () => {
     const view = mount(() => (
       <div>
-        <Table label="Loading" columns={COLUMNS} rows={[]} loading />
-        <Table label="Failed" columns={COLUMNS} rows={[]} error="Runner offline" />
-        <Table label="Empty" columns={COLUMNS} rows={[]} />
+        <Table label="Loading" columns={COLUMNS} rows={[]} getRowId={rowId} loading />
+        <Table label="Failed" columns={COLUMNS} rows={[]} getRowId={rowId} error="Runner offline" />
+        <Table label="Empty" columns={COLUMNS} rows={[]} getRowId={rowId} />
       </div>
     ))
 

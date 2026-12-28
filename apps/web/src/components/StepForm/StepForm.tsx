@@ -1,9 +1,10 @@
 import { Steps as KobalteSteps, useStepsContext } from '@kobalte/core/steps'
 import type { JSX } from '@solidjs/web'
-import { createMemo, For, Show } from 'solid-js'
+import { createMemo, For, Show, untrack } from 'solid-js'
 import IconCheck from '~icons/lucide/check'
 import { useI18n } from '../../i18n/context'
 import { Button } from '../Button/Button'
+import { byId } from '../keys'
 
 export interface StepDefinition {
   id: string
@@ -11,8 +12,9 @@ export interface StepDefinition {
   description?: string | undefined
   isValid?: (() => boolean) | undefined
   /**
-   * Called when the step is shown and built again on each visit. Keep typed values in the caller's
-   * state, so they are still there after a step back.
+   * Called once on each visit of the step. New steps with the same ID keep it, so read data that
+   * changes through signals or stores. Keep typed values in the caller's state, so they are still
+   * there after a step back.
    */
   content: () => JSX.Element
 }
@@ -125,7 +127,7 @@ export function StepForm(props: StepFormProps) {
       data-testid={props['data-testid']}
     >
       <KobalteSteps.List class="grid grid-cols-1 sm:grid-flow-col sm:auto-cols-fr border-b border-border bg-surface">
-        <For each={steps()}>
+        <For each={steps()} keyed={byId}>
           {(stepItem, index) => (
             <KobalteSteps.Item
               index={index()}
@@ -136,8 +138,8 @@ export function StepForm(props: StepFormProps) {
                   <StepIndicatorNumber index={index()} />
                 </KobalteSteps.Indicator>
                 <div class="min-w-0">
-                  <div class="text-xs font-semibold text-text truncate">{stepItem.title}</div>
-                  <Show when={stepItem.description}>
+                  <div class="text-xs font-semibold text-text truncate">{stepItem().title}</div>
+                  <Show when={stepItem().description}>
                     {(desc) => <div class="text-xs text-text-muted truncate">{desc()}</div>}
                   </Show>
                 </div>
@@ -148,10 +150,10 @@ export function StepForm(props: StepFormProps) {
       </KobalteSteps.List>
 
       <div class="p-4 flex-1">
-        <For each={steps()}>
+        <For each={steps()} keyed={byId}>
           {(stepItem, index) => (
             <KobalteSteps.Content index={index()} class="focus:outline-none">
-              {stepItem.content()}
+              {untrack(() => stepItem().content())}
             </KobalteSteps.Content>
           )}
         </For>

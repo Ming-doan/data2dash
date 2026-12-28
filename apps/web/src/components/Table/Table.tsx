@@ -1,5 +1,5 @@
 import type { JSX } from '@solidjs/web'
-import { createEffect, createMemo, createSignal, For, Show } from 'solid-js'
+import { createEffect, createMemo, createSignal, For, Show, untrack } from 'solid-js'
 import IconArrowDown from '~icons/lucide/arrow-down'
 import IconArrowUp from '~icons/lucide/arrow-up'
 import IconArrowUpDown from '~icons/lucide/arrow-up-down'
@@ -8,6 +8,7 @@ import IconCopy from '~icons/lucide/copy'
 import { useI18n } from '../../i18n/context'
 import { EmptyState } from '../EmptyState/EmptyState'
 import { IconButton } from '../IconButton/IconButton'
+import { byId } from '../keys'
 import { Skeleton } from '../Skeleton/Skeleton'
 import { clampRange, type IndexRange } from '../virtual'
 import { type CellPosition, nextCell } from './nextCell'
@@ -30,7 +31,11 @@ export interface TableColumn<T> {
   /** In pixels. Columns grow to fill a wider table. */
   width?: number | undefined
   accessor?: ((row: T) => unknown) | undefined
-  renderCell?: ((row: T, rowIndex: number) => JSX.Element) | undefined
+  /**
+   * Called once for each row of the column. New data with the same row ID keeps the element, so
+   * read the row through the accessor inside it.
+   */
+  renderCell?: ((row: () => T, rowIndex: () => number) => JSX.Element) | undefined
 }
 
 export interface TableProps<T> {
@@ -39,7 +44,8 @@ export interface TableProps<T> {
   columns: readonly TableColumn<T>[]
   /** All rows, also with a `rowRange`. */
   rows: readonly T[]
-  getRowId?: ((row: T, index: number) => string) | undefined
+  /** The key of a row. Data with the same keys keeps the rows, with their focus. */
+  getRowId: (row: T) => string
   sort?: TableSort | null | undefined
   onSortChange?: ((next: TableSort | null) => void) | undefined
   loading?: boolean | undefined
@@ -139,6 +145,8 @@ export function Table<T>(props: TableProps<T>) {
   }
 
   const handleKeyDown = (event: KeyboardEvent, cell: CellPosition) => {
+    // A control inside the cell keeps its own keys.
+    if (event.target !== event.currentTarget) return
     const command = event.ctrlKey || event.metaKey
     if (props.copyable && (event.key === 'Enter' || (command && event.key === 'c'))) {
       // A selected part of the text is copied by the browser itself.
@@ -161,19 +169,20 @@ export function Table<T>(props: TableProps<T>) {
     else props.onSortChange?.(null)
   }
 
-  const headerCell = (column: TableColumn<T>, index: () => number) => {
-    const direction = () => (props.sort?.columnId === column.id ? props.sort.direction : undefined)
+  const headerCell = (column: () => TableColumn<T>, index: () => number) => {
+    const direction = () =>
+      props.sort?.columnId === column().id ? props.sort.direction : undefined
     const ariaSort = () => {
-      if (!column.sortable) return undefined
+      if (!column().sortable) return undefined
       if (!direction()) return 'none'
       return direction() === 'asc' ? 'ascending' : 'descending'
     }
     const title = () => (
       <span class="block min-w-0">
-        <span class="block truncate">{column.header}</span>
-        <Show when={column.typeLabel}>
+        <span class="block truncate">{column().header}</span>
+        <Show when={column().typeLabel}>
           <span class="block truncate font-mono text-2xs font-normal uppercase text-text-muted">
-            {column.typeLabel}
+            {column().typeLabel}
           </span>
         </Show>
       </span>
@@ -186,16 +195,18 @@ export function Table<T>(props: TableProps<T>) {
         aria-sort={ariaSort()}
         class={[
           'sticky top-0 z-10 h-10 border-b border-r border-border bg-surface p-0 text-xs font-semibold text-text',
-          column.align === 'right' ? 'text-right' : 'text-left',
+          column().align === 'right' ? 'text-right' : 'text-left',
         ]}
       >
-        <Show when={column.sortable} fallback={<div class="px-3">{title()}</div>}>
+        <Show when={column().sortable} fallback={<div class="px-3">{title()}</div>}>
           <button
             type="button"
-            onClick={() => toggleSort(column)}
+            onClick={() => toggleSort(column())}
             class={[
               'flex h-10 w-full items-center gap-2 px-3 -outline-offset-2 hover:bg-surface-hover',
-              column.align === 'right' ? 'flex-row-reverse' : 'justify-between',
+              column().align === 'right'
+                ? 'flex-row-reverse text-right'
+                : 'justify-between text-left',
             ]}
           >
             {title()}
@@ -218,8 +229,9 @@ export function Table<T>(props: TableProps<T>) {
     )
   }
 
-  const bodyCell = (row: T, column: TableColumn<T>, cell: () => CellPosition) => {
+  const bodyCell = (row: () => T, column: () => TableColumn<T>, cell: () => CellPosition) => {
     const key = () => cellKey(cell())
+    const custom = untrack(() => column().renderCell)
     return (
       <td
         // biome-ignore lint/a11y/noNoninteractiveElementToInteractiveRole: a cell of an ARIA grid is a td.
@@ -233,23 +245,22 @@ export function Table<T>(props: TableProps<T>) {
         }}
         onPointerEnter={() => setHovered(key())}
         onKeyDown={(event) => handleKeyDown(event, cell())}
+        style={{ height: `${TABLE_ROW_HEIGHT_PX}px` }}
         class={[
-          'h-9 border-b border-r border-border px-3 py-0 font-mono text-xs text-text -outline-offset-2',
-          column.align === 'right' ? 'text-right' : 'text-left',
+          'border-b border-r border-border px-3 py-0 font-mono text-xs text-text -outline-offset-2',
+          column().align === 'right' ? 'text-right' : 'text-left',
         ]}
       >
         <div class="relative flex h-full min-w-0 items-center">
           <span class="min-w-0 flex-1 truncate">
-            <Show when={column.renderCell} fallback={cellText(row, column)}>
-              {column.renderCell?.(row, cell().row)}
-            </Show>
+            {custom ? untrack(() => custom(row, () => cell().row)) : cellText(row(), column())}
           </span>
           <Show when={props.copyable && (hovered() ?? focused()) === key()}>
             <IconButton
               label={copied() === key() ? t('ui.copiedCell') : t('ui.copyCell')}
               size="sm"
               tabindex={-1}
-              class={column.align === 'right' ? 'absolute left-0' : 'absolute right-0'}
+              class={column().align === 'right' ? 'absolute left-0' : 'absolute right-0'}
               onClick={() => copy(cell())}
               icon={
                 <Show
@@ -281,6 +292,10 @@ export function Table<T>(props: TableProps<T>) {
     </Show>
   )
 
+  const hasRows = () => props.rows.length > 0
+  /** Without rows there is no grid to keep while the caller loads. */
+  const waiting = () => Boolean(props.loading) && !hasRows()
+
   return (
     <div
       class={['w-full min-w-0 overflow-hidden rounded-sm border border-border bg-bg', props.class]}
@@ -290,14 +305,18 @@ export function Table<T>(props: TableProps<T>) {
       <Show when={props.error}>
         <div
           role="alert"
-          class="border-b border-border bg-status-err-bg px-3 py-2 text-xs font-medium text-status-err"
+          class={[
+            'bg-status-err-bg px-3 py-2 text-xs font-medium text-status-err',
+            // The frame already draws the line under a message that stands alone.
+            hasRows() || props.loading ? 'border-b border-border' : undefined,
+          ]}
         >
           {props.error}
         </div>
       </Show>
 
       <Show
-        when={!props.loading}
+        when={!waiting()}
         fallback={
           <div class="flex flex-col gap-2 p-3">
             <span class="sr-only">{t('ui.loading')}</span>
@@ -307,7 +326,7 @@ export function Table<T>(props: TableProps<T>) {
         }
       >
         <Show
-          when={props.rows.length > 0}
+          when={hasRows()}
           fallback={
             <Show when={!props.error}>
               {props.empty ?? <EmptyState title={t('ui.tableEmpty')} class="border-0" />}
@@ -317,7 +336,8 @@ export function Table<T>(props: TableProps<T>) {
           <div
             ref={(el) => props.scrollContainerRef?.(el)}
             style={props.maxHeight ? { 'max-height': props.maxHeight } : undefined}
-            class="w-full overflow-auto"
+            // The sticky header must not cover a cell that gets the focus.
+            class="w-full overflow-auto scroll-pt-11"
           >
             <table
               ref={(el) => {
@@ -328,6 +348,7 @@ export function Table<T>(props: TableProps<T>) {
               aria-label={props.label}
               aria-rowcount={props.rows.length + 1}
               aria-colcount={props.columns.length}
+              aria-busy={props.loading ? 'true' : undefined}
               class="min-w-full table-fixed border-separate border-spacing-0 [&>tbody>tr:last-child>td]:border-b-0 [&_tr>:last-child]:border-r-0"
               style={{ width: `${totalWidth(props.columns)}px` }}
               onPointerLeave={() => setHovered(undefined)}
@@ -341,8 +362,8 @@ export function Table<T>(props: TableProps<T>) {
                 <Show when={widthBefore() > 0}>
                   <col style={{ width: `${widthBefore()}px` }} />
                 </Show>
-                <For each={visibleColumns()}>
-                  {(column) => <col style={{ width: `${widthOf(column)}px` }} />}
+                <For each={visibleColumns()} keyed={byId}>
+                  {(column) => <col style={{ width: `${widthOf(column())}px` }} />}
                 </For>
                 <Show when={widthAfter() > 0}>
                   <col style={{ width: `${widthAfter()}px` }} />
@@ -351,23 +372,25 @@ export function Table<T>(props: TableProps<T>) {
               <thead>
                 <tr aria-rowindex={1}>
                   {spacerCell(widthBefore())}
-                  <For each={visibleColumns()}>{headerCell}</For>
+                  <For each={visibleColumns()} keyed={byId}>
+                    {headerCell}
+                  </For>
                   {spacerCell(widthAfter())}
                 </tr>
               </thead>
-              <tbody>
+              <tbody class={props.loading ? 'opacity-60' : undefined}>
                 {spacerRow(rowWindow().start)}
-                <For each={visibleRows()}>
+                <For each={visibleRows()} keyed={(row) => props.getRowId(row)}>
                   {(row, index) => {
                     const rowIndex = () => rowWindow().start + index()
                     return (
                       <tr
-                        data-row-id={props.getRowId?.(row, rowIndex()) ?? String(rowIndex())}
+                        data-row-id={props.getRowId(row())}
                         aria-rowindex={rowIndex() + 2}
                         class="hover:bg-surface"
                       >
                         {spacerCell(widthBefore())}
-                        <For each={visibleColumns()}>
+                        <For each={visibleColumns()} keyed={byId}>
                           {(column, columnIndex) =>
                             bodyCell(row, column, () => ({
                               row: rowIndex(),

@@ -5,6 +5,7 @@ import IconChevronRight from '~icons/lucide/chevron-right'
 import { useI18n } from '../../i18n/context'
 import { CountChip } from '../CountChip'
 import { IconButton } from '../IconButton/IconButton'
+import { byId } from '../keys'
 
 export interface ScrollingTabItem {
   id: string
@@ -133,26 +134,26 @@ export function ScrollingTabStrip(props: ScrollingTabStripProps) {
         onScroll={measure}
         class="flex min-w-0 flex-1 items-stretch overflow-x-auto [scrollbar-width:none]"
       >
-        <For each={props.tabs}>
+        <For each={props.tabs} keyed={byId}>
           {(tab) => (
             <button
               type="button"
               role="tab"
-              data-tab-id={tab.id}
-              aria-selected={props.activeId === tab.id ? 'true' : 'false'}
-              tabindex={tabStop() === tab.id ? 0 : -1}
-              disabled={Boolean(tab.disabled)}
-              onClick={() => props.onSelect(tab.id)}
-              onKeyDown={(event) => handleKeyDown(event, tab.id)}
+              data-tab-id={tab().id}
+              aria-selected={props.activeId === tab().id ? 'true' : 'false'}
+              tabindex={tabStop() === tab().id ? 0 : -1}
+              disabled={Boolean(tab().disabled)}
+              onClick={() => props.onSelect(tab().id)}
+              onKeyDown={(event) => handleKeyDown(event, tab().id)}
               class={[
                 'inline-flex shrink-0 items-center gap-2 whitespace-nowrap border-r border-b-2 border-border px-3.5 py-2 text-sm transition-colors -outline-offset-2 disabled:cursor-not-allowed disabled:opacity-45',
-                props.activeId === tab.id
+                props.activeId === tab().id
                   ? 'border-b-accent bg-surface font-semibold text-text'
                   : 'border-b-transparent bg-bg text-text-muted not-disabled:hover:bg-surface not-disabled:hover:text-text',
               ]}
             >
-              <span class="max-w-48 truncate">{tab.label}</span>
-              <CountChip value={tab.badge} />
+              <span class="max-w-48 truncate">{tab().label}</span>
+              <CountChip value={tab().badge} />
             </button>
           )}
         </For>
@@ -160,9 +161,11 @@ export function ScrollingTabStrip(props: ScrollingTabStripProps) {
       {scrollButton('right')}
 
       <Show when={props.trailingAction}>
-        <div class="flex shrink-0 items-center border-l border-border bg-bg px-2 py-1">
-          {props.trailingAction}
-        </div>
+        {(action) => (
+          <div class="flex shrink-0 items-center border-l border-border bg-bg px-2 py-1">
+            {action()}
+          </div>
+        )}
       </Show>
     </div>
   )
