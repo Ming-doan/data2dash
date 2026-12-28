@@ -19,7 +19,7 @@ All data is in two Docker volumes: the database and the backups. All settings ar
 - A user that may run `docker`. Use the same user for every command below.
 - About 1.5 GB of free memory. The containers have limits of 512 MB, 512 MB and 256 MB.
 - A host name and an HTTPS proxy.
-- A mail server, for accounts.
+- A mail server, for accounts. The server does not start without one.
 
 ## Install
 
@@ -36,7 +36,10 @@ Open `.env` and fill it in:
 - `D2D_PUBLIC_URL`: the address visitors open, such as `https://data.example.com`.
 - `D2D_DB_PASSWORD`: the password from `openssl`. Set it before the first start. A later change does not change the database.
 - `D2D_PORT`: a free port on this machine, default `8081`.
-- The mail settings. The server README lists [all server settings](../crates/server/README.md).
+- `D2D_SMTP_HOST`, `D2D_SMTP_FROM` and the login of your mail server.
+- `D2D_SIGNUP_ALLOWED_EMAILS`: your own address, so that you can create the first account.
+
+The server README lists [all server settings](../crates/server/README.md).
 
 Then start a version. A version is a release, such as `0.1.0`, or `edge`, the newest build of the `main` branch.
 
@@ -47,7 +50,9 @@ curl -i http://127.0.0.1:8081/readyz    # use your D2D_PORT
 
 `200 OK` means that the server and the database work.
 
-After a change in `.env`, apply it with `docker compose up -d`.
+A value with a `$` needs single quotes, such as `'pa$word'`. Otherwise a part of it is lost.
+
+After a change in `.env`, apply it with `docker compose up -d`. For `D2D_SUBNET`, run `docker compose down` first. It keeps the data. Without it, the server no longer finds the database, and the scripts say so.
 
 ## HTTPS with nginx
 
@@ -60,7 +65,7 @@ If this nginx serves other sites, note how they answer now, so that you can comp
 With Cloudflare, create an [Origin CA certificate](https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/) for your host name (SSL/TLS, Origin Server, Create Certificate). Without Cloudflare, use any certificate that browsers accept. Save the two files:
 
 ```sh
-sudo install -d -m 700 /etc/nginx/ssl
+[ -d /etc/nginx/ssl ] || sudo install -d -m 700 /etc/nginx/ssl
 sudo nano /etc/nginx/ssl/data.example.com.pem    # the certificate
 sudo nano /etc/nginx/ssl/data.example.com.key    # the private key
 sudo chmod 600 /etc/nginx/ssl/data.example.com.key
@@ -75,7 +80,7 @@ sudo install -d /etc/nginx/snippets
 sudo ./cloudflare-ips.sh /etc/nginx/snippets/data2dash-cloudflare-ips.conf
 ```
 
-The ranges change sometimes. Run the script once a week. When the file changes, the script checks nginx and reloads it. From the `deploy` folder:
+The ranges change sometimes. Run the script once a week. When the file changes, the script checks nginx, reloads it and reads its error log. If nginx does not take the change, the script says so, fails, and tries again next time. Name another log with `NGINX_LOG`. From the `deploy` folder:
 
 ```sh
 echo "17 4 * * 1 root NGINX=/usr/sbin/nginx $PWD/cloudflare-ips.sh /etc/nginx/snippets/data2dash-cloudflare-ips.conf" |
@@ -86,13 +91,34 @@ Without Cloudflare, skip this step and remove the `include` and `real_ip_header`
 
 ### 3. Site file
 
-[`deploy/nginx.example.conf`](../deploy/nginx.example.conf) is one site file. It sets nothing for other sites. Put your host name and port in it, and save it next to your other site files:
+[`deploy/nginx.example.conf`](../deploy/nginx.example.conf) is one site file. It sets nothing for other sites.
+
+First, see how the other sites of this nginx listen:
+
+```sh
+sudo nginx -T 2>/dev/null | grep -E '^\s*listen'
+```
+
+- No other site, or at least one line `listen 443 ssl` without an address: keep the `listen` lines of the example.
+- Every line for port 443 names an address, such as `listen 192.0.2.1:443 ssl`: put the same address in both `listen` lines of this file, also for port 80. nginx cannot add a site for all addresses while it runs.
+- Lines with `[::]`: add `listen [::]:80;` and `listen [::]:443 ssl;`, or with their address.
+
+Then put your host name and port in the file, and save it next to your other site files:
 
 ```sh
 sed 's/data\.example\.com/YOUR.HOST.NAME/g; s/127\.0\.0\.1:8081/127.0.0.1:YOUR_PORT/' nginx.example.conf |
     sudo tee /etc/nginx/conf.d/zz-data2dash.conf >/dev/null
 sudo nginx -t && sudo systemctl reload nginx
 ```
+
+**Check that nginx took it.** The reload succeeds also when nginx then keeps its old configuration.
+
+```sh
+sudo tail -n 5 /var/log/nginx/error.log    # no new line with [emerg]
+curl -sk --resolve YOUR.HOST.NAME:443:127.0.0.1 https://YOUR.HOST.NAME/readyz -o /dev/null -w '%{http_code}\n'
+```
+
+The second command prints `200`. If you put an address in the `listen` lines, use it instead of `127.0.0.1`. After a `[emerg]` line, correct the file and reload again, or delete it and reload.
 
 nginx gives a request for an unknown name to the first site it reads, unless a site says `default_server`. So this file must not be read first. If your other sites are in `/etc/nginx/sites-enabled`, put it there too, because nginx on Debian and Ubuntu reads `conf.d` before that folder. Keep the `zz-` at the start of the name.
 
@@ -126,25 +152,35 @@ cd deploy
 1. It pulls the image. If that fails, nothing changes.
 2. It stops the server and dumps the database.
 3. It starts the new version. The server applies its database migrations when it starts.
-4. It waits until the server is healthy, for at most 120 seconds (`D2D_HEALTH_TIMEOUT`).
+4. It waits until the server is healthy, for at most 120 seconds (`D2D_HEALTH_TIMEOUT`, in `.env` or in the shell).
 
 The site is down from step 2 until the new version runs, usually some seconds.
 
-**If the new version does not become healthy**, the script stops it and starts the previous version. It exits with an error.
+**If the new version does not become healthy**, the script stops it and starts the previous version. It exits with an error. Ctrl+C during the update starts this too. Ctrl+C during the way back does nothing.
 
-**If the new version had changed the database** before it failed, the old server must not run on it. So the script first restores the dump of step 2. The changed database is kept as `data2dash_failed_update`, until the next update that fails this way. Anything that visitors wrote while the new version ran is only there. To delete it:
+**If the new version had changed the database** before it failed, the old server must not run on it. So the script first restores the dump of step 2. The changed database is kept as `data2dash_failed_update_<time>`. Anything that visitors wrote while the new version ran is only there. [Restore](#restore) says how to delete it.
+
+### An update that did not finish
+
+The script can be killed, or the machine can lose power. The file `deploy/.update` then stays, and the other scripts refuse to work. Run:
 
 ```sh
-docker compose exec db psql -U data2dash -d postgres -c 'DROP DATABASE data2dash_failed_update'
+./deploy.sh --roll-back
 ```
 
-If the script cannot finish the rollback, for example after a power cut, run `./restore.sh` with the newest `pre-update` dump, and then `./deploy.sh` with the old version.
+It goes back to the previous version, and restores the dump if the new version had changed the database. If it stops with an error, run it again.
 
-**To go back after a successful update**, run `./deploy.sh` with the old version. The database stays as it is, and the old server ignores the newer migrations. If the old version does not work with that database, restore the dump that `deploy.sh` named for the update. Everything written since then is lost.
+After a restart of the machine, Docker starts the database and the backup by itself. It does not start a new version that was not yet known to work, so the site can be down until you run the command. Until then, do not run `docker compose up` or `docker compose start`.
+
+If the dump cannot be restored, give up the way back: `rm .update`, then `./restore.sh` with an older dump, then `./deploy.sh` with the old version.
+
+### Back to an older version
+
+After a successful update, run `./deploy.sh` with the old version. The database stays as it is, and the old server ignores the newer migrations. If the old version does not work with that database, restore the dump that `deploy.sh` named for the update. Everything written since then is lost from the running database.
 
 ## Backups
 
-The `backup` container writes a dump each night after 02:00 UTC (`D2D_BACKUP_HOUR`). If the machine was off, it writes one when it starts again. It keeps dumps for 14 days. `deploy.sh` also writes a dump before each update.
+The `backup` container writes a dump each night after 02:00 UTC (`D2D_BACKUP_HOUR`). If the machine was off, it writes one when it starts again. It keeps dumps for 14 days. `deploy.sh` also writes a dump before each update. The newest of these stays, also when it is older.
 
 It is a container and not a systemd timer, so that it needs no setup on the machine and moves with Compose.
 
@@ -165,12 +201,24 @@ docker compose cp backup:/backups ./copies    # all dumps of the last 14 days
 ## Restore
 
 ```sh
-./restore.sh                                            # lists the dumps in the backup volume
-./restore.sh data2dash-20261231-020000-nightly.dump     # one of them
+./restore.sh                                            # lists the dumps and the copies
+./restore.sh data2dash-20261231-020000-nightly.dump     # a dump in the backup volume
 ./restore.sh /somewhere/safe/data2dash.dump             # or a file
 ```
 
-The script stops the server, loads the dump into a new database, puts it in the place of the old one and starts the server. If loading fails, nothing changes. The replaced database is kept as `data2dash_before_restore` until the next restore.
+The script stops the server, loads the dump into a new database, puts it in the place of the old one and starts the server. If loading fails, nothing changes.
+
+**Nothing is deleted.** Each replaced database is kept as a copy with a time in its name, such as `data2dash_before_restore_20261231_101500`. If you restored the wrong dump, go back with the name of the copy:
+
+```sh
+./restore.sh data2dash_before_restore_20261231_101500
+```
+
+Each copy uses as much disk as the database. When you no longer need one, delete it by hand:
+
+```sh
+docker compose exec db psql -U data2dash -d postgres -c 'DROP DATABASE data2dash_before_restore_20261231_101500'
+```
 
 It also works on a new installation with an empty database, as in the next section.
 

@@ -26,7 +26,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    restart: unless-stopped
+    # deploy.sh starts a new version without a restart policy until it is known to work.
+    restart: ${D2D_SERVER_RESTART:-unless-stopped}
     mem_limit: ${D2D_SERVER_MEMORY:-512m}
     logging: *logging
 
@@ -61,6 +62,10 @@ services:
     volumes:
       - backups:/backups
       - ./backup:/scripts:ro
+    # The image declares a volume for a database, which this container does not run. Without
+    # this line each new container leaves an empty volume behind.
+    tmpfs:
+      - /var/lib/postgresql
     depends_on:
       db:
         condition: service_healthy

@@ -1,3 +1,6 @@
 # Dumps hold the data of the installation.
 *.dump
-*.dump.partial
+*.partial
+# Written by the scripts.
+.update
+.update.next

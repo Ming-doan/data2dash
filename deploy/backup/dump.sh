@@ -14,9 +14,12 @@ if ! pg_dump --format=custom --file="$partial" || ! pg_restore --list "$partial"
     exit 1
 fi
 mv "$partial" "/backups/$name"
+sync
 rm -f /backups/failed
 
-# 20160 minutes are 14 days. A killed dump can leave a partial file.
-find /backups -name 'data2dash-*.dump' -mmin +20160 -delete
+# 20160 minutes are 14 days. The last dump from before an update stays, because an update that
+# did not finish needs it. A killed dump can leave a partial file.
+update=$(find /backups -name 'data2dash-*-pre-update.dump' | sort | tail -n 1)
+find /backups -name 'data2dash-*.dump' -mmin +20160 ! -path "${update:-none}" -delete
 find /backups -name '.partial-*' -mmin +1440 -delete
 echo "$name"
