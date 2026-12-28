@@ -25,7 +25,7 @@ async fn a_runner_is_created_renamed_and_revoked(db: PgPool) {
         runner["pairing_expires_at"],
         created["pairing"]["expires_at"]
     );
-    assert_eq!(owner.list().await, [runner.clone()]);
+    assert_eq!(&owner.list().await[..], std::slice::from_ref(runner));
 
     let path = format!("/{}", runner["id"].as_str().unwrap());
     let name = json!({ "name": "Server" });
