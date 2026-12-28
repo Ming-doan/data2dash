@@ -45,6 +45,13 @@ pub struct Refused {
 /// Codes of `Refused`.
 pub mod refusal {
     pub const UNAUTHORIZED: &str = "unauthorized";
+    /// The owner removed the runner from the account. It cannot come back.
+    pub const REVOKED: &str = "revoked";
+    /// Wrong, used or too old. The server does not say which.
+    pub const PAIRING_CODE_INVALID: &str = "pairing_code_invalid";
+    pub const TOO_MANY_ATTEMPTS: &str = "too_many_attempts";
+    /// These keys were paired before, with another code.
+    pub const IDENTITY_IN_USE: &str = "identity_in_use";
     /// The server cannot check the runner now.
     pub const UNAVAILABLE: &str = "unavailable";
     pub const UPDATE_RUNNER: &str = "update_runner";
