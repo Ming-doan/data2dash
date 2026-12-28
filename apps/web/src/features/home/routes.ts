@@ -5,7 +5,7 @@ const HomePage = lazy(() => import('./HomePage'))
 
 export const homeRoutes = defineRoutes([
   defineRoute({
-    path: '/',
+    path: '/app',
     component: HomePage,
   }),
 ])

@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Terms of Service (Draft) — Data2Dash</title>
+    <meta
+      name="description"
+      content="Draft terms of service for Data2Dash covering the open-source runner, platform accounts, AI provider usage, and public dashboard links."
+    />
+    <link rel="icon" type="image/svg+xml" href="/data2dash-logo.svg" />
+    <link rel="canonical" href="https://data2dash.mingdoan.id.vn/terms" />
+    <link rel="alternate" hreflang="en" href="https://data2dash.mingdoan.id.vn/terms" />
+    <link rel="alternate" hreflang="vi" href="https://data2dash.mingdoan.id.vn/vi/terms" />
+    <link
+      rel="preload"
+      href="/fonts/inter/inter-latin-wght-normal.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      href="/fonts/jetbrains-mono/jetbrains-mono-latin-wght-normal.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <script src="/theme.js"></script>
+    <script type="module" src="/src/landing/main.ts"></script>
+  </head>
+  <body>
+    <div class="d2d-page">
+      <a href="#main-content" class="d2d-skip-link">Skip to main content</a>
+
+      <header class="d2d-header">
+        <div class="d2d-container d2d-header-inner">
+          <a href="/" class="d2d-brand">
+            <img
+              src="/data2dash-logo.svg"
+              alt=""
+              width="24"
+              height="24"
+              class="d2d-brand-img"
+            />
+            <span>Data2Dash</span>
+          </a>
+          <div class="d2d-header-actions">
+            <a href="/" class="d2d-btn d2d-btn-sm d2d-btn-ghost">Home</a>
+            <a href="/vi/terms" class="d2d-btn d2d-btn-sm d2d-btn-ghost" lang="vi" hreflang="vi">
+              Tiếng Việt
+            </a>
+            <button
+              type="button"
+              class="d2d-btn d2d-btn-sm d2d-btn-ghost"
+              data-theme-toggle
+              data-text-light="Dark"
+              data-text-dark="Light"
+              data-label-to-dark="Switch to dark theme"
+              data-label-to-light="Switch to light theme"
+              aria-label="Switch to dark theme"
+              aria-pressed="false"
+            >
+              <span data-theme-text>Dark</span>
+            </button>
+            <a href="/register" class="d2d-btn d2d-btn-sm d2d-btn-primary">Get started</a>
+          </div>
+        </div>
+      </header>
+
+      <main id="main-content" class="d2d-container">
+        <article class="d2d-legal-wrap">
+          <div class="d2d-draft-banner" role="note">
+            <strong>Draft for review:</strong> These terms are a draft awaiting owner approval
+            before launch. Bracketed values such as
+            <span class="d2d-placeholder">[operator-name]</span> will be finalized prior to
+            release.
+          </div>
+
+          <div class="d2d-kicker">Legal Draft · Terms</div>
+          <h1 class="d2d-section-title">Terms of Service (Draft)</h1>
+          <p class="d2d-cell-body">
+            Effective date: <span class="d2d-placeholder">[effective-date]</span> · Operator:
+            <span class="d2d-placeholder">[operator-name]</span> · Address:
+            <span class="d2d-placeholder">[company-address]</span>
+          </p>
+
+          <section class="d2d-legal-section">
+            <h2>1. Scope and open-source licence</h2>
+            <p>
+              The Data2Dash source code is licensed under the Apache-2.0 License. These terms govern
+              your use of the hosted Data2Dash platform operated by
+              <span class="d2d-placeholder">[operator-name]</span> when you connect your own
+              Docker runner. Self-hosted deployments run under your own responsibility and the
+              Apache-2.0 License.
+            </p>
+          </section>
+
+          <section class="d2d-legal-section">
+            <h2>2. Your runner, databases, and AI accounts</h2>
+            <ul class="d2d-list">
+              <li>You are responsible for securing the machine running your runner, setting read-only database permissions where needed, and keeping your runner up to date.</li>
+              <li>You connect your own AI agent (Claude Code or Codex) with your own login or API key and agree to follow that AI provider's terms of use.</li>
+              <li>In shared projects, project editors must not share the project owner's personal AI plan login.</li>
+            </ul>
+          </section>
+
+          <section class="d2d-legal-section">
+            <h2>3. Public dashboards and acceptable use</h2>
+            <p>
+              When you publish a dashboard link, anyone with that link can view the latest cached
+              chart results and summaries. Do not publish confidential data you are not authorized
+              to share, and do not attempt to disrupt, overload, or bypass access controls on the
+              platform server.
+            </p>
+          </section>
+
+          <section class="d2d-legal-section">
+            <h2>4. Availability and disclaimer</h2>
+            <p>
+              The hosted service and software are provided on an "as-is" and "as-available" basis
+              without warranties of any kind, to the extent permitted by
+              <span class="d2d-placeholder">[governing-law]</span>. Always review generated SQL
+              before relying on results for critical decisions.
+            </p>
+          </section>
+
+          <section class="d2d-legal-section">
+            <h2>5. Contact</h2>
+            <p>
+              Questions about these terms may be sent to
+              <span class="d2d-placeholder">[contact-email]</span>.
+            </p>
+          </section>
+        </article>
+      </main>
+
+      <footer class="d2d-footer">
+        <div class="d2d-container d2d-footer-grid">
+          <div class="d2d-footer-col">
+            <span class="d2d-cell-body">Data2Dash · Apache-2.0</span>
+          </div>
+          <div class="d2d-footer-col">
+            <a href="/" class="d2d-footer-link">Back to landing page</a>
+          </div>
+          <div class="d2d-footer-col">
+            <a href="/privacy" class="d2d-footer-link">Privacy policy (Draft)</a>
+          </div>
+        </div>
+      </footer>
+    </div>
+  </body>
+</html>
