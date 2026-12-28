@@ -14,7 +14,7 @@ test.afterEach(async () => {
   }
 })
 
-test('serves built shell under CSP, loads server info, and stays within 200 KB compressed first load', async ({
+test('serves built shell under CSP, loads server info, excludes /dev/ui, and stays within 200 KB compressed first load', async ({
   page,
 }) => {
   server = await startServer()
@@ -57,6 +57,9 @@ test('serves built shell under CSP, loads server info, and stays within 200 KB c
   expect(totalGzipBytes).toBeGreaterThan(0)
   expect(totalGzipBytes).toBeLessThanOrEqual(MAX_FIRST_LOAD_GZIP_BYTES)
 
+  await page.goto(`${server.url}/dev/ui`)
+  await expect(page.getByTestId('not-found-page')).toBeVisible()
+
   await page.goto(`${server.url}/missing/route`)
   await expect(page.getByTestId('not-found-page')).toBeVisible()
   expect(errors).toEqual([])
@@ -92,12 +95,14 @@ test('switches theme and language without reload or flash', async ({ page }) => 
     ;(window as unknown as { __sameDoc: boolean }).__sameDoc = true
   })
 
-  await page.getByTestId('theme-select').selectOption('dark')
+  await page.getByTestId('theme-select').click()
+  await page.getByRole('option', { name: 'Dark' }).click()
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
   const darkBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor)
   expect(darkBg).toBe('rgb(10, 10, 10)')
 
-  await page.getByTestId('locale-select').selectOption('vi')
+  await page.getByTestId('locale-select').click()
+  await page.getByRole('option', { name: 'Vietnamese' }).click()
   await expect(page.locator('html')).toHaveAttribute('lang', 'vi')
   await expect(page.getByTestId('home-page').locator('h1')).toHaveText('Khung ứng dụng')
 
