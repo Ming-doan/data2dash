@@ -1,0 +1,87 @@
+# The Data2Dash server, its database and the nightly backup. docs/deploy.md describes them.
+# Settings and secrets are in .env next to this file. deploy.sh writes D2D_VERSION there.
+name: data2dash-prod
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
+services:
+  server:
+    image: ${D2D_SERVER_IMAGE:-ghcr.io/ming-doan/data2dash-server}:${D2D_VERSION:?run deploy.sh <version>}
+    # The server gets every setting in .env, such as the mail server. The lines below win over it.
+    env_file: .env
+    environment:
+      D2D_DATABASE_URL: postgres://data2dash:${D2D_DB_PASSWORD:?set it in .env}@db:5432/data2dash
+      D2D_PUBLIC_URL: ${D2D_PUBLIC_URL:?set it in .env}
+      D2D_LISTEN_ADDR: 0.0.0.0:8081
+      # Empty, so that writing the version to .env does not recreate the container once more.
+      D2D_VERSION: ""
+      # A proxy on this host reaches the server from the gateway of this network.
+      D2D_TRUSTED_PROXIES: ${D2D_TRUSTED_PROXIES:-${D2D_SUBNET:-10.213.81.0/24}}
+    ports:
+      - "127.0.0.1:${D2D_PORT:-8081}:8081"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: ${D2D_SERVER_MEMORY:-512m}
+    logging: *logging
+
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: data2dash
+      POSTGRES_PASSWORD: ${D2D_DB_PASSWORD:?set it in .env}
+      POSTGRES_DB: data2dash
+    volumes:
+      - db-data:/var/lib/postgresql
+    healthcheck:
+      # TCP, because the temporary server of the first start listens on the socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "data2dash", "-d", "data2dash"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+    mem_limit: ${D2D_DB_MEMORY:-512m}
+    logging: *logging
+
+  backup:
+    image: postgres:18-alpine
+    init: true
+    entrypoint: ["sh", "/scripts/schedule.sh"]
+    environment:
+      PGHOST: db
+      PGUSER: data2dash
+      PGPASSWORD: ${D2D_DB_PASSWORD:?set it in .env}
+      PGDATABASE: data2dash
+      D2D_BACKUP_HOUR: ${D2D_BACKUP_HOUR:-2}
+    volumes:
+      - backups:/backups
+      - ./backup:/scripts:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    # Unhealthy means that the last dump failed or is older than 26 hours.
+    healthcheck:
+      test: ["CMD", "sh", "/scripts/healthy.sh"]
+      interval: 1m
+      timeout: 10s
+      retries: 1
+      start_period: 5m
+      start_interval: 5s
+    restart: unless-stopped
+    mem_limit: 256m
+    logging: *logging
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${D2D_SUBNET:-10.213.81.0/24}
+
+volumes:
+  db-data:
+  backups:
