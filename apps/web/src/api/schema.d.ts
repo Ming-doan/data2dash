@@ -38,6 +38,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/auth/account": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Permanently deletes the logged-in account and all of its data. */
+        delete: operations["delete_account"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/forgot-password": {
         parameters: {
             query?: never;
@@ -154,7 +171,8 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /** Updates the logged-in user's display name, language, or theme. */
+        patch: operations["update_me"];
         trace?: never;
     };
     "/api/v1/auth/oauth/{provider}/start": {
@@ -413,9 +431,12 @@ export interface components {
             version: string;
         };
         Account: {
+            display_name: string | null;
             email: string;
             /** Format: uuid */
             id: string;
+            language: components["schemas"]["LanguagePreference"];
+            theme: components["schemas"]["ThemePreference"];
         };
         /** @description Where the browser has to go next. */
         Authorize: {
@@ -430,6 +451,12 @@ export interface components {
         Credentials: {
             email: string;
             password: string;
+        };
+        DeleteAccount: {
+            /** @description Must match the account's email address. */
+            confirm_email: string;
+            /** @description Required when the account has a password. */
+            password?: string | null;
         };
         DeleteProject: {
             /** @description Must match the project's current name. */
@@ -450,8 +477,10 @@ export interface components {
             created_at: string;
             provider: components["schemas"]["Provider"];
         };
+        /** @enum {string} */
+        LanguagePreference: "en" | "vi";
         LinkRequest: {
-            /** @description The path of the web app to open afterwards, also after a failure. Default `/`. */
+            /** @description The path of the web app to open afterwards, also after a failure. Default `/app`. */
             next?: string | null;
             /** @description Needed when the account has a password. */
             password?: string | null;
@@ -551,9 +580,11 @@ export interface components {
             user_agent: string;
         };
         StartLogin: {
-            /** @description The path of the web app to open after the login. Default `/`. */
+            /** @description The path of the web app to open after the login. Default `/app`. */
             next?: string | null;
         };
+        /** @enum {string} */
+        ThemePreference: "system" | "light" | "dark";
         /** @description The token from a link in an email, and the new password. */
         TokenAndPassword: {
             password: string;
@@ -562,6 +593,12 @@ export interface components {
         UnlinkRequest: {
             /** @description Needed when the account has a password. */
             password?: string | null;
+        };
+        UpdateAccount: {
+            /** @description 1 to 80 characters after trimming. Send `null` or an empty string to clear. */
+            display_name?: string | null;
+            language?: components["schemas"]["LanguagePreference"] | null;
+            theme?: components["schemas"]["ThemePreference"] | null;
         };
         UpdateProject: {
             /** @description 1 to 80 characters after trimming. */
@@ -620,6 +657,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["About"];
+                };
+            };
+        };
+    };
+    delete_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeleteAccount"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
                 };
             };
         };
@@ -808,6 +874,37 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Account"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    update_me: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateAccount"];
+            };
+        };
         responses: {
             200: {
                 headers: {

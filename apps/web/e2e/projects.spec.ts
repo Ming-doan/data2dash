@@ -40,9 +40,9 @@ test('empty state, one-click-plus-confirm create, persistence across reload, det
   await expect(page.getByTestId('projects-settings-button')).toBeVisible()
   await expect(page.getByTestId('projects-create-button')).toBeVisible()
 
-  // Settings button opens /settings stub and back returns to projects.
+  // Settings button opens /settings and back returns to projects.
   await page.getByTestId('projects-settings-button').click()
-  await expect(page.getByTestId('settings-stub-page')).toBeVisible()
+  await expect(page.getByTestId('settings-page')).toBeVisible()
   await page.getByTestId('topbar-back').click()
   await expect(page.getByTestId('projects-empty')).toBeVisible()
 

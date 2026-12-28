@@ -83,6 +83,10 @@ export function I18nProvider(props: ParentProps) {
   return <I18nContext value={{ locale, setLocale, t }}>{props.children}</I18nContext>
 }
 
+export function useOptionalI18n(): I18nContextValue | undefined {
+  return useContext(I18nContext)
+}
+
 export function useI18n(): I18nContextValue {
   return useContext(I18nContext)
 }

@@ -1,0 +1,138 @@
+import { createEffect, createSignal, Show } from 'solid-js'
+import { translateApiError } from '../../api/errors'
+import { Button, Dialog, Input } from '../../components'
+import { useI18n } from '../../i18n/context'
+import { deleteAccount } from '../auth/api'
+import { AuthAlert } from '../auth/components/AuthAlert'
+import { PasswordInput } from '../auth/components/PasswordInput'
+
+export interface DeleteAccountDialogProps {
+  open: boolean
+  email: string
+  hasPassword: boolean
+  onOpenChange: (open: boolean) => void
+  onDeleted: () => void
+}
+
+const DELETE_ACCOUNT_FORM_ID = 'delete-account-form'
+
+export function DeleteAccountDialog(props: DeleteAccountDialogProps) {
+  const { t } = useI18n()
+  const [confirmEmail, setConfirmEmail] = createSignal('')
+  const [password, setPassword] = createSignal('')
+  const [submitting, setSubmitting] = createSignal(false)
+  const [error, setError] = createSignal<string | undefined>()
+
+  createEffect(
+    () => props.open,
+    (open) => {
+      if (open) {
+        setConfirmEmail('')
+        setPassword('')
+        setError(undefined)
+        setSubmitting(false)
+      }
+    },
+  )
+
+  const emailMatches = () => confirmEmail().trim().toLowerCase() === props.email.toLowerCase()
+  const canSubmit = () =>
+    emailMatches() && (!props.hasPassword || password().length > 0) && !submitting()
+
+  const handleSubmit = async (event: SubmitEvent) => {
+    event.preventDefault()
+    if (!canSubmit()) return
+    setSubmitting(true)
+    setError(undefined)
+    try {
+      await deleteAccount({
+        confirm_email: confirmEmail().trim(),
+        ...(props.hasPassword ? { password: password() } : {}),
+      })
+      props.onDeleted()
+    } catch (err) {
+      setError(translateApiError(t, err))
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <Dialog
+      open={props.open}
+      onOpenChange={(open) => {
+        if (!submitting()) props.onOpenChange(open)
+      }}
+      title={t('settings.personal.deleteDialogTitle')}
+      description={t('settings.personal.deleteDialogDescription')}
+      size="sm"
+      data-testid="delete-account-dialog"
+      footer={
+        <>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => props.onOpenChange(false)}
+            disabled={submitting()}
+          >
+            {t('settings.personal.cancelAction')}
+          </Button>
+          <Button
+            type="submit"
+            form={DELETE_ACCOUNT_FORM_ID}
+            variant="danger"
+            size="sm"
+            disabled={!canSubmit()}
+            loading={submitting()}
+            data-testid="delete-account-submit"
+          >
+            {t('settings.personal.deleteConfirmButton')}
+          </Button>
+        </>
+      }
+    >
+      <form id={DELETE_ACCOUNT_FORM_ID} class="flex flex-col gap-3" onSubmit={handleSubmit}>
+        <Show when={error()}>{(message) => <AuthAlert variant="err" message={message()} />}</Show>
+
+        <p class="m-0 text-xs text-text-muted">{t('settings.personal.deleteEmailPrompt')}</p>
+        <div
+          class="rounded-sm border border-border bg-surface px-2.5 py-2 font-mono text-sm text-text select-all break-all"
+          data-testid="delete-account-target-email"
+        >
+          {props.email}
+        </div>
+
+        <Input
+          id="delete-account-email-input"
+          label={t('settings.personal.deleteEmailLabel')}
+          value={confirmEmail()}
+          onChange={(next) => {
+            setConfirmEmail(next)
+            if (error()) setError(undefined)
+          }}
+          autocomplete="off"
+          required
+          disabled={submitting()}
+          data-testid="delete-account-email-input"
+        />
+
+        <Show when={props.hasPassword}>
+          <PasswordInput
+            id="delete-account-password-input"
+            name="current-password"
+            autocomplete="current-password"
+            label={t('settings.personal.deletePasswordLabel')}
+            value={password()}
+            onChange={(next) => {
+              setPassword(next)
+              if (error()) setError(undefined)
+            }}
+            required
+            disabled={submitting()}
+            data-testid="delete-account-password-input"
+          />
+        </Show>
+      </form>
+    </Dialog>
+  )
+}

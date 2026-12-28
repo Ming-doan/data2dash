@@ -8,6 +8,7 @@ import { useOptionalAuth } from '../features/auth/context'
 import { type Locale, useI18n } from '../i18n/context'
 import { type ThemePreference, useTheme } from '../theme/context'
 import { ErrorPage } from './ErrorPage'
+import { Sidebar } from './Sidebar'
 
 const AUTH_PATHS = new Set([
   '/login',
@@ -52,6 +53,29 @@ export function AppLayout(props: RouteSectionProps) {
     await auth.logout()
     navigate?.('/login')
   }
+
+  const handleThemeChange = (next: ThemePreference) => {
+    setTheme(next)
+    if (auth?.user()) {
+      void auth.updatePreferences({ theme: next })
+    }
+  }
+
+  const handleLocaleChange = (next: Locale) => {
+    setLocale(next)
+    if (auth?.user()) {
+      void auth.updatePreferences({ language: next })
+    }
+  }
+
+  const isAppRoute = createMemo(
+    () =>
+      props.location.pathname === '/app' ||
+      props.location.pathname === '/settings' ||
+      props.location.pathname.startsWith('/projects/'),
+  )
+
+  const showSidebar = createMemo(() => isAppRoute() && Boolean(auth?.user()))
 
   const themeOptions = createMemo(() => [
     { value: 'system' as const, label: t('shell.theme.system') },
@@ -126,7 +150,7 @@ export function AppLayout(props: RouteSectionProps) {
               hideLabel
               data-testid="theme-select"
               value={theme()}
-              onChange={setTheme}
+              onChange={handleThemeChange}
               options={themeOptions()}
               triggerClass="h-7 min-w-24 text-xs"
             />
@@ -135,18 +159,38 @@ export function AppLayout(props: RouteSectionProps) {
               hideLabel
               data-testid="locale-select"
               value={locale()}
-              onChange={setLocale}
+              onChange={handleLocaleChange}
               options={localeOptions()}
               triggerClass="h-7 min-w-32 text-xs"
             />
           </>
         }
       />
-      <main class="min-w-0">
-        <Errored fallback={(_err, reset) => <ErrorPage onReset={reset} />}>
-          <Loading>{props.children}</Loading>
-        </Errored>
-      </main>
+      <Show
+        when={showSidebar() && auth?.user()}
+        fallback={
+          <main class="min-w-0">
+            <Errored fallback={(_err, reset) => <ErrorPage onReset={reset} />}>
+              <Loading>{props.children}</Loading>
+            </Errored>
+          </main>
+        }
+      >
+        {(account) => (
+          <div class="flex min-h-0 flex-1 items-stretch">
+            <Sidebar
+              pathname={props.location.pathname}
+              account={account()}
+              onLogout={handleLogout}
+            />
+            <main class="min-w-0 flex-1">
+              <Errored fallback={(_err, reset) => <ErrorPage onReset={reset} />}>
+                <Loading>{props.children}</Loading>
+              </Errored>
+            </main>
+          </div>
+        )}
+      </Show>
       <ToastRegion />
     </div>
   )

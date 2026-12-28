@@ -4,7 +4,11 @@ import type { components } from '../../api/schema.d'
 import type { Locale } from '../../i18n/types'
 
 export type Account = components['schemas']['Account']
+export type UpdateAccountInput = components['schemas']['UpdateAccount']
+export type DeleteAccountInput = components['schemas']['DeleteAccount']
 export type OAuthProvider = components['schemas']['Provider']
+export type LoginMethods = components['schemas']['LoginMethods']
+export type SessionInfo = components['schemas']['Session']
 
 const PENDING_EMAIL_KEY = 'd2d.auth.pendingEmail'
 
@@ -105,6 +109,77 @@ export async function startOAuthLogin(provider: OAuthProvider, next: string): Pr
     body: { next },
   })
   if (data) return data.url
+  throw toApiError(response.status, error)
+}
+
+export async function updateAccountSettings(body: UpdateAccountInput): Promise<Account> {
+  const { data, error, response } = await apiClient.PATCH('/api/v1/auth/me', { body })
+  if (data) return data
+  throw toApiError(response.status, error)
+}
+
+export async function deleteAccount(body: DeleteAccountInput): Promise<void> {
+  const { error, response } = await apiClient.DELETE('/api/v1/auth/account', { body })
+  if (response.ok) return
+  throw toApiError(response.status, error)
+}
+
+export async function fetchIdentities(signal?: AbortSignal): Promise<LoginMethods> {
+  const { data, error, response } = await apiClient.GET(
+    '/api/v1/auth/identities',
+    signal ? { signal } : undefined,
+  )
+  if (data) return data
+  throw toApiError(response.status, error)
+}
+
+export async function startOAuthLink(
+  provider: OAuthProvider,
+  body: { password?: string | null; next?: string | null },
+): Promise<string> {
+  const { data, error, response } = await apiClient.POST(
+    '/api/v1/auth/identities/{provider}/link',
+    {
+      params: { path: { provider } },
+      body,
+    },
+  )
+  if (data) return data.url
+  throw toApiError(response.status, error)
+}
+
+export async function unlinkOAuthProvider(
+  provider: OAuthProvider,
+  body: { password?: string | null },
+): Promise<void> {
+  const { error, response } = await apiClient.POST('/api/v1/auth/identities/{provider}/unlink', {
+    params: { path: { provider } },
+    body,
+  })
+  if (response.ok) return
+  throw toApiError(response.status, error)
+}
+
+export async function fetchSessions(signal?: AbortSignal): Promise<SessionInfo[]> {
+  const { data, error, response } = await apiClient.GET(
+    '/api/v1/auth/sessions',
+    signal ? { signal } : undefined,
+  )
+  if (data) return data
+  throw toApiError(response.status, error)
+}
+
+export async function revokeSession(id: string): Promise<void> {
+  const { error, response } = await apiClient.DELETE('/api/v1/auth/sessions/{id}', {
+    params: { path: { id } },
+  })
+  if (response.ok) return
+  throw toApiError(response.status, error)
+}
+
+export async function revokeOtherSessions(): Promise<void> {
+  const { error, response } = await apiClient.DELETE('/api/v1/auth/sessions')
+  if (response.ok) return
   throw toApiError(response.status, error)
 }
 

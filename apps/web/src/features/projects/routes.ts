@@ -3,7 +3,7 @@ import { lazy } from 'solid-js'
 
 const ProjectsPage = lazy(() => import('./ProjectsPage'))
 const ProjectDetailPage = lazy(() => import('./ProjectDetailPage'))
-const SettingsStubPage = lazy(() => import('./SettingsStubPage'))
+const ProjectSourcesPage = lazy(() => import('./ProjectSourcesPage'))
 
 export const projectRoutes = defineRoutes([
   defineRoute({
@@ -15,7 +15,7 @@ export const projectRoutes = defineRoutes([
     component: ProjectDetailPage,
   }),
   defineRoute({
-    path: '/settings',
-    component: SettingsStubPage,
+    path: '/projects/:projectId/sources',
+    component: ProjectSourcesPage,
   }),
 ])
