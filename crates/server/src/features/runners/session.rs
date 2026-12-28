@@ -1,19 +1,20 @@
 //! The life of one runner connection, from the first message to the end.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use data2dash_protocol::{
-    Handlers, Peer,
+    Failure, Handlers, Incoming, Peer,
     handshake::{AuthChannel, HandshakeError, receive_hello, send},
     limits::HANDSHAKE_LIMIT,
     message::{Refused, Welcome, refusal},
+    runners::RevokeSelf,
     transport::{CloseReason, Transport, TransportError},
     version::{Outdated, negotiate},
 };
 use tokio::time::timeout;
 
 use super::{
-    auth::{AuthError, Authenticated, Sighting},
+    auth::{AuthError, Authenticated, RunnerIdentity, Sighting},
     registry::{Runners, Status, publish, revoked},
 };
 use crate::{features::live::Hub, http::client_ip::ClientIp, state::AppState};
@@ -48,8 +49,7 @@ pub async fn run(mut transport: Transport, address: ClientIp, state: &AppState) 
         version,
         software,
     } = accepted;
-    // Runners have nothing to ask the server yet, so there are no handlers.
-    let handlers = Arc::new(Handlers::new());
+    let handlers = runner_handlers(state.clone(), runner.identity);
     let (peer, connection) = Peer::new(transport, version, handlers, state.runners.timing);
     let presence = state
         .runners
@@ -154,6 +154,34 @@ fn refused(code: &str, runners: &Runners) -> Refused {
 
 fn stopping() -> CloseReason {
     CloseReason::new(CloseReason::STOPPING, "server stops")
+}
+
+fn runner_handlers(state: AppState, identity: RunnerIdentity) -> Arc<Handlers> {
+    Arc::new(
+        Handlers::new().on(move |_: RevokeSelf, _: Incoming<RevokeSelf>| {
+            let state = state.clone();
+            async move {
+                let found = state
+                    .runners
+                    .auth
+                    .revoke(identity)
+                    .await
+                    .map_err(|error| {
+                        tracing::error!(%error, runner_id = %identity.runner_id, "runner self-revoke failed");
+                        Failure::new(Failure::INTERNAL, "database error")
+                    })?;
+                if found {
+                    tracing::info!(runner_id = %identity.runner_id, "a runner revoked itself");
+                    state.connections.spawn(async move {
+                        // Allow the protocol `Done` frame to flush before closing the socket.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        state.runners.revoked(identity, &state.live);
+                    });
+                }
+                Ok(())
+            }
+        }),
+    )
 }
 
 fn goodbye(error: &AuthError) -> CloseReason {

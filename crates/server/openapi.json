@@ -930,6 +930,40 @@
           }
         }
       }
+    },
+    "/install.ps1": {
+      "get": {
+        "summary": "PowerShell installer for Windows.",
+        "operationId": "install_ps1",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/install.sh": {
+      "get": {
+        "summary": "Shell installer for Linux and macOS.",
+        "operationId": "install_sh",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
