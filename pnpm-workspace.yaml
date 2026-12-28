@@ -1,0 +1,8 @@
+packages:
+  - apps/*
+# Solid ships instructions for coding agents. They are not linked into the repository.
+permissions:
+  solid-js:
+    skills: false
+  "@solidjs/web":
+    skills: false
