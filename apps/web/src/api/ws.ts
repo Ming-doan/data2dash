@@ -31,6 +31,7 @@ export interface LiveSocketOptions {
   url?: string
   reconnect?: Partial<ReconnectPolicy>
   heartbeatTimeoutMs?: number
+  connectTimeoutMs?: number
   createWebSocket?: (url: string) => WebSocketLike
 }
 
@@ -47,7 +48,7 @@ export interface LiveSocket {
 
 const WS_CONNECTING = 0
 const WS_OPEN = 1
-const HEARTBEAT_TIMEOUT_CLOSE_CODE = 4000
+const TIMEOUT_CLOSE_CODE = 4000
 
 const DEFAULT_RECONNECT_POLICY: ReconnectPolicy = {
   baseDelayMs: 500,
@@ -58,6 +59,7 @@ const DEFAULT_RECONNECT_POLICY: ReconnectPolicy = {
 
 // Server sends {"type":"heartbeat"} every 25s; missing 35s indicates a stalled connection.
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 35_000
+const DEFAULT_CONNECT_TIMEOUT_MS = 10_000
 
 export function defaultAppWsUrl(): string {
   if (typeof window === 'undefined') return 'ws://localhost/ws/app'
@@ -94,6 +96,7 @@ export function createLiveSocket(options: LiveSocketOptions = {}): LiveSocket {
     ...options.reconnect,
   }
   const heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS
+  const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS
   const createSocket =
     options.createWebSocket ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike)
 
@@ -106,6 +109,7 @@ export function createLiveSocket(options: LiveSocketOptions = {}): LiveSocket {
   let socket: WebSocketLike | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let heartbeatTimer: ReturnType<typeof setTimeout> | null = null
+  let connectTimer: ReturnType<typeof setTimeout> | null = null
   let reconnectAttempt = 0
   let currentState: WsConnectionState = 'disconnected'
   let shouldReconnect = false
@@ -135,14 +139,11 @@ export function createLiveSocket(options: LiveSocketOptions = {}): LiveSocket {
     }
   }
 
-  const armHeartbeatTimer = () => {
-    clearHeartbeatTimer()
-    if (heartbeatTimeoutMs <= 0) return
-    heartbeatTimer = setTimeout(() => {
-      if (socket && socket.readyState === WS_OPEN) {
-        socket.close(HEARTBEAT_TIMEOUT_CLOSE_CODE, 'heartbeat_timeout')
-      }
-    }, heartbeatTimeoutMs)
+  const clearConnectTimer = () => {
+    if (connectTimer !== null) {
+      clearTimeout(connectTimer)
+      connectTimer = null
+    }
   }
 
   const detachSocket = (target: WebSocketLike) => {
@@ -150,6 +151,44 @@ export function createLiveSocket(options: LiveSocketOptions = {}): LiveSocket {
     target.onclose = null
     target.onerror = null
     target.onmessage = null
+  }
+
+  const abandonSocket = (target: WebSocketLike, reason: string) => {
+    if (socket !== target) return
+    socket = null
+    detachSocket(target)
+    clearConnectTimer()
+    clearHeartbeatTimer()
+    try {
+      target.close(TIMEOUT_CLOSE_CODE, reason)
+    } catch {
+      // Ignore close errors on an already broken socket.
+    }
+    if (shouldReconnect && !disposed) {
+      scheduleReconnect()
+    } else {
+      updateState('disconnected')
+    }
+  }
+
+  const armHeartbeatTimer = (target: WebSocketLike) => {
+    clearHeartbeatTimer()
+    if (heartbeatTimeoutMs <= 0) return
+    heartbeatTimer = setTimeout(() => {
+      if (socket === target && target.readyState === WS_OPEN) {
+        abandonSocket(target, 'heartbeat_timeout')
+      }
+    }, heartbeatTimeoutMs)
+  }
+
+  const armConnectTimer = (target: WebSocketLike) => {
+    clearConnectTimer()
+    if (connectTimeoutMs <= 0) return
+    connectTimer = setTimeout(() => {
+      if (socket === target && target.readyState === WS_CONNECTING) {
+        abandonSocket(target, 'connect_timeout')
+      }
+    }, connectTimeoutMs)
   }
 
   const scheduleReconnect = () => {
@@ -174,17 +213,19 @@ export function createLiveSocket(options: LiveSocketOptions = {}): LiveSocket {
     const url = options.url ?? defaultAppWsUrl()
     const next = createSocket(url)
     socket = next
+    armConnectTimer(next)
 
     next.onopen = () => {
       if (socket !== next) return
+      clearConnectTimer()
       updateAttempt(0)
       updateState('connected')
-      armHeartbeatTimer()
+      armHeartbeatTimer(next)
     }
 
     next.onmessage = (event) => {
       if (socket !== next) return
-      armHeartbeatTimer()
+      armHeartbeatTimer(next)
       const message = parseServerMessage(event.data)
       if (!message) return
       if (message.type === 'heartbeat') {
@@ -203,6 +244,7 @@ export function createLiveSocket(options: LiveSocketOptions = {}): LiveSocket {
       if (socket !== next) return
       detachSocket(next)
       socket = null
+      clearConnectTimer()
       clearHeartbeatTimer()
       if (shouldReconnect && !disposed) {
         scheduleReconnect()
@@ -225,34 +267,45 @@ export function createLiveSocket(options: LiveSocketOptions = {}): LiveSocket {
 
   const connect = () => {
     if (disposed) return
+    if (currentState === 'disconnected') {
+      updateAttempt(0)
+    }
     shouldReconnect = true
     openSocket(reconnectAttempt > 0)
   }
 
-  const teardown = () => {
+  const teardown = (permanent: boolean) => {
     shouldReconnect = false
-    disposed = true
-    clearReconnectTimer()
-    clearHeartbeatTimer()
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('online', onOnline)
+    if (permanent) {
+      disposed = true
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onOnline)
+      }
     }
+    clearReconnectTimer()
+    clearConnectTimer()
+    clearHeartbeatTimer()
     if (socket) {
       const active = socket
       socket = null
       detachSocket(active)
-      active.close(1000, 'client_disconnect')
+      try {
+        active.close(1000, 'client_disconnect')
+      } catch {
+        // Ignore close errors during teardown.
+      }
     }
   }
 
   const disconnect = () => {
-    teardown()
+    if (disposed) return
+    teardown(false)
     updateAttempt(0)
     updateState('disconnected')
   }
 
   const dispose = () => {
-    teardown()
+    teardown(true)
   }
 
   const send = (message: ClientWsMessage): boolean => {

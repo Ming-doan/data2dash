@@ -19,7 +19,13 @@ export function App(props: AppProps) {
   return (
     <ThemeProvider>
       <I18nProvider>
-        <Errored fallback={(_err, reset) => <ErrorPage onReset={reset} />}>
+        <Errored
+          fallback={(_err, reset) => (
+            <main class="d2d-main">
+              <ErrorPage onReset={reset} />
+            </main>
+          )}
+        >
           <LiveSocketProvider
             options={props.liveSocketOptions}
             autoConnect={props.autoConnectSocket}

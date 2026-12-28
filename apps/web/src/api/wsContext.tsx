@@ -1,5 +1,5 @@
 import { isServer } from '@solidjs/web'
-import { createContext, onCleanup, type ParentProps, useContext } from 'solid-js'
+import { createContext, onCleanup, onSettled, type ParentProps, useContext } from 'solid-js'
 import { createLiveSocket, type LiveSocket, type LiveSocketOptions } from './ws'
 
 const LiveSocketContext = createContext<LiveSocket>()
@@ -13,7 +13,9 @@ export function LiveSocketProvider(props: LiveSocketProviderProps) {
   const socket = createLiveSocket(props.options)
 
   if (!isServer && (props.autoConnect ?? true)) {
-    socket.connect()
+    onSettled(() => {
+      socket.connect()
+    })
   }
 
   onCleanup(() => {

@@ -1,8 +1,5 @@
+import type { MatchDictionary } from '../../../i18n/types'
 import type { homeEn } from './en'
-
-type MatchDictionary<T> = {
-  readonly [K in keyof T]: T[K] extends string ? string : MatchDictionary<T[K]>
-}
 
 export const homeVi: MatchDictionary<typeof homeEn> = {
   home: {
