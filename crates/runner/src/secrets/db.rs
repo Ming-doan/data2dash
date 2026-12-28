@@ -4,14 +4,15 @@ use std::{
     fs::OpenOptions,
     os::unix::fs::OpenOptionsExt,
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use chacha20poly1305::{
     KeyInit, Tag, XChaCha20Poly1305, XNonce,
     aead::{AeadInOut, inout::InOutBuf},
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use zeroize::Zeroizing;
 
 use super::{
@@ -38,7 +39,28 @@ pub(super) fn open_db(secrets_dir: &Path) -> Result<Connection, SecretError> {
         })?;
     tighten_mode(&db_path, FILE_MODE)?;
 
-    let mut conn = Connection::open(&db_path).map_err(|_| SecretError::Database)?;
+    for attempt in 0u64..20 {
+        let mut conn = Connection::open(&db_path).map_err(|_| SecretError::Database)?;
+        match configure_and_migrate(&mut conn) {
+            Ok(()) => return Ok(conn),
+            Err(err) if is_busy(&err) && attempt < 19 => {
+                thread::sleep(Duration::from_millis(10 + attempt * 5));
+            }
+            Err(_) => return Err(SecretError::Database),
+        }
+    }
+    Err(SecretError::Database)
+}
+
+fn is_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if matches!(ffi.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+fn configure_and_migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "
         PRAGMA busy_timeout = 5000;
@@ -46,20 +68,9 @@ pub(super) fn open_db(secrets_dir: &Path) -> Result<Connection, SecretError> {
         PRAGMA secure_delete = ON;
         PRAGMA foreign_keys = ON;
         ",
-    )
-    .map_err(|_| SecretError::Database)?;
-
-    migrate(&mut conn)?;
-    Ok(conn)
-}
-
-fn migrate(conn: &mut Connection) -> Result<(), SecretError> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|_| SecretError::Database)?;
-    let version: u32 = tx
-        .query_row("PRAGMA user_version;", [], |row| row.get(0))
-        .map_err(|_| SecretError::Database)?;
+    )?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: u32 = tx.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
     if version == 0 {
         tx.execute_batch(
             "
@@ -73,10 +84,9 @@ fn migrate(conn: &mut Connection) -> Result<(), SecretError> {
             ) STRICT;
             PRAGMA user_version = 1;
             ",
-        )
-        .map_err(|_| SecretError::Database)?;
+        )?;
     }
-    tx.commit().map_err(|_| SecretError::Database)
+    tx.commit()
 }
 
 pub(super) fn encrypt(
