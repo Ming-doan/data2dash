@@ -30,8 +30,11 @@ lettre = { version = "0.11", default-features = false, features = [
     "tokio1-rustls",
     "ring",
 ] }
+oauth2 = { version = "5", default-features = false, features = ["reqwest"] }
 percent-encoding = "2"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+# The version that oauth2 5 works with.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }

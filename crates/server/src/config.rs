@@ -3,7 +3,10 @@ use std::{num::NonZeroUsize, path::PathBuf, thread::available_parallelism};
 use ipnet::IpNet;
 use url::Url;
 
-use crate::{features::accounts::Signup, mail::MailConfig};
+use crate::{
+    features::accounts::{OauthClients, Signup},
+    mail::MailConfig,
+};
 
 const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8081";
 const DEFAULT_APP_SOCKETS_MAX: usize = 1000;
@@ -37,6 +40,8 @@ pub struct Config {
     pub password_hashes_max: usize,
     pub mail: MailConfig,
     pub signup: Signup,
+    /// The apps at Google and GitHub for login.
+    pub oauth: OauthClients,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -80,6 +85,7 @@ impl Config {
             password_hashes_max: limit("D2D_PASSWORD_HASHES_MAX", default_password_hashes())?,
             mail: MailConfig::read(optional)?,
             signup: Signup::read(optional)?,
+            oauth: OauthClients::read(optional)?,
         })
     }
 

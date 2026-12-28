@@ -10,6 +10,51 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/api/auth/{provider}/callback": {
+      "get": {
+        "summary": "Finishes a login, a registration or the linking of a provider.",
+        "operationId": "callback",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Provider"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "A page of the web app"
+          }
+        }
+      }
+    },
     "/api/v1": {
       "get": {
         "summary": "Name and version of the server.",
@@ -43,6 +88,116 @@
         },
         "responses": {
           "202": {},
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/identities": {
+      "get": {
+        "summary": "The login methods of the account.",
+        "operationId": "list_identities",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginMethods"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/identities/{provider}/link": {
+      "post": {
+        "summary": "Starts to add a provider. The browser has to open the address of the answer.",
+        "operationId": "link_provider",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Provider"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Authorize"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/identities/{provider}/unlink": {
+      "post": {
+        "summary": "Removes a provider, unless it is the last way into the account. Ends all other sessions.",
+        "operationId": "unlink_provider",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Provider"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnlinkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
           "4XX": {
             "content": {
               "application/json": {
@@ -135,6 +290,52 @@
         }
       }
     },
+    "/api/v1/auth/oauth/{provider}/start": {
+      "post": {
+        "summary": "Starts a login or a registration. The browser has to open the address of the answer.",
+        "operationId": "start_login",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Provider"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartLogin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Authorize"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/auth/password": {
       "post": {
         "summary": "Changes the password and ends all other sessions of the account.",
@@ -156,6 +357,23 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/providers": {
+      "get": {
+        "summary": "The providers that are set up. The web app shows a button for each.",
+        "operationId": "list_providers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Providers"
                 }
               }
             }
@@ -391,6 +609,18 @@
           }
         }
       },
+      "Authorize": {
+        "type": "object",
+        "description": "Where the browser has to go next.",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string"
+          }
+        }
+      },
       "Credentials": {
         "type": "object",
         "required": [
@@ -436,6 +666,60 @@
           }
         }
       },
+      "Identity": {
+        "type": "object",
+        "required": [
+          "provider",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/Provider"
+          }
+        }
+      },
+      "LinkRequest": {
+        "type": "object",
+        "properties": {
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The path of the web app to open afterwards, also after a failure. Default `/`."
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Needed when the account has a password."
+          }
+        }
+      },
+      "LoginMethods": {
+        "type": "object",
+        "required": [
+          "password",
+          "identities"
+        ],
+        "properties": {
+          "identities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Identity"
+            }
+          },
+          "password": {
+            "type": "boolean",
+            "description": "Whether the account has a password. One without can get it with `forgot-password`."
+          }
+        }
+      },
       "PasswordChange": {
         "type": "object",
         "required": [
@@ -448,6 +732,27 @@
           },
           "new_password": {
             "type": "string"
+          }
+        }
+      },
+      "Provider": {
+        "type": "string",
+        "enum": [
+          "google",
+          "github"
+        ]
+      },
+      "Providers": {
+        "type": "object",
+        "required": [
+          "providers"
+        ],
+        "properties": {
+          "providers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Provider"
+            }
           }
         }
       },
@@ -483,6 +788,18 @@
           }
         }
       },
+      "StartLogin": {
+        "type": "object",
+        "properties": {
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The path of the web app to open after the login. Default `/`."
+          }
+        }
+      },
       "TokenAndPassword": {
         "type": "object",
         "description": "The token from a link in an email, and the new password.",
@@ -496,6 +813,18 @@
           },
           "token": {
             "type": "string"
+          }
+        }
+      },
+      "UnlinkRequest": {
+        "type": "object",
+        "properties": {
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Needed when the account has a password."
           }
         }
       }

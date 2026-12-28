@@ -38,6 +38,11 @@ impl ApiError {
         self
     }
 
+    /// For answers that carry the error in a way other than the JSON body.
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+
     /// For answers that axum or a layer made without a JSON body.
     pub fn from_status(status: StatusCode) -> Self {
         let code = match status {
