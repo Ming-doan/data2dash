@@ -9,7 +9,7 @@ default:
 # Prepare a fresh clone
 setup:
     test -f .env || cp .env.example .env
-    rustup toolchain install
+    rustup toolchain install --no-self-update
     cargo deny --version >/dev/null 2>&1 || cargo install --locked cargo-deny@0.22.3
     pnpm install --frozen-lockfile
 
