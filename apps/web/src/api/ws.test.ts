@@ -16,9 +16,11 @@ class MockWebSocket implements WebSocketLike {
   onmessage: ((event: MessageEvent<unknown>) => void) | null = null
   sent: string[] = []
   closedWith: { code: number | undefined; reason: string | undefined } | null = null
+  private readonly closeTriggersOnClose: boolean
 
-  constructor(url: string) {
+  constructor(url: string, closeTriggersOnClose = true) {
     this.url = url
+    this.closeTriggersOnClose = closeTriggersOnClose
   }
 
   send(data: string): void {
@@ -28,7 +30,9 @@ class MockWebSocket implements WebSocketLike {
   close(code?: number, reason?: string): void {
     this.closedWith = { code, reason }
     this.readyState = 3
-    this.onclose?.({ code: code ?? 1000, reason: reason ?? '' } as CloseEvent)
+    if (this.closeTriggersOnClose) {
+      this.onclose?.({ code: code ?? 1000, reason: reason ?? '' } as CloseEvent)
+    }
   }
 
   emitOpen(): void {
@@ -89,6 +93,7 @@ describe('websocket client', () => {
       return createLiveSocket({
         url: 'ws://example.com/ws/app',
         heartbeatTimeoutMs: 0,
+        connectTimeoutMs: 0,
         reconnect: { baseDelayMs: 100, maxDelayMs: 1000, jitterRatio: 0, random: () => 0 },
         createWebSocket: (url) => {
           const ws = new MockWebSocket(url)
@@ -133,12 +138,12 @@ describe('websocket client', () => {
       expect(live.state()).toBe('connected')
       expect(live.attempt()).toBe(0)
     } finally {
-      live.disconnect()
+      live.dispose()
       disposeRoot?.()
     }
   })
 
-  it('monitors heartbeats and reconnects when heartbeat times out', () => {
+  it('replaces silent socket immediately on heartbeat timeout without waiting for onclose and ignores late events', () => {
     const sockets: MockWebSocket[] = []
     const received: string[] = []
     let disposeRoot: (() => void) | undefined
@@ -148,9 +153,11 @@ describe('websocket client', () => {
       return createLiveSocket({
         url: 'ws://example.com/ws/app',
         heartbeatTimeoutMs: 1000,
+        connectTimeoutMs: 0,
         reconnect: { baseDelayMs: 200, maxDelayMs: 1000, jitterRatio: 0, random: () => 0 },
         createWebSocket: (url) => {
-          const ws = new MockWebSocket(url)
+          // close() does not fire onclose synchronously, simulating a silent TCP drop.
+          const ws = new MockWebSocket(url, false)
           sockets.push(ws)
           return ws
         },
@@ -178,22 +185,117 @@ describe('websocket client', () => {
       flush()
       expect(live.state()).toBe('connected')
 
-      // Crossing 1000ms without a heartbeat closes the socket and triggers reconnect.
+      // Crossing 1000ms without a heartbeat replaces the socket at once without waiting for onclose.
       vi.advanceTimersByTime(200)
       flush()
-      expect(sockets[0]?.closedWith?.code).toBe(4000)
+      const staleSocket = sockets[0]
+      expect(staleSocket?.closedWith?.code).toBe(4000)
+      expect(staleSocket?.onclose).toBeNull()
       expect(live.state()).toBe('reconnecting')
 
       vi.advanceTimersByTime(200)
+      flush()
       expect(sockets).toHaveLength(2)
 
+      sockets[1]?.emitOpen()
+      flush()
+      expect(live.state()).toBe('connected')
+
+      // Late events on the abandoned socket cannot disturb the new connection.
+      staleSocket?.emitMessage('{"type":"heartbeat"}')
+      staleSocket?.emitServerClose()
+      flush()
+      expect(live.state()).toBe('connected')
+      expect(received).toEqual(['heartbeat'])
+
       unsubscribe()
+    } finally {
+      live.dispose()
+      disposeRoot?.()
+    }
+  })
+
+  it('replaces a socket stuck in CONNECTING after connectTimeoutMs', () => {
+    const sockets: MockWebSocket[] = []
+    let disposeRoot: (() => void) | undefined
+
+    const live = createRoot((dispose) => {
+      disposeRoot = dispose
+      return createLiveSocket({
+        url: 'ws://example.com/ws/app',
+        heartbeatTimeoutMs: 0,
+        connectTimeoutMs: 500,
+        reconnect: { baseDelayMs: 100, maxDelayMs: 1000, jitterRatio: 0, random: () => 0 },
+        createWebSocket: (url) => {
+          const ws = new MockWebSocket(url, false)
+          sockets.push(ws)
+          return ws
+        },
+      })
+    })
+
+    try {
+      live.connect()
+      flush()
+      expect(live.state()).toBe('connecting')
+      expect(sockets).toHaveLength(1)
+
+      vi.advanceTimersByTime(500)
+      flush()
+      expect(sockets[0]?.closedWith?.reason).toBe('connect_timeout')
+      expect(live.state()).toBe('reconnecting')
+
+      vi.advanceTimersByTime(100)
+      flush()
+      expect(sockets).toHaveLength(2)
+      sockets[1]?.emitOpen()
+      flush()
+      expect(live.state()).toBe('connected')
+    } finally {
+      live.dispose()
+      disposeRoot?.()
+    }
+  })
+
+  it('allows connect() again after disconnect()', () => {
+    const sockets: MockWebSocket[] = []
+    let disposeRoot: (() => void) | undefined
+
+    const live = createRoot((dispose) => {
+      disposeRoot = dispose
+      return createLiveSocket({
+        url: 'ws://example.com/ws/app',
+        heartbeatTimeoutMs: 0,
+        connectTimeoutMs: 0,
+        createWebSocket: (url) => {
+          const ws = new MockWebSocket(url)
+          sockets.push(ws)
+          return ws
+        },
+      })
+    })
+
+    try {
+      live.connect()
+      sockets[0]?.emitOpen()
+      flush()
+      expect(live.state()).toBe('connected')
+      expect(sockets).toHaveLength(1)
+
       live.disconnect()
       flush()
       expect(live.state()).toBe('disconnected')
-      vi.advanceTimersByTime(5000)
+
+      live.connect()
+      flush()
       expect(sockets).toHaveLength(2)
+      expect(live.state()).toBe('connecting')
+
+      sockets[1]?.emitOpen()
+      flush()
+      expect(live.state()).toBe('connected')
     } finally {
+      live.dispose()
       disposeRoot?.()
     }
   })

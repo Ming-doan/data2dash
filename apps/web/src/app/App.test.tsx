@@ -2,6 +2,7 @@ import { memoryHistory } from '@solidjs/router'
 import { render } from '@solidjs/web'
 import { createSignal, flush } from 'solid-js'
 import { beforeEach, describe, expect, it } from 'vitest'
+import type { WebSocketLike } from '../api/ws'
 import { LiveSocketProvider } from '../api/wsContext'
 import { I18nProvider } from '../i18n/context'
 import { ThemeProvider } from '../theme/context'
@@ -13,6 +14,64 @@ describe('App shell', () => {
     window.localStorage.clear()
     delete document.documentElement.dataset.theme
     document.documentElement.lang = 'en'
+  })
+
+  it('auto-connects the live socket outside the owned render scope', async () => {
+    const sockets: Array<WebSocketLike & { emitOpen: () => void }> = []
+    const container = document.createElement('div')
+
+    const dispose = render(
+      () => (
+        <App
+          history={memoryHistory('/does-not-exist')}
+          liveSocketOptions={{
+            url: 'ws://example.com/ws/app',
+            heartbeatTimeoutMs: 0,
+            connectTimeoutMs: 0,
+            createWebSocket: () => {
+              let readyState = 0
+              const ws: WebSocketLike & { emitOpen: () => void } = {
+                get readyState() {
+                  return readyState
+                },
+                onopen: null,
+                onclose: null,
+                onerror: null,
+                onmessage: null,
+                send: () => {},
+                close: () => {
+                  readyState = 3
+                },
+                emitOpen: () => {
+                  readyState = 1
+                  ws.onopen?.(new Event('open'))
+                },
+              }
+              sockets.push(ws)
+              return ws
+            },
+          }}
+        />
+      ),
+      container,
+    )
+
+    try {
+      await Promise.resolve()
+      flush()
+      expect(sockets).toHaveLength(1)
+      expect(container.querySelector('[data-testid="ws-status"]')?.getAttribute('data-state')).toBe(
+        'connecting',
+      )
+
+      sockets[0]?.emitOpen()
+      flush()
+      expect(container.querySelector('[data-testid="ws-status"]')?.getAttribute('data-state')).toBe(
+        'connected',
+      )
+    } finally {
+      dispose()
+    }
   })
 
   it('renders the shell, not-found route, and switches theme and language live', () => {

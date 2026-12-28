@@ -5,7 +5,9 @@ import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const repoRoot = resolve(webRoot, '../..')
 const srcRoot = join(webRoot, 'src')
+const serverSrcRoot = join(repoRoot, 'crates/server/src')
 
 function collectLeafEntries(value, prefix = '', entries = new Map()) {
   if (typeof value === 'string') {
@@ -88,18 +90,17 @@ async function loadDictionaries() {
   }
 }
 
-function walkSourceFiles(dir, files = []) {
+function walkFiles(dir, predicate, files = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const fullPath = join(dir, entry.name)
     if (entry.isDirectory()) {
       if (entry.name === 'i18n') continue
-      walkSourceFiles(fullPath, files)
+      walkFiles(fullPath, predicate, files)
       continue
     }
-    if (!/\.(ts|tsx)$/.test(entry.name)) continue
-    if (/\.test\.(ts|tsx)$/.test(entry.name)) continue
-    if (entry.name === 'schema.d.ts') continue
-    files.push(fullPath)
+    if (predicate(entry.name)) {
+      files.push(fullPath)
+    }
   }
   return files
 }
@@ -115,9 +116,10 @@ function isTranslatorCall(node) {
   return false
 }
 
-function collectUsedKeys(files) {
+function collectSourceUsage(files) {
   const used = new Set()
   const dynamicCalls = []
+  const hardcodedJsx = []
 
   for (const filePath of files) {
     const sourceText = readFileSync(filePath, 'utf8')
@@ -143,13 +145,41 @@ function collectUsedKeys(files) {
           dynamicCalls.push(`${relative(webRoot, filePath)}:${line}`)
         }
       }
+
+      if (ts.isJsxText(node) && !node.containsOnlyTriviaWhiteSpaces) {
+        const trimmed = node.text.trim()
+        if (/[\p{L}\p{N}]/u.test(trimmed)) {
+          const line = sourceFile.getLineAndCharacterOfPosition(node.getStart()).line + 1
+          hardcodedJsx.push(`${relative(webRoot, filePath)}:${line} (${trimmed})`)
+        }
+      }
+
       ts.forEachChild(node, visit)
     }
 
     visit(sourceFile)
   }
 
-  return { used, dynamicCalls }
+  return { used, dynamicCalls, hardcodedJsx }
+}
+
+function collectServerErrorCodes() {
+  const rustFiles = walkFiles(serverSrcRoot, (name) => name.endsWith('.rs'))
+  const codes = new Set([
+    'not_found',
+    'method_not_allowed',
+    'payload_too_large',
+    'invalid_request',
+    'internal_error',
+  ])
+  const apiErrorRe = /ApiError::new\(\s*[^,]+,\s*"([a-z0-9_]+)"\s*\)/g
+  for (const filePath of rustFiles) {
+    const content = readFileSync(filePath, 'utf8')
+    for (const match of content.matchAll(apiErrorRe)) {
+      if (match[1]) codes.add(match[1])
+    }
+  }
+  return codes
 }
 
 const errors = []
@@ -182,11 +212,18 @@ for (const key of vi.keys()) {
   }
 }
 
-const sourceFiles = walkSourceFiles(srcRoot)
-const { used, dynamicCalls } = collectUsedKeys(sourceFiles)
+const sourceFiles = walkFiles(
+  srcRoot,
+  (name) => /\.(ts|tsx)$/.test(name) && !/\.test\.(ts|tsx)$/.test(name) && name !== 'schema.d.ts',
+)
+const { used, dynamicCalls, hardcodedJsx } = collectSourceUsage(sourceFiles)
 
 for (const location of dynamicCalls) {
   errors.push(`Dynamic translation key is not allowed at ${location}`)
+}
+
+for (const location of hardcodedJsx) {
+  errors.push(`Hardcoded JSX text is not allowed at ${location}`)
 }
 
 for (const key of used) {
@@ -198,6 +235,13 @@ for (const key of used) {
 for (const key of en.keys()) {
   if (!used.has(key)) {
     errors.push(`Unused translation key in dictionary: "${key}"`)
+  }
+}
+
+for (const code of collectServerErrorCodes()) {
+  const key = `errors.${code}`
+  if (!en.has(key)) {
+    errors.push(`Missing translation for server error code "${code}" (${key})`)
   }
 }
 

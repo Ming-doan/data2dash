@@ -1,5 +1,8 @@
+import { gzipSync } from 'node:zlib'
 import { expect, test } from '@playwright/test'
-import { type RunningServer, startServer } from './server'
+import { type RunningServer, startServer, startViteDevServer } from './server'
+
+const MAX_FIRST_LOAD_GZIP_BYTES = 200 * 1024
 
 let server: RunningServer | null = null
 
@@ -10,7 +13,7 @@ test.afterEach(async () => {
   }
 })
 
-test('serves built shell under CSP, loads server info, and handles unknown routes', async ({
+test('serves built shell under CSP, loads server info, and stays within 200 KB compressed first load', async ({
   page,
 }) => {
   server = await startServer()
@@ -21,10 +24,52 @@ test('serves built shell under CSP, loads server info, and handles unknown route
     if (msg.type() === 'error') errors.push(msg.text())
   })
 
+  const jsResponses = new Map<string, Promise<Buffer>>()
+  page.on('response', (res) => {
+    if (res.status() !== 200) return
+    const contentType = res.headers()['content-type'] ?? ''
+    const url = res.url()
+    if (contentType.includes('javascript') || /\.m?js(?:[?#]|$)/.test(url)) {
+      jsResponses.set(url, res.body())
+    }
+  })
+
   const response = await page.goto(server.url)
   expect(response?.status()).toBe(200)
   expect(response?.headers()['content-security-policy']).toContain("script-src 'self'")
 
+  await expect(page.getByTestId('home-page')).toBeVisible()
+  await expect(page.getByTestId('server-status')).toContainText('data2dash')
+  await expect(page.getByTestId('ws-status')).toHaveAttribute('data-state', 'connected')
+  await page.waitForLoadState('networkidle')
+
+  let totalGzipBytes = 0
+  const breakdown: string[] = []
+  for (const [url, bodyPromise] of jsResponses) {
+    const body = await bodyPromise
+    const gzipBytes = gzipSync(body, { level: 9 }).length
+    totalGzipBytes += gzipBytes
+    breakdown.push(`${new URL(url).pathname}: ${gzipBytes} B`)
+  }
+  console.log(`Browser first-load JS (${breakdown.join(', ')}): total ${totalGzipBytes} B gzipped`)
+  expect(totalGzipBytes).toBeGreaterThan(0)
+  expect(totalGzipBytes).toBeLessThanOrEqual(MAX_FIRST_LOAD_GZIP_BYTES)
+
+  await page.goto(`${server.url}/missing/route`)
+  await expect(page.getByTestId('not-found-page')).toBeVisible()
+  expect(errors).toEqual([])
+})
+
+test('opens from Vite dev server with zero console or page errors', async ({ page }) => {
+  server = await startViteDevServer()
+
+  const errors: string[] = []
+  page.on('pageerror', (err) => errors.push(err.message))
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') errors.push(msg.text())
+  })
+
+  await page.goto(server.url)
   await expect(page.getByTestId('home-page')).toBeVisible()
   await expect(page.getByTestId('server-status')).toContainText('data2dash')
   await expect(page.getByTestId('ws-status')).toHaveAttribute('data-state', 'connected')
@@ -36,26 +81,6 @@ test('serves built shell under CSP, loads server info, and handles unknown route
 
 test('switches theme and language without reload or flash', async ({ page }) => {
   server = await startServer()
-
-  // Observe every data-theme mutation before any page script runs.
-  await page.addInitScript(() => {
-    const observedThemes: string[] = []
-    ;(window as unknown as { __observedThemes: string[] }).__observedThemes = observedThemes
-    const record = () => {
-      const val = document.documentElement?.dataset.theme
-      if (val && observedThemes[observedThemes.length - 1] !== val) {
-        observedThemes.push(val)
-      }
-    }
-    record()
-    const observer = new MutationObserver(record)
-    observer.observe(document, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['data-theme'],
-    })
-  })
 
   await page.goto(server.url)
   await expect(page.getByTestId('home-page')).toBeVisible()
@@ -78,16 +103,31 @@ test('switches theme and language without reload or flash', async ({ page }) => 
   )
   expect(stillSameDoc).toBe(true)
 
-  // Reloading with saved dark + vi preferences must apply dark before first paint with no light flash.
+  // Block the app JS bundle so only index.html, CSS, and /theme.js execute before first paint.
+  await page.route('**/assets/index-*.js', (route) => route.abort())
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+  const preMountDarkBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor)
+  expect(preMountDarkBg).toBe('rgb(10, 10, 10)')
+
+  // Verify system theme with dark color scheme also applies before the app bundle runs.
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await page.evaluate(() => {
+    window.localStorage.setItem('d2d.theme', 'system')
+  })
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+  const preMountSystemBg = await page.evaluate(
+    () => getComputedStyle(document.body).backgroundColor,
+  )
+  expect(preMountSystemBg).toBe('rgb(10, 10, 10)')
+
+  // Unblock the app bundle and verify saved preferences render in Vietnamese with dark theme.
+  await page.unroute('**/assets/index-*.js')
   await page.reload()
   await expect(page.getByTestId('home-page').locator('h1')).toHaveText('Khung ứng dụng')
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
   await expect(page.locator('html')).toHaveAttribute('lang', 'vi')
-
-  const observedThemes = await page.evaluate(
-    () => (window as unknown as { __observedThemes: string[] }).__observedThemes,
-  )
-  expect(observedThemes).toEqual(['dark'])
 })
 
 test('reconnects websocket automatically after a real server restart', async ({ page }) => {

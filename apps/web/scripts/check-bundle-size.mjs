@@ -48,9 +48,9 @@ function collectStaticImports(entryFiles) {
     const content = readFileSync(fullPath, 'utf8')
     const baseDir = dirname(relPath)
 
-    // Follow only static ESM imports, never dynamic import(...) chunks.
+    // Follow minified or unminified static ESM imports, never dynamic import(...) calls.
     const staticImportRe =
-      /(?:^|[;\n])\s*import\s+(?:[\w*{}\s,$]+\s+from\s+)?["'](\.[^"']+\.js)["']/gm
+      /(?:^|[;,\n{}()])\s*import(?:\s*[\w*{}$]+(?:\s*,\s*[\w*{}$]+)*\s*from\s*|\s*)["'](\.[^"']+\.js)["']/gm
     for (const match of content.matchAll(staticImportRe)) {
       const target = match[1]
       if (!target) continue
@@ -76,7 +76,7 @@ let totalRaw = 0
 let totalGzip = 0
 let totalBrotli = 0
 
-console.log('First-load JavaScript bundle sizes:')
+console.log('Static first-load JavaScript bundle sizes:')
 for (const relPath of firstLoadFiles) {
   const fullPath = join(distDir, relPath)
   const content = readFileSync(fullPath)
@@ -92,7 +92,7 @@ for (const relPath of firstLoadFiles) {
 }
 
 console.log(
-  `Total first-load JS: raw=${totalRaw} B, gzip=${totalGzip} B (${(totalGzip / 1024).toFixed(2)} KB), brotli=${totalBrotli} B, limit=${MAX_FIRST_LOAD_GZIP_BYTES} B (200 KB)`,
+  `Total static first-load JS: raw=${totalRaw} B, gzip=${totalGzip} B (${(totalGzip / 1024).toFixed(2)} KB), brotli=${totalBrotli} B, limit=${MAX_FIRST_LOAD_GZIP_BYTES} B (200 KB)`,
 )
 
 if (totalGzip > MAX_FIRST_LOAD_GZIP_BYTES) {
