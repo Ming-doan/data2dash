@@ -63,6 +63,18 @@ export const shellVi: MatchDictionary<typeof shellEn> = {
     password_too_common: 'Mật khẩu này quá phổ biến. Hãy chọn mật khẩu khác.',
     wrong_password: 'Mật khẩu hiện tại không đúng.',
     link_invalid: 'Liên kết này đã được dùng hoặc đã hết hạn. Hãy yêu cầu liên kết mới.',
+    oauth_state_invalid: 'Lần đăng nhập này đã quá lâu hoặc đã được dùng. Hãy bắt đầu lại.',
+    oauth_cancelled: 'Bạn đã hủy đăng nhập.',
+    oauth_failed: 'Không đăng nhập được bằng dịch vụ này. Hãy thử lại.',
+    oauth_email_unverified: 'Hãy xác minh địa chỉ email của bạn ở dịch vụ này trước.',
+    oauth_account_exists:
+      'Email này đã có tài khoản. Hãy đăng nhập vào tài khoản đó, rồi thêm cách đăng nhập này trong phần cài đặt.',
+    oauth_identity_taken: 'Cách đăng nhập này đã thuộc về một tài khoản khác.',
+    oauth_provider_linked:
+      'Tài khoản của bạn đã liên kết với dịch vụ này. Hãy gỡ liên kết đó trước.',
+    signup_closed: 'Địa chỉ email này chưa được phép tạo tài khoản mới.',
+    reauthentication_required: 'Hãy xác nhận đó là bạn: nhập mật khẩu, hoặc đăng nhập lại.',
+    last_login_method: 'Đây là cách đăng nhập duy nhất của bạn. Hãy thêm cách khác trước.',
     network_error: 'Không thể kết nối tới máy chủ.',
     unknown: 'Đã xảy ra lỗi không mong muốn.',
   },

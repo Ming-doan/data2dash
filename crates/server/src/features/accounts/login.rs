@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::{
     CurrentUser, address, password, queries,
-    session::{self, SetCookie},
+    session::{self, Proof, SetCookie},
     token,
 };
 use crate::{
@@ -68,7 +68,8 @@ pub(super) async fn login(
         return Err(invalid_credentials());
     };
 
-    let cookie = session::start(&state.db, &state.config, &headers, id, &password_hash)
+    let proof = Proof::Password(&password_hash);
+    let cookie = session::start(&state.db, &state.config, &headers, id, proof)
         .await?
         .ok_or_else(invalid_credentials)?;
     Ok((cookie, Json(Account { id, email })))

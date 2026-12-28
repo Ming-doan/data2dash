@@ -6,3 +6,4 @@ Guides for people who run Data2Dash or work on it. To start developing, read the
 - [Pairing and identity of a runner](pairing.md): the code, the keys, the fingerprint and what they protect against.
 - [Network of a runner](network.md): outgoing addresses and proxies.
 - [Deploy, update, back up and move an installation](deploy.md)
+- [Login with Google and GitHub](oauth.md): set up both apps, and how these logins and accounts belong together.

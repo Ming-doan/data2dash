@@ -35,6 +35,16 @@ const ROUTES: &[(&str, &str, Access)] = &[
     ("GET", "/api/v1/auth/sessions", LoggedIn),
     ("DELETE", "/api/v1/auth/sessions", LoggedIn),
     ("DELETE", "/api/v1/auth/sessions/{id}", LoggedIn),
+    ("GET", "/api/v1/auth/providers", Public),
+    ("POST", "/api/v1/auth/oauth/{provider}/start", Public),
+    ("GET", "/api/auth/{provider}/callback", Public),
+    ("GET", "/api/v1/auth/identities", LoggedIn),
+    ("POST", "/api/v1/auth/identities/{provider}/link", LoggedIn),
+    (
+        "POST",
+        "/api/v1/auth/identities/{provider}/unlink",
+        LoggedIn,
+    ),
     ("GET", "/api/v1/runners", LoggedIn),
     ("POST", "/api/v1/runners", LoggedIn),
     ("PATCH", "/api/v1/runners/{id}", LoggedIn),
@@ -72,7 +82,9 @@ async fn only_public_routes_answer_without_a_login(db: PgPool) {
     let app = app::router(support::state(db));
 
     for &(method, path, access) in ROUTES {
-        let path = path.replace("{id}", &uuid::Uuid::nil().to_string());
+        let path = path
+            .replace("{id}", &uuid::Uuid::nil().to_string())
+            .replace("{provider}", "google");
         let request = Request::builder()
             .method(method)
             .uri(&path)

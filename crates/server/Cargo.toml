@@ -7,6 +7,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Lets the tests send logins to a fake provider. A release build has no way to change the
+# provider addresses.
+fake-providers = []
+
 [lints]
 workspace = true
 
@@ -21,6 +26,8 @@ icu_normalizer.workspace = true
 idna.workspace = true
 ipnet.workspace = true
 lettre.workspace = true
+oauth2.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -43,6 +50,9 @@ uuid.workspace = true
 [dev-dependencies]
 bytes.workspace = true
 data2dash-runner = { path = "../runner" }
+# This crate itself, so that only test builds have the feature.
+data2dash-server = { path = ".", features = ["fake-providers"] }
+flate2.workspace = true
 ed25519-dalek.workspace = true
 rcgen.workspace = true
 rustls.workspace = true

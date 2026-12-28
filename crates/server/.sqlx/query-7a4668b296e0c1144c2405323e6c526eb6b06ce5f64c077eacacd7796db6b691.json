@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM sessions\n           WHERE id = $1 AND created_at > now() - make_interval(secs => $2)) AS \"young!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "young!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7a4668b296e0c1144c2405323e6c526eb6b06ce5f64c077eacacd7796db6b691"
+}

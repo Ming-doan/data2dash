@@ -18,6 +18,10 @@ All settings are environment variables.
 | `D2D_SMTP_PASSWORD`                  | no       | Password or API key at the mail server                                                                 |
 | `D2D_SIGNUP`                         | no       | `closed` (default) or `open`: who may register                                                         |
 | `D2D_SIGNUP_ALLOWED_EMAILS`          | no       | Comma-separated addresses that may register while sign-up is closed                                    |
+| `D2D_GOOGLE_CLIENT_ID`               | no       | Login with Google, with the secret below. [docs/oauth.md](../../docs/oauth.md) says how to get both    |
+| `D2D_GOOGLE_CLIENT_SECRET`           | no       | Secret of the Google app                                                                               |
+| `D2D_GITHUB_CLIENT_ID`               | no       | Login with GitHub, with the secret below                                                               |
+| `D2D_GITHUB_CLIENT_SECRET`           | no       | Secret of the GitHub app                                                                               |
 | `D2D_LISTEN_ADDR`                    | no       | Default `127.0.0.1:8081`. In a container use `0.0.0.0` and a port                                      |
 | `D2D_WEB_DIR`                        | no       | Folder of the built web app (`apps/web/dist`). Without it, only the API is served                      |
 | `D2D_TRUSTED_PROXIES`                | no       | Comma-separated addresses and ranges of the reverse proxies in front of the server                     |
@@ -33,7 +37,7 @@ The server stops at start when a required value is missing or wrong. It applies 
 
 ## Accounts
 
-All routes are under `/api/v1/auth`. The OpenAPI file has the exact bodies.
+All routes but the callback are under `/api/v1/auth`. The OpenAPI file has the exact bodies.
 
 | Route                   | Login | What it does                                                |
 | ----------------------- | ----- | ----------------------------------------------------------- |
@@ -50,6 +54,18 @@ All routes are under `/api/v1/auth`. The OpenAPI file has the exact bodies.
 | `DELETE /sessions`      | yes   | Ends all other sessions                                     |
 | `DELETE /sessions/{id}` | yes   | Ends one session                                            |
 
+Login with Google and GitHub:
+
+| Route                                | Login | What it does                                                  |
+| ------------------------------------ | ----- | ------------------------------------------------------------- |
+| `GET /providers`                     | no    | Lists the providers that are set up                           |
+| `POST /oauth/{provider}/start`       | no    | Returns the address of the provider for a login               |
+| `GET /api/auth/{provider}/callback`  | no    | Takes the answer of the provider and opens a page of the app  |
+| `GET /identities`                    | yes   | Lists the login methods                                       |
+| `POST /identities/{provider}/link`   | yes   | Returns the address of the provider to add it to this account |
+| `POST /identities/{provider}/unlink` | yes   | Removes a provider and ends all other sessions                |
+
+- [docs/oauth.md](../../docs/oauth.md) has the setup, the rules for accounts and what the web app gets back.
 - An account has no password before its address is proven, so nobody can prepare an account for somebody else. A confirmation that succeeds ends every other open link of the account.
 - Addresses are compared in lower case. Before the `@` only ASCII is accepted. The domain is stored in its IDNA ASCII form.
 - Routes are private unless `features/mod.rs` puts them in `public_routes`. Even there, only an operation of the OpenAPI document or a websocket in `PUBLIC_WEBSOCKETS` is open to a visitor. `tests/login_required.rs` lists every operation and websocket.
@@ -94,7 +110,7 @@ The peer is what the server sees. With a proxy on the host and the server in Doc
 
 - Request bodies: 1 MiB, unless a route sets its own `DefaultBodyLimit`.
 - API and websocket requests: 100 at once from one address, then 10 each second. An IPv6 address counts with its `/64` range.
-- Routes that take a password, a link token or an email address: 20 at once from one address, then one every 6 seconds.
+- Routes that take a password, a link token or an email address, and the start of a provider login: 20 at once from one address, then one every 6 seconds.
 - Logins of one account: 10 at once from one network, then one every 90 seconds. After 100 attempts from all networks together, each network has 3, then one every 5 minutes. A network that has not tried yet can always log in.
 - Each of these limits for an account remembers 100,000 keys at most, and forgets idle ones each minute. A full limit forgets the keys that used the least, so a flood of new addresses locks nobody out.
 - Email to one address: `register`, `resend` and `forgot-password` each send 3 at once, then one every 20 minutes.
