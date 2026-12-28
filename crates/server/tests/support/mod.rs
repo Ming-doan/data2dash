@@ -2,15 +2,18 @@
 //! Not every test file uses every helper.
 #![allow(dead_code)]
 
+pub mod accounts;
+pub mod mail;
+
 use std::net::SocketAddr;
 
 use axum::{
     Router,
     body::{Body, to_bytes},
     extract::ConnectInfo,
-    http::{Request, Response},
+    http::{Method, Request, Response},
 };
-use data2dash_server::{app, config::Config, state::AppState};
+use data2dash_server::{app, config::Config, features, state::AppState};
 use serde_json::Value;
 use sqlx::PgPool;
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -18,12 +21,19 @@ use tower::ServiceExt;
 
 pub const PUBLIC_URL: &str = "https://data.example.com";
 
-/// The settings of a test server, with `extra` variables on top of the required ones.
+/// The settings of a test server, with `extra` variables on top of the required ones. All email
+/// goes to Mailpit.
 pub fn config(extra: &[(&str, &str)]) -> Config {
+    let smtp_port = std::env::var("D2D_SMTP_PORT").unwrap_or_else(|_| "1025".into());
     Config::read(|name| {
         let required = [
             ("D2D_DATABASE_URL", "postgres://unused.example.com/unused"),
             ("D2D_PUBLIC_URL", PUBLIC_URL),
+            ("D2D_SMTP_HOST", "127.0.0.1"),
+            ("D2D_SMTP_PORT", smtp_port.as_str()),
+            ("D2D_SMTP_TLS", "none"),
+            ("D2D_SMTP_FROM", "Data2Dash <no-reply@example.com>"),
+            ("D2D_SIGNUP", "open"),
         ];
         extra
             .iter()
@@ -36,6 +46,19 @@ pub fn config(extra: &[(&str, &str)]) -> Config {
 
 pub fn state(db: PgPool) -> AppState {
     AppState::new(db, config(&[]))
+}
+
+/// Every operation of the API, as the OpenAPI document lists them.
+pub fn operations() -> Vec<(Method, String)> {
+    let document = serde_json::to_value(features::openapi()).unwrap();
+    let mut operations = Vec::new();
+    for (path, methods) in document["paths"].as_object().unwrap() {
+        for method in methods.as_object().unwrap().keys() {
+            let method = method.to_uppercase().parse().unwrap();
+            operations.push((method, path.clone()));
+        }
+    }
+    operations
 }
 
 /// Sends one request as if it came from `peer`.

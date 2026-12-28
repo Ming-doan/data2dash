@@ -39,6 +39,10 @@ dev:
 db:
     {{ compose }} up -d --wait db
 
+# Start the mail catcher alone
+mail:
+    {{ compose }} up -d --wait mail
+
 # Create the OpenAPI file and the TypeScript types from the server code
 gen: (_generate openapi_file types_file)
 
@@ -61,11 +65,12 @@ check: gen-check
     cargo clippy --workspace --all-targets --locked -- -D warnings
     pnpm exec biome ci
     pnpm --recursive typecheck
+    pnpm --filter @data2dash/web run check:i18n
     cargo deny check
     pnpm audit --audit-level moderate
 
-# Run the Rust and web tests. The server tests need the database.
-test: db
+# Run the Rust and web tests. The server tests need the database and the mail catcher.
+test: db mail
     cargo test --workspace --locked
     pnpm --recursive test
 
@@ -157,7 +162,9 @@ e2e-install:
     @just _e2e install
 
 # Run end-to-end Playwright tests when configured
-test-e2e:
+test-e2e: db mail
+    pnpm --filter @data2dash/web build
+    cargo build --locked -p data2dash-server
     @just _e2e test
 
 # Fail when the OpenAPI file or the TypeScript types are out of date

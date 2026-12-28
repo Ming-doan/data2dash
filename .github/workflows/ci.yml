@@ -154,11 +154,18 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    env:
+      SQLX_OFFLINE: "true"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Setup Rust toolchain and cache
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          cache-key: e2e
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -256,6 +263,8 @@ jobs:
           docker run --detach --name server --network host \
             --env D2D_DATABASE_URL=postgres://data2dash:local-dev-only@127.0.0.1:5432/data2dash \
             --env D2D_PUBLIC_URL=http://localhost:8081 \
+            --env D2D_SMTP_HOST=mail.example.com \
+            --env D2D_SMTP_FROM=no-reply@example.com \
             data2dash-server:ci
           trap 'docker logs server' EXIT
           for _ in $(seq 30); do

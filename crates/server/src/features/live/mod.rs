@@ -1,6 +1,7 @@
-//! `/ws/app`, the websocket for live updates in the browser. Login comes with accounts (#9);
-//! until then it carries only the heartbeat.
+//! `/ws/app`, the websocket for live updates in the browser. It needs a login and ends with the
+//! session.
 
+mod hub;
 mod outbox;
 mod socket;
 
@@ -13,8 +14,11 @@ use axum::{
 };
 use utoipa_axum::router::OpenApiRouter;
 
+pub use self::hub::Hub;
+use self::outbox::Outbox;
 use crate::{
     error::ApiError,
+    features::accounts::{self, CurrentUser},
     http::{client_ip::ClientIp, origin},
     state::AppState,
 };
@@ -32,22 +36,31 @@ async fn upgrade(
     State(state): State<AppState>,
     Extension(visitor): Extension<ClientIp>,
     headers: HeaderMap,
+    user: CurrentUser,
     websocket: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     // Browsers send cookies with websockets from any site, so the origin must be ours.
     if !origin::is_ours(&headers, &state.config) {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "origin_not_allowed"));
+        return Err(origin::refusal());
     }
-    // Both are taken before the upgrade and dropped with the closure, however the connection
+    // All are taken before the upgrade and dropped with the closure, however the connection
     // ends, also when the upgrade itself fails.
     let slot = state.app_sockets.take(visitor)?;
+    let account_slot = state
+        .app_sockets_per_account
+        .take(user.id)
+        .ok_or_else(|| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_connections"))?;
     let open = state.connections.token();
     Ok(websocket
         .read_buffer_size(READ_BUFFER_BYTES)
         .max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
         .on_upgrade(async move |connection| {
-            socket::run(connection, state.shutdown).await;
-            drop((open, slot));
+            let (outbox, queued) = Outbox::new();
+            let subscription = state.live.subscribe(user.id, outbox.clone());
+            let shutdown = state.shutdown.clone();
+            let ended = accounts::session_ended(state, user.session_id);
+            socket::run(connection, outbox, queued, shutdown, ended).await;
+            drop((subscription, open, slot, account_slot));
         }))
 }

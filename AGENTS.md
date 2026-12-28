@@ -21,9 +21,9 @@ Read the issue you work on. Decisions are in [issue #2](https://github.com/Ming-
 
 A feature is one folder in `crates/server/src/features/<name>/`. See `health` for queries and `about` for a route. More in [crates/server/README.md](crates/server/README.md).
 
-1. Routes: `mod.rs` has `pub fn routes() -> OpenApiRouter<AppState>`. Add `mod <name>;` and `.merge(<name>::routes())` in `features/mod.rs`.
+1. Routes: `mod.rs` has `pub fn routes() -> OpenApiRouter<AppState>`. Add `mod <name>;` and `.merge(<name>::routes())` in `private_routes` of `features/mod.rs`, which needs a login. Only routes that a visitor may use go in `public_routes`. There, a route is public only if it is added with `.routes(routes!(..))`, or is a websocket named in `PUBLIC_WEBSOCKETS`. A plain `.route()` stays behind the login. List each operation and websocket in `crates/server/tests/login_required.rs`.
 2. OpenAPI entry: give each handler `#[utoipa::path]` with its full path (`/api/v1/...`) and add it with `.routes(routes!(handler))`. Types derive `ToSchema`. Then run `just gen`.
-3. Queries: in `queries.rs`, with the checked `sqlx::query!` macros. IDs are `Uuid::now_v7()`. Times are `chrono::DateTime<Utc>`.
+3. Queries: in `queries.rs`, with the checked `sqlx::query!` macros. IDs are `Uuid::now_v7()`. Times are `time::OffsetDateTime`, RFC 3339 in JSON.
 4. Migration: a new file in `crates/server/migrations`. Then run `just sqlx-prepare`.
 5. Test: `crates/server/tests/<name>.rs` with `mod support;` and `#[sqlx::test]`. Each test gets its own new database.
 
@@ -32,6 +32,13 @@ A feature is one folder in `crates/server/src/features/<name>/`. See `health` fo
 - A stricter rate limit: `.layer(rate_limit::per_client(..))` on your routes. A larger body: `DefaultBodyLimit::max(..)`.
 - Never log headers, bodies, query strings or tokens.
 - Shared state is a field of `AppState`. A setting is a field of `Config`, with the prefix `D2D_`.
+
+## Add a request to the runner
+
+The types go in `crates/protocol/src/<feature>.rs`, the handler in `crates/runner/src/features/<feature>/`, and the server calls `state.runners.call(..)`. The steps and the rules are in [docs/protocol.md](docs/protocol.md). Do not build a queue or a socket of your own.
+
+- Events for open browsers: `state.live.publish(account_id, &event)`. Keep them small.
+- Check that the user may use the runner before you call it.
 
 ## Web pages and the Content-Security-Policy
 

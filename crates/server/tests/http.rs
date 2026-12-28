@@ -114,7 +114,10 @@ async fn unknown_api_addresses_answer_in_json(db: PgPool) {
 #[sqlx::test]
 async fn a_wrong_method_answers_in_json_and_names_the_right_ones(db: PgPool) {
     let app = app::router(support::state(db));
-    let request = Request::delete("/api/v1").body(Body::empty()).unwrap();
+    let request = Request::delete("/api/v1")
+        .header("origin", support::PUBLIC_URL)
+        .body(Body::empty())
+        .unwrap();
 
     let response = support::send(&app, "198.51.100.1", request).await;
 
@@ -132,6 +135,7 @@ async fn large_bodies_are_refused(db: PgPool) {
     let app = app::assemble(support::state(db), api);
     let upload = |size| {
         Request::post("/api/v1/upload")
+            .header("origin", support::PUBLIC_URL)
             .body(Body::from(vec![0; size]))
             .unwrap()
     };
