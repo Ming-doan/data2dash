@@ -4,15 +4,15 @@ Start with [the README](README.md) to run the app. The work is planned in [the i
 
 ## Commands
 
-| Command             | What it does                                                                                |
-| ------------------- | ------------------------------------------------------------------------------------------- |
-| `just setup`        | Prepares a fresh clone. It creates `.env` and installs cargo-deny if they are missing       |
-| `just dev`          | Runs the database, the mail catcher, the server and the web app                             |
-| `just check`        | Generated API files, shellcheck, rustfmt, clippy, Biome, TypeScript and cargo deny          |
-| `just test`         | Tests of Rust and web. It starts the database first                                         |
-| `just fmt`          | Formats the code                                                                            |
-| `just gen`          | Writes the OpenAPI file and the TypeScript types. Run it after an API change                |
-| `just sqlx-prepare` | Writes the query data. Run it after a change of a query or a migration                      |
+| Command             | What it does                                                                          |
+| ------------------- | ------------------------------------------------------------------------------------- |
+| `just setup`        | Prepares a fresh clone. It creates `.env` and installs cargo-deny if they are missing |
+| `just dev`          | Runs the database, the mail catcher, the server and the web app                       |
+| `just check`        | Generated API files, shellcheck, rustfmt, clippy, Biome, TypeScript and cargo deny    |
+| `just test`         | Tests of Rust and web. It starts the database first                                   |
+| `just fmt`          | Formats the code                                                                      |
+| `just gen`          | Writes the OpenAPI file and the TypeScript types. Run it after an API change          |
+| `just sqlx-prepare` | Writes the query data. Run it after a change of a query or a migration                |
 
 Run `just check` and `just test` before you open a pull request.
 

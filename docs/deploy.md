@@ -2,11 +2,11 @@
 
 One Linux machine runs three containers with Docker Compose:
 
-| Container | What it does                                                                |
-| --------- | --------------------------------------------------------------------------- |
-| `server`  | The platform server and the web app. It listens on `127.0.0.1` only         |
-| `db`      | PostgreSQL 18. No port is published                                         |
-| `backup`  | Dumps the database each night                                               |
+| Container | What it does                                                        |
+| --------- | ------------------------------------------------------------------- |
+| `server`  | The platform server and the web app. It listens on `127.0.0.1` only |
+| `db`      | PostgreSQL 18. No port is published                                 |
+| `backup`  | Dumps the database each night                                       |
 
 Your HTTPS proxy stands in front of the server. It is not part of Compose. This guide uses nginx behind Cloudflare.
 
