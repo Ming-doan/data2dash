@@ -33,6 +33,13 @@ A feature is one folder in `crates/server/src/features/<name>/`. See `health` fo
 - Never log headers, bodies, query strings or tokens.
 - Shared state is a field of `AppState`. A setting is a field of `Config`, with the prefix `D2D_`.
 
+## Add a request to the runner
+
+The types go in `crates/protocol/src/<feature>.rs`, the handler in `crates/runner/src/features/<feature>/`, and the server calls `state.runners.call(..)`. The steps and the rules are in [docs/protocol.md](docs/protocol.md). Do not build a queue or a socket of your own.
+
+- Events for open browsers: `state.live.publish(account_id, &event)`. Keep them small.
+- Check that the user may use the runner before you call it.
+
 ## Web pages and the Content-Security-Policy
 
 No inline scripts and no scripts from other sites. A script that must run before first paint, such as the theme, is a file in `apps/web/public` that `index.html` loads in `<head>`, for example `<script src="/theme.js"></script>`.
