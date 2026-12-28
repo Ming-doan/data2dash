@@ -6,16 +6,18 @@ One program that serves the API, the websockets and the built web app.
 
 All settings are environment variables.
 
-| Variable                          | Required | Meaning                                                                                        |
-| --------------------------------- | -------- | ---------------------------------------------------------------------------------------------- |
-| `D2D_DATABASE_URL`                | yes      | PostgreSQL 18                                                                                  |
-| `D2D_PUBLIC_URL`                  | yes      | The one public address. The `Origin` check uses it. With `https`, the server sends HSTS        |
-| `D2D_LISTEN_ADDR`                 | no       | Default `127.0.0.1:8081`. In a container use `0.0.0.0` and a port                              |
-| `D2D_WEB_DIR`                     | no       | Folder of the built web app (`apps/web/dist`). Without it, only the API is served              |
-| `D2D_TRUSTED_PROXIES`             | no       | Comma-separated addresses and ranges of the reverse proxies in front of the server             |
-| `D2D_APP_SOCKETS_MAX`             | no       | Open `/ws/app` websockets in total, default `1000`                                             |
-| `D2D_APP_SOCKETS_MAX_PER_ADDRESS` | no       | Open `/ws/app` websockets from one visitor address, default `100`                              |
-| `D2D_LOG`                         | no       | Log levels, default `info`. Libraries never log below `info`, because they would write secrets |
+| Variable                             | Required | Meaning                                                                                        |
+| ------------------------------------ | -------- | ---------------------------------------------------------------------------------------------- |
+| `D2D_DATABASE_URL`                   | yes      | PostgreSQL 18                                                                                  |
+| `D2D_PUBLIC_URL`                     | yes      | The one public address. The `Origin` check uses it. With `https`, the server sends HSTS        |
+| `D2D_LISTEN_ADDR`                    | no       | Default `127.0.0.1:8081`. In a container use `0.0.0.0` and a port                              |
+| `D2D_WEB_DIR`                        | no       | Folder of the built web app (`apps/web/dist`). Without it, only the API is served              |
+| `D2D_TRUSTED_PROXIES`                | no       | Comma-separated addresses and ranges of the reverse proxies in front of the server             |
+| `D2D_APP_SOCKETS_MAX`                | no       | Open `/ws/app` websockets in total, default `1000`                                             |
+| `D2D_APP_SOCKETS_MAX_PER_ADDRESS`    | no       | Open `/ws/app` websockets from one visitor address, default `100`                              |
+| `D2D_RUNNER_SOCKETS_MAX`             | no       | Open `/ws/runner` websockets in total, default `1000`                                          |
+| `D2D_RUNNER_SOCKETS_MAX_PER_ADDRESS` | no       | Open `/ws/runner` websockets from one address, default `20`                                    |
+| `D2D_LOG`                            | no       | Log levels, default `info`. Libraries never log below `info`, because they would write secrets |
 
 The server stops at start when a required value is missing or wrong. It applies the migrations before it listens.
 
@@ -36,7 +38,8 @@ The peer is what the server sees. With a proxy on the host and the server in Doc
 - Request bodies: 1 MiB, unless a route sets its own `DefaultBodyLimit`.
 - API and websocket requests: 100 at once from one address, then 10 each second. An IPv6 address counts with its `/64` range.
 - `/ws/app`: at most 1000 open in total and 100 from one address, both settings. One more is refused before the upgrade with `too_many_connections`: status 429 for the address, 503 for the server. Raise the limit of one address for a large office behind one address, and check the limit of open files of the host when you raise the total.
-- `/ws/app`: messages from the browser up to 64 KiB, 64 messages waiting for the browser. The server sends a ping and `{"type":"heartbeat"}` every 25 seconds, and drops a browser that is silent for 60 seconds.
+- `/ws/app`: messages from the browser up to 64 KiB, 64 messages or 1 MiB waiting for the browser. The server sends a ping and `{"type":"heartbeat"}` every 25 seconds, and drops a browser that is silent for 60 seconds.
+- `/ws/runner`: at most 1000 open in total and 20 from one address, both settings, refused in the same way. The limits inside of a connection are in [docs/protocol.md](../../docs/protocol.md#limits).
 
 ## Content-Security-Policy
 

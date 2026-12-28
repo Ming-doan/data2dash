@@ -3,6 +3,7 @@
 mod about;
 pub mod health;
 pub mod live;
+pub mod runners;
 
 use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
@@ -18,4 +19,5 @@ pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::with_openapi(ApiDoc::openapi())
         .merge(about::routes())
         .merge(live::routes())
+        .merge(runners::routes())
 }

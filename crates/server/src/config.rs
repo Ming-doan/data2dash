@@ -7,6 +7,8 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8081";
 const DEFAULT_APP_SOCKETS_MAX: usize = 1000;
 /// Room for an office behind one address, where each person has several tabs open.
 const DEFAULT_APP_SOCKETS_MAX_PER_ADDRESS: usize = 100;
+const DEFAULT_RUNNER_SOCKETS_MAX: usize = 1000;
+const DEFAULT_RUNNER_SOCKETS_MAX_PER_ADDRESS: usize = 20;
 
 /// Settings from the environment. No `Debug`, because the database URL holds a password.
 #[derive(Clone)]
@@ -22,6 +24,9 @@ pub struct Config {
     /// Open `/ws/app` websockets, in total and from one visitor address.
     pub app_sockets_max: usize,
     pub app_sockets_max_per_address: usize,
+    /// Open `/ws/runner` websockets, in total and from one address.
+    pub runner_sockets_max: usize,
+    pub runner_sockets_max_per_address: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -52,6 +57,11 @@ impl Config {
             app_sockets_max_per_address: limit(
                 "D2D_APP_SOCKETS_MAX_PER_ADDRESS",
                 DEFAULT_APP_SOCKETS_MAX_PER_ADDRESS,
+            )?,
+            runner_sockets_max: limit("D2D_RUNNER_SOCKETS_MAX", DEFAULT_RUNNER_SOCKETS_MAX)?,
+            runner_sockets_max_per_address: limit(
+                "D2D_RUNNER_SOCKETS_MAX_PER_ADDRESS",
+                DEFAULT_RUNNER_SOCKETS_MAX_PER_ADDRESS,
             )?,
         })
     }
@@ -165,6 +175,7 @@ mod tests {
             ("D2D_TRUSTED_PROXIES", "everyone"),
             ("D2D_APP_SOCKETS_MAX", "0"),
             ("D2D_APP_SOCKETS_MAX_PER_ADDRESS", "many"),
+            ("D2D_RUNNER_SOCKETS_MAX", "-1"),
         ] {
             let mut variables = REQUIRED.to_vec();
             variables.retain(|(key, _)| *key != name);
