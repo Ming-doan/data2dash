@@ -80,6 +80,26 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.wrong_password')
     case 'link_invalid':
       return t('errors.link_invalid')
+    case 'oauth_state_invalid':
+      return t('errors.oauth_state_invalid')
+    case 'oauth_cancelled':
+      return t('errors.oauth_cancelled')
+    case 'oauth_failed':
+      return t('errors.oauth_failed')
+    case 'oauth_email_unverified':
+      return t('errors.oauth_email_unverified')
+    case 'oauth_account_exists':
+      return t('errors.oauth_account_exists')
+    case 'oauth_identity_taken':
+      return t('errors.oauth_identity_taken')
+    case 'oauth_provider_linked':
+      return t('errors.oauth_provider_linked')
+    case 'signup_closed':
+      return t('errors.signup_closed')
+    case 'reauthentication_required':
+      return t('errors.reauthentication_required')
+    case 'last_login_method':
+      return t('errors.last_login_method')
     case 'network_error':
       return t('errors.network_error')
     default:
