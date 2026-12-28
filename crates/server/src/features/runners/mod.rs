@@ -16,6 +16,7 @@ use std::time::Duration;
 use axum::{
     Extension,
     extract::{State, WebSocketUpgrade},
+    http::{HeaderMap, header::ORIGIN},
     response::Response,
     routing::get,
 };
@@ -29,7 +30,7 @@ pub use self::{
 };
 use crate::{
     error::ApiError,
-    http::{client_ip::ClientIp, rate_limit},
+    http::{client_ip::ClientIp, origin, rate_limit},
     state::AppState,
 };
 
@@ -60,8 +61,14 @@ pub fn routes() -> OpenApiRouter<AppState> {
 async fn upgrade(
     State(state): State<AppState>,
     Extension(address): Extension<ClientIp>,
+    headers: HeaderMap,
     websocket: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
+    // Browsers always send it and runners never do. Otherwise any web page could let its visitors
+    // try pairing codes from their addresses.
+    if headers.contains_key(ORIGIN) {
+        return Err(origin::refusal());
+    }
     // Both are taken before the upgrade and dropped with the closure, however the connection
     // ends, also when the upgrade itself fails.
     let slot = state.runner_sockets.take(address)?;

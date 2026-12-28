@@ -4,7 +4,10 @@
 mod runner_support;
 mod support;
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
 
 use axum::http::{Method, StatusCode};
 use data2dash_protocol::{
@@ -34,6 +37,10 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use support::folder::TestFolder;
 use tokio::{sync::Notify, time::timeout};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Error, client::IntoClientRequest},
+};
 use uuid::Uuid;
 
 fn is_refused(decision: &Value, code: &str) -> bool {
@@ -453,11 +460,87 @@ async fn guessing_stops_after_a_few_attempts(db: PgPool) {
     let (checked, refused) = decisions.split_at(9);
     assert!(checked.iter().all(|code| code == "pairing_code_invalid"));
     assert!(refused.iter().all(|code| code == "too_many_attempts"));
-    // The right code does not help any more either, or the limit would be none.
+    // For this address the right code does not help any more either, or the limit would be none.
     let decision = Hand::new().pair(&server, &open_code).await;
     assert!(is_refused(&decision, "too_many_attempts"), "{decision}");
     // Paired runners at the same address are not held up.
     assert_eq!(paired.log_in(&server, id).await["type"], "welcome");
+}
+
+/// Somebody with a whole IPv6 network tries a wrong code from a new address each time.
+#[sqlx::test]
+async fn a_flood_of_wrong_codes_keeps_nobody_from_pairing(db: PgPool) {
+    let server = start_with(db, |state| {
+        let public_url = state.config.public_origin.as_str();
+        let settings = [
+            ("D2D_PUBLIC_URL", public_url),
+            ("D2D_TRUSTED_PROXIES", "127.0.0.1"),
+        ];
+        AppState::new(state.db, support::config(&settings))
+    })
+    .await;
+    let owner = Owner::new(&server).await;
+    let (_, code) = owner.create().await;
+    let folder = TestFolder::new();
+    let refused = AtomicUsize::new(0);
+    let hand = Hand::new();
+    let wrong = PairingCode::parse("0000-0000-0000").unwrap();
+    let flood = join_all((0..8).map(async |attacker| {
+        for network in 0.. {
+            let address = format!("2001:db8:{attacker:x}:{network:x}::1");
+            let mut opened = Opened::from_address(&server, &address).await;
+            let proof = hand.pairing(opened.context(&server), &wrong);
+            let decision = opened.decision(&proof).await;
+            assert!(is_refused(&decision, "pairing_code_invalid"), "{decision}");
+            refused.fetch_add(1, Ordering::Relaxed);
+        }
+    }));
+
+    let pairing = async {
+        while refused.load(Ordering::Relaxed) < 400 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut runner = run(&server, &folder, Some(&code));
+        let online = runner.status.wait_for(|status| {
+            // At the first try, so not one refusal.
+            assert!(!matches!(status, Status::Refused(_)));
+            matches!(status, Status::Online(_))
+        });
+        timeout(PATIENCE, online).await.unwrap().unwrap();
+        let during = refused.load(Ordering::Relaxed);
+        while refused.load(Ordering::Relaxed) < during + 20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+
+    tokio::select! {
+        _ = flood => unreachable!("it never ends"),
+        () = pairing => {}
+    }
+}
+
+#[sqlx::test]
+async fn no_web_page_can_open_the_websocket_of_runners(db: PgPool) {
+    let server = start(db).await;
+
+    for origin in [
+        &server.state.config.public_origin,
+        "https://evil.example.com",
+        "null",
+    ] {
+        let url = format!("ws://{}/ws/runner", server.address);
+        let mut request = url.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("origin", origin.parse().unwrap());
+
+        let refused = connect_async(request).await;
+
+        assert!(
+            matches!(&refused, Err(Error::Http(answer)) if answer.status() == 403),
+            "{origin}"
+        );
+    }
 }
 
 #[sqlx::test]

@@ -23,7 +23,10 @@ use futures_util::SinkExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle, time::timeout};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use uuid::Uuid;
 
@@ -227,8 +230,22 @@ impl Opened {
     }
 
     pub async fn with_software(server: &TestServer, software: &str) -> Self {
+        Self::open(server, software, None).await
+    }
+
+    /// Comes from `address`, as a trusted proxy reports it.
+    pub async fn from_address(server: &TestServer, address: &str) -> Self {
+        Self::open(server, "by hand", Some(address)).await
+    }
+
+    async fn open(server: &TestServer, software: &str, address: Option<&str>) -> Self {
         let url = format!("ws://{}/ws/runner", server.address);
-        let mut socket = connect_async(url).await.unwrap().0;
+        let mut request = url.into_client_request().unwrap();
+        if let Some(address) = address {
+            let headers = request.headers_mut();
+            headers.insert("x-forwarded-for", address.parse().unwrap());
+        }
+        let mut socket = connect_async(request).await.unwrap().0;
         let hello = json!({ "type": "hello", "versions": VERSIONS, "software": software });
         socket.send(Message::text(hello.to_string())).await.unwrap();
         let challenge = next_event(&mut socket).await;
