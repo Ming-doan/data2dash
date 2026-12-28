@@ -4,6 +4,7 @@ import { Show } from 'solid-js'
 import IconX from '~icons/lucide/x'
 import { useI18n } from '../i18n/context'
 import { IconButton } from './IconButton/IconButton'
+import { PANEL_DESCRIPTION_CLASSES, PANEL_TITLE_CLASSES, PanelFrame } from './PanelFrame'
 
 export interface OverlayFrameProps {
   title: string
@@ -12,23 +13,21 @@ export interface OverlayFrameProps {
   children: JSX.Element
 }
 
-/** Header, scrolling body and footer of a dialog or a side panel. */
+/** The frame of a modal overlay, named and closed through Kobalte. */
 export function OverlayFrame(props: OverlayFrameProps) {
   const { t } = useI18n()
 
   return (
-    <>
-      <div class="flex items-start justify-between gap-3 border-b border-border px-4 py-3">
-        <div class="min-w-0">
-          <KobalteDialog.Title class="m-0 text-base font-semibold text-text break-words">
-            {props.title}
-          </KobalteDialog.Title>
-          <Show when={props.description}>
-            <KobalteDialog.Description class="m-0 mt-1 text-xs text-text-muted">
-              {props.description}
-            </KobalteDialog.Description>
-          </Show>
-        </div>
+    <PanelFrame
+      heading={<KobalteDialog.Title class={PANEL_TITLE_CLASSES}>{props.title}</KobalteDialog.Title>}
+      description={
+        <Show when={props.description}>
+          <KobalteDialog.Description class={PANEL_DESCRIPTION_CLASSES}>
+            {props.description}
+          </KobalteDialog.Description>
+        </Show>
+      }
+      close={
         <KobalteDialog.CloseButton
           as={(closeProps: Record<string, unknown>) => (
             <IconButton
@@ -40,19 +39,11 @@ export function OverlayFrame(props: OverlayFrameProps) {
             />
           )}
         />
-      </div>
-      <div class="min-h-0 flex-1 overflow-y-auto p-4" data-overlay-focus>
-        {props.children}
-      </div>
-      <Show when={props.footer}>
-        <div
-          class="flex flex-wrap items-center justify-end gap-2 border-t border-border bg-surface px-4 py-3"
-          data-overlay-focus
-        >
-          {props.footer}
-        </div>
-      </Show>
-    </>
+      }
+      footer={props.footer}
+    >
+      {props.children}
+    </PanelFrame>
   )
 }
 

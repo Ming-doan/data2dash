@@ -4,6 +4,7 @@ import { For, Show } from 'solid-js'
 import IconChevronDown from '~icons/lucide/chevron-down'
 import { Button, type ButtonSize, type ButtonVariant } from '../Button/Button'
 import { IconButton, type IconButtonSize } from '../IconButton/IconButton'
+import { byId } from '../keys'
 
 export interface MenuActionItem {
   type?: 'item' | undefined
@@ -38,6 +39,18 @@ export type MenuProps = MenuTrigger & {
 }
 
 export function Menu(props: MenuProps) {
+  let chosen: (() => void) | undefined
+
+  /*
+   * The closing menu gives the focus back to its trigger right after this call. The action runs
+   * after that, so an overlay that it opens takes the focus last and returns it to the trigger.
+   */
+  const runChosen = () => {
+    const action = chosen
+    chosen = undefined
+    if (action) queueMicrotask(action)
+  }
+
   const trigger = (triggerProps: Record<string, unknown>) =>
     props.iconOnly ? (
       <IconButton
@@ -70,37 +83,46 @@ export function Menu(props: MenuProps) {
           // The focus trap would focus the menu before it is placed, which scrolls the page to the
           // top. The menu takes the focus itself, without scrolling.
           onOpenAutoFocus={(event: Event) => event.preventDefault()}
+          onCloseAutoFocus={runChosen}
           class="z-50 min-w-48 max-w-xs rounded-sm border border-border-strong bg-surface-elevated py-1 text-sm text-text outline-none"
         >
-          <For each={props.items}>
-            {(entry) =>
-              entry.type === 'separator' ? (
-                <KobalteMenu.Separator class="my-1 h-px border-0 bg-border" />
-              ) : (
-                <KobalteMenu.Item
-                  disabled={Boolean(entry.disabled)}
-                  onSelect={entry.onSelect}
-                  class={[
-                    'flex cursor-pointer select-none items-center justify-between gap-3 px-3 py-1.5 outline-none data-[highlighted]:bg-surface-hover data-[disabled]:cursor-not-allowed data-[disabled]:opacity-45',
-                    entry.danger ? 'text-status-err' : 'text-text',
-                  ]}
+          <For each={props.items} keyed={byId}>
+            {(entry) => {
+              const item = () => entry() as MenuActionItem
+              return (
+                <Show
+                  when={entry().type !== 'separator'}
+                  fallback={<KobalteMenu.Separator class="my-1 h-px border-0 bg-border" />}
                 >
-                  <span class="flex min-w-0 items-center gap-2">
-                    <Show when={entry.icon}>
-                      <span class="flex shrink-0 items-center" aria-hidden="true">
-                        {entry.icon}
+                  <KobalteMenu.Item
+                    disabled={Boolean(item().disabled)}
+                    onSelect={() => {
+                      chosen = item().onSelect
+                    }}
+                    class={[
+                      'flex cursor-pointer select-none items-center justify-between gap-3 px-3 py-1.5 outline-none data-[highlighted]:bg-surface-hover data-[disabled]:cursor-not-allowed data-[disabled]:opacity-45',
+                      item().danger ? 'text-status-err' : 'text-text',
+                    ]}
+                  >
+                    <span class="flex min-w-0 items-center gap-2">
+                      <Show when={item().icon}>
+                        {(icon) => (
+                          <span class="flex shrink-0 items-center" aria-hidden="true">
+                            {icon()}
+                          </span>
+                        )}
+                      </Show>
+                      <span class="truncate">{item().label}</span>
+                    </span>
+                    <Show when={item().shortcut}>
+                      <span class="shrink-0 font-mono text-xs text-text-muted" aria-hidden="true">
+                        {item().shortcut}
                       </span>
                     </Show>
-                    <span class="truncate">{entry.label}</span>
-                  </span>
-                  <Show when={entry.shortcut}>
-                    <span class="shrink-0 font-mono text-xs text-text-muted" aria-hidden="true">
-                      {entry.shortcut}
-                    </span>
-                  </Show>
-                </KobalteMenu.Item>
+                  </KobalteMenu.Item>
+                </Show>
               )
-            }
+            }}
           </For>
         </KobalteMenu.Content>
       </KobalteMenu.Portal>

@@ -37,9 +37,11 @@ describe('Menu', () => {
       const items = document.body.querySelectorAll('[role="menuitem"]')
       expect(items).toHaveLength(2)
       ;(items[0] as HTMLElement | undefined)?.click()
-      await Promise.resolve()
-      flush()
-      expect(onRename).toHaveBeenCalledTimes(1)
+      // The action runs after the menu is closed and the focus is back.
+      await vi.waitFor(() => {
+        flush()
+        expect(onRename).toHaveBeenCalledTimes(1)
+      })
     } finally {
       dispose()
     }
