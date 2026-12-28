@@ -4,5 +4,6 @@ pub mod client;
 pub mod connect;
 pub mod credentials;
 pub mod features;
+pub mod identity;
 
 mod backoff;

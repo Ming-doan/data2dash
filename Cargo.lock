@@ -521,11 +521,15 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "data2dash-protocol",
+ "ed25519-dalek",
  "fastrand",
  "futures-util",
+ "getrandom 0.4.4",
  "percent-encoding",
  "rustls",
  "rustls-native-certs",
+ "serde",
+ "serde_json",
  "thiserror 2.0.27",
  "tokio",
  "tokio-rustls",
@@ -534,6 +538,9 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -3278,6 +3285,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
+name = "x25519-dalek"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
+dependencies = [
+ "curve25519-dalek",
+ "rand_core 0.10.1",
+ "zeroize",
+]
+
+[[package]]
 name = "x509-parser"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3374,6 +3392,9 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "zerotrie"

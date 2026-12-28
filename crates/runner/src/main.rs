@@ -1,10 +1,12 @@
-use std::{error::Error, process::ExitCode};
+use std::{error::Error, path::Path, process::ExitCode};
 
+use data2dash_protocol::identity::PairingCode;
 use data2dash_runner::{
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
-    credentials::Unpaired,
+    credentials::StoredCredentials,
     features,
+    identity::IdentityFiles,
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
@@ -28,17 +30,27 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     let variable = |name: &str| std::env::var(name).ok();
+    let optional = |name| variable(name).filter(|value| !value.trim().is_empty());
     let server = variable("D2D_SERVER_URL").ok_or("D2D_SERVER_URL is required")?;
     let network = Network {
         proxy: ProxySettings::read(variable)?,
         trust: Trust::system()?,
     };
-    let client = Client::new(
-        ServerAddress::parse(&server)?,
-        network,
-        Unpaired,
-        features::handlers(),
+    let server = ServerAddress::parse(&server)?;
+    let folder = optional("D2D_DATA_DIR").ok_or("D2D_DATA_DIR is required")?;
+    let code = optional("D2D_PAIRING_CODE");
+    let code = code
+        .map(|typed| PairingCode::parse(&typed))
+        .transpose()
+        .map_err(|error| format!("D2D_PAIRING_CODE is not valid: {error}"))?;
+
+    let files = IdentityFiles::open(Path::new(&folder))?;
+    let credentials = StoredCredentials::load(&server, files, code)?;
+    tracing::info!(
+        fingerprint = credentials.identity().public().fingerprint(),
+        "the app must show the same fingerprint for this runner"
     );
+    let client = Client::new(server, network, credentials, features::handlers());
 
     let stop = CancellationToken::new();
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -53,7 +65,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     });
     client
         .run(watch::Sender::new(Status::Connecting), stop)
-        .await;
+        .await?;
     tracing::info!("stopped");
     Ok(())
 }
