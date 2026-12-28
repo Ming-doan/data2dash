@@ -16,10 +16,11 @@ export D2D_VERSION=$version
 image=$(compose config --images server | grep -v '^postgres:')
 repository=${image%:*}
 
-# Keep the running image by its ID, because a tag such as edge moves with the pull.
+# Keep the running image by its ID, because a tag such as edge moves with the pull. A container of
+# another version is what an interrupted update left, not something to go back to.
 previous_id=
 container=$(compose ps --all --quiet server)
-if [[ -n $container ]]; then
+if [[ -n $container && $(docker inspect --format '{{.Config.Image}}' "$container") == "$repository:$previous" ]]; then
     previous_id=$(docker inspect --format '{{.Image}}' "$container")
     docker tag "$previous_id" "$repository:previous"
 fi
