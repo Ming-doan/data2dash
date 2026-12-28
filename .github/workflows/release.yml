@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
     tags:
-      - "v[0-9]+.[0-9]+.[0-9]+*"
+      - "v[0-9]*.[0-9]*.[0-9]*"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -23,25 +23,78 @@ jobs:
   prepare:
     name: Prepare release metadata
     runs-on: ubuntu-24.04
-    permissions: {}
+    permissions:
+      checks: read
     outputs:
       owner: ${{ steps.meta.outputs.owner }}
       push: ${{ steps.meta.outputs.push }}
     steps:
-      - name: Compute normalized owner and publish mode
+      - name: Validate release target and publish mode
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
           DRY_RUN: ${{ inputs.dry_run }}
           OWNER: ${{ github.repository_owner }}
+          REF: ${{ github.ref }}
         run: |
+          set -euo pipefail
           owner_lower="$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')"
           echo "owner=${owner_lower}" >> "$GITHUB_OUTPUT"
+
+          is_main=false
+          is_tag=false
+          if [ "$REF" = "refs/heads/main" ]; then
+            is_main=true
+          elif [[ "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            is_tag=true
+          elif [[ "$REF" == refs/tags/* ]]; then
+            echo "Invalid release tag '$REF': expected vX.Y.Z or vX.Y.Z-prerelease." >&2
+            exit 1
+          fi
+
           if [ "$EVENT_NAME" = "push" ] || [ "$DRY_RUN" = "false" ]; then
+            if [ "$is_main" != "true" ] && [ "$is_tag" != "true" ]; then
+              echo "Publishing is only allowed from main or a valid version tag (got '$REF')." >&2
+              exit 1
+            fi
             echo "push=true" >> "$GITHUB_OUTPUT"
           else
             echo "push=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Wait for ci-ok check on commit
+        if: steps.meta.outputs.push == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 80); do
+            json="$(gh api "repos/${REPO}/commits/${SHA}/check-runs?check_name=ci-ok")"
+            count="$(jq -r '.total_count' <<< "$json")"
+            if [ "$count" -eq 0 ]; then
+              if [ "$i" -ge 8 ]; then
+                echo "No ci-ok check run found for ${SHA}; refusing to publish." >&2
+                exit 1
+              fi
+              sleep 15
+              continue
+            fi
+            status="$(jq -r '.check_runs[0].status' <<< "$json")"
+            conclusion="$(jq -r '.check_runs[0].conclusion' <<< "$json")"
+            if [ "$status" = "completed" ]; then
+              if [ "$conclusion" = "success" ]; then
+                echo "ci-ok passed for ${SHA}."
+                exit 0
+              fi
+              echo "ci-ok concluded with '${conclusion}' for ${SHA}; refusing to publish." >&2
+              exit 1
+            fi
+            sleep 15
+          done
+          echo "Timed out waiting for ci-ok on ${SHA}." >&2
+          exit 1
 
   build:
     name: Build (${{ matrix.image }}, ${{ matrix.arch }})
@@ -67,6 +120,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -139,6 +194,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download platform digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -214,6 +271,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Create release for tag
         env:
@@ -221,5 +280,9 @@ jobs:
         run: |
           set -euo pipefail
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag
+            args=(--generate-notes --verify-tag)
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+              args+=(--prerelease)
+            fi
+            gh release create "$GITHUB_REF_NAME" "${args[@]}"
           fi
