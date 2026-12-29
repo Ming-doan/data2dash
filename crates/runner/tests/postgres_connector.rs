@@ -12,8 +12,8 @@ use data2dash_protocol::sources::{
     CanonicalType, ConnectorErrorCode, SqlDialect, TableKind, WarningCode,
 };
 use data2dash_runner::connectors::{
-    CellValue, Connector, ConnectorContext, DiscoverSink, QueryLimits, QueryParam, QueryRequest,
-    SecretMap, TableRef, check_fields,
+    CellValue, Connector, ConnectorContext, DiscoverSink, PageCursor, PreviewRequest, QueryLimits,
+    QueryParam, QueryRequest, SecretMap, TableRef, TruncationReason, check_fields,
     conformance::{BadCredentials, ConformanceFixture, run_conformance_suite},
     postgres::{
         PostgresConfig, PostgresConnector, READ_ONLY_ROLE_SQL,
@@ -242,6 +242,78 @@ fn char_offset_to_position_maps_multiline_queries() {
     let pos = char_offset_to_position(sql, 15).unwrap();
     assert_eq!(pos.line, 2);
     assert_eq!(pos.column, 6);
+}
+
+#[tokio::test]
+async fn silent_tcp_server_respects_query_timeout_and_test_connection_cancel() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _accept_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let connector = PostgresConnector::new();
+    let cfg = json!({
+        "host": "127.0.0.1",
+        "port": port,
+        "database": "analytics",
+        "username": "reader",
+        "tls_mode": "disable",
+    });
+    let secrets = SecretMap::from_pairs([("password", "silent-secret")]);
+
+    // I1 & I2: A 300ms query against a silent TCP server must finish promptly with NetworkUnreachable.
+    let ctx_query = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &cfg,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let req = QueryRequest {
+        sql: "SELECT 1".to_owned(),
+        params: Vec::new(),
+        limits: QueryLimits {
+            timeout: Duration::from_millis(300),
+            ..QueryLimits::default()
+        },
+    };
+    let (tx, _rx) = mpsc::channel(4);
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        connector.query(&ctx_query, &req, tx),
+    )
+    .await
+    .expect("query against silent TCP server must not hang past timeout")
+    .unwrap_err();
+    assert_eq!(err.code, ConnectorErrorCode::NetworkUnreachable);
+
+    // I1: test_connection against a silent TCP server must respond promptly to cancel.
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel_trigger.cancel();
+    });
+    let ctx_test = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &cfg,
+        secrets: &secrets,
+        project_dir: None,
+        cancel,
+    };
+    let err = tokio::time::timeout(Duration::from_secs(2), connector.test_connection(&ctx_test))
+        .await
+        .expect("cancelled test_connection against silent TCP server must return promptly")
+        .unwrap_err();
+    assert_eq!(err.code, ConnectorErrorCode::Cancelled);
 }
 
 // ============================================================================
@@ -496,6 +568,33 @@ async fn seed_standard_schema(admin: &tokio_postgres::Client) {
                 id BIGINT PRIMARY KEY,
                 label TEXT NOT NULL
             );
+
+            CREATE TABLE part_parent (
+                id INT PRIMARY KEY
+            ) PARTITION BY RANGE (id);
+            CREATE TABLE part_p1 PARTITION OF part_parent FOR VALUES FROM (1) TO (10);
+            CREATE TABLE part_p2 PARTITION OF part_parent FOR VALUES FROM (10) TO (20);
+            INSERT INTO part_parent VALUES (1), (11);
+
+            CREATE TABLE part_child (
+                id INT PRIMARY KEY,
+                pid INT NOT NULL REFERENCES part_parent(id)
+            );
+            INSERT INTO part_child VALUES (1, 1);
+
+            CREATE TABLE pk_include_tbl (
+                id INT NOT NULL,
+                extra TEXT NOT NULL,
+                PRIMARY KEY (id) INCLUDE (extra)
+            );
+
+            CREATE TABLE col_priv_tbl (
+                id INT PRIMARY KEY,
+                public_note TEXT NOT NULL,
+                secret_note TEXT NOT NULL
+            );
+            INSERT INTO col_priv_tbl VALUES (1, 'visible', 'hidden');
+
             INSERT INTO customers VALUES (1, 'Alice', 'alice@example.com'), (2, 'Binh', 'binh@example.com');
             INSERT INTO orders VALUES
                 (1, 1, 'ok', 100.50),
@@ -506,6 +605,8 @@ async fn seed_standard_schema(admin: &tokio_postgres::Client) {
             ANALYZE;
 
             {ro_sql}
+            REVOKE SELECT ON col_priv_tbl FROM data2dash_reader;
+            GRANT SELECT (id, public_note) ON col_priv_tbl TO data2dash_reader;
             "
         ))
         .await
@@ -623,6 +724,59 @@ async fn run_full_suite_for_image(image: &str, expected_major_prefix: &str) {
         .find(|c| c.name == "email")
         .unwrap();
     assert_eq!(email_col.comment.as_deref(), Some("Primary contact email"));
+
+    // I4 & Minor 8: Partitioned table gets summed child row_estimate, and FK to partitioned parent
+    // is discovered once pointing to parent (not duplicated per partition).
+    let part_parent = sink
+        .tables
+        .iter()
+        .find(|t| t.name == "part_parent")
+        .unwrap();
+    assert_eq!(part_parent.row_estimate, Some(2));
+    let part_child = sink.tables.iter().find(|t| t.name == "part_child").unwrap();
+    assert_eq!(part_child.foreign_keys.len(), 1);
+    assert_eq!(part_child.foreign_keys[0].to_table, "part_parent");
+
+    // I5: INCLUDE columns on primary key are not reported as PK columns.
+    let pk_inc = sink
+        .tables
+        .iter()
+        .find(|t| t.name == "pk_include_tbl")
+        .unwrap();
+    let pk_id = pk_inc.columns.iter().find(|c| c.name == "id").unwrap();
+    let pk_extra = pk_inc.columns.iter().find(|c| c.name == "extra").unwrap();
+    assert!(pk_id.is_primary_key);
+    assert_eq!(pk_id.primary_key_position, Some(1));
+    assert!(!pk_extra.is_primary_key);
+    assert_eq!(pk_extra.primary_key_position, None);
+
+    // Minor 2: Column-level SELECT discovers and previews only permitted columns.
+    let col_priv = sink
+        .tables
+        .iter()
+        .find(|t| t.name == "col_priv_tbl")
+        .unwrap();
+    let col_names: Vec<&str> = col_priv.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(col_names, vec!["id", "public_note"]);
+    let preview = connector
+        .preview_page(
+            &ctx,
+            &PreviewRequest {
+                table: TableRef {
+                    database_name: "analytics".to_owned(),
+                    schema_name: "public".to_owned(),
+                    name: "col_priv_tbl".to_owned(),
+                },
+                page_size: 10,
+                cursor: Some(PageCursor::Offset(0)),
+                sort: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview.columns.len(), 2);
+    assert_eq!(preview.rows.len(), 1);
+    assert_eq!(preview.rows[0][1].to_wire_json(), json!("visible"));
 }
 
 #[tokio::test]
@@ -659,6 +813,18 @@ async fn verify_types_on_image(image: &str) {
                 ts_inf TIMESTAMPTZ,
                 js JSON,
                 jsb JSONB,
+                js_huge JSON,
+                jsb_precise JSONB,
+                jsb_inf JSONB,
+                jsb_null JSONB,
+                arr_jsb JSONB[],
+                d_far DATE,
+                d_bc DATE,
+                tstz_far TIMESTAMPTZ,
+                tstz_bc TIMESTAMPTZ,
+                t_24 TIME,
+                ttz_24 TIMETZ,
+                iv INTERVAL,
                 arr_big BIGINT[],
                 arr_num NUMERIC[],
                 arr_2d INT[][],
@@ -683,6 +849,18 @@ async fn verify_types_on_image(image: &str) {
                 'infinity',
                 '{\"k\":\"v\",\"n\":1}',
                 '{\"tags\":[\"a\",\"b\"]}',
+                '{\"n\":123456789012345678901234567890}',
+                '{\"n\":123456789012345678.123456789}',
+                '{\"n\":1e400}',
+                'null',
+                ARRAY['{\"n\":1e400}'::jsonb, '{\"n\":123456789012345678.123456789}'::jsonb],
+                '10000-01-01',
+                '0044-03-15 BC',
+                '10000-01-01 00:00:00+00',
+                '0044-03-15 00:00:00+00 BC',
+                '24:00:00',
+                '24:00:00+00',
+                '1 year 2 mons 3 days 04:05:06',
                 ARRAY[9007199254740993, NULL, -9223372036854775808],
                 ARRAY[123456789012345678901234567890.987654321, 'NaN'::numeric, NULL],
                 ARRAY[[1, 2], [3, 4]],
@@ -744,7 +922,7 @@ async fn verify_types_on_image(image: &str) {
 
     // Check query() values & wire JSON fidelity.
     let req = QueryRequest {
-        sql: "SELECT num_precise, num_nan, num_pinf, num_ninf, big_pos, big_neg, ts_tz, ts_inf, js, jsb, arr_big, arr_num, arr_2d, arr_empty, uid, raw_bytes, mood, dom_val, null_col, rng, comp FROM all_types".to_owned(),
+        sql: "SELECT num_precise, num_nan, num_pinf, num_ninf, big_pos, big_neg, ts_tz, ts_inf, js, jsb, js_huge, jsb_precise, jsb_inf, jsb_null, arr_jsb, d_far, d_bc, tstz_far, tstz_bc, t_24, ttz_24, iv, arr_big, arr_num, arr_2d, arr_empty, uid, raw_bytes, mood, dom_val, null_col, rng, comp FROM all_types".to_owned(),
         params: Vec::new(),
         limits: QueryLimits::default(),
     };
@@ -765,28 +943,72 @@ async fn verify_types_on_image(image: &str) {
     assert_eq!(row[5].to_wire_json(), json!("-9223372036854775808"));
     assert_eq!(row[6].to_wire_json(), json!("2026-12-29T03:44:46.123456Z"));
     assert_eq!(row[7].to_wire_json(), json!("infinity"));
-    assert_eq!(row[8].to_wire_json(), json!({"k": "v", "n": 1}));
-    assert_eq!(row[9].to_wire_json(), json!({"tags": ["a", "b"]}));
+    assert_eq!(row[8].to_wire_json(), json!(r#"{"k":"v","n":1}"#));
+    assert_eq!(row[9].to_wire_json(), json!(r#"{"tags": ["a", "b"]}"#));
     assert_eq!(
         row[10].to_wire_json(),
-        json!(["9007199254740993", null, "-9223372036854775808"])
+        json!(r#"{"n":123456789012345678901234567890}"#)
     );
     assert_eq!(
         row[11].to_wire_json(),
-        json!(["123456789012345678901234567890.987654321", "NaN", null])
+        json!(r#"{"n": 123456789012345678.123456789}"#)
     );
-    assert_eq!(row[12].to_wire_json(), json!([["1", "2"], ["3", "4"]]));
-    assert_eq!(row[13].to_wire_json(), json!([]));
+    let jsonb_1e400 = format!(r#"{{"n": 1{}}}"#, "0".repeat(400));
+    assert_eq!(row[12].to_wire_json(), json!(jsonb_1e400));
+    assert_eq!(row[13].to_wire_json(), json!("null"));
     assert_eq!(
         row[14].to_wire_json(),
+        json!([jsonb_1e400, r#"{"n": 123456789012345678.123456789}"#])
+    );
+    assert_eq!(row[15].to_wire_json(), json!("10000-01-01"));
+    assert_eq!(row[16].to_wire_json(), json!("0044-03-15 BC"));
+    assert_eq!(row[17].to_wire_json(), json!("10000-01-01T00:00:00Z"));
+    assert_eq!(row[18].to_wire_json(), json!("0044-03-15T00:00:00Z BC"));
+    assert_eq!(row[19].to_wire_json(), json!("24:00:00"));
+    assert_eq!(row[20].to_wire_json(), json!("24:00:00+00:00"));
+    assert_eq!(
+        row[21].to_wire_json(),
+        json!("1 year 2 mons 3 days 04:05:06")
+    );
+    assert_eq!(
+        row[22].to_wire_json(),
+        json!(["9007199254740993", null, "-9223372036854775808"])
+    );
+    assert_eq!(
+        row[23].to_wire_json(),
+        json!(["123456789012345678901234567890.987654321", "NaN", null])
+    );
+    assert_eq!(row[24].to_wire_json(), json!([["1", "2"], ["3", "4"]]));
+    assert_eq!(row[25].to_wire_json(), json!([]));
+    assert_eq!(
+        row[26].to_wire_json(),
         json!("01900000-0000-7000-8000-000000000042")
     );
-    assert_eq!(row[15], CellValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
-    assert_eq!(row[16].to_wire_json(), json!("curious"));
-    assert_eq!(row[17].to_wire_json(), json!("42.1250"));
-    assert_eq!(row[18], CellValue::Null);
-    assert_eq!(row[19].to_wire_json(), json!("[1,10)"));
-    assert_eq!(row[20].to_wire_json(), json!("(7,hello)"));
+    assert_eq!(row[27], CellValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+    assert_eq!(row[28].to_wire_json(), json!("curious"));
+    assert_eq!(row[29].to_wire_json(), json!("42.1250"));
+    assert_eq!(row[30], CellValue::Null);
+    assert_eq!(row[31].to_wire_json(), json!("[1,10)"));
+    assert_eq!(row[32].to_wire_json(), json!("(7,hello)"));
+
+    // Verify preview_page also handles 1e400 JSONB and extended dates/times without failure.
+    let preview = connector
+        .preview_page(
+            &ctx,
+            &PreviewRequest {
+                table: TableRef {
+                    database_name: "analytics".to_owned(),
+                    schema_name: "public".to_owned(),
+                    name: "all_types".to_owned(),
+                },
+                page_size: 10,
+                cursor: None,
+                sort: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview.rows.len(), 1);
 }
 
 #[tokio::test]
@@ -1063,11 +1285,55 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
         .query(&ctx_stream, &req_bytes, tx_b)
         .await
         .unwrap();
-    assert_eq!(
-        byte_summary.truncated,
-        Some(data2dash_runner::connectors::TruncationReason::ByteLimit)
-    );
+    assert_eq!(byte_summary.truncated, Some(TruncationReason::ByteLimit));
     assert!(byte_summary.row_count >= 1 && byte_summary.row_count < 10);
+
+    // Minor 1: Even the very first row must be stopped if it exceeds max_bytes.
+    let req_first_huge = QueryRequest {
+        sql: "SELECT repeat('x', 2000)".to_owned(),
+        params: Vec::new(),
+        limits: QueryLimits {
+            max_bytes: 1000,
+            ..QueryLimits::default()
+        },
+    };
+    let (tx_fh, _rx_fh) = mpsc::channel(4);
+    let first_huge_summary = connector
+        .query(&ctx_stream, &req_first_huge, tx_fh)
+        .await
+        .unwrap();
+    assert_eq!(first_huge_summary.row_count, 0);
+    assert_eq!(
+        first_huge_summary.truncated,
+        Some(TruncationReason::ByteLimit)
+    );
+
+    // Minor 4: Undefined column and division by zero map cleanly to SyntaxError with useful detail.
+    let req_bad_col = QueryRequest {
+        sql: "SELECT nope FROM items".to_owned(),
+        params: Vec::new(),
+        limits: QueryLimits::default(),
+    };
+    let (tx_bc, _rx_bc) = mpsc::channel(4);
+    let col_err = connector
+        .query(&ctx_stream, &req_bad_col, tx_bc)
+        .await
+        .unwrap_err();
+    assert_eq!(col_err.code, ConnectorErrorCode::SyntaxError);
+    assert!(col_err.message.contains("nope"), "{col_err:?}");
+
+    let req_div_zero = QueryRequest {
+        sql: "SELECT 1 / 0".to_owned(),
+        params: Vec::new(),
+        limits: QueryLimits::default(),
+    };
+    let (tx_dz, _rx_dz) = mpsc::channel(4);
+    let dz_err = connector
+        .query(&ctx_stream, &req_div_zero, tx_dz)
+        .await
+        .unwrap_err();
+    assert_eq!(dz_err.code, ConnectorErrorCode::SyntaxError);
+    assert!(dz_err.message.contains("zero"), "{dz_err:?}");
 
     let req_missing = QueryRequest {
         sql: "SELECT 1\nFROM does_not_exist_tbl".to_owned(),
@@ -1092,6 +1358,7 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
         &pg_cfg,
         pg.admin_password.as_str(),
         &CancellationToken::new(),
+        Duration::from_secs(10),
     )
     .await
     .unwrap();

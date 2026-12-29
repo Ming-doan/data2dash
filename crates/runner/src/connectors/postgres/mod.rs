@@ -25,15 +25,21 @@ use crate::connectors::{
 /// Minimum supported PostgreSQL major version (`server_version_num`).
 pub const MIN_POSTGRES_VERSION_NUM: i32 = 140_000;
 
-/// Ready-to-run SQL snippet creating a read-only PostgreSQL role with only `SELECT` privileges
-/// and no `PUBLIC` schema `CREATE` inheritance (safe on PostgreSQL 14 as well as newer releases).
+/// Ready-to-run SQL snippet creating a read-only PostgreSQL role with only `SELECT` privileges.
+///
+/// Note: `REVOKE CREATE ON SCHEMA public FROM PUBLIC` is required on PostgreSQL 14 (and earlier)
+/// so the new role does not inherit `CREATE` in `public` from `PUBLIC`; it also removes `CREATE`
+/// in `public` for other non-owner roles on PostgreSQL 14 (already the default on PostgreSQL 15+).
 pub const READ_ONLY_ROLE_SQL: &str = "\
+-- Note: on PostgreSQL 14, revoking CREATE from PUBLIC also affects other non-owner roles.\n\
 CREATE ROLE data2dash_reader WITH LOGIN PASSWORD 'change-me';\n\
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;\n\
 GRANT CONNECT ON DATABASE your_database TO data2dash_reader;\n\
 GRANT USAGE ON SCHEMA public TO data2dash_reader;\n\
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO data2dash_reader;\n\
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO data2dash_reader;";
+
+const TEST_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TlsMode {
@@ -417,41 +423,63 @@ impl Connector for PostgresConnector {
             let cfg = PostgresConfig::parse(ctx.config)?;
             let password = require_password(ctx)?;
             let started = Instant::now();
+            let deadline = tokio::time::Instant::from_std(started) + TEST_CONNECTION_TIMEOUT;
 
-            let mut conn = tls::connect(&cfg, password, &ctx.cancel).await?;
-            let tx = tls::begin_read_only_tx(&mut conn.client, Duration::from_secs(10)).await?;
+            let mut conn =
+                tls::connect(&cfg, password, &ctx.cancel, TEST_CONNECTION_TIMEOUT).await?;
+            let cancel_handle = conn.cancel_handle.clone();
 
-            let version_row = tx
-                .query_one(
-                    "SELECT current_setting('server_version'), current_setting('server_version_num')::int4",
-                    &[],
-                )
-                .await
-                .map_err(|err| tls::map_driver_error(&err))?;
-            let server_version: String = version_row.get(0);
-            let version_num: i32 = version_row.get(1);
-            if version_num < MIN_POSTGRES_VERSION_NUM {
-                return Err(ConnectorError::new(
-                    ConnectorErrorCode::Unsupported,
-                    "PostgreSQL 14 or newer is required",
-                ));
+            let run = async {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let tx = tls::begin_read_only_tx(&mut conn.client, remaining).await?;
+
+                let version_row = tx
+                    .query_one(
+                        "SELECT current_setting('server_version'), current_setting('server_version_num')::int4",
+                        &[],
+                    )
+                    .await
+                    .map_err(|err| tls::map_driver_error(&err))?;
+                let server_version: String = version_row.get(0);
+                let version_num: i32 = version_row.get(1);
+                if version_num < MIN_POSTGRES_VERSION_NUM {
+                    return Err(ConnectorError::new(
+                        ConnectorErrorCode::Unsupported,
+                        "PostgreSQL 14 or newer is required",
+                    ));
+                }
+
+                let mut all_warnings = warnings::collect_warnings(&tx).await?;
+                if cfg.tls_mode == TlsMode::Disable {
+                    all_warnings.push(tls_disabled_warning());
+                }
+
+                let _ = tx.rollback().await;
+                let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+                Ok(TestSourceAnswer {
+                    ok: true,
+                    server_version: Some(server_version),
+                    latency_ms: Some(latency_ms),
+                    warnings: all_warnings,
+                    error: None,
+                })
+            };
+
+            tokio::select! {
+                res = run => res,
+                () = ctx.cancel.cancelled() => {
+                    cancel_handle.cancel().await;
+                    Err(ConnectorError::cancelled())
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    cancel_handle.cancel().await;
+                    Err(ConnectorError::new(
+                        ConnectorErrorCode::NetworkUnreachable,
+                        "PostgreSQL connection test timed out",
+                    ))
+                }
             }
-
-            let mut all_warnings = warnings::collect_warnings(&tx).await?;
-            if cfg.tls_mode == TlsMode::Disable {
-                all_warnings.push(tls_disabled_warning());
-            }
-
-            let _ = tx.rollback().await;
-            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-            Ok(TestSourceAnswer {
-                ok: true,
-                server_version: Some(server_version),
-                latency_ms: Some(latency_ms),
-                warnings: all_warnings,
-                error: None,
-            })
         })
     }
 

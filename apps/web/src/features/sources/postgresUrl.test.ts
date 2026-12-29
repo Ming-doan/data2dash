@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { POSTGRES_READ_ONLY_ROLE_SQL } from './postgresSetup'
 import { PostgresUrlError, parsePostgresUrl } from './postgresUrl'
 
 describe('parsePostgresUrl', () => {
@@ -42,6 +43,43 @@ describe('parsePostgresUrl', () => {
     expect(ipv6.secrets).toEqual({ password: 'localpw' })
   })
 
+  it('decodes query parameters once with libpq semantics and rejects empty authority or host/port query overrides', () => {
+    expect(
+      parsePostgresUrl('postgresql://reader@db.example.com/analytics?password=ab%2541').secrets,
+    ).toEqual({ password: 'ab%41' })
+
+    expect(
+      parsePostgresUrl('postgresql://reader@db.example.com/analytics?password=a%25b').secrets,
+    ).toEqual({ password: 'a%b' })
+
+    expect(
+      parsePostgresUrl('postgresql://reader@db.example.com/analytics?password=a+b').secrets,
+    ).toEqual({ password: 'a+b' })
+
+    expect(() => parsePostgresUrl('postgresql:///mydb?user=x&password=pw')).toThrowError(
+      PostgresUrlError,
+    )
+    try {
+      parsePostgresUrl('postgresql:///mydb?user=x&password=pw')
+    } catch (err) {
+      expect((err as PostgresUrlError).code).toBe('missing_host')
+    }
+
+    for (const override of [
+      'postgresql://reader:pw@db.example.com/analytics?host=evil.example.com',
+      'postgresql://reader:pw@db.example.com/analytics?hostaddr=192.0.2.1',
+      'postgresql://reader:pw@db.example.com/analytics?port=5433',
+    ]) {
+      try {
+        parsePostgresUrl(override)
+        expect.unreachable('expected unsupported_query_param')
+      } catch (err) {
+        expect(err).toBeInstanceOf(PostgresUrlError)
+        expect((err as PostgresUrlError).code).toBe('unsupported_query_param')
+      }
+    }
+  })
+
   it('never leaks pasted passwords or hosts into error messages', () => {
     const secretNeedle = 'TopSecretPassword999'
     const hostNeedle = 'secret-db.internal.example.com'
@@ -54,6 +92,8 @@ describe('parsePostgresUrl', () => {
       `postgresql://user:${secretNeedle}@${hostNeedle},other.example.com:5432/db`,
       `postgresql://user:${secretNeedle}@${hostNeedle}:5432/%ZZ`,
       `postgresql://user:${secretNeedle}@bad host name/db`,
+      `postgresql:///mydb?user=u&password=${secretNeedle}`,
+      `postgresql://u:${secretNeedle}@${hostNeedle}/db?host=other.example.com`,
     ]
 
     for (const raw of badCases) {
@@ -68,5 +108,11 @@ describe('parsePostgresUrl', () => {
       expect(msg).not.toContain(secretNeedle)
       expect(msg).not.toContain(hostNeedle)
     }
+  })
+
+  it('exposes the read-only role setup SQL with PostgreSQL 14 note', () => {
+    expect(POSTGRES_READ_ONLY_ROLE_SQL).toContain('REVOKE CREATE ON SCHEMA public FROM PUBLIC;')
+    expect(POSTGRES_READ_ONLY_ROLE_SQL).toContain('other non-owner roles')
+    expect(POSTGRES_READ_ONLY_ROLE_SQL).toContain('GRANT SELECT ON ALL TABLES IN SCHEMA public')
   })
 })

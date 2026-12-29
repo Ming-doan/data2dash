@@ -6,14 +6,14 @@ use std::{
 };
 
 use data2dash_protocol::sources::{
-    CanonicalType, DiscoverSummary, DiscoveredColumn, DiscoveredForeignKey, DiscoveredTable,
-    TableKind,
+    CanonicalType, ConnectorErrorCode, DiscoverSummary, DiscoveredColumn, DiscoveredForeignKey,
+    DiscoveredTable, TableKind,
 };
 use tokio_postgres::Transaction;
 
 use super::{
     PostgresConfig, TlsMode, require_password,
-    tls::{self, map_driver_error},
+    tls::{self, DEFAULT_CONNECT_TIMEOUT, map_driver_error},
     tls_disabled_warning, warnings,
 };
 use crate::connectors::{ConnectorContext, ConnectorError, DiscoverSink};
@@ -27,7 +27,16 @@ SELECT
     n.nspname AS schema_name,
     c.relname AS table_name,
     c.relkind::text AS relkind,
-    CASE WHEN c.reltuples >= 0 THEN c.reltuples::bigint ELSE NULL END AS row_estimate,
+    CASE
+        WHEN c.relkind = 'p' AND c.reltuples < 0 THEN (
+            SELECT SUM(GREATEST(ch.reltuples, 0))::bigint
+            FROM pg_inherits inh
+            JOIN pg_class ch ON ch.oid = inh.inhrelid
+            WHERE inh.inhparent = c.oid
+        )
+        WHEN c.reltuples >= 0 THEN c.reltuples::bigint
+        ELSE NULL
+    END AS row_estimate,
     obj_description(c.oid, 'pg_class') AS comment
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -86,15 +95,15 @@ pk_cols AS (
         u.ord::smallint AS pk_pos
     FROM pg_index i
     CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS u(attnum, ord)
-    WHERE i.indisprimary AND i.indisvalid
+    WHERE i.indisprimary AND i.indisvalid AND u.ord <= i.indnkeyatts
 ),
 indexed_cols AS (
     SELECT DISTINCT
         i.indrelid,
         u.attnum
     FROM pg_index i
-    CROSS JOIN LATERAL unnest(i.indkey) AS u(attnum)
-    WHERE i.indisvalid
+    CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS u(attnum, ord)
+    WHERE i.indisvalid AND u.ord <= i.indnkeyatts
 )
 SELECT
     c.oid AS table_oid,
@@ -127,6 +136,10 @@ WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
   )
   AND a.attnum > 0
   AND NOT a.attisdropped
+  AND (
+      has_table_privilege(current_user, c.oid, 'SELECT')
+      OR has_column_privilege(current_user, c.oid, a.attnum, 'SELECT')
+  )
 ORDER BY c.oid, a.attnum
 ";
 
@@ -148,6 +161,7 @@ CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS u(from_att
 JOIN pg_attribute fa ON fa.attrelid = con.conrelid AND fa.attnum = u.from_att
 JOIN pg_attribute ta ON ta.attrelid = con.confrelid AND ta.attnum = u.to_att
 WHERE con.contype = 'f'
+  AND con.conparentid = 0
   AND fn.nspname NOT IN ('pg_catalog', 'information_schema')
   AND fn.nspname NOT LIKE 'pg_toast%'
   AND fn.nspname NOT LIKE 'pg_temp%'
@@ -169,7 +183,8 @@ pub async fn discover(
     let cfg = PostgresConfig::parse(ctx.config)?;
     let password = require_password(ctx)?;
 
-    let mut conn = tls::connect(&cfg, password, &ctx.cancel).await?;
+    let deadline = tokio::time::Instant::now() + DISCOVER_TIMEOUT;
+    let mut conn = tls::connect(&cfg, password, &ctx.cancel, DEFAULT_CONNECT_TIMEOUT).await?;
     let cancel_handle = conn.cancel_handle.clone();
 
     let run = async {
@@ -189,6 +204,13 @@ pub async fn discover(
         () = ctx.cancel.cancelled() => {
             cancel_handle.cancel().await;
             return Err(ConnectorError::cancelled());
+        }
+        () = tokio::time::sleep_until(deadline) => {
+            cancel_handle.cancel().await;
+            return Err(ConnectorError::new(
+                ConnectorErrorCode::QueryTimeout,
+                "PostgreSQL catalog discovery timed out",
+            ));
         }
     };
 

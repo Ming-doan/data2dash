@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use super::{PostgresConfig, TlsMode};
 use crate::connectors::ConnectorError;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Returns `true` only for explicit loopback IP literals (`127.0.0.0/8`, `::1`) or `"localhost"`.
@@ -176,6 +176,7 @@ pub async fn connect(
     cfg: &PostgresConfig,
     password: &str,
     cancel: &CancellationToken,
+    timeout: Duration,
 ) -> Result<PostgresConnection, ConnectorError> {
     if cancel.is_cancelled() {
         return Err(ConnectorError::cancelled());
@@ -189,9 +190,18 @@ pub async fn connect(
         ));
     }
 
+    let effective_timeout = timeout.max(Duration::from_millis(1));
+    let deadline = tokio::time::Instant::now() + effective_timeout;
+
     let resolved_ips = tokio::select! {
         res = resolve_host(&cfg.host, cfg.port, require_loopback) => res?,
         () = cancel.cancelled() => return Err(ConnectorError::cancelled()),
+        () = tokio::time::sleep_until(deadline) => {
+            return Err(ConnectorError::new(
+                ConnectorErrorCode::NetworkUnreachable,
+                "timed out resolving PostgreSQL host",
+            ));
+        }
     };
 
     let mut pg_cfg = Config::new();
@@ -202,10 +212,9 @@ pub async fn connect(
         .host(&cfg.host)
         .port(cfg.port)
         .application_name("data2dash")
-        .connect_timeout(CONNECT_TIMEOUT);
+        .connect_timeout(effective_timeout);
 
     // Pin connection directly to verified resolved IP(s) so there is no second DNS lookup.
-    // When multiple IPs exist for a host, populate host and port entries for each address.
     if resolved_ips.len() == 1 {
         pg_cfg.hostaddr(resolved_ips[0]);
     } else {
@@ -215,7 +224,7 @@ pub async fn connect(
             .password(password)
             .dbname(&cfg.database)
             .application_name("data2dash")
-            .connect_timeout(CONNECT_TIMEOUT);
+            .connect_timeout(effective_timeout);
         for ip in resolved_ips {
             multi_cfg.host(&cfg.host);
             multi_cfg.hostaddr(ip);
@@ -231,8 +240,14 @@ pub async fn connect(
             let tls = MakeRustlsConnect::new(tls_cfg);
             let connect_fut = pg_cfg.connect(tls.clone());
             let (client, connection) = tokio::select! {
-                res = connect_fut => res.map_err(|err| map_driver_error(&err))?,
+                res = connect_fut => res.map_err(|err| map_connect_error(&err))?,
                 () = cancel.cancelled() => return Err(ConnectorError::cancelled()),
+                () = tokio::time::sleep_until(deadline) => {
+                    return Err(ConnectorError::new(
+                        ConnectorErrorCode::NetworkUnreachable,
+                        "timed out connecting to PostgreSQL server",
+                    ));
+                }
             };
             let cancel_handle = PgCancelHandle {
                 token: client.cancel_token(),
@@ -251,8 +266,14 @@ pub async fn connect(
             pg_cfg.ssl_mode(SslMode::Disable);
             let connect_fut = pg_cfg.connect(NoTls);
             let (client, connection) = tokio::select! {
-                res = connect_fut => res.map_err(|err| map_driver_error(&err))?,
+                res = connect_fut => res.map_err(|err| map_connect_error(&err))?,
                 () = cancel.cancelled() => return Err(ConnectorError::cancelled()),
+                () = tokio::time::sleep_until(deadline) => {
+                    return Err(ConnectorError::new(
+                        ConnectorErrorCode::NetworkUnreachable,
+                        "timed out connecting to PostgreSQL server",
+                    ));
+                }
             };
             let cancel_handle = PgCancelHandle {
                 token: client.cancel_token(),
@@ -291,7 +312,6 @@ pub async fn begin_read_only_tx<'a>(
         .await
         .map_err(|err| map_driver_error(&err))?;
 
-    // Verify UTF8 client encoding for parity with sqlguard.
     let enc_row = tx
         .query_one("SHOW client_encoding", &[])
         .await
@@ -307,8 +327,53 @@ pub async fn begin_read_only_tx<'a>(
     Ok(tx)
 }
 
-/// Maps any `tokio_postgres::Error` to a safe [`ConnectorError`] without echoing credentials or
-/// connection addresses.
+/// Maps connection-phase errors so socket/handshake timeouts report `NetworkUnreachable` rather
+/// than `QueryTimeout`, and never exposes credentials or addresses.
+pub fn map_connect_error(err: &tokio_postgres::Error) -> ConnectorError {
+    if let Some(db_err) = err.as_db_error() {
+        return match db_err.code().code() {
+            "28P01" | "28000" => {
+                ConnectorError::authentication_failed("authentication failed for PostgreSQL source")
+            }
+            "3D000" => ConnectorError::new(
+                ConnectorErrorCode::DatabaseNotFound,
+                "PostgreSQL database does not exist",
+            ),
+            "42501" => ConnectorError::new(
+                ConnectorErrorCode::PermissionDenied,
+                "permission denied by PostgreSQL",
+            ),
+            "53300" => ConnectorError::new(
+                ConnectorErrorCode::NetworkUnreachable,
+                "PostgreSQL server rejected connection due to connection limit",
+            ),
+            _ => ConnectorError::new(
+                ConnectorErrorCode::NetworkUnreachable,
+                "could not open PostgreSQL session",
+            ),
+        };
+    }
+
+    if has_tls_source(err) || err.to_string() == "error performing TLS handshake" {
+        return ConnectorError::new(
+            ConnectorErrorCode::TlsError,
+            "TLS handshake or certificate verification failed",
+        );
+    }
+
+    if err.to_string() == "authentication error" {
+        return ConnectorError::authentication_failed(
+            "authentication failed for PostgreSQL source",
+        );
+    }
+
+    ConnectorError::new(
+        ConnectorErrorCode::NetworkUnreachable,
+        "could not connect to PostgreSQL server",
+    )
+}
+
+/// Maps any `tokio_postgres::Error` during a session/query to a safe [`ConnectorError`].
 pub fn map_driver_error(err: &tokio_postgres::Error) -> ConnectorError {
     map_driver_error_with_sql(err, None)
 }
@@ -324,6 +389,7 @@ pub fn map_driver_error_with_sql(err: &tokio_postgres::Error, sql: Option<&str>)
             char_offset_to_position(text, pos)
         });
 
+        let query_msg = sql.map(|_| sanitize_db_message(db_err.message()));
         let mut mapped = match state {
             "28P01" | "28000" => {
                 ConnectorError::authentication_failed("authentication failed for PostgreSQL source")
@@ -334,7 +400,7 @@ pub fn map_driver_error_with_sql(err: &tokio_postgres::Error, sql: Option<&str>)
             ),
             "42P01" | "3F000" => ConnectorError::new(
                 ConnectorErrorCode::TableNotFound,
-                "requested schema or table does not exist",
+                query_msg.unwrap_or_else(|| "requested schema or table does not exist".to_owned()),
             ),
             "42501" => ConnectorError::new(
                 ConnectorErrorCode::PermissionDenied,
@@ -357,9 +423,9 @@ pub fn map_driver_error_with_sql(err: &tokio_postgres::Error, sql: Option<&str>)
                 ConnectorErrorCode::NetworkUnreachable,
                 "PostgreSQL server rejected connection due to connection limit",
             ),
-            s if s.starts_with("42") => ConnectorError::new(
+            s if s.starts_with("42") || s.starts_with("22") => ConnectorError::new(
                 ConnectorErrorCode::SyntaxError,
-                "SQL error reported by PostgreSQL",
+                query_msg.unwrap_or_else(|| "SQL error reported by PostgreSQL".to_owned()),
             ),
             s if s.starts_with("08") => ConnectorError::new(
                 ConnectorErrorCode::NetworkUnreachable,
@@ -407,6 +473,19 @@ pub fn map_driver_error_with_sql(err: &tokio_postgres::Error, sql: Option<&str>)
         ConnectorErrorCode::Internal,
         "unexpected PostgreSQL driver error",
     )
+}
+
+fn sanitize_db_message(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(300)
+        .collect();
+    if cleaned.trim().is_empty() {
+        "SQL error reported by PostgreSQL".to_owned()
+    } else {
+        cleaned
+    }
 }
 
 fn has_tls_source(err: &(dyn std::error::Error + 'static)) -> bool {

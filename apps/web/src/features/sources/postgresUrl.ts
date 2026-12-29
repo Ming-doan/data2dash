@@ -23,6 +23,7 @@ export type PostgresUrlErrorCode =
   | 'invalid_port'
   | 'missing_username'
   | 'unsupported_sslmode'
+  | 'unsupported_query_param'
 
 export class PostgresUrlError extends Error {
   readonly code: PostgresUrlErrorCode
@@ -43,8 +44,8 @@ function safeDecode(raw: string): string {
   }
 }
 
-function parseSslMode(raw: string | null): PostgresTlsMode {
-  if (raw === null || raw === '') {
+function parseSslMode(raw: string | undefined): PostgresTlsMode {
+  if (raw === undefined || raw === '') {
     return 'require'
   }
   switch (raw.toLowerCase()) {
@@ -75,8 +76,7 @@ function parseAuthorityPort(authority: string): number | undefined {
     if (!rest.startsWith(':')) {
       throw new PostgresUrlError('invalid_url', 'Invalid authority in connection URL')
     }
-    const portStr = rest.slice(1)
-    return parsePortText(portStr)
+    return parsePortText(rest.slice(1))
   }
   const colonIdx = hostPort.indexOf(':')
   if (colonIdx < 0) return undefined
@@ -95,6 +95,25 @@ function parsePortText(raw: string): number {
     throw new PostgresUrlError('invalid_port', 'Port must be a number between 1 and 65535')
   }
   return port
+}
+
+/**
+ * Decodes raw URI query parameters using `decodeURIComponent` once (matching libpq URI semantics,
+ * where `+` stays literal `+` and `%25` is not double-decoded).
+ */
+function parseRawQueryParams(rawQuery: string): Map<string, string> {
+  const map = new Map<string, string>()
+  if (rawQuery.length === 0) return map
+  for (const part of rawQuery.split('&')) {
+    if (part.length === 0) continue
+    const eqIdx = part.indexOf('=')
+    const rawKey = eqIdx >= 0 ? part.slice(0, eqIdx) : part
+    const rawVal = eqIdx >= 0 ? part.slice(eqIdx + 1) : ''
+    const key = safeDecode(rawKey)
+    const val = safeDecode(rawVal)
+    map.set(key, val)
+  }
+  return map
 }
 
 /**
@@ -126,22 +145,41 @@ export function parsePostgresUrl(rawInput: string): ParsedPostgresUrl {
   const restAfterScheme = trimmed.slice(schemeMatch[0].length)
   const authorityEnd = restAfterScheme.search(/[/?#]/)
   const rawAuthority = authorityEnd >= 0 ? restAfterScheme.slice(0, authorityEnd) : restAfterScheme
+
+  if (rawAuthority.length === 0) {
+    throw new PostgresUrlError('missing_host', 'Connection URL is missing a host')
+  }
+  if (rawAuthority.includes(',')) {
+    throw new PostgresUrlError(
+      'multiple_hosts',
+      'Multiple hosts in a connection URL are not supported',
+    )
+  }
+
   const explicitPort = parseAuthorityPort(rawAuthority)
 
-  // Replace the scheme with `http://` for standard WHATWG URL parsing without throwing raw input.
+  // Extract raw query string before WHATWG URL parsing so `+` and `%25` are decoded once.
+  const withoutFragment = restAfterScheme.split('#', 1)[0] ?? ''
+  const qIdx = withoutFragment.indexOf('?')
+  const rawQuery = qIdx >= 0 ? withoutFragment.slice(qIdx + 1) : ''
+  const queryParams = parseRawQueryParams(rawQuery)
+
+  for (const rejected of ['host', 'hostaddr', 'port']) {
+    if (queryParams.has(rejected)) {
+      throw new PostgresUrlError(
+        'unsupported_query_param',
+        'Host and port must appear in the connection URL authority, not as query parameters',
+      )
+    }
+  }
+
+  // Replace the scheme with `http://` for authority/path parsing without throwing raw input.
   const normalizedForUrl = `http://${restAfterScheme}`
   let parsed: URL
   try {
     parsed = new URL(normalizedForUrl)
   } catch {
     throw new PostgresUrlError('invalid_url', 'Invalid PostgreSQL connection URL')
-  }
-
-  if (rawAuthority.includes(',')) {
-    throw new PostgresUrlError(
-      'multiple_hosts',
-      'Multiple hosts in a connection URL are not supported',
-    )
   }
 
   const hostRaw = parsed.hostname
@@ -151,22 +189,29 @@ export function parsePostgresUrl(rawInput: string): ParsedPostgresUrl {
   }
 
   const port = explicitPort ?? 5432
-  const usernameParam = parsed.searchParams.get('user')
-  const username = safeDecode(usernameParam ?? parsed.username).trim()
+  const usernameParam = queryParams.get('user')
+  const username = (
+    usernameParam !== undefined ? usernameParam : safeDecode(parsed.username)
+  ).trim()
   if (username.length === 0) {
     throw new PostgresUrlError('missing_username', 'Connection URL is missing a username')
   }
 
-  const passwordParam = parsed.searchParams.get('password')
-  const rawPassword = passwordParam !== null ? passwordParam : parsed.password
-  const password = rawPassword.length > 0 ? safeDecode(rawPassword) : undefined
+  const passwordParam = queryParams.get('password')
+  const rawAuthorityPassword = parsed.password.length > 0 ? safeDecode(parsed.password) : undefined
+  const password =
+    passwordParam !== undefined
+      ? passwordParam.length > 0
+        ? passwordParam
+        : undefined
+      : rawAuthorityPassword
 
   const pathDb = parsed.pathname.replace(/^\/+/, '')
-  const dbnameParam = parsed.searchParams.get('dbname')
-  const databaseRaw = dbnameParam !== null ? dbnameParam : pathDb
-  const database = databaseRaw.length > 0 ? safeDecode(databaseRaw).trim() : username || 'postgres'
+  const dbnameParam = queryParams.get('dbname')
+  const databaseRaw = dbnameParam !== undefined ? dbnameParam : safeDecode(pathDb)
+  const database = databaseRaw.trim().length > 0 ? databaseRaw.trim() : username || 'postgres'
 
-  const tls_mode = parseSslMode(parsed.searchParams.get('sslmode'))
+  const tls_mode = parseSslMode(queryParams.get('sslmode'))
 
   const secrets: { password?: string } = {}
   if (password !== undefined) {

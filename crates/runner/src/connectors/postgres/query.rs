@@ -1,6 +1,6 @@
 //! Read-only preview pagination and SQL-guarded streaming query execution for PostgreSQL.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use data2dash_protocol::sources::{ConnectorErrorCode, ErrorPosition};
 use data2dash_sqlguard::{Dialect, ErrorCode as GuardErrorCode, GuardError};
@@ -9,20 +9,22 @@ use tokio_postgres::{Statement, Transaction, types::ToSql};
 
 use super::{
     PostgresConfig, require_password,
-    tls::{self, map_driver_error_with_sql},
+    tls::{self, DEFAULT_CONNECT_TIMEOUT, map_driver_error_with_sql},
     types::{
         BoundParam, canonical_type_for, decode_row_cells, estimate_cell_bytes,
         is_directly_decodable,
     },
 };
 use crate::connectors::{
-    CellValue, ConnectorContext, ConnectorError, MAX_PREVIEW_OFFSET, PageCursor, PreviewPage,
-    PreviewRequest, QueryChunk, QueryRequest, QuerySummary, ResultColumn, SortDirection,
-    TruncationReason,
+    CellValue, ConnectorContext, ConnectorError, DEFAULT_QUERY_MAX_BYTES, MAX_PREVIEW_OFFSET,
+    PageCursor, PreviewPage, PreviewRequest, QueryChunk, QueryRequest, QuerySummary, ResultColumn,
+    SortDirection, TruncationReason,
 };
 
 const PORTAL_BATCH_SIZE: usize = 256;
 const CHUNK_ROWS: usize = 256;
+const CHUNK_BYTES: usize = 64 * 1024;
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
@@ -53,18 +55,29 @@ pub async fn preview_page(
     };
     let page_size = req.clamped_page_size();
 
-    let mut conn = tls::connect(&cfg, password, &ctx.cancel).await?;
+    let deadline = tokio::time::Instant::now() + PREVIEW_TIMEOUT;
+    let connect_budget = DEFAULT_CONNECT_TIMEOUT.min(PREVIEW_TIMEOUT);
+    let mut conn = tls::connect(&cfg, password, &ctx.cancel, connect_budget).await?;
     let cancel_handle = conn.cancel_handle.clone();
 
     let run = async {
-        let tx =
-            tls::begin_read_only_tx(&mut conn.client, std::time::Duration::from_secs(30)).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let tx = tls::begin_read_only_tx(&mut conn.client, remaining).await?;
 
         let meta_row = tx
             .query_opt(
                 "SELECT c.oid,
                         current_database(),
-                        CASE WHEN c.reltuples >= 0 THEN c.reltuples::bigint ELSE NULL END
+                        CASE
+                            WHEN c.relkind = 'p' AND c.reltuples < 0 THEN (
+                                SELECT SUM(GREATEST(ch.reltuples, 0))::bigint
+                                FROM pg_inherits inh
+                                JOIN pg_class ch ON ch.oid = inh.inhrelid
+                                WHERE inh.inhparent = c.oid
+                            )
+                            WHEN c.reltuples >= 0 THEN c.reltuples::bigint
+                            ELSE NULL
+                        END
                  FROM pg_class c
                  JOIN pg_namespace n ON n.oid = c.relnamespace
                  WHERE n.nspname = $1
@@ -93,11 +106,19 @@ pub async fn preview_page(
             .get::<_, Option<i64>>(2)
             .and_then(|v| u64::try_from(v).ok());
 
+        // Respect column-level SELECT grants so preview succeeds when the role only reads a subset
+        // of columns.
         let col_rows = tx
             .query(
                 "SELECT a.attname, format_type(a.atttypid, a.atttypmod)
                  FROM pg_attribute a
-                 WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+                 WHERE a.attrelid = $1
+                   AND a.attnum > 0
+                   AND NOT a.attisdropped
+                   AND (
+                       has_table_privilege(current_user, $1, 'SELECT')
+                       OR has_column_privilege(current_user, $1, a.attnum, 'SELECT')
+                   )
                  ORDER BY a.attnum",
                 &[&table_oid],
             )
@@ -106,7 +127,7 @@ pub async fn preview_page(
 
         if col_rows.is_empty() {
             return Err(ConnectorError::new(
-                ConnectorErrorCode::TableNotFound,
+                ConnectorErrorCode::PermissionDenied,
                 "table has no selectable columns",
             ));
         }
@@ -115,7 +136,7 @@ pub async fn preview_page(
         for sort in &req.sort {
             if !col_names.iter().any(|name| name == &sort.column) {
                 return Err(ConnectorError::invalid_config(
-                    "sort column does not exist on table",
+                    "sort column is not selectable on table",
                 ));
             }
         }
@@ -126,15 +147,23 @@ pub async fn preview_page(
                  FROM pg_index i
                  CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS u(attnum, ord)
                  JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = u.attnum
-                 WHERE i.indrelid = $1 AND i.indisprimary AND i.indisvalid
+                 WHERE i.indrelid = $1
+                   AND i.indisprimary
+                   AND i.indisvalid
+                   AND u.ord <= i.indnkeyatts
+                   AND (
+                       has_table_privilege(current_user, $1, 'SELECT')
+                       OR has_column_privilege(current_user, $1, a.attnum, 'SELECT')
+                   )
                  ORDER BY u.ord",
                 &[&table_oid],
             )
             .await
             .map_err(|err| map_driver_error_with_sql(&err, None))?;
 
+        let pk_cols: Vec<String> = pk_rows.iter().map(|r| r.get(0)).collect();
         let order_clause = if !req.sort.is_empty() {
-            let parts: Vec<String> = req
+            let mut parts: Vec<String> = req
                 .sort
                 .iter()
                 .map(|s| {
@@ -145,20 +174,26 @@ pub async fn preview_page(
                     format!("{} {dir}", quote_ident(&s.column))
                 })
                 .collect();
+            for pk_col in &pk_cols {
+                if !req.sort.iter().any(|s| &s.column == pk_col) {
+                    parts.push(format!("{} ASC", quote_ident(pk_col)));
+                }
+            }
             format!(" ORDER BY {}", parts.join(", "))
-        } else if !pk_rows.is_empty() {
-            let parts: Vec<String> = pk_rows
+        } else if !pk_cols.is_empty() {
+            let parts: Vec<String> = pk_cols
                 .iter()
-                .map(|r| format!("{} ASC", quote_ident(r.get(0))))
+                .map(|c| format!("{} ASC", quote_ident(c)))
                 .collect();
             format!(" ORDER BY {}", parts.join(", "))
         } else {
             String::new()
         };
 
-        // First probe column types with LIMIT 0 so unknown types can be cast via ::text.
+        let probe_cols: Vec<String> = col_names.iter().map(|c| quote_ident(c)).collect();
         let probe_sql = format!(
-            "SELECT * FROM {}.{} LIMIT 0",
+            "SELECT {} FROM {}.{} LIMIT 0",
+            probe_cols.join(", "),
             quote_ident(&req.table.schema_name),
             quote_ident(&req.table.name)
         );
@@ -212,14 +247,30 @@ pub async fn preview_page(
             .await
             .map_err(|err| map_driver_error_with_sql(&err, Some(&page_sql)))?;
 
-        let has_more = raw_rows.len() > page_size as usize;
+        let has_more_rows = raw_rows.len() > page_size as usize;
         let mut rows = Vec::with_capacity(raw_rows.len().min(page_size as usize));
+        let mut total_bytes = 0usize;
+        let mut stopped_by_bytes = false;
+
         for row in raw_rows.into_iter().take(page_size as usize) {
-            rows.push(decode_row_cells(&row)?);
+            let cells = decode_row_cells(&row)?;
+            let row_bytes: usize = cells.iter().map(estimate_cell_bytes).sum();
+            if total_bytes.saturating_add(row_bytes) > DEFAULT_QUERY_MAX_BYTES {
+                if rows.is_empty() {
+                    return Err(ConnectorError::invalid_config(
+                        "preview row exceeds maximum allowed byte size",
+                    ));
+                }
+                stopped_by_bytes = true;
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(row_bytes);
+            rows.push(cells);
         }
 
         let next_offset = offset + rows.len() as u64;
-        let next_cursor = (has_more && next_offset <= MAX_PREVIEW_OFFSET)
+        let next_cursor = ((has_more_rows || stopped_by_bytes)
+            && next_offset <= MAX_PREVIEW_OFFSET)
             .then_some(PageCursor::Offset(next_offset));
 
         let _ = tx.rollback().await;
@@ -237,6 +288,13 @@ pub async fn preview_page(
         () = ctx.cancel.cancelled() => {
             cancel_handle.cancel().await;
             Err(ConnectorError::cancelled())
+        }
+        () = tokio::time::sleep_until(deadline) => {
+            cancel_handle.cancel().await;
+            Err(ConnectorError::new(
+                ConnectorErrorCode::QueryTimeout,
+                "PostgreSQL preview exceeded timeout",
+            ))
         }
     }
 }
@@ -256,12 +314,20 @@ pub async fn run_query(
     let timeout = req.limits.clamped_timeout();
     let started = Instant::now();
     let deadline = tokio::time::Instant::from_std(started) + timeout;
+    let connect_budget = DEFAULT_CONNECT_TIMEOUT.min(timeout);
 
-    let mut conn = tls::connect(&cfg, password, &ctx.cancel).await?;
+    let mut conn = tls::connect(&cfg, password, &ctx.cancel, connect_budget).await?;
     let cancel_handle = conn.cancel_handle.clone();
 
     let run = async {
-        let db_tx = tls::begin_read_only_tx(&mut conn.client, timeout).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ConnectorError::new(
+                ConnectorErrorCode::QueryTimeout,
+                "PostgreSQL query exceeded timeout",
+            ));
+        }
+        let db_tx = tls::begin_read_only_tx(&mut conn.client, remaining).await?;
 
         let (stmt, result_columns) = prepare_checked_query(&db_tx, &checked_sql).await?;
 
@@ -289,6 +355,7 @@ pub async fn run_query(
         let mut truncated = None;
         let mut sent_columns = false;
         let mut pending_rows: Vec<Vec<CellValue>> = Vec::with_capacity(CHUNK_ROWS);
+        let mut pending_bytes = 0usize;
 
         'stream: loop {
             let remaining_rows = req.limits.max_rows.saturating_sub(row_count as usize);
@@ -316,19 +383,18 @@ pub async fn run_query(
             let fetched = batch.len();
             for row in batch {
                 let cells = decode_row_cells(&row)?;
-                let row_bytes: u64 = cells.iter().map(|c| estimate_cell_bytes(c) as u64).sum();
-                if row_count > 0
-                    && bytes_sent.saturating_add(row_bytes) > req.limits.max_bytes as u64
-                {
+                let row_bytes = cells.iter().map(estimate_cell_bytes).sum::<usize>();
+                if bytes_sent.saturating_add(row_bytes as u64) > req.limits.max_bytes as u64 {
                     truncated = Some(TruncationReason::ByteLimit);
                     break 'stream;
                 }
 
-                bytes_sent = bytes_sent.saturating_add(row_bytes);
+                bytes_sent = bytes_sent.saturating_add(row_bytes as u64);
                 row_count += 1;
+                pending_bytes = pending_bytes.saturating_add(row_bytes);
                 pending_rows.push(cells);
 
-                if pending_rows.len() >= CHUNK_ROWS {
+                if pending_rows.len() >= CHUNK_ROWS || pending_bytes >= CHUNK_BYTES {
                     let chunk_cols = if sent_columns {
                         None
                     } else {
@@ -339,13 +405,13 @@ pub async fn run_query(
                         columns: chunk_cols,
                         rows: std::mem::take(&mut pending_rows),
                     };
+                    pending_bytes = 0;
                     if tx_out.send(chunk).await.is_err() {
                         return Err(ConnectorError::cancelled());
                     }
                 }
 
                 if row_count >= req.limits.max_rows as u64 {
-                    // Check whether one more row remains before deciding truncation.
                     let probe = db_tx
                         .query_portal(&portal, 1)
                         .await

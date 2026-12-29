@@ -22,6 +22,9 @@ use uuid::Uuid;
 use super::tls::map_driver_error;
 use crate::connectors::{CellValue, ConnectorError, QueryParam};
 
+const UNIX_EPOCH_PG_OFFSET_DAYS: i64 = 10_957;
+const USECS_PER_DAY: i64 = 86_400_000_000;
+
 #[must_use]
 pub fn canonical_type_for(ty: &Type) -> CanonicalType {
     match ty.kind() {
@@ -50,7 +53,7 @@ pub fn canonical_type_for(ty: &Type) -> CanonicalType {
 }
 
 /// Returns `true` when we have an exact binary decoder for `ty`; otherwise the caller casts the
-/// column to `::text` on the PostgreSQL side so unknown/extension/composite types arrive as text.
+/// column to `::text` on the PostgreSQL side so unknown/locale-sensitive types arrive as text.
 #[must_use]
 pub fn is_directly_decodable(ty: &Type) -> bool {
     match ty.kind() {
@@ -87,10 +90,8 @@ pub fn is_directly_decodable(ty: &Type) -> bool {
                     | Type::INET
                     | Type::CIDR
                     | Type::MACADDR
-                    | Type::INTERVAL
                     | Type::BIT
                     | Type::VARBIT
-                    | Type::MONEY
             ) || matches!(ty.name(), "citext" | "macaddr8")
         }
     }
@@ -154,19 +155,27 @@ fn decode_value(ty: &Type, raw: &[u8]) -> Result<CellValue, Box<dyn StdError + S
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::XML | Type::UNKNOWN => {
             Ok(CellValue::Text(String::from_sql(ty, raw)?))
         }
-        Type::DATE => Ok(CellValue::Date(decode_date(ty, raw)?)),
-        Type::TIME => Ok(CellValue::Time(decode_time(ty, raw)?)),
+        Type::DATE => Ok(CellValue::Date(decode_date(raw)?)),
+        Type::TIME => Ok(CellValue::Time(decode_time(raw)?)),
         Type::TIMETZ => Ok(CellValue::Time(decode_timetz(raw)?)),
-        Type::TIMESTAMP => Ok(CellValue::Timestamp(decode_timestamp(ty, raw)?)),
-        Type::TIMESTAMPTZ => Ok(CellValue::TimestampTz(decode_timestamptz(ty, raw)?)),
+        Type::TIMESTAMP => Ok(CellValue::Timestamp(decode_timestamp(raw)?)),
+        Type::TIMESTAMPTZ => Ok(CellValue::TimestampTz(decode_timestamptz(raw)?)),
         Type::UUID => Ok(CellValue::Uuid(Uuid::from_sql(ty, raw)?)),
-        Type::JSON | Type::JSONB => Ok(CellValue::Json(Value::from_sql(ty, raw)?)),
+        Type::JSON => {
+            let text = std::str::from_utf8(raw)?.to_owned();
+            Ok(CellValue::JsonRaw(text))
+        }
+        Type::JSONB => {
+            if raw.first() != Some(&1) {
+                return Err("unsupported jsonb binary format version".into());
+            }
+            let text = std::str::from_utf8(&raw[1..])?.to_owned();
+            Ok(CellValue::JsonRaw(text))
+        }
         Type::BYTEA => Ok(CellValue::Bytes(Vec::<u8>::from_sql(ty, raw)?)),
         Type::INET | Type::CIDR => Ok(CellValue::Text(decode_inet(raw, *ty == Type::CIDR)?)),
         Type::MACADDR => Ok(CellValue::Text(decode_mac(raw, 6)?)),
-        Type::INTERVAL => Ok(CellValue::Text(decode_interval(raw)?)),
         Type::BIT | Type::VARBIT => Ok(CellValue::Text(decode_bit(raw)?)),
-        Type::MONEY => Ok(CellValue::Text(decode_money(raw)?)),
         _ if ty.name() == "citext" => Ok(CellValue::Text(std::str::from_utf8(raw)?.to_owned())),
         _ if ty.name() == "macaddr8" => Ok(CellValue::Text(decode_mac(raw, 8)?)),
         _ => match std::str::from_utf8(raw) {
@@ -249,49 +258,74 @@ pub fn decode_numeric(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Se
     Ok(out)
 }
 
-fn decode_date(ty: &Type, raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
-    if raw.len() == 4 {
-        let days = i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        if days == i32::MAX {
-            return Ok("infinity".to_owned());
-        }
-        if days == i32::MIN {
-            return Ok("-infinity".to_owned());
-        }
-    }
-    let date = Date::from_sql(ty, raw)?;
-    Ok(format!(
-        "{:04}-{:02}-{:02}",
-        date.year(),
-        u8::from(date.month()),
-        date.day()
-    ))
+/// Converts days since the Unix epoch (`1970-01-01`) into proleptic Gregorian `(year, month, day)`.
+/// Astronomical year `0` corresponds to `1 BC`, `-1` to `2 BC`, and so on.
+fn civil_from_unix_days(unix_days: i64) -> (i64, u8, u8) {
+    let z = unix_days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u8, d as u8)
 }
 
-fn decode_time(ty: &Type, raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
-    let time = Time::from_sql(ty, raw)?;
-    Ok(format_time(time))
-}
-
-fn format_time(time: Time) -> String {
-    let micros = time.microsecond();
-    if micros == 0 {
-        format!(
-            "{:02}:{:02}:{:02}",
-            time.hour(),
-            time.minute(),
-            time.second()
-        )
+fn format_civil_date(year: i64, month: u8, day: u8) -> (String, bool) {
+    if year <= 0 {
+        let bc_year = 1 - year;
+        (format!("{bc_year:04}-{month:02}-{day:02}"), true)
     } else {
-        let base = format!(
-            "{:02}:{:02}:{:02}.{:06}",
-            time.hour(),
-            time.minute(),
-            time.second(),
-            micros
-        );
-        base.trim_end_matches('0').to_owned()
+        (format!("{year:04}-{month:02}-{day:02}"), false)
     }
+}
+
+fn format_time_usecs(usecs: i64) -> Result<String, Box<dyn StdError + Sync + Send>> {
+    if !(0..=USECS_PER_DAY).contains(&usecs) {
+        return Err("time microseconds out of range".into());
+    }
+    let total_secs = usecs / 1_000_000;
+    let micros = (usecs % 1_000_000) as u32;
+    let hour = total_secs / 3600;
+    let minute = (total_secs % 3600) / 60;
+    let second = total_secs % 60;
+    if micros == 0 {
+        Ok(format!("{hour:02}:{minute:02}:{second:02}"))
+    } else {
+        let base = format!("{hour:02}:{minute:02}:{second:02}.{micros:06}");
+        Ok(base.trim_end_matches('0').to_owned())
+    }
+}
+
+fn decode_date(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
+    if raw.len() != 4 {
+        return Err("invalid date payload".into());
+    }
+    let pg_days = i32::from_be_bytes(raw.try_into()?);
+    if pg_days == i32::MAX {
+        return Ok("infinity".to_owned());
+    }
+    if pg_days == i32::MIN {
+        return Ok("-infinity".to_owned());
+    }
+    let (year, month, day) = civil_from_unix_days(i64::from(pg_days) + UNIX_EPOCH_PG_OFFSET_DAYS);
+    let (date, is_bc) = format_civil_date(year, month, day);
+    if is_bc {
+        Ok(format!("{date} BC"))
+    } else {
+        Ok(date)
+    }
+}
+
+fn decode_time(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
+    if raw.len() != 8 {
+        return Err("invalid time payload".into());
+    }
+    let usecs = i64::from_be_bytes(raw.try_into()?);
+    format_time_usecs(usecs)
 }
 
 fn decode_timetz(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
@@ -300,71 +334,54 @@ fn decode_timetz(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> 
     }
     let usecs = i64::from_be_bytes(raw[0..8].try_into()?);
     let zone_west_secs = i32::from_be_bytes(raw[8..12].try_into()?);
-    if !(0..86_400_000_000).contains(&usecs) {
-        return Err("timetz microseconds out of range".into());
-    }
-    let total_secs = (usecs / 1_000_000) as u8_or_u32::Type;
-    let _ = total_secs;
-    let secs_of_day = (usecs / 1_000_000) as u32;
-    let micros = (usecs % 1_000_000) as u32;
-    let hour = (secs_of_day / 3600) as u8;
-    let minute = ((secs_of_day % 3600) / 60) as u8;
-    let second = (secs_of_day % 60) as u8;
-    let time = Time::from_hms_micro(hour, minute, second, micros)?;
+    let time_str = format_time_usecs(usecs)?;
 
     // PostgreSQL stores tz offset as seconds west of UTC; ISO 8601 uses east of UTC.
-    let east_secs = -zone_west_secs;
+    let east_secs = -i64::from(zone_west_secs);
     let sign = if east_secs >= 0 { '+' } else { '-' };
     let abs = east_secs.unsigned_abs();
     let tz_h = abs / 3600;
     let tz_m = (abs % 3600) / 60;
     let tz_s = abs % 60;
     if tz_s == 0 {
-        Ok(format!("{}{sign}{tz_h:02}:{tz_m:02}", format_time(time)))
+        Ok(format!("{time_str}{sign}{tz_h:02}:{tz_m:02}"))
     } else {
-        Ok(format!(
-            "{}{sign}{tz_h:02}:{tz_m:02}:{tz_s:02}",
-            format_time(time)
-        ))
+        Ok(format!("{time_str}{sign}{tz_h:02}:{tz_m:02}:{tz_s:02}"))
     }
 }
 
-mod u8_or_u32 {
-    pub type Type = u32;
+fn decode_timestamp_parts(
+    raw: &[u8],
+    suffix: &str,
+) -> Result<String, Box<dyn StdError + Sync + Send>> {
+    if raw.len() != 8 {
+        return Err("invalid timestamp payload".into());
+    }
+    let usecs = i64::from_be_bytes(raw.try_into()?);
+    if usecs == i64::MAX {
+        return Ok("infinity".to_owned());
+    }
+    if usecs == i64::MIN {
+        return Ok("-infinity".to_owned());
+    }
+    let pg_days = usecs.div_euclid(USECS_PER_DAY);
+    let time_usecs = usecs.rem_euclid(USECS_PER_DAY);
+    let (year, month, day) = civil_from_unix_days(pg_days + UNIX_EPOCH_PG_OFFSET_DAYS);
+    let (date, is_bc) = format_civil_date(year, month, day);
+    let time = format_time_usecs(time_usecs)?;
+    if is_bc {
+        Ok(format!("{date}T{time}{suffix} BC"))
+    } else {
+        Ok(format!("{date}T{time}{suffix}"))
+    }
 }
 
-fn decode_timestamp(ty: &Type, raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
-    if raw.len() == 8 {
-        let usecs = i64::from_be_bytes(raw.try_into()?);
-        if usecs == i64::MAX {
-            return Ok("infinity".to_owned());
-        }
-        if usecs == i64::MIN {
-            return Ok("-infinity".to_owned());
-        }
-    }
-    let dt = PrimitiveDateTime::from_sql(ty, raw)?;
-    Ok(format!(
-        "{:04}-{:02}-{:02}T{}",
-        dt.year(),
-        u8::from(dt.month()),
-        dt.day(),
-        format_time(dt.time())
-    ))
+fn decode_timestamp(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
+    decode_timestamp_parts(raw, "")
 }
 
-fn decode_timestamptz(ty: &Type, raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
-    if raw.len() == 8 {
-        let usecs = i64::from_be_bytes(raw.try_into()?);
-        if usecs == i64::MAX {
-            return Ok("infinity".to_owned());
-        }
-        if usecs == i64::MIN {
-            return Ok("-infinity".to_owned());
-        }
-    }
-    let dt = OffsetDateTime::from_sql(ty, raw)?;
-    Ok(dt.format(&Rfc3339)?)
+fn decode_timestamptz(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
+    decode_timestamp_parts(raw, "Z")
 }
 
 fn decode_inet(raw: &[u8], is_cidr: bool) -> Result<String, Box<dyn StdError + Sync + Send>> {
@@ -406,16 +423,6 @@ fn decode_mac(raw: &[u8], expected: usize) -> Result<String, Box<dyn StdError + 
     Ok(parts.join(":"))
 }
 
-fn decode_interval(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
-    if raw.len() != 16 {
-        return Err("invalid interval payload".into());
-    }
-    let usecs = i64::from_be_bytes(raw[0..8].try_into()?);
-    let days = i32::from_be_bytes(raw[8..12].try_into()?);
-    let months = i32::from_be_bytes(raw[12..16].try_into()?);
-    Ok(format!("{months} mons {days} days {usecs} us"))
-}
-
 fn decode_bit(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
     if raw.len() < 4 {
         return Err("invalid bit string".into());
@@ -436,16 +443,6 @@ fn decode_bit(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
         out.push(if bit == 1 { '1' } else { '0' });
     }
     Ok(out)
-}
-
-fn decode_money(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
-    if raw.len() != 8 {
-        return Err("invalid money payload".into());
-    }
-    let cents = i64::from_be_bytes(raw.try_into()?);
-    let sign = if cents < 0 { "-" } else { "" };
-    let abs = cents.unsigned_abs();
-    Ok(format!("{sign}{}.{:02}", abs / 100, abs % 100))
 }
 
 fn decode_array(elem_ty: &Type, raw: &[u8]) -> Result<CellValue, Box<dyn StdError + Sync + Send>> {
@@ -585,9 +582,14 @@ impl ToSql for BoundParam<'_> {
                 Type::TIMESTAMP => {
                     PrimitiveDateTime::parse(s.trim(), &Iso8601::DATE_TIME)?.to_sql(ty, out)
                 }
-                Type::JSON | Type::JSONB => {
-                    let v: Value = serde_json::from_str(s)?;
-                    v.to_sql(ty, out)
+                Type::JSON => {
+                    out.extend_from_slice(s.as_bytes());
+                    Ok(IsNull::No)
+                }
+                Type::JSONB => {
+                    out.extend_from_slice(&[1u8]);
+                    out.extend_from_slice(s.as_bytes());
+                    Ok(IsNull::No)
                 }
                 Type::NUMERIC => encode_numeric_from_str(s.trim(), out),
                 Type::INT8 => s.trim().parse::<i64>()?.to_sql(ty, out),
@@ -683,7 +685,6 @@ fn encode_numeric_from_str(
         }
     }
 
-    // Trim leading zero groups when integer part is empty, and trailing zero groups.
     let mut weight: i16 = if !int_groups.is_empty() {
         (int_groups.len() as i16) - 1
     } else {
@@ -730,7 +731,8 @@ pub fn estimate_cell_bytes(cell: &CellValue) -> usize {
         | CellValue::Date(s)
         | CellValue::Time(s)
         | CellValue::Timestamp(s)
-        | CellValue::TimestampTz(s) => s.len() + 2,
+        | CellValue::TimestampTz(s)
+        | CellValue::JsonRaw(s) => s.len() + 2,
         CellValue::Uuid(_) => 38,
         CellValue::Json(v) => serde_json::to_string(v).map(|s| s.len()).unwrap_or(16),
         CellValue::Bytes(b) => b.len().div_ceil(3) * 4 + 2,
