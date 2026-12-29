@@ -8,13 +8,53 @@ use std::{
     process::Command,
 };
 
+/// The file that marks a data folder as ours. The image has it too, so Docker copies it into
+/// each new volume.
+pub const MARKER: &str = ".data2dash-runner";
+const MARKER_TEXT: &str = "This folder belongs to a Data2Dash runner. Do not delete this file.\n";
+
 /// Errors initializing or repairing the data folder layout.
 #[derive(Debug, thiserror::Error)]
 pub enum LayoutError {
+    #[error(
+        "{} has files that do not belong to a Data2Dash runner. Nothing was changed. Use a new \
+         or empty folder",
+        .0.display()
+    )]
+    Foreign(PathBuf),
     #[error("cannot prepare directory {}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
     #[error("layout helper {} failed: {message}", helper.display())]
     Helper { helper: PathBuf, message: String },
+}
+
+/// Checks that `root` is new, empty or marked, before anything in it is changed.
+pub fn check_owned(root: &Path) -> Result<(), LayoutError> {
+    if fs::symlink_metadata(root.join(MARKER)).is_ok_and(|file| file.is_file()) {
+        return Ok(());
+    }
+    let failed = |source| LayoutError::Io {
+        path: root.to_owned(),
+        source,
+    };
+    match fs::read_dir(root) {
+        Ok(mut entries) => match entries.next() {
+            None => Ok(()),
+            Some(Ok(_)) => Err(LayoutError::Foreign(root.to_owned())),
+            Some(Err(source)) => Err(failed(source)),
+        },
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(failed(source)),
+    }
+}
+
+/// Marks `root` as ours, after [`check_owned`].
+pub fn mark(root: &Path) -> Result<(), LayoutError> {
+    let path = root.join(MARKER);
+    if path.exists() {
+        return Ok(());
+    }
+    fs::write(&path, MARKER_TEXT).map_err(|source| LayoutError::Io { path, source })
 }
 
 /// Canonical folder layout under `D2D_DATA_DIR`.
@@ -24,7 +64,7 @@ pub struct DataLayout {
 }
 
 impl DataLayout {
-    /// Creates or repairs the directory layout under `root`.
+    /// Creates or repairs the directory layout under `root`, which must be new, empty or marked.
     ///
     /// When `helper` is `Some`, delegates ownership and permission setup to `data2dash-exec
     /// init-layout` so `agent/` and `agent/empty/` get their separated UID/GID ownership.
@@ -58,7 +98,9 @@ impl DataLayout {
         let layout = Self {
             root: root.to_owned(),
         };
+        check_owned(root)?;
         ensure_dir(layout.root(), 0o711)?;
+        mark(root)?;
         ensure_dir(&layout.secrets_dir(), 0o700)?;
         ensure_dir(&layout.state_dir(), 0o700)?;
         ensure_dir(&layout.projects_dir(), 0o711)?;
@@ -180,6 +222,34 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn a_folder_with_other_files_is_refused_and_stays_as_it_is() {
+        let dir = TempDir::new();
+        let file = dir.0.join("projects/thesis.txt");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "text").unwrap();
+        fs::set_permissions(&dir.0, Permissions::from_mode(0o755)).unwrap();
+        let projects = mode(file.parent().unwrap());
+
+        let refused = DataLayout::init(&dir.0, None);
+
+        assert!(matches!(refused, Err(LayoutError::Foreign(_))));
+        assert_eq!(mode(&dir.0), 0o755);
+        assert_eq!(mode(file.parent().unwrap()), projects);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_marked_folder_may_have_other_files() {
+        let dir = TempDir::new();
+        DataLayout::init(&dir.0, None).unwrap();
+        fs::write(dir.0.join("photo.jpg"), "photo").unwrap();
+
+        DataLayout::init(&dir.0, None).unwrap();
+
+        assert!(dir.0.join("photo.jpg").is_file());
     }
 
     #[test]

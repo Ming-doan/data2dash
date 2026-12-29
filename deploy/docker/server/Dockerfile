@@ -51,6 +51,9 @@ USER d2d
 
 ENV D2D_LISTEN_ADDR=0.0.0.0:8081
 ENV D2D_WEB_DIR=/app/web
+# The runner image that /install.sh starts. The release sets it to the runner of the same commit.
+ARG RUNNER_IMAGE=
+ENV D2D_RUNNER_IMAGE=${RUNNER_IMAGE}
 EXPOSE 8081
 # Healthy means that the database answers too.
 HEALTHCHECK --interval=10s --timeout=5s --start-period=30s \

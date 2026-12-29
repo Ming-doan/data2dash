@@ -22,7 +22,7 @@ async fn every_operation_is_listed() {
         .collect();
     let mut listed: Vec<_> = ROUTES
         .iter()
-        .filter(|(_, path, _)| path.starts_with("/api"))
+        .filter(|(_, path, _)| !path.starts_with("/ws"))
         .map(|(method, path, _)| format!("{method} {path}"))
         .collect();
     served.sort();

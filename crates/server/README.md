@@ -24,6 +24,7 @@ All settings are environment variables.
 | `D2D_GITHUB_CLIENT_SECRET`           | no       | Secret of the GitHub app                                                                               |
 | `D2D_LISTEN_ADDR`                    | no       | Default `127.0.0.1:8081`. In a container use `0.0.0.0` and a port                                      |
 | `D2D_WEB_DIR`                        | no       | Folder of the built web app (`apps/web/dist`). Without it, only the API is served                      |
+| `D2D_RUNNER_IMAGE`                   | no       | Runner image that [`/install.sh`](../../docs/runner-install.md) starts. The server image sets it       |
 | `D2D_TRUSTED_PROXIES`                | no       | Comma-separated addresses and ranges of the reverse proxies in front of the server                     |
 | `D2D_APP_SOCKETS_MAX`                | no       | Open `/ws/app` websockets in total, default `1000`                                                     |
 | `D2D_APP_SOCKETS_MAX_PER_ADDRESS`    | no       | Open `/ws/app` websockets from one visitor address, default `100`                                      |

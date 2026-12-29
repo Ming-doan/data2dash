@@ -11,7 +11,9 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 pub use self::{
     limits::MemberLimits,
-    queries::{member_project_ids, scrub_deleted_user_events},
+    queries::{
+        OwnedProjectMember, member_project_ids, owned_project_members, scrub_deleted_user_events,
+    },
 };
 use crate::{http::rate_limit, state::AppState};
 

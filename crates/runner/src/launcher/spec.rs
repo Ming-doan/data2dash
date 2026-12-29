@@ -50,6 +50,17 @@ impl ResourceLimits {
             max_file_bytes: Some(256 * 1024 * 1024),
         }
     }
+
+    /// For a short script of our own that prepares files. Without separate users, as in tests,
+    /// the limit of processes counts everything that the developer runs.
+    #[must_use]
+    pub const fn own_script() -> Self {
+        Self {
+            wall_time: Duration::from_secs(30),
+            max_processes: 4096,
+            ..Self::agent_default()
+        }
+    }
 }
 
 /// High-level specification for launching a child process under a constrained role.

@@ -875,7 +875,36 @@ async fn owner_deletion_names_shared_projects_and_member_deletion_keeps_former_m
             && e["target_email"] == Value::Null
     }));
 
-    // Owner deletes their account -> shared project and all its membership rows are deleted.
+    // Connect a remaining member on /ws/app before the owner deletes their account.
+    let live_email = new_address();
+    api.account(&live_email, PASSWORD).await;
+    let live_session = api.login(&live_email, PASSWORD).await;
+    let (_, live_token) = invite_and_token(
+        &api,
+        &owner_session,
+        shared_project,
+        &live_email,
+        "viewer",
+        None,
+    )
+    .await;
+    assert_eq!(
+        api.request(
+            Method::POST,
+            "/api/v1/invitations/accept",
+            Some(&live_session),
+            Some(json!({ "token": live_token })),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    let server = support::start(api.state.clone()).await;
+    let mut live_ws = connect_ws(&server, &live_session).await;
+
+    // Owner deletes their account -> shared project cascades, and remaining members receive
+    // project_access_changed { role: null } on /ws/app within 5 seconds and lose access.
     let del_owner = api
         .request(
             Method::DELETE,
@@ -885,6 +914,36 @@ async fn owner_deletion_names_shared_projects_and_member_deletion_keeps_former_m
         )
         .await;
     assert_eq!(del_owner.status(), StatusCode::NO_CONTENT);
+
+    let cascade_evt = next_non_heartbeat(&mut live_ws, PATIENCE).await.unwrap();
+    assert_eq!(cascade_evt["type"], "project_access_changed");
+    assert_eq!(cascade_evt["project_id"], shared_project.to_string());
+    assert_eq!(cascade_evt["role"], Value::Null);
+
+    let after_owner_del = api
+        .get(&format!("/api/v1/projects/{shared_project}"), &live_session)
+        .await;
+    assert_eq!(error(after_owner_del).await, (404, "not_found".into()));
+
+    server
+        .state
+        .live
+        .publish_project(
+            &db,
+            shared_project,
+            ProjectPermission::ViewProject,
+            &json!({ "type": "project_members_changed", "project_id": shared_project }),
+        )
+        .await;
+    assert!(
+        next_non_heartbeat(&mut live_ws, Duration::from_millis(300))
+            .await
+            .is_none(),
+        "member of cascade-deleted project must stop receiving project WS events"
+    );
+
+    server.state.shutdown.cancel();
+    let _ = timeout(PATIENCE, server.stopped).await;
 
     let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM projects WHERE id = $1")
         .bind(shared_project)
@@ -902,7 +961,7 @@ async fn invite_rate_limits_apply_per_address_and_per_owner(db: PgPool) {
     let owner_session = api.login(&owner_email, PASSWORD).await;
     let project_id = create_project(&api, &owner_session, "Rate Limit Project").await;
 
-    // 1. Per-address limit: 1 invite + 3 resends -> 4th email to same address returns 429.
+    // 1. Per-address limit: 1 invite + 2 resends -> 4th email to same address returns 429.
     let target = new_address();
     let (inv, _) =
         invite_and_token(&api, &owner_session, project_id, &target, "viewer", None).await;
@@ -928,4 +987,32 @@ async fn invite_rate_limits_apply_per_address_and_per_owner(db: PgPool) {
         )
         .await;
     assert_eq!(error(blocked_addr).await, (429, "rate_limited".into()));
+
+    // 2. Per-owner limit: 20 invites to distinct addresses succeed, 21st returns 429.
+    let burst_owner_email = new_address();
+    api.account(&burst_owner_email, PASSWORD).await;
+    let burst_owner_session = api.login(&burst_owner_email, PASSWORD).await;
+    let burst_project = create_project(&api, &burst_owner_session, "Owner Burst Project").await;
+
+    for _ in 0..20 {
+        let recipient = new_address();
+        let res = api
+            .request(
+                Method::POST,
+                &format!("/api/v1/projects/{burst_project}/invitations"),
+                Some(&burst_owner_session),
+                Some(json!({ "email": recipient, "role": "viewer" })),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::CREATED);
+    }
+    let blocked_owner = api
+        .request(
+            Method::POST,
+            &format!("/api/v1/projects/{burst_project}/invitations"),
+            Some(&burst_owner_session),
+            Some(json!({ "email": new_address(), "role": "viewer" })),
+        )
+        .await;
+    assert_eq!(error(blocked_owner).await, (429, "rate_limited".into()));
 }

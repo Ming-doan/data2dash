@@ -22,7 +22,7 @@ The browser in which you sign in needs more addresses than the runner. The vendo
 
 ## Proxy
 
-Set these variables for the runner. Small letters work too.
+Set these variables when you [install the runner](runner-install.md), which stores them. Small letters work too.
 
 | Variable        | Meaning                                                                                              |
 | --------------- | ---------------------------------------------------------------------------------------------------- |
@@ -39,5 +39,5 @@ The proxy must allow connections that stay open. The runner sends a sign of life
 When a database runs directly on the host machine outside the runner container, connect to `host.docker.internal` instead of `127.0.0.1`.
 
 - **macOS and Windows (Docker Desktop)**: `host.docker.internal` works out of the box.
-- **Linux (Docker Engine)**: add `--add-host=host.docker.internal:host-gateway` when starting the runner container.
+- **Linux (Docker Engine)**: the installer sets this up. For a container that you start yourself, add `--add-host=host.docker.internal:host-gateway`.
 - **Database listen address and firewall**: the database must listen on the Docker bridge interface (for example `listen_addresses` in PostgreSQL, not `localhost` only) and any host firewall must allow connections from the container bridge subnet to the database port.

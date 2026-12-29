@@ -34,7 +34,8 @@ export const settingsVi: MatchDictionary<typeof settingsEn> = {
     members: {
       title: 'Thành viên',
       description: 'Những người có quyền xem hoặc làm việc trong dự án này.',
-      count: '{{ count }} / 25',
+      countOne: '1 thành viên',
+      count: '{{ count }} thành viên',
       inviteNotice:
         'Thành viên xem được mọi bảng điều khiển và mọi cuộc trò chuyện, kể cả trước đây, và người chỉnh sửa đọc được mọi dữ liệu mà tài khoản nguồn đọc được.',
       inviteEmailLabel: 'Địa chỉ email',

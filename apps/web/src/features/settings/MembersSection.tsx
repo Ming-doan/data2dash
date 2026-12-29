@@ -279,7 +279,9 @@ export function MembersSection(props: MembersSectionProps) {
           <p class="m-0 mt-1 text-sm text-text-muted">{t('settings.members.description')}</p>
         </div>
         <Badge variant="neutral" data-testid="members-count-badge">
-          {t('settings.members.count', { count: String(members().length) })}
+          {members().length === 1
+            ? t('settings.members.countOne')
+            : t('settings.members.count', { count: String(members().length) })}
         </Badge>
       </div>
 

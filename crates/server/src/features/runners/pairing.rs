@@ -130,6 +130,12 @@ impl RunnerAuth for PairedRunners {
     ) -> BoxFuture<'a, Result<bool, AuthError>> {
         Box::pin(async move { Ok(queries::seen(&self.db, identity.runner_id, &sighting).await?) })
     }
+
+    fn revoke(&self, identity: RunnerIdentity) -> BoxFuture<'_, Result<bool, AuthError>> {
+        Box::pin(async move {
+            Ok(queries::revoke(&self.db, identity.account_id, identity.runner_id).await?)
+        })
+    }
 }
 
 impl From<sqlx::Error> for AuthError {

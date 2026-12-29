@@ -41,6 +41,9 @@ pub struct Config {
     pub password_hashes_max: usize,
     /// Maximum members allowed in one project, including its owner.
     pub project_members_max: usize,
+    /// The image that `/install.sh` and `/install.ps1` start. The release build of the server
+    /// image sets it to the runner of the same commit.
+    pub runner_image: Option<String>,
     pub mail: MailConfig,
     pub signup: Signup,
     /// The apps at Google and GitHub for login.
@@ -87,6 +90,7 @@ impl Config {
             )?,
             password_hashes_max: limit("D2D_PASSWORD_HASHES_MAX", default_password_hashes())?,
             project_members_max: limit("D2D_PROJECT_MEMBERS_MAX", DEFAULT_PROJECT_MEMBERS_MAX)?,
+            runner_image: optional("D2D_RUNNER_IMAGE").map(image_name).transpose()?,
             mail: MailConfig::read(optional)?,
             signup: Signup::read(optional)?,
             oauth: OauthClients::read(optional)?,
@@ -139,6 +143,16 @@ fn networks(list: &str) -> Result<Vec<IpNet>, ConfigError> {
         .collect()
 }
 
+/// The scripts contain the name, so it has only the characters of an image name.
+fn image_name(name: String) -> Result<String, ConfigError> {
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"._-/:@".contains(&byte);
+    if name.bytes().all(allowed) && name.as_bytes()[0].is_ascii_alphanumeric() {
+        return Ok(name);
+    }
+    let reason = format!("{name:?} is not the name of an image");
+    Err(ConfigError::Invalid("D2D_RUNNER_IMAGE", reason))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +189,7 @@ mod tests {
         assert_eq!(config.project_members_max, 25);
         assert_eq!(config.mail.port, 587);
         assert!(!config.signup.allows("ada@example.com"));
+        assert!(config.runner_image.is_none());
     }
 
     #[test]
@@ -267,6 +282,8 @@ mod tests {
             ("D2D_SMTP_PORT", "mail"),
             ("D2D_SIGNUP", "maybe"),
             ("D2D_SIGNUP_ALLOWED_EMAILS", "not-an-address"),
+            ("D2D_RUNNER_IMAGE", "runner; echo no"),
+            ("D2D_RUNNER_IMAGE", "--privileged"),
         ] {
             let mut variables = REQUIRED.to_vec();
             variables.retain(|(key, _)| *key != name);

@@ -16,7 +16,9 @@ use crate::{
     error::{ApiError, ErrorBody},
     features::{
         members,
-        projects::{self, ProjectMembersChangedEvent, ProjectPermission},
+        projects::{
+            self, ProjectAccessChangedEvent, ProjectMembersChangedEvent, ProjectPermission,
+        },
         sources,
     },
     http::client_ip::ClientIp,
@@ -237,6 +239,7 @@ pub(super) async fn delete_account(
             let mut tx = task_state.db.begin().await?;
             let ended = queries::delete_sessions(&mut *tx, user_id, None).await?;
             let member_projects = members::member_project_ids(&mut *tx, user_id).await?;
+            let cascade_targets = members::owned_project_members(&mut *tx, user_id).await?;
             // Read before the rows go by cascade.
             sources::lock_runners(&mut tx, user_id).await?;
             let secrets = sources::held_secrets(&mut *tx, user_id).await?;
@@ -247,6 +250,15 @@ pub(super) async fn delete_account(
             }
             tx.commit().await?;
 
+            for target in cascade_targets {
+                task_state.live.publish(
+                    target.user_id,
+                    &ProjectAccessChangedEvent {
+                        project_id: target.project_id,
+                        role: None,
+                    },
+                );
+            }
             for project_id in member_projects {
                 task_state
                     .live

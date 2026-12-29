@@ -31,7 +31,8 @@ export const settingsEn = {
     members: {
       title: 'Members',
       description: 'People who can open or work in this project.',
-      count: '{{ count }} / 25',
+      countOne: '1 member',
+      count: '{{ count }} members',
       inviteNotice:
         'Members see all dashboards and all chats, including old ones, and an editor can read everything the source logins can read.',
       inviteEmailLabel: 'Email address',

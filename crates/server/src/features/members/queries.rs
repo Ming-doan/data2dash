@@ -787,6 +787,12 @@ pub async fn leave_project(
     Ok(true)
 }
 
+/// Non-owner member of a project owned by a given account (used before owner account deletion).
+pub struct OwnedProjectMember {
+    pub project_id: Uuid,
+    pub user_id: Uuid,
+}
+
 /// Projects where `user_id` is currently a non-owner member (used before account deletion).
 pub async fn member_project_ids(
     db: impl PgExecutor<'_>,
@@ -795,6 +801,23 @@ pub async fn member_project_ids(
     sqlx::query_scalar!(
         "SELECT project_id FROM project_members WHERE user_id = $1 AND role <> 'owner'",
         user_id
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// All `(project_id, user_id)` non-owner memberships on projects owned by `owner_id`.
+pub async fn owned_project_members(
+    db: impl PgExecutor<'_>,
+    owner_id: Uuid,
+) -> Result<Vec<OwnedProjectMember>, sqlx::Error> {
+    sqlx::query_as!(
+        OwnedProjectMember,
+        "SELECT pm.project_id, pm.user_id
+         FROM project_members pm
+         INNER JOIN projects p ON p.id = pm.project_id
+         WHERE p.owner_id = $1 AND pm.user_id <> $1",
+        owner_id
     )
     .fetch_all(db)
     .await
