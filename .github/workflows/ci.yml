@@ -53,6 +53,9 @@ jobs:
       - name: Run checks
         run: just check
 
+      - name: Setup pinned Deno
+        uses: ./.github/actions/setup-deno
+
       - name: Verify sandbox bundle checksums
         run: crates/runner/sandbox/libs/build.sh --check
 
@@ -97,18 +100,8 @@ jobs:
       - name: Install workspace JS dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Install Deno 2.9.10 for script sandbox tests
-        run: |
-          set -euo pipefail
-          version="2.9.10"
-          archive="deno-x86_64-unknown-linux-gnu.zip"
-          checksum="8ce63c0f2940d01c56d01c24669876398f2308ace98791f0648e882e09cb2b63"
-          curl -fsSL "https://github.com/denoland/deno/releases/download/v${version}/${archive}" -o "${RUNNER_TEMP}/${archive}"
-          echo "${checksum}  ${RUNNER_TEMP}/${archive}" | sha256sum -c -
-          mkdir -p "${RUNNER_TEMP}/deno-bin"
-          unzip -o -q "${RUNNER_TEMP}/${archive}" -d "${RUNNER_TEMP}/deno-bin" deno
-          chmod 0755 "${RUNNER_TEMP}/deno-bin/deno"
-          echo "${RUNNER_TEMP}/deno-bin" >> "${GITHUB_PATH}"
+      - name: Setup pinned Deno
+        uses: ./.github/actions/setup-deno
 
       - name: Run unit tests
         run: just test

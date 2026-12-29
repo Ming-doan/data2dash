@@ -26,6 +26,8 @@ fi
 
 if [[ "${1:-}" == "--check" ]]; then
   (cd "${script_dir}" && sha256sum -c checksums.sha256)
+  "${deno_bin}" check --no-config --no-lock --import-map="${sandbox_dir}/import_map.json" "${sandbox_dir}/harness.ts"
+  "${deno_bin}" check --no-config --no-lock "${sandbox_dir}/types/ctx.d.ts"
   exit 0
 fi
 
