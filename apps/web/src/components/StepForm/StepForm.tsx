@@ -60,8 +60,8 @@ function StepFormFooter(props: {
   const isLast = () => ctx.value() >= props.count - 1
 
   return (
-    <div class="px-4 py-3 border-t border-border bg-surface flex items-center justify-between gap-3">
-      <span class="font-mono text-xs text-text-muted">
+    <div class="px-4 py-3 border-t border-border bg-surface flex flex-wrap items-center justify-between gap-3">
+      <span class="font-mono text-xs whitespace-nowrap text-text-muted">
         {t('ui.stepProgress', {
           current: String(Math.min(ctx.value() + 1, props.count)),
           total: String(props.count),
