@@ -33,7 +33,7 @@ use uuid::Uuid;
 use crate::{
     connectors::{ConnectorError, Flow},
     launcher::{
-        Launcher,
+        ChildHandle, Launcher,
         spec::{LaunchSpec, ResourceLimits, Role},
     },
     projects::ProjectDir,
@@ -49,6 +49,7 @@ const PROCESS_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const SQLITE_PROCESS_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_REPLY_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const POST_STDOUT_EXIT_GRACE: Duration = Duration::from_secs(1);
 /// Previews and imports at the same time.
 const HEAVY_JOBS: usize = 2;
 /// Pages and queries at the same time.
@@ -212,7 +213,14 @@ impl Worker {
             let mut nowhere = tokio::io::sink();
             let drain = tokio::io::copy(&mut stderr, &mut nowhere);
             let ((), reply, _) = tokio::join!(write, read_reply(stdout), drain);
-            child.exited().await;
+            if tokio::time::timeout(POST_STDOUT_EXIT_GRACE, child.exited())
+                .await
+                .is_err()
+            {
+                return Err(WorkerError::Failed(
+                    "worker did not exit after closing stdout".to_owned(),
+                ));
+            }
             reply
         };
         let finished = tokio::select! {
@@ -265,7 +273,7 @@ impl Worker {
         let program = program().ok_or_else(|| {
             StreamFailure::Worker(WorkerError::Failed(format!("{PROGRAM} is not installed")))
         })?;
-        let mut child = self
+        let child = self
             .launcher
             .spawn(LaunchSpec {
                 role: Role::Sandbox {
@@ -287,68 +295,87 @@ impl Worker {
                 },
             })
             .map_err(|error| StreamFailure::Worker(WorkerError::Failed(error.to_string())))?;
-        let (stdin, stdout, stderr) = (child.stdin(), child.stdout(), child.stderr());
-        let (Some(mut stdin), Some(stdout), Some(mut stderr)) = (stdin, stdout, stderr) else {
-            return Err(StreamFailure::Worker(WorkerError::Failed(
-                "no pipe to the worker".to_owned(),
-            )));
-        };
+        run_child_stream(child, input, wall_time, cancel, handler).await
+    }
+}
 
+async fn run_child_stream(
+    mut child: ChildHandle,
+    input: Vec<u8>,
+    wall_time: Duration,
+    cancel: &CancellationToken,
+    handler: &mut dyn StreamHandler,
+) -> Result<(), StreamFailure> {
+    let (stdin, stdout, stderr) = (child.stdin(), child.stdout(), child.stderr());
+    let (Some(mut stdin), Some(stdout), Some(mut stderr)) = (stdin, stdout, stderr) else {
+        return Err(StreamFailure::Worker(WorkerError::Failed(
+            "no pipe to the worker".to_owned(),
+        )));
+    };
+
+    let exchange = async {
         let mut reader = BufReader::with_capacity(64 * 1024, stdout);
-        let exchange = async {
-            let pump = async {
-                let _ = stdin.write_all(&input).await;
-                drop(stdin);
-                let mut nowhere = tokio::io::sink();
-                let _ = tokio::io::copy(&mut stderr, &mut nowhere).await;
-                futures_util::future::pending::<()>().await;
-            };
-            tokio::select! {
-                res = drive_stream(&mut reader, handler) => res,
-                () = pump => unreachable!("pump pends forever"),
-            }
+        let pump = async {
+            let _ = stdin.write_all(&input).await;
+            drop(stdin);
+            let mut nowhere = tokio::io::sink();
+            let _ = tokio::io::copy(&mut stderr, &mut nowhere).await;
+            futures_util::future::pending::<()>().await;
         };
+        let outcome = tokio::select! {
+            res = drive_stream(&mut reader, handler) => res,
+            () = pump => unreachable!("pump pends forever"),
+        }?;
+        drop(reader);
+        if outcome == StreamOutcome::Complete
+            && tokio::time::timeout(POST_STDOUT_EXIT_GRACE, child.exited())
+                .await
+                .is_err()
+        {
+            return Err(StreamFailure::Worker(WorkerError::Failed(
+                "worker did not exit after ending stream".to_owned(),
+            )));
+        }
+        Ok(outcome)
+    };
 
-        let finished = tokio::select! {
-            finished = exchange => finished,
-            () = tokio::time::sleep(wall_time) => Err(StreamFailure::Worker(WorkerError::Timeout)),
-            () = cancel.cancelled() => Err(StreamFailure::Worker(WorkerError::Cancelled)),
-        };
+    let finished = tokio::select! {
+        finished = exchange => finished,
+        () = tokio::time::sleep(wall_time) => Err(StreamFailure::Worker(WorkerError::Timeout)),
+        () = cancel.cancelled() => Err(StreamFailure::Worker(WorkerError::Cancelled)),
+    };
 
-        match finished {
-            Ok(StreamOutcome::StoppedEarly) => {
-                drop(reader);
-                let _ = child.kill_tree().await;
-                Ok(())
+    match finished {
+        Ok(StreamOutcome::StoppedEarly) => {
+            let _ = child.kill_tree().await;
+            Ok(())
+        }
+        Ok(StreamOutcome::Complete) => {
+            let status = child
+                .kill_tree()
+                .await
+                .map_err(|error| StreamFailure::Worker(WorkerError::Failed(error.to_string())))?;
+            if !status.success() {
+                return Err(StreamFailure::Worker(stopped(status)));
             }
-            Ok(StreamOutcome::Complete) => {
-                drop(reader);
-                child.exited().await;
-                let status = child.kill_tree().await.map_err(|error| {
-                    StreamFailure::Worker(WorkerError::Failed(error.to_string()))
-                })?;
-                if !status.success() {
-                    return Err(StreamFailure::Worker(stopped(status)));
+            Ok(())
+        }
+        Err(StreamFailure::Worker(WorkerError::Failed(msg))) => {
+            let self_exited = child.has_exited();
+            if let Ok(status) = child.kill_tree().await
+                && self_exited
+                && !status.success()
+            {
+                let mapped = stopped(status);
+                if matches!(mapped, WorkerError::OutOfMemory | WorkerError::Timeout) {
+                    return Err(StreamFailure::Worker(mapped));
                 }
-                Ok(())
             }
-            Err(StreamFailure::Worker(WorkerError::Failed(msg))) => {
-                drop(reader);
-                if let Ok(status) = child.kill_tree().await
-                    && !status.success()
-                {
-                    let mapped = stopped(status);
-                    if matches!(mapped, WorkerError::OutOfMemory | WorkerError::Timeout) {
-                        return Err(StreamFailure::Worker(mapped));
-                    }
-                }
-                Err(StreamFailure::Worker(WorkerError::Failed(msg)))
-            }
-            Err(err) => {
-                drop(reader);
-                let _ = child.kill_tree().await;
-                Err(err)
-            }
+            Err(StreamFailure::Worker(WorkerError::Failed(msg)))
+        }
+        Err(err) => {
+            let _ = child.kill_tree().await;
+            Err(err)
         }
     }
 }
@@ -746,5 +773,137 @@ mod tests {
         assert_eq!(outcome, StreamOutcome::StoppedEarly);
         assert_eq!(h.sink.rows.len(), 1);
         assert_eq!(h.sink.columns[0].canonical_type, CanonicalType::Int64);
+    }
+
+    #[tokio::test]
+    async fn hostile_worker_closes_stdout_without_exiting_is_killed_and_reaped() {
+        use crate::launcher::UserSwitch;
+        use crate::layout::DataLayout;
+
+        let dir = std::env::temp_dir().join(format!("d2d-worker-i4-{}", Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        let layout = DataLayout::init(&dir, None).unwrap();
+        let launcher = Launcher::new(layout.clone(), UserSwitch::CurrentUser);
+        let pid_file = layout.agent_tmp_dir().join("grandchild.pid");
+        let script = format!(
+            "(trap '' TERM; exec sleep 30) >/dev/null 2>&1 & echo $! > {}; \
+             printf '{{\"columns\":[]}}\\n{{\"end\":\"ok\"}}\\n'; \
+             exec >&-; \
+             sleep 30",
+            pid_file.display()
+        );
+        let mut limits = ResourceLimits::sandbox_default();
+        limits.max_processes = 4096;
+        let child = launcher
+            .spawn(LaunchSpec {
+                role: Role::Agent,
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".into(), script],
+                cwd: layout.agent_tmp_dir(),
+                env: Vec::new(),
+                limits,
+            })
+            .unwrap();
+        let child_pid = child.pid().unwrap();
+
+        let mut h = handler(100);
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_child_stream(
+                child,
+                Vec::new(),
+                Duration::from_secs(30),
+                &CancellationToken::new(),
+                &mut h,
+            ),
+        )
+        .await;
+        let grandchild_pid = fs::read_to_string(&pid_file).ok();
+        let _ = fs::remove_dir_all(&dir);
+
+        let err = res
+            .expect("worker closing stdout without exiting must be killed and reaped quickly")
+            .unwrap_err();
+        assert!(matches!(err, StreamFailure::Worker(WorkerError::Failed(_))));
+
+        if let Some(pid_text) = grandchild_pid {
+            let stat = PathBuf::from("/proc").join(pid_text.trim()).join("stat");
+            assert!(
+                fs::read_to_string(&stat).is_err(),
+                "grandchild process {pid_text} must be gone"
+            );
+        }
+        let child_stat = PathBuf::from("/proc")
+            .join(child_pid.to_string())
+            .join("stat");
+        assert!(
+            fs::read_to_string(&child_stat).is_err(),
+            "child {child_pid} must be reaped"
+        );
+    }
+
+    #[tokio::test]
+    async fn hostile_worker_past_limit_kills_group_and_reaps() {
+        use crate::launcher::UserSwitch;
+        use crate::layout::DataLayout;
+
+        let dir = std::env::temp_dir().join(format!("d2d-worker-i4-limit-{}", Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        let layout = DataLayout::init(&dir, None).unwrap();
+        let launcher = Launcher::new(layout.clone(), UserSwitch::CurrentUser);
+        let pid_file = layout.agent_tmp_dir().join("stubborn.pid");
+        let script = format!(
+            "trap 'exit 0' TERM; \
+             (trap '' TERM; exec sleep 30) >/dev/null 2>&1 & echo $! > {}; \
+             wait",
+            pid_file.display()
+        );
+        let mut limits = ResourceLimits::sandbox_default();
+        limits.max_processes = 4096;
+        let child = launcher
+            .spawn(LaunchSpec {
+                role: Role::Agent,
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".into(), script],
+                cwd: layout.agent_tmp_dir(),
+                env: Vec::new(),
+                limits,
+            })
+            .unwrap();
+        let child_pid = child.pid().unwrap();
+
+        let mut h = handler(100);
+        let res = tokio::time::timeout(
+            Duration::from_secs(4),
+            run_child_stream(
+                child,
+                Vec::new(),
+                Duration::from_millis(200),
+                &CancellationToken::new(),
+                &mut h,
+            ),
+        )
+        .await;
+        let grandchild_pid = fs::read_to_string(&pid_file).ok();
+        let _ = fs::remove_dir_all(&dir);
+
+        let err = res
+            .expect("worker passing wall time limit must be killed and reaped quickly")
+            .unwrap_err();
+        assert!(matches!(err, StreamFailure::Worker(WorkerError::Timeout)));
+        if let Some(pid_text) = grandchild_pid {
+            let stat = PathBuf::from("/proc").join(pid_text.trim()).join("stat");
+            assert!(
+                fs::read_to_string(&stat).is_err(),
+                "grandchild process {pid_text} must be gone"
+            );
+        }
+        let child_stat = PathBuf::from("/proc")
+            .join(child_pid.to_string())
+            .join("stat");
+        assert!(
+            fs::read_to_string(&child_stat).is_err(),
+            "child {child_pid} must be reaped"
+        );
     }
 }
