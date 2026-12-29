@@ -87,15 +87,14 @@ test: db mail
 
 # Run integration tests (Docker / testcontainers)
 test-integration:
-    #!/usr/bin/env sh
-    set -eu
+    #!/usr/bin/env bash
+    set -euo pipefail
     tmp=$(mktemp)
     trap 'rm -f "$tmp"' EXIT
     set +e
-    cargo test --workspace --locked -- --ignored > "$tmp" 2>&1
+    cargo test --workspace --locked -- --ignored 2>&1 | tee "$tmp"
     status=$?
     set -e
-    cat "$tmp"
     if [ "$status" -ne 0 ]; then
         exit "$status"
     fi

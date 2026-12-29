@@ -155,6 +155,7 @@ jobs:
       - name: Create and push multi-arch manifest
         id: manifest
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE_NAME: ${{ inputs.image }}
         run: |
           set -euo pipefail
@@ -162,6 +163,15 @@ jobs:
           if [ "${#tags[@]}" -eq 0 ]; then
             echo "No tags generated for ref ${GITHUB_REF}."
             exit 1
+          fi
+
+          # A second attempt or a late run of an older commit must not move `edge` back.
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            head="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)"
+            if [ "$head" != "$GITHUB_SHA" ]; then
+              echo "main is at ${head}: this image is tagged sha-${GITHUB_SHA}, not edge."
+              tags=("${IMAGE_REPO}:sha-${GITHUB_SHA}")
+            fi
           fi
 
           tag_args=()

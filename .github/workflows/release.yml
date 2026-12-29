@@ -23,6 +23,7 @@ jobs:
   prepare:
     name: Prepare release metadata
     runs-on: ubuntu-24.04
+    timeout-minutes: 75
     permissions:
       actions: read
       contents: read
@@ -86,7 +87,7 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          for i in $(seq 1 80); do
+          for i in $(seq 1 260); do
             runs_json="$(gh api "repos/${REPO}/actions/runs?head_sha=${SHA}&event=push&per_page=50" \
               --jq '[.workflow_runs[] | select(.path == ".github/workflows/ci.yml" and .head_branch == "main")]')"
             total="$(jq 'length' <<< "$runs_json")"
@@ -109,6 +110,21 @@ jobs:
             if [ "$pending" -eq 0 ]; then
               echo "Push CI workflow on main did not succeed for ${SHA}; refusing to publish." >&2
               jq -r '.[] | "\(.id): status=\(.status) conclusion=\(.conclusion)"' <<< "$runs_json" >&2
+              exit 1
+            fi
+
+            failed_jobs=""
+            while IFS= read -r run_id; do
+              [ -z "$run_id" ] && continue
+              jobs_failed="$(gh api "repos/${REPO}/actions/runs/${run_id}/jobs?per_page=100" \
+                --jq '[.jobs[] | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out")) | "\(.name) (\(.conclusion))"] | join(", ")')"
+              if [ -n "$jobs_failed" ]; then
+                failed_jobs="${failed_jobs}run ${run_id}: ${jobs_failed}; "
+              fi
+            done < <(jq -r '.[] | select(.status != "completed") | .id' <<< "$runs_json")
+
+            if [ -n "$failed_jobs" ]; then
+              echo "Push CI workflow on main has failed jobs for ${SHA}; refusing to publish: ${failed_jobs}" >&2
               exit 1
             fi
             sleep 15
@@ -137,6 +153,7 @@ jobs:
     needs: [prepare, runner]
     if: needs.prepare.outputs.push == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       packages: read
     steps:
@@ -175,6 +192,7 @@ jobs:
     needs: [prepare, server]
     if: ${{ !failure() && !cancelled() && needs.prepare.outputs.push == 'true' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
