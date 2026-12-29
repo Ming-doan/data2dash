@@ -8,7 +8,10 @@ use std::{
 use data2dash_runner::{
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
-    connectors::{ConnectorRegistry, mysql::MysqlConnector, source_secrets::SourceSecrets},
+    connectors::{
+        ConnectorRegistry, mysql::MysqlConnector, postgres::PostgresConnector,
+        source_secrets::SourceSecrets,
+    },
     credentials::StoredCredentials,
     features::{self, FeatureContext},
     health::{HealthServer, HealthState, check_health},
@@ -112,9 +115,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let secrets = Arc::new(SecretStore::open(&layout.secrets_dir())?);
     let source_secrets = Arc::new(SourceSecrets::new(secrets));
     let projects = Arc::new(ProjectRegistry::open(&layout, helper)?);
-    let mut connectors = ConnectorRegistry::new();
-    connectors.register(Arc::new(MysqlConnector::new()));
-    let connectors = Arc::new(connectors);
+    let mut registry = ConnectorRegistry::new();
+    registry.register(Arc::new(MysqlConnector::new()));
+    registry.register(Arc::new(PostgresConnector::new()));
+    let connectors = Arc::new(registry);
 
     let (status_tx, status_rx) = watch::channel(Status::Connecting);
     let _health_server = health_socket

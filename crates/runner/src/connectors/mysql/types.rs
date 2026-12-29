@@ -348,13 +348,7 @@ pub fn cell_from_mysql(col: &Column, value: Value) -> Result<CellValue, Connecto
             other => fallback_cell(other),
         },
         CanonicalType::Json => match value {
-            Value::Bytes(bytes) => {
-                if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    Ok(CellValue::Json(parsed))
-                } else {
-                    Ok(CellValue::Text(decode_utf8(bytes)?))
-                }
-            }
+            Value::Bytes(bytes) => Ok(CellValue::JsonRaw(decode_utf8(bytes)?)),
             other => fallback_cell(other),
         },
         CanonicalType::Binary => match value {
@@ -420,7 +414,8 @@ pub fn estimate_cell_bytes(cell: &CellValue) -> usize {
         | CellValue::Date(s)
         | CellValue::Time(s)
         | CellValue::Timestamp(s)
-        | CellValue::TimestampTz(s) => s.len(),
+        | CellValue::TimestampTz(s)
+        | CellValue::JsonRaw(s) => s.len(),
         CellValue::Bytes(b) => b.len(),
         CellValue::Json(v) => v.to_string().len(),
     }

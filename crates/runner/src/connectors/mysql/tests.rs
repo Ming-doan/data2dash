@@ -257,10 +257,10 @@ fn type_mapping_and_cell_conversion_cover_all_special_mysql_types() {
     assert_eq!(
         cell_from_mysql(
             &col_json,
-            Value::Bytes(r#"{"city":"Hà Nội"}"#.as_bytes().to_vec())
+            Value::Bytes(r#"{"city":"Hà Nội","n":12345678901234567890.123}"#.as_bytes().to_vec())
         )
         .unwrap(),
-        CellValue::Json(json!({ "city": "Hà Nội" }))
+        CellValue::JsonRaw(r#"{"city":"Hà Nội","n":12345678901234567890.123}"#.to_owned())
     );
 
     // 6. ENUM & SET

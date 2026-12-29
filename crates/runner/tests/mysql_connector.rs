@@ -597,17 +597,16 @@ async fn verify_image(image: &str) {
     assert_eq!(row[5], CellValue::Uint64(u64::MAX));
 
     let is_mariadb = image.contains("mariadb");
-    let expected_json = json!({ "city": "Hà Nội", "tags": ["vip", "🚀"] });
-    if is_mariadb {
-        let raw_json = match &row[6] {
-            CellValue::Text(s) => serde_json::from_str::<serde_json::Value>(s).unwrap(),
-            CellValue::Json(v) => v.clone(),
-            other => panic!("unexpected json cell on MariaDB: {other:?}"),
-        };
-        assert_eq!(raw_json, expected_json);
-    } else {
-        assert_eq!(row[6].to_wire_json(), expected_json);
-    }
+    // MariaDB stores JSON as text and reports it so in results.
+    let raw_json = match &row[6] {
+        CellValue::Text(s) if is_mariadb => s,
+        CellValue::JsonRaw(s) if !is_mariadb => s,
+        other => panic!("unexpected json cell: {other:?}"),
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(raw_json).unwrap(),
+        json!({ "city": "Hà Nội", "tags": ["vip", "🚀"] })
+    );
     assert_eq!(row[7], CellValue::Text("paid".to_owned()));
     assert_eq!(row[8], CellValue::Text("read,export".to_owned()));
     assert_eq!(row[9], CellValue::Int64(2026));

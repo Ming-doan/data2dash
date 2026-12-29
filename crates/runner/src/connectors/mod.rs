@@ -5,6 +5,7 @@ pub mod conformance;
 #[cfg(any(test, feature = "test-support"))]
 pub mod memory;
 pub mod mysql;
+pub mod postgres;
 pub mod registry;
 pub mod source_secrets;
 
@@ -150,6 +151,9 @@ pub enum CellValue {
     TimestampTz(String),
     Uuid(Uuid),
     Json(Value),
+    /// Raw JSON text preserved verbatim so numbers beyond `f64` precision or exponent range
+    /// (`1e400`) are not rounded by Rust `serde_json::Value` or browser `JSON.parse`.
+    JsonRaw(String),
     Bytes(Vec<u8>),
 }
 
@@ -178,6 +182,7 @@ impl CellValue {
             | Self::TimestampTz(value) => Value::String(value.clone()),
             Self::Uuid(value) => Value::String(value.to_string()),
             Self::Json(value) => value.clone(),
+            Self::JsonRaw(raw) => Value::String(raw.clone()),
             Self::Bytes(bytes) => Value::String(BASE64_STANDARD.encode(bytes)),
         }
     }
