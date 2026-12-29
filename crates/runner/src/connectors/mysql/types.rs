@@ -235,6 +235,14 @@ fn format_time(neg: bool, days: u32, hours: u8, minutes: u8, seconds: u8, micros
     }
 }
 
+/// Keeps the shortest decimal text of a `FLOAT`: 0.1 stays 0.1, not 0.10000000149011612.
+fn widen_float(value: f32) -> f64 {
+    value
+        .to_string()
+        .parse()
+        .unwrap_or_else(|_| f64::from(value))
+}
+
 pub fn cell_from_mysql(col: &Column, value: Value) -> Result<CellValue, ConnectorError> {
     if matches!(value, Value::NULL) {
         return Ok(CellValue::Null);
@@ -289,7 +297,7 @@ pub fn cell_from_mysql(col: &Column, value: Value) -> Result<CellValue, Connecto
             other => fallback_cell(other),
         },
         CanonicalType::Float64 => match value {
-            Value::Float(f) => Ok(CellValue::Float64(f64::from(f))),
+            Value::Float(f) => Ok(CellValue::Float64(widen_float(f))),
             Value::Double(d) => Ok(CellValue::Float64(d)),
             Value::Int(i) => Ok(CellValue::Float64(i as f64)),
             Value::UInt(u) => Ok(CellValue::Float64(u as f64)),
@@ -370,7 +378,7 @@ fn fallback_cell(value: Value) -> Result<CellValue, ConnectorError> {
         },
         Value::Int(i) => Ok(CellValue::Int64(i)),
         Value::UInt(u) => Ok(CellValue::Uint64(u)),
-        Value::Float(f) => Ok(CellValue::Float64(f64::from(f))),
+        Value::Float(f) => Ok(CellValue::Float64(widen_float(f))),
         Value::Double(d) => Ok(CellValue::Float64(d)),
         Value::Date(y, m, d, 0, 0, 0, 0) => Ok(CellValue::Date(format_date(y, m, d))),
         Value::Date(y, m, d, h, min, s, micros) => Ok(CellValue::Timestamp(format_datetime(
