@@ -4,6 +4,8 @@ import { flush } from 'solid-js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiRequestError } from '../../api/errors'
 import { App } from '../../app/App'
+import type { Account } from '../auth/api'
+import * as authApi from '../auth/api'
 import * as runnersApi from '../runners/api'
 import type { Project } from './api'
 import * as projectsApi from './api'
@@ -140,6 +142,53 @@ describe('ProjectsPage', () => {
         expect(container.querySelector('[data-testid="projects-empty"]')).toBeTruthy()
       })
       expect(deleteSpy).toHaveBeenCalledWith('0195f0c0-0000-7000-8000-000000000001', initialName)
+    } finally {
+      dispose()
+      container.remove()
+    }
+  })
+
+  it('keeps a click on New project that came before the account', async () => {
+    vi.spyOn(runnersApi, 'listRunners').mockResolvedValue([])
+    vi.spyOn(projectsApi, 'listProjects').mockResolvedValue([])
+    let arrive = (_account: Account) => {}
+    vi.spyOn(authApi, 'fetchMe').mockReturnValue(
+      new Promise((resolve) => {
+        arrive = resolve
+      }),
+    )
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const dispose = render(
+      () => <App history={memoryHistory('/app')} autoConnectSocket={false} />,
+      container,
+    )
+
+    try {
+      const create = await vi.waitFor(() => {
+        flush()
+        const button = container.querySelector<HTMLElement>(
+          '[data-testid="projects-create-button"]',
+        )
+        expect(button).toBeTruthy()
+        return button as HTMLElement
+      })
+      create.click()
+      flush()
+      arrive({
+        id: '0195f0c0-0000-7000-8000-000000000009',
+        email: 'ada@example.com',
+        display_name: null,
+        language: 'en',
+        theme: 'system',
+      } as Account)
+
+      await vi.waitFor(() => {
+        flush()
+        expect(container.querySelector('[data-testid="topbar-account"]')).toBeTruthy()
+      })
+      expect(document.body.querySelector('[data-testid="create-project-dialog"]')).toBeTruthy()
     } finally {
       dispose()
       container.remove()

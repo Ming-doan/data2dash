@@ -27,6 +27,7 @@ describe('Shared projects, members, and invitations UI', () => {
   it('shows role and owner display name on shared project cards without emails', async () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url.endsWith('/api/v1/runners')) return jsonResponse([])
       if (url.endsWith('/api/v1/auth/me')) {
         return jsonResponse({
           id: '01950000-0000-7000-8000-000000000002',
@@ -81,6 +82,7 @@ describe('Shared projects, members, and invitations UI', () => {
   it('hides emails and owner controls from non-owner members and shows Leave button', async () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url.endsWith('/api/v1/runners')) return jsonResponse([])
       if (url.endsWith('/api/v1/auth/me')) {
         return jsonResponse({
           id: '01950000-0000-7000-8000-000000000002',
@@ -164,6 +166,7 @@ describe('Shared projects, members, and invitations UI', () => {
   it('names shared projects in DeleteAccountDialog', async () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url.endsWith('/api/v1/runners')) return jsonResponse([])
       if (url.endsWith('/api/v1/auth/me')) {
         return jsonResponse({
           id: '01950000-0000-7000-8000-000000000001',
@@ -229,6 +232,7 @@ describe('Shared projects, members, and invitations UI', () => {
   it('preserves invitation fragment token across login and register navigation', async () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url.endsWith('/api/v1/runners')) return jsonResponse([])
       if (url.endsWith('/api/v1/auth/me')) {
         return jsonResponse(
           { code: 'not_logged_in', message_key: 'errors.not_logged_in', details: null },

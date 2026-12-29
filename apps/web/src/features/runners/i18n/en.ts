@@ -98,6 +98,41 @@ export const runnersEn = {
       removed: 'This runner was removed. Add a new one.',
       done: 'Done',
     },
+    agent: {
+      title: 'AI program',
+      program: 'Program',
+      version: 'Version',
+      method: 'Sign-in',
+      endsAt: 'Sign-in ends',
+      noEndDate: 'No end date',
+      loadError: 'Could not check the AI program. {{ reason }}',
+      methods: {
+        claudePlan: 'Claude plan',
+        console: 'Anthropic Console account',
+        anthropicKey: 'Anthropic API key',
+        openaiKey: 'OpenAI API key',
+        chatgpt: 'ChatGPT plan',
+        provider: 'Another provider',
+        azure: 'Azure OpenAI',
+      },
+      state: {
+        ready: 'Ready to use.',
+        notSetUp: 'No AI program is set up yet. Run this on the runner’s machine:',
+        notInstalled: 'The AI program is not installed. Run this on the runner’s machine:',
+        outdated:
+          'The AI program is too old. Version {{ minimum }} or newer is needed. Run this on the runner’s machine:',
+        notLoggedIn: 'The AI program is not signed in. Run this on the runner’s machine:',
+        otherLogin:
+          'The AI program is signed in another way than the chosen one. Run this on the runner’s machine:',
+        notSupported:
+          'This AI program cannot be used yet. To choose another one, run this on the runner’s machine:',
+        unknown: 'The runner could not check the AI program. Read its log on the runner’s machine:',
+      },
+    },
+    loginEnds: {
+      text: 'Your Claude sign-in ends around {{ date }}. Run this on the runner’s machine before then:',
+      loadError: 'Could not check your AI sign-in. {{ reason }}',
+    },
     signIn: {
       title: 'What the terminal asks next',
       intro: 'Choose an AI program and a sign-in. Have this ready:',

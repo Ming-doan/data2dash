@@ -55,7 +55,18 @@ export function createRunnerList(enabled: () => boolean = () => true): RunnerLis
 
   onSettled(() =>
     socket.subscribe((message) => {
-      if (message.type === 'runner_status' && enabled()) void reload()
+      if (message.type !== 'runner_status' || !enabled()) return
+      const { runner_id: id, status } = message
+      // The event is newer than the list. It must count also when the next read is slow or fails.
+      // A runner that the list has as not paired needs the read, for its keys and its dates.
+      if (status !== 'revoked') {
+        setRunners((rows) =>
+          rows?.map((row) =>
+            row.id === id && row.status !== 'not_paired' ? { ...row, status } : row,
+          ),
+        )
+      }
+      void reload()
     }),
   )
 

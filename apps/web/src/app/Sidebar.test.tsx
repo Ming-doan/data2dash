@@ -34,6 +34,7 @@ describe('Sidebar', () => {
   it('collapses to icons and shows a tooltip on every sidebar control', async () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url.endsWith('/api/v1/runners')) return jsonResponse([])
       if (url.endsWith('/api/v1/auth/me')) {
         return jsonResponse(ACCOUNT)
       }
@@ -110,6 +111,7 @@ describe('Sidebar', () => {
   it('enables Sources inside a project route', async () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url.endsWith('/api/v1/runners')) return jsonResponse([])
       if (url.endsWith('/api/v1/auth/me')) {
         return jsonResponse(ACCOUNT)
       }

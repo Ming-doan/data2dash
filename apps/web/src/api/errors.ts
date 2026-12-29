@@ -64,6 +64,44 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.runner_outdated')
     case 'runner_error':
       return t('errors.runner_error')
+    case 'agent_not_set_up':
+      return t('errors.agent_not_set_up')
+    case 'agent_not_installed':
+      return t('errors.agent_not_installed')
+    case 'agent_outdated':
+      return t('errors.agent_outdated')
+    case 'agent_not_logged_in':
+      return t('errors.agent_not_logged_in')
+    case 'agent_other_login':
+      return t('errors.agent_other_login')
+    case 'agent_account_refused':
+      return t('errors.agent_account_refused')
+    case 'agent_usage_limit':
+      return t('errors.agent_usage_limit')
+    case 'agent_no_credit':
+      return t('errors.agent_no_credit')
+    case 'agent_model_unavailable':
+      return t('errors.agent_model_unavailable')
+    case 'agent_provider_error':
+      return t('errors.agent_provider_error')
+    case 'agent_tools_not_allowed':
+      return t('errors.agent_tools_not_allowed')
+    case 'agent_tools_missing':
+      return t('errors.agent_tools_missing')
+    case 'agent_session_lost':
+      return t('errors.agent_session_lost')
+    case 'agent_time_limit':
+      return t('errors.agent_time_limit')
+    case 'agent_tool_limit':
+      return t('errors.agent_tool_limit')
+    case 'agent_busy':
+      return t('errors.agent_busy')
+    case 'agent_chat_busy':
+      return t('errors.agent_chat_busy')
+    case 'agent_not_supported':
+      return t('errors.agent_not_supported')
+    case 'agent_failed':
+      return t('errors.agent_failed')
     case 'runner_name_invalid':
       return t('errors.runner_name_invalid')
     case 'runner_already_paired':
