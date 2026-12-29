@@ -645,7 +645,7 @@ async fn mysql_read_only_refuses_writes_and_runs_all_analytic_queries() {
         ),
         ("SELECT SLEEP(0.001)", ErrorCode::DisallowedFunction),
         (
-            "SELECT BENCHMARK(10, SHA1('abc'))",
+            "SELECT BENCHMARK(10, SHA2('abc', 256))",
             ErrorCode::DisallowedFunction,
         ),
         (

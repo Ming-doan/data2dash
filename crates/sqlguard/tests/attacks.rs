@@ -710,7 +710,7 @@ fn rejects_every_entry_of_old_deny_list_and_review_i1_c4_functions() {
         "SLEEP(5)",
         "sleep(5)",
         "mysql.SLEEP(5)",
-        "BENCHMARK(10000000, SHA1('abc'))",
+        "BENCHMARK(10000000, SHA2('abc', 256))",
         "GET_LOCK('my_lock', 10)",
         "RELEASE_LOCK('my_lock')",
         "RELEASE_ALL_LOCKS()",

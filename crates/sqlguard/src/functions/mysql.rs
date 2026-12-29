@@ -1,7 +1,9 @@
 //! MySQL / MariaDB allow-lists for table-valued and scalar/aggregate/window functions.
 //!
-//! Only functions built into both MySQL 8.4 and MariaDB 11.8 are listed so no
-//! allowed name can fall through to a user-defined stored function on MariaDB.
+//! Only functions built into MySQL 8.0, 8.4 and 9.7 and into MariaDB 10.6, 11.8
+//! and 12.3 are listed. A name that one of them lacks calls the stored function
+//! of that name there. So `md5`, `sha` and `sha1` (not in MySQL 9.7) and
+//! `json_overlaps` and `json_schema_valid` (not in MariaDB 10.6) are refused.
 
 pub(super) fn is_allowed_table_function(_name: &str) -> bool {
     // MySQL `JSON_TABLE` is parsed as `TableFactor::JsonTable`, not a generic table function.
@@ -212,12 +214,10 @@ pub(super) fn is_allowed_scalar_function(name: &str) -> bool {
             | "json_merge_patch"
             | "json_merge_preserve"
             | "json_object"
-            | "json_overlaps"
             | "json_pretty"
             | "json_quote"
             | "json_remove"
             | "json_replace"
-            | "json_schema_valid"
             | "json_search"
             | "json_set"
             | "json_type"
@@ -225,9 +225,6 @@ pub(super) fn is_allowed_scalar_function(name: &str) -> bool {
             | "json_valid"
             | "json_value"
             // Pure hashing, UUID & network formatting
-            | "md5"
-            | "sha"
-            | "sha1"
             | "sha2"
             | "uuid"
             | "uuid_short"

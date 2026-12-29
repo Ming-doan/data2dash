@@ -59,9 +59,10 @@
 //!   an operator, a cast or a domain that runs a function, and an allow-listed
 //!   name or plain syntax then reaches it.
 //! - **Views**, which run whatever their definition calls.
-//! - **Older servers.** The allow-lists and the built-in names were checked
-//!   against PostgreSQL 18, MySQL 8.4 and `MariaDB` 11.8. On an older version a
-//!   name added later can reach a user function of that name.
+//! - **Other server versions.** The PostgreSQL names were checked against
+//!   version 18. The MySQL names are built into MySQL 8.0, 8.4 and 9.7 and
+//!   `MariaDB` 10.6, 11.8 and 12.3. A version that lacks an allowed name, because
+//!   it is older or has dropped it, runs a user function of that name.
 //!
 //! # Queries that are refused on purpose
 //!
