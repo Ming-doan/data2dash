@@ -1282,6 +1282,7 @@ export interface components {
             folder_missing: boolean;
             message: string | null;
             message_key: string | null;
+            truncated: boolean;
         };
         /** @description What the app shows to somebody who installs a runner. */
         InstallGuide: {

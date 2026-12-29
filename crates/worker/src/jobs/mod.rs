@@ -19,25 +19,32 @@ use crate::{
 pub fn run(request: &JobRequest) -> Reply {
     match &request.job {
         Job::SqliteTest {
-            path, timeout_ms, ..
+            path,
+            expected_id,
+            timeout_ms,
+            ..
         } => {
             let timeout = sqlite::clamped_timeout(*timeout_ms);
             return sqlite::reply_or_error(
-                sqlite::test_connection(path, request.memory_bytes, timeout),
+                sqlite::test_connection(path, *expected_id, request.memory_bytes, timeout),
                 Reply::SqliteTest,
             );
         }
         Job::SqliteDiscover {
-            path, timeout_ms, ..
+            path,
+            expected_id,
+            timeout_ms,
+            ..
         } => {
             let timeout = sqlite::clamped_timeout(*timeout_ms);
             return sqlite::reply_or_error(
-                sqlite::discover(path, request.memory_bytes, timeout),
+                sqlite::discover(path, *expected_id, request.memory_bytes, timeout),
                 Reply::SqliteDiscovered,
             );
         }
         Job::SqlitePage {
             path,
+            expected_id,
             table,
             offset,
             limit,
@@ -49,6 +56,7 @@ pub fn run(request: &JobRequest) -> Reply {
             return sqlite::reply_or_error(
                 sqlite::preview_page(
                     path,
+                    *expected_id,
                     table,
                     *offset,
                     *limit,
@@ -61,6 +69,7 @@ pub fn run(request: &JobRequest) -> Reply {
         }
         Job::SqliteQuery {
             path,
+            expected_id,
             sql,
             params,
             max_rows,
@@ -72,6 +81,7 @@ pub fn run(request: &JobRequest) -> Reply {
             return sqlite::reply_or_error(
                 sqlite::query(
                     path,
+                    *expected_id,
                     sql,
                     params,
                     *max_rows,

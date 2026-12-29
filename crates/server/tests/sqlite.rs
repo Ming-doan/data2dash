@@ -297,6 +297,7 @@ async fn sqlite_upload_replace_and_import_files_work_end_to_end(db: PgPool) {
         .await;
     assert_eq!(st, StatusCode::OK, "{missing_list}");
     assert_eq!(missing_list["folder_missing"], true);
+    assert_eq!(missing_list["truncated"], false);
     assert_eq!(missing_list["files"], json!([]));
     assert!(
         missing_list["message"]
@@ -336,6 +337,7 @@ async fn sqlite_upload_replace_and_import_files_work_end_to_end(db: PgPool) {
         .await;
     assert_eq!(st, StatusCode::OK, "{populated}");
     assert_eq!(populated["folder_missing"], false);
+    assert_eq!(populated["truncated"], false);
     assert_eq!(populated["files"].as_array().unwrap().len(), 1);
     assert_eq!(populated["files"][0]["path"], "local.db");
 

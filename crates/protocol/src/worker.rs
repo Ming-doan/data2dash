@@ -69,6 +69,8 @@ pub enum Job {
         path: PathBuf,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sidecars: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_id: Option<(u64, u64)>,
         timeout_ms: u64,
     },
     /// Reads tables, views, columns, indexes, and foreign keys from a SQLite file.
@@ -76,6 +78,8 @@ pub enum Job {
         path: PathBuf,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sidecars: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_id: Option<(u64, u64)>,
         timeout_ms: u64,
     },
     /// Reads one sorted/paginated preview page from a SQLite table or view.
@@ -83,6 +87,8 @@ pub enum Job {
         path: PathBuf,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sidecars: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_id: Option<(u64, u64)>,
         table: String,
         offset: u64,
         limit: u32,
@@ -94,6 +100,8 @@ pub enum Job {
         path: PathBuf,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sidecars: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_id: Option<(u64, u64)>,
         sql: String,
         params: Vec<Param>,
         max_rows: usize,
@@ -154,7 +162,21 @@ pub enum SqliteCell {
     Int64(i64),
     Float64(f64),
     Text(String),
-    Bytes(Vec<u8>),
+    Bytes(#[serde(with = "base64_vec")] Vec<u8>),
+}
+
+mod base64_vec {
+    use base64::{Engine as _, prelude::BASE64_STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&BASE64_STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        BASE64_STANDARD.decode(encoded).map_err(de::Error::custom)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -3821,7 +3821,8 @@
           "folder_missing",
           "message",
           "message_key",
-          "files"
+          "files",
+          "truncated"
         ],
         "properties": {
           "files": {
@@ -3844,6 +3845,9 @@
               "string",
               "null"
             ]
+          },
+          "truncated": {
+            "type": "boolean"
           }
         }
       },

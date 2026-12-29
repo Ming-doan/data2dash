@@ -2,11 +2,14 @@
 
 use data2dash_protocol::{
     sources::CanonicalType,
-    worker::{Param, SqliteCell, SqliteError, SqliteErrorKind},
+    worker::{ColumnInfo, Param, SqliteCell, SqliteError, SqliteErrorKind},
 };
 use rusqlite::{ErrorCode, types::Value, types::ValueRef};
 
 use super::sqlite_error;
+
+pub const PREVIEW_MAX_CELL_BYTES: usize = 4096;
+pub const PREVIEW_TEXT_TRUNCATE_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorStage {
@@ -109,14 +112,69 @@ pub fn param_to_sqlite(param: &Param) -> Value {
     }
 }
 
+/// Returns the exact JSON byte cost of a serialized [`SqliteCell`] (plus comma separator).
 #[must_use]
-pub fn estimate_cell_bytes(cell: &SqliteCell) -> usize {
+pub fn wire_cell_json_bytes(cell: &SqliteCell) -> usize {
     match cell {
-        SqliteCell::Null => 4,
-        SqliteCell::Int64(_) => 22,
-        SqliteCell::Float64(_) => 24,
-        SqliteCell::Text(s) => s.len() + 2,
-        SqliteCell::Bytes(b) => b.len().div_ceil(3) * 4 + 2,
+        SqliteCell::Null => 7, // "Null",
+        SqliteCell::Int64(n) => {
+            let digits = if *n == 0 {
+                1
+            } else {
+                n.unsigned_abs().ilog10() as usize + 1 + usize::from(*n < 0)
+            };
+            12 + digits // {"Int64":123},
+        }
+        SqliteCell::Float64(f) => {
+            let text = f.to_string();
+            14 + text.len() // {"Float64":1.5},
+        }
+        SqliteCell::Text(s) => 12 + quoted_json_str_len(s), // {"Text":"..."},
+        SqliteCell::Bytes(b) => 13 + b.len().div_ceil(3) * 4, // {"Bytes":"..."},
+    }
+}
+
+#[must_use]
+pub fn wire_row_json_bytes(row: &[SqliteCell]) -> usize {
+    2 + row.iter().map(wire_cell_json_bytes).sum::<usize>() + 1
+}
+
+#[must_use]
+pub fn wire_header_json_bytes(columns: &[ColumnInfo]) -> usize {
+    serde_json::to_vec(columns)
+        .map_or_else(|_| columns.len() * 64, |v| v.len())
+        .saturating_add(128)
+}
+
+fn quoted_json_str_len(s: &str) -> usize {
+    let mut extra = 0usize;
+    for b in s.bytes() {
+        match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0C => extra += 1,
+            0x00..=0x1F => extra += 5, // \u00xx
+            _ => {}
+        }
+    }
+    s.len() + extra
+}
+
+/// Shortens oversized preview cells so a single large blob or text value never bloats or fails
+/// a preview page. Large blobs are sent only as size and type.
+#[must_use]
+pub fn shorten_preview_cell(cell: SqliteCell) -> SqliteCell {
+    match cell {
+        SqliteCell::Bytes(b) if b.len() > PREVIEW_MAX_CELL_BYTES => {
+            SqliteCell::Text(format!("[blob, {} bytes]", b.len()))
+        }
+        SqliteCell::Text(s) if s.len() > PREVIEW_MAX_CELL_BYTES => {
+            let total = s.len();
+            let mut end = PREVIEW_TEXT_TRUNCATE_BYTES.min(total);
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            SqliteCell::Text(format!("{}… [{total} bytes]", &s[..end]))
+        }
+        other => other,
     }
 }
 

@@ -570,6 +570,8 @@ pub struct ListImportFilesAnswer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_key: Option<String>,
     pub files: Vec<ImportFileEntry>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 impl Request for ListImportFiles {

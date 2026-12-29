@@ -9,7 +9,7 @@ use std::{
 };
 
 use data2dash_protocol::sources::{ConnectorErrorCode, ImportFileEntry, ListImportFilesAnswer};
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, openat, statat};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, openat, statat};
 
 use crate::connectors::ConnectorError;
 
@@ -17,10 +17,19 @@ const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const MIN_SQLITE_BYTES: u64 = 100;
 const MAX_SCAN_DEPTH: usize = 16;
 const MAX_SCAN_ENTRIES: usize = 10_000;
+const MAX_IMPORT_ANSWER_BYTES: usize = 192 * 1024;
 const MAX_PATH_BYTES: usize = 1024;
 
+pub struct ResolvedImportPath {
+    pub path: PathBuf,
+    pub sidecars: Vec<PathBuf>,
+    pub dev: u64,
+    pub ino: u64,
+}
+
 /// Lists regular files with a SQLite header under `import_dir`, never following symlinks out and
-/// never blocking on non-regular files such as FIFOs.
+/// never blocking on non-regular files such as FIFOs. Keeps at most one folder open at a time and
+/// caps the serialized answer safely under the transport message limit.
 pub fn list_import_files(import_dir: &Path) -> Result<ListImportFilesAnswer, ConnectorError> {
     let root_meta = match fs::metadata(import_dir) {
         Ok(meta) => meta,
@@ -29,6 +38,7 @@ pub fn list_import_files(import_dir: &Path) -> Result<ListImportFilesAnswer, Con
                 folder_missing: true,
                 message_key: Some("connectors.sqlite.import_folder_missing".to_owned()),
                 files: Vec::new(),
+                truncated: false,
             });
         }
         Err(_) => {
@@ -52,51 +62,45 @@ pub fn list_import_files(import_dir: &Path) -> Result<ListImportFilesAnswer, Con
         )
     })?;
 
-    let root_fd = openat(
-        rustix::fs::CWD,
-        &canonical_root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|_| {
-        ConnectorError::new(
-            ConnectorErrorCode::PathNotAllowed,
-            "cannot open the /data/import folder",
-        )
-    })?;
-
     let mut files = Vec::new();
     let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
     let mut scanned = 0usize;
-    let mut queue = vec![(root_fd, canonical_root, String::new(), 0usize)];
+    let mut answer_bytes = 64usize;
+    let mut truncated = false;
+    // Queue stores only relative paths and depth — never open file descriptors.
+    let mut queue = vec![(PathBuf::new(), String::new(), 0usize)];
 
-    while let Some((dir_fd, dir_path, rel_prefix, depth)) = queue.pop() {
+    'scan: while let Some((rel_dir, rel_prefix, depth)) = queue.pop() {
+        let Ok(dir_fd) = open_dir_nofollow(&canonical_root, &rel_dir) else {
+            continue;
+        };
         let Ok(dir_stat) = rustix::fs::fstat(&dir_fd) else {
             continue;
         };
         if !visited_dirs.insert((dir_stat.st_dev, dir_stat.st_ino)) {
             continue;
         }
-        let Ok(entries) = fs::read_dir(&dir_path) else {
+        let Ok(dir_iter) = Dir::read_from(&dir_fd) else {
             continue;
         };
 
-        for entry in entries {
+        for entry_res in dir_iter {
             if scanned >= MAX_SCAN_ENTRIES {
-                break;
+                truncated = true;
+                break 'scan;
             }
             scanned += 1;
 
-            let Ok(entry) = entry else {
+            let Ok(entry) = entry_res else {
                 continue;
             };
-            let name_os = entry.file_name();
-            let Some(name) = name_os.to_str() else {
+            let Ok(name) = entry.file_name().to_str() else {
                 continue;
             };
             if name.is_empty()
                 || name == "."
                 || name == ".."
+                || name.contains('\\')
                 || name.contains('\0')
                 || name.chars().any(char::is_control)
             {
@@ -115,19 +119,20 @@ pub fn list_import_files(import_dir: &Path) -> Result<ListImportFilesAnswer, Con
 
             match FileType::from_raw_mode(st.st_mode) {
                 FileType::Directory => {
-                    if depth < MAX_SCAN_DEPTH
-                        && let Ok(sub_fd) = openat(
-                            &dir_fd,
-                            name,
-                            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                            Mode::empty(),
-                        )
-                    {
-                        queue.push((sub_fd, dir_path.join(name), rel_path, depth + 1));
+                    if depth < MAX_SCAN_DEPTH {
+                        queue.push((rel_dir.join(name), rel_path, depth + 1));
+                    } else {
+                        truncated = true;
                     }
                 }
                 FileType::RegularFile => {
                     if let Some(size) = inspect_sqlite_header(&dir_fd, name, &st) {
+                        let entry_cost = 44 + rel_path.len() * 2;
+                        if answer_bytes + entry_cost > MAX_IMPORT_ANSWER_BYTES {
+                            truncated = true;
+                            break 'scan;
+                        }
+                        answer_bytes += entry_cost;
                         files.push(ImportFileEntry {
                             path: rel_path,
                             size,
@@ -146,16 +151,44 @@ pub fn list_import_files(import_dir: &Path) -> Result<ListImportFilesAnswer, Con
         folder_missing: false,
         message_key: None,
         files,
+        truncated,
     })
 }
 
-fn inspect_sqlite_header(dir_fd: &rustix::fd::OwnedFd, name: &str, st: &Stat) -> Option<u64> {
+fn open_dir_nofollow(
+    canonical_root: &Path,
+    rel_dir: &Path,
+) -> Result<rustix::fd::OwnedFd, ConnectorError> {
+    let mut cur = openat(
+        rustix::fs::CWD,
+        canonical_root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| access_denied())?;
+
+    for comp in rel_dir.components() {
+        let Component::Normal(seg) = comp else {
+            return Err(access_denied());
+        };
+        cur = openat(
+            &cur,
+            seg,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| access_denied())?;
+    }
+    Ok(cur)
+}
+
+fn inspect_sqlite_header(dir: &impl rustix::fd::AsFd, name: &str, st: &Stat) -> Option<u64> {
     let size = u64::try_from(st.st_size).ok()?;
     if size < MIN_SQLITE_BYTES {
         return None;
     }
     let fd = openat(
-        dir_fd,
+        dir,
         name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
@@ -221,13 +254,20 @@ pub fn validate_relative_path(raw: &str) -> Result<(), ConnectorError> {
     Ok(())
 }
 
+fn access_denied() -> ConnectorError {
+    ConnectorError::new(
+        ConnectorErrorCode::PathNotAllowed,
+        "the requested SQLite file cannot be accessed inside /data/import",
+    )
+}
+
 /// Resolves `raw_path` fresh inside `import_dir`, refusing symlinks that escape `import_dir`
-/// (in either the target or any parent folder) and verifying the opened regular file matches the
-/// resolved target without a check-vs-open gap.
+/// (in either the target or any parent folder) and returning the opened file's `(dev, ino)` so
+/// the sandboxed worker verifies it opens the exact same regular file after Landlock is active.
 pub fn resolve_import_path(
     import_dir: &Path,
     raw_path: &str,
-) -> Result<(PathBuf, Vec<PathBuf>), ConnectorError> {
+) -> Result<ResolvedImportPath, ConnectorError> {
     validate_relative_path(raw_path)?;
 
     let canonical_root = fs::canonicalize(import_dir).map_err(|err| {
@@ -244,42 +284,26 @@ pub fn resolve_import_path(
         }
     })?;
 
-    // Check every user-supplied component before canonicalize too, plus canonicalize to catch
-    // symlinks leaving `canonical_root` in either a parent folder or the file itself.
+    // Check every user-supplied component and use one uniform error message for missing targets vs
+    // symlinks leaving `canonical_root` so outside existence is never revealed.
     let candidate = canonical_root.join(raw_path);
-    let resolved = fs::canonicalize(&candidate).map_err(|err| {
-        if err.kind() == io::ErrorKind::NotFound {
-            ConnectorError::new(
-                ConnectorErrorCode::PathNotAllowed,
-                "the requested SQLite file was not found in /data/import",
-            )
-        } else {
-            ConnectorError::new(
-                ConnectorErrorCode::PathNotAllowed,
-                "cannot resolve the requested SQLite path",
-            )
-        }
-    })?;
+    let resolved = fs::canonicalize(&candidate).map_err(|_| access_denied())?;
 
     if !resolved.starts_with(&canonical_root) || resolved == canonical_root {
-        return Err(ConnectorError::new(
-            ConnectorErrorCode::PathNotAllowed,
-            "symbolic links leaving /data/import are not allowed",
-        ));
+        return Err(access_denied());
     }
 
-    let rel_resolved = resolved.strip_prefix(&canonical_root).map_err(|_| {
-        ConnectorError::new(
-            ConnectorErrorCode::PathNotAllowed,
-            "path escapes /data/import",
-        )
-    })?;
+    let rel_resolved = resolved
+        .strip_prefix(&canonical_root)
+        .map_err(|_| access_denied())?;
 
-    // Re-open component-by-component with O_NOFOLLOW from `canonical_root` so a concurrent symlink
-    // swap between canonicalize and open cannot escape.
-    verify_no_symlink_race(&canonical_root, rel_resolved, &resolved)?;
+    let (dev, ino) = verify_no_symlink_race(&canonical_root, rel_resolved, &resolved)?;
 
     let mut sidecars = Vec::new();
+    let journal = sidecar_path(&resolved, "-journal");
+    if is_regular_non_symlink_in(&journal, &canonical_root) {
+        sidecars.push(journal);
+    }
     let wal = sidecar_path(&resolved, "-wal");
     let shm = sidecar_path(&resolved, "-shm");
     if is_regular_non_symlink_in(&wal, &canonical_root)
@@ -289,25 +313,22 @@ pub fn resolve_import_path(
         sidecars.push(shm);
     }
 
-    Ok((resolved, sidecars))
+    Ok(ResolvedImportPath {
+        path: resolved,
+        sidecars,
+        dev,
+        ino,
+    })
 }
 
 fn verify_no_symlink_race(
     canonical_root: &Path,
     rel_resolved: &Path,
     resolved: &Path,
-) -> Result<(), ConnectorError> {
-    let resolved_meta = fs::symlink_metadata(resolved).map_err(|_| {
-        ConnectorError::new(
-            ConnectorErrorCode::PathNotAllowed,
-            "cannot inspect the resolved SQLite file",
-        )
-    })?;
+) -> Result<(u64, u64), ConnectorError> {
+    let resolved_meta = fs::symlink_metadata(resolved).map_err(|_| access_denied())?;
     if !resolved_meta.file_type().is_file() {
-        return Err(ConnectorError::new(
-            ConnectorErrorCode::PathNotAllowed,
-            "the SQLite path must refer to a regular file",
-        ));
+        return Err(access_denied());
     }
 
     let mut cur_fd = openat(
@@ -316,27 +337,16 @@ fn verify_no_symlink_race(
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|_| {
-        ConnectorError::new(
-            ConnectorErrorCode::PathNotAllowed,
-            "cannot open the /data/import folder",
-        )
-    })?;
+    .map_err(|_| access_denied())?;
 
     let parts: Vec<_> = rel_resolved.components().collect();
     if parts.is_empty() {
-        return Err(ConnectorError::new(
-            ConnectorErrorCode::PathNotAllowed,
-            "SQLite path must refer to a file",
-        ));
+        return Err(access_denied());
     }
 
     for part in &parts[..parts.len() - 1] {
         let Component::Normal(seg) = part else {
-            return Err(ConnectorError::new(
-                ConnectorErrorCode::PathNotAllowed,
-                "invalid path component",
-            ));
+            return Err(access_denied());
         };
         cur_fd = openat(
             &cur_fd,
@@ -344,19 +354,11 @@ fn verify_no_symlink_race(
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|_| {
-            ConnectorError::new(
-                ConnectorErrorCode::PathNotAllowed,
-                "symbolic links or missing folders in SQLite path are not allowed",
-            )
-        })?;
+        .map_err(|_| access_denied())?;
     }
 
     let Component::Normal(leaf) = parts[parts.len() - 1] else {
-        return Err(ConnectorError::new(
-            ConnectorErrorCode::PathNotAllowed,
-            "invalid file name",
-        ));
+        return Err(access_denied());
     };
     let leaf_fd = openat(
         &cur_fd,
@@ -364,33 +366,17 @@ fn verify_no_symlink_race(
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|_| {
-        ConnectorError::new(
-            ConnectorErrorCode::PathNotAllowed,
-            "cannot open the SQLite file without following symbolic links",
-        )
-    })?;
+    .map_err(|_| access_denied())?;
 
-    let fstat = rustix::fs::fstat(&leaf_fd).map_err(|_| {
-        ConnectorError::new(
-            ConnectorErrorCode::PathNotAllowed,
-            "cannot stat the SQLite file",
-        )
-    })?;
+    let fstat = rustix::fs::fstat(&leaf_fd).map_err(|_| access_denied())?;
     if FileType::from_raw_mode(fstat.st_mode) != FileType::RegularFile {
-        return Err(ConnectorError::new(
-            ConnectorErrorCode::PathNotAllowed,
-            "the SQLite path must refer to a regular file",
-        ));
+        return Err(access_denied());
     }
     if fstat.st_dev != resolved_meta.st_dev() || fstat.st_ino != resolved_meta.st_ino() {
-        return Err(ConnectorError::new(
-            ConnectorErrorCode::PathNotAllowed,
-            "the SQLite file changed while opening",
-        ));
+        return Err(access_denied());
     }
 
-    Ok(())
+    Ok((fstat.st_dev, fstat.st_ino))
 }
 
 fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {

@@ -12,15 +12,19 @@ use super::{
     open::{OpenMode, inspect_and_open},
     sqlite_error,
     types::{
-        ErrorStage, canonical_type, cell_from_value, estimate_cell_bytes, format_declared_type,
-        map_sqlite_error, param_to_sqlite, quote_ident,
+        ErrorStage, PREVIEW_MAX_CELL_BYTES, PREVIEW_TEXT_TRUNCATE_BYTES, canonical_type,
+        cell_from_value, format_declared_type, map_sqlite_error, param_to_sqlite, quote_ident,
+        shorten_preview_cell, wire_header_json_bytes, wire_row_json_bytes,
     },
 };
 
 const PAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REPLY_JSON_BYTES: usize = 30 * 1024 * 1024;
 
+#[allow(clippy::too_many_arguments)]
 pub fn preview_page(
     path: &Path,
+    expected_id: Option<(u64, u64)>,
     table_name: &str,
     offset: u64,
     limit: u32,
@@ -28,10 +32,11 @@ pub fn preview_page(
     memory_bytes: u64,
     timeout: Duration,
 ) -> Result<SqliteRows, SqliteError> {
-    let opened = inspect_and_open(path, memory_bytes, timeout, OpenMode::Discover)?;
+    let opened = inspect_and_open(path, expected_id, memory_bytes, timeout, OpenMode::Discover)?;
     let conn = &opened.conn;
 
-    let tables = list_tables(conn)?;
+    let mut table_warnings = Vec::new();
+    let tables = list_tables(conn, &mut table_warnings)?;
     let Some(entry) = tables.into_iter().find(|t| t.name == table_name) else {
         return Err(sqlite_error(
             SqliteErrorKind::TableNotFound,
@@ -52,14 +57,18 @@ pub fn preview_page(
         ));
     }
 
-    let valid_cols: HashSet<&str> = col_info.iter().map(|c| c.name.as_str()).collect();
-    for (col, _) in sort {
-        if !valid_cols.contains(col.as_str()) {
+    let mut sort_sql_cols = Vec::with_capacity(sort.len());
+    for (col, desc) in sort {
+        let Some(found) = col_info
+            .iter()
+            .find(|c| c.name == *col || c.sql_name == *col)
+        else {
             return Err(sqlite_error(
                 SqliteErrorKind::InvalidConfig,
                 "preview sort references an unknown column",
             ));
-        }
+        };
+        sort_sql_cols.push((found.sql_name.clone(), *desc));
     }
 
     let tiebreakers = find_tiebreakers(
@@ -68,14 +77,14 @@ pub fn preview_page(
         &entry.table_type,
         entry.without_rowid,
         &col_info,
-        sort,
+        &sort_sql_cols,
     )?;
 
-    let mut order_parts: Vec<String> = sort
+    let mut order_parts: Vec<String> = sort_sql_cols
         .iter()
-        .map(|(col, desc)| {
+        .map(|(sql_col, desc)| {
             let dir = if *desc { "DESC" } else { "ASC" };
-            format!("_t.{} {dir}", quote_ident(col))
+            format!("_t.{} {dir}", quote_ident(sql_col))
         })
         .collect();
     order_parts.extend(tiebreakers);
@@ -86,6 +95,22 @@ pub fn preview_page(
         format!(" ORDER BY {}", order_parts.join(", "))
     };
 
+    let select_exprs: Vec<String> = col_info
+        .iter()
+        .map(|col| {
+            let q = quote_ident(&col.sql_name);
+            format!(
+                "CASE \
+                 WHEN typeof(_t.{q}) = 'blob' AND length(_t.{q}) > {PREVIEW_MAX_CELL_BYTES} \
+                 THEN '[blob, ' || length(_t.{q}) || ' bytes]' \
+                 WHEN typeof(_t.{q}) = 'text' AND octet_length(_t.{q}) > {PREVIEW_MAX_CELL_BYTES} \
+                 THEN substr(_t.{q}, 1, {PREVIEW_TEXT_TRUNCATE_BYTES}) || '… [' || octet_length(_t.{q}) || ' bytes]' \
+                 ELSE _t.{q} \
+                 END"
+            )
+        })
+        .collect();
+
     let limit_i64 = i64::from(limit).saturating_add(1);
     let offset_i64 = i64::try_from(offset).map_err(|_| {
         sqlite_error(
@@ -95,13 +120,18 @@ pub fn preview_page(
     })?;
 
     let sql = format!(
-        "SELECT _t.* FROM {} AS _t{order_clause} LIMIT ?1 OFFSET ?2",
+        "SELECT {} FROM {} AS _t{order_clause} LIMIT ?1 OFFSET ?2",
+        select_exprs.join(", "),
         quote_ident(&entry.name)
     );
 
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|err| map_sqlite_error(&err, ErrorStage::Prepare))?;
+    let mut stmt = conn.prepare(&sql).map_err(|err| {
+        if opened.timed_out() {
+            sqlite_error(SqliteErrorKind::Timeout, "the query took too long")
+        } else {
+            map_sqlite_error(&err, ErrorStage::Prepare)
+        }
+    })?;
 
     let columns: Vec<ColumnInfo> = col_info
         .iter()
@@ -111,6 +141,7 @@ pub fn preview_page(
             canonical_type: c.canonical_type,
         })
         .collect();
+    let reply_cap = MAX_REPLY_JSON_BYTES.saturating_sub(wire_header_json_bytes(&columns));
 
     let mut rows_cursor = stmt
         .query([limit_i64, offset_i64])
@@ -130,20 +161,19 @@ pub fn preview_page(
             break;
         }
         let mut cells = Vec::with_capacity(columns.len());
-        let mut row_bytes = 0usize;
         for idx in 0..columns.len() {
             let val = row
                 .get_ref(idx)
                 .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
-            let cell = cell_from_value(val);
-            row_bytes += estimate_cell_bytes(&cell);
-            cells.push(cell);
+            cells.push(shorten_preview_cell(cell_from_value(val)));
         }
-        if bytes as usize + row_bytes > PAGE_BYTES && !rows.is_empty() {
+        let row_bytes = wire_row_json_bytes(&cells);
+        let next_bytes = (bytes as usize).saturating_add(row_bytes);
+        if next_bytes > PAGE_BYTES || next_bytes > reply_cap {
             has_more = true;
             break;
         }
-        bytes += row_bytes as u64;
+        bytes = next_bytes as u64;
         rows.push(cells);
     }
 
@@ -157,8 +187,10 @@ pub fn preview_page(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn query(
     path: &Path,
+    expected_id: Option<(u64, u64)>,
     sql: &str,
     params: &[Param],
     max_rows: usize,
@@ -166,11 +198,14 @@ pub fn query(
     memory_bytes: u64,
     timeout: Duration,
 ) -> Result<SqliteRows, SqliteError> {
-    let opened = inspect_and_open(path, memory_bytes, timeout, OpenMode::Query)?;
-    let mut stmt = opened
-        .conn
-        .prepare(sql)
-        .map_err(|err| map_sqlite_error(&err, ErrorStage::Prepare))?;
+    let opened = inspect_and_open(path, expected_id, memory_bytes, timeout, OpenMode::Query)?;
+    let mut stmt = opened.conn.prepare(sql).map_err(|err| {
+        if opened.timed_out() {
+            sqlite_error(SqliteErrorKind::Timeout, "the query took too long")
+        } else {
+            map_sqlite_error(&err, ErrorStage::Prepare)
+        }
+    })?;
 
     if stmt.parameter_count() != params.len() {
         return Err(sqlite_error(
@@ -184,6 +219,8 @@ pub fn query(
     }
 
     let columns = columns_from_stmt(&stmt);
+    let reply_cap = MAX_REPLY_JSON_BYTES.saturating_sub(wire_header_json_bytes(&columns));
+    let byte_limit = max_bytes.min(reply_cap);
     let sqlite_params: Vec<_> = params.iter().map(param_to_sqlite).collect();
 
     let mut rows_cursor = stmt
@@ -203,20 +240,19 @@ pub fn query(
             break;
         }
         let mut cells = Vec::with_capacity(columns.len());
-        let mut row_bytes = 0usize;
         for idx in 0..columns.len() {
             let val = row
                 .get_ref(idx)
                 .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
-            let cell = cell_from_value(val);
-            row_bytes += estimate_cell_bytes(&cell);
-            cells.push(cell);
+            cells.push(cell_from_value(val));
         }
-        if bytes as usize + row_bytes > max_bytes && !rows.is_empty() {
+        let row_bytes = wire_row_json_bytes(&cells);
+        let next_bytes = (bytes as usize).saturating_add(row_bytes);
+        if next_bytes > byte_limit {
             cut = Some(Cut::Bytes);
             break;
         }
-        bytes += row_bytes as u64;
+        bytes = next_bytes as u64;
         rows.push(cells);
     }
 
@@ -244,6 +280,7 @@ fn columns_from_stmt(stmt: &Statement<'_>) -> Vec<ColumnInfo> {
 }
 
 struct PreviewCol {
+    sql_name: String,
     name: String,
     data_type: String,
     canonical_type: data2dash_protocol::sources::CanonicalType,
@@ -272,17 +309,32 @@ fn load_preview_columns(
         .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
 
     let mut cols = Vec::new();
+    let mut seen_names = HashSet::new();
     for item in rows {
-        let (cid, name, decl, notnull, pk, hidden) =
+        let (cid, raw_name, decl, notnull, pk, hidden) =
             item.map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
         if hidden == 1 {
             continue;
         }
-        let name = name
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| format!("column_{}", cid.saturating_add(1)));
+        let sql_name = raw_name.unwrap_or_default();
+        let base_name = if sql_name.is_empty() {
+            format!("column_{}", cid.saturating_add(1))
+        } else {
+            sql_name.clone()
+        };
+        let mut name = base_name.clone();
+        if !seen_names.insert(name.clone()) {
+            for suffix in 2u32.. {
+                let candidate = format!("{base_name}_{suffix}");
+                if seen_names.insert(candidate.clone()) {
+                    name = candidate;
+                    break;
+                }
+            }
+        }
         let declared = decl.as_deref();
         cols.push(PreviewCol {
+            sql_name,
             name,
             data_type: format_declared_type(declared),
             canonical_type: canonical_type(declared),
@@ -305,7 +357,7 @@ fn find_tiebreakers(
     if table_type == "table" && !without_rowid {
         let col_lower: HashSet<String> = columns
             .iter()
-            .map(|c| c.name.to_ascii_lowercase())
+            .map(|c| c.sql_name.to_ascii_lowercase())
             .collect();
         for alias in ["_rowid_", "rowid", "oid"] {
             if !col_lower.contains(alias) {
@@ -325,30 +377,59 @@ fn find_tiebreakers(
         if !pk_cols.is_empty() && (without_rowid || pk_cols.iter().all(|(_, c)| c.notnull)) {
             return Ok(pk_cols
                 .into_iter()
-                .filter(|(_, c)| !sort.iter().any(|(s, _)| s == &c.name))
-                .map(|(_, c)| format!("_t.{} ASC", quote_ident(&c.name)))
+                .filter(|(_, c)| !sort.iter().any(|(s, _)| s == &c.sql_name))
+                .map(|(_, c)| format!("_t.{} ASC", quote_ident(&c.sql_name)))
                 .collect());
         }
 
         if let Some(unique_cols) = find_unique_non_null_index(conn, table_name, columns)? {
             return Ok(unique_cols
                 .into_iter()
-                .filter(|name| !sort.iter().any(|(s, _)| s == name))
-                .map(|name| format!("_t.{} ASC", quote_ident(&name)))
+                .filter(|sql_name| !sort.iter().any(|(s, _)| s == sql_name))
+                .map(|sql_name| format!("_t.{} ASC", quote_ident(&sql_name)))
                 .collect());
         }
     }
 
-    // 3. Views, virtual tables, or tables without a guaranteed non-null unique key:
-    // order deterministically across all remaining columns (including storage class).
-    let mut parts = Vec::new();
-    for col in columns {
-        if !sort.iter().any(|(s, _)| s == &col.name) {
-            let q = quote_ident(&col.name);
-            parts.push(format!("typeof(_t.{q}) ASC, _t.{q} ASC"));
-        }
+    // 3. Views, virtual tables, or tables without a unique non-null key:
+    // Use one deterministic expression digest across all columns (including the sorted column so
+    // collation ties like NOCASE or mixed int/real values are broken) without hitting the
+    // ORDER BY term limit on wide tables/views.
+    Ok(single_row_digest_tiebreaker(columns))
+}
+
+fn single_row_digest_tiebreaker(columns: &[PreviewCol]) -> Vec<String> {
+    let per_col: Vec<String> = columns
+        .iter()
+        .map(|col| {
+            let q = quote_ident(&col.sql_name);
+            format!(
+                "CASE \
+                 WHEN typeof(_t.{q}) IN ('blob', 'text') AND octet_length(_t.{q}) > 1024 \
+                 THEN typeof(_t.{q}) || ':' || octet_length(_t.{q}) || ':' || hex(substr(_t.{q}, 1, 128)) \
+                 ELSE quote(_t.{q}) \
+                 END"
+            )
+        })
+        .collect();
+    if per_col.is_empty() {
+        return Vec::new();
     }
-    Ok(parts)
+    if per_col.len() == 1 {
+        return vec![format!("{} ASC", per_col[0])];
+    }
+
+    const CHUNK: usize = 64;
+    let chunks: Vec<String> = per_col
+        .chunks(CHUNK)
+        .map(|group| format!("concat_ws('|', {})", group.join(", ")))
+        .collect();
+    let digest = if chunks.len() == 1 {
+        chunks.into_iter().next().unwrap_or_default()
+    } else {
+        format!("concat_ws('|', {})", chunks.join(", "))
+    };
+    vec![format!("{digest} ASC")]
 }
 
 fn find_unique_non_null_index(
@@ -359,7 +440,7 @@ fn find_unique_non_null_index(
     let notnull_cols: HashSet<&str> = columns
         .iter()
         .filter(|c| c.notnull)
-        .map(|c| c.name.as_str())
+        .map(|c| c.sql_name.as_str())
         .collect();
 
     let list_sql = format!("PRAGMA index_list({})", quote_ident(table_name));

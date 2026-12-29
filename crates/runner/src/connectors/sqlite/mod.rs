@@ -80,13 +80,14 @@ impl SqliteConnector {
                     ResolvedTarget {
                         path,
                         sidecars: Vec::new(),
+                        expected_id: None,
                         uploaded_file: Some(file_id),
                     },
                     None,
                 ))
             }
             SqliteSource::Import(rel_path) => {
-                let (path, sidecars) = resolve_import_path(&self.import_dir, &rel_path)?;
+                let resolved = resolve_import_path(&self.import_dir, &rel_path)?;
                 let ensured = match project_dir {
                     Some(_) => None,
                     None => Some(
@@ -97,8 +98,9 @@ impl SqliteConnector {
                 };
                 Ok((
                     ResolvedTarget {
-                        path,
-                        sidecars,
+                        path: resolved.path,
+                        sidecars: resolved.sidecars,
+                        expected_id: Some((resolved.dev, resolved.ino)),
                         uploaded_file: None,
                     },
                     ensured,
@@ -203,6 +205,7 @@ fn non_empty_opt<'a>(
 struct ResolvedTarget {
     path: PathBuf,
     sidecars: Vec<PathBuf>,
+    expected_id: Option<(u64, u64)>,
     uploaded_file: Option<Uuid>,
 }
 
@@ -410,6 +413,7 @@ impl Connector for SqliteConnector {
             let job = Job::SqliteTest {
                 path: target.path,
                 sidecars: target.sidecars,
+                expected_id: target.expected_id,
                 timeout_ms: timeout_ms(TEST_TIMEOUT),
             };
             let Reply::SqliteTest(info) = self.run_job(ctx, project, job, TEST_TIMEOUT).await?
@@ -454,6 +458,7 @@ impl Connector for SqliteConnector {
             let job = Job::SqliteDiscover {
                 path: target.path,
                 sidecars: target.sidecars,
+                expected_id: target.expected_id,
                 timeout_ms: timeout_ms(DISCOVER_TIMEOUT),
             };
             let Reply::SqliteDiscovered(discovery) =
@@ -521,6 +526,7 @@ impl Connector for SqliteConnector {
             let job = Job::SqlitePage {
                 path: target.path,
                 sidecars: target.sidecars,
+                expected_id: target.expected_id,
                 table: req.table.name.clone(),
                 offset,
                 limit: page_size,
@@ -581,6 +587,7 @@ impl Connector for SqliteConnector {
             let job = Job::SqliteQuery {
                 path: target.path,
                 sidecars: target.sidecars,
+                expected_id: target.expected_id,
                 sql: checked.sql().to_owned(),
                 params: req.params.iter().map(param_to_worker).collect(),
                 max_rows: req.limits.max_rows,

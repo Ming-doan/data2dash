@@ -125,7 +125,7 @@ To read local SQLite files without uploading them, mount a folder read-only into
 docker run ... --mount type=bind,src=/path/to/sqlite,dst=/data/import,readonly ...
 ```
 
-Make sure the folder and files inside are readable (`chmod a+rx` on folders and `a+r` on files). The runner lists only regular files with a SQLite header and never writes to `/data/import`.
+Make sure the folder and files inside are readable (`chmod a+rx` on folders and `a+r` on files). The runner lists only regular files with a SQLite header and never writes to `/data/import`. Note that the owner of any project assigned to this runner can list and read every SQLite file inside `/data/import`, and a hard link inside `/data/import` pointing to another file on the same filesystem is read like a normal regular file.
 
 ## Which version
 

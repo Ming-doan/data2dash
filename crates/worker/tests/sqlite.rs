@@ -87,6 +87,7 @@ fn worker_refuses_writes_attach_detach_pragmas_and_odd_view_or_generated_functio
         let reply = folder.run(Job::SqliteQuery {
             path: db.clone(),
             sidecars: Vec::new(),
+            expected_id: None,
             sql: sql.clone(),
             params: Vec::new(),
             max_rows: 100,
@@ -122,6 +123,7 @@ fn worker_refuses_writes_attach_detach_pragmas_and_odd_view_or_generated_functio
     let crafted_reply = folder.run(Job::SqliteQuery {
         path: hostile_gen_db,
         sidecars: Vec::new(),
+        expected_id: None,
         sql: "SELECT * FROM gen_fts".to_owned(),
         params: Vec::new(),
         max_rows: 100,
@@ -157,6 +159,7 @@ fn worker_refuses_writes_attach_detach_pragmas_and_odd_view_or_generated_functio
     let crafted_reply = folder.run(Job::SqliteQuery {
         path: crafted,
         sidecars: Vec::new(),
+        expected_id: None,
         sql: "SELECT * FROM gen_odd".to_owned(),
         params: Vec::new(),
         max_rows: 100,
@@ -184,6 +187,7 @@ fn worker_enforces_time_row_byte_and_heap_limits() {
     let Reply::SqliteRows(rows) = folder.run(Job::SqliteQuery {
         path: db.clone(),
         sidecars: Vec::new(),
+        expected_id: None,
         sql: "SELECT id, payload FROM nums ORDER BY id".to_owned(),
         params: Vec::new(),
         max_rows: 5,
@@ -199,6 +203,7 @@ fn worker_enforces_time_row_byte_and_heap_limits() {
     let Reply::SqliteRows(rows) = folder.run(Job::SqliteQuery {
         path: db.clone(),
         sidecars: Vec::new(),
+        expected_id: None,
         sql: "SELECT id, payload FROM nums ORDER BY id".to_owned(),
         params: Vec::new(),
         max_rows: 500,
@@ -214,6 +219,7 @@ fn worker_enforces_time_row_byte_and_heap_limits() {
     let Reply::SqliteError(err) = folder.run(Job::SqliteQuery {
         path: db.clone(),
         sidecars: Vec::new(),
+        expected_id: None,
         sql: "WITH RECURSIVE spin(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM spin) SELECT count(*) FROM spin"
             .to_owned(),
         params: Vec::new(),
@@ -229,6 +235,7 @@ fn worker_enforces_time_row_byte_and_heap_limits() {
     let Reply::SqliteError(err) = folder.run(Job::SqliteQuery {
         path: db,
         sidecars: Vec::new(),
+        expected_id: None,
         sql: "SELECT hex(printf('%.*c', 20000000, 'a'))".to_owned(),
         params: Vec::new(),
         max_rows: 10,
@@ -301,6 +308,7 @@ fn worker_distinguishes_damaged_truncated_encrypted_and_non_sqlite_files() {
     let test_file = |p: &Path| match folder.run(Job::SqliteTest {
         path: p.to_path_buf(),
         sidecars: Vec::new(),
+        expected_id: None,
         timeout_ms: 5_000,
     }) {
         Reply::SqliteError(err) => err,
@@ -342,6 +350,7 @@ fn worker_distinguishes_damaged_truncated_encrypted_and_non_sqlite_files() {
     let ok_reply = folder.run(Job::SqliteTest {
         path: valid,
         sidecars: Vec::new(),
+        expected_id: None,
         timeout_ms: 5_000,
     });
     assert!(matches!(ok_reply, Reply::SqliteTest(_)), "{ok_reply:?}");
@@ -360,6 +369,7 @@ fn worker_refuses_symlinks_and_cannot_access_outside_files_or_network() {
     let reply = folder.run(Job::SqliteTest {
         path: link,
         sidecars: Vec::new(),
+        expected_id: None,
         timeout_ms: 5_000,
     });
     match reply {
@@ -371,8 +381,9 @@ fn worker_refuses_symlinks_and_cannot_access_outside_files_or_network() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     drop(listener);
     let reply = folder.run(Job::SqliteQuery {
-        path: real,
+        path: real.clone(),
         sidecars: Vec::new(),
+        expected_id: None,
         sql: "SELECT a FROM t WHERE a = ?".to_owned(),
         params: vec![Param::Int64(1)],
         max_rows: 10,
@@ -383,4 +394,289 @@ fn worker_refuses_symlinks_and_cannot_access_outside_files_or_network() {
         panic!("expected rows: {reply:?}");
     };
     assert_eq!(rows.rows, vec![vec![SqliteCell::Int64(1)]]);
+
+    // Wrong (dev, ino) is refused inside the worker (closes TOCTOU gap)
+    let reply = folder.run(Job::SqliteTest {
+        path: real,
+        sidecars: Vec::new(),
+        expected_id: Some((0, 0)),
+        timeout_ms: 5_000,
+    });
+    match reply {
+        Reply::SqliteError(err) => assert_eq!(err.kind, SqliteErrorKind::PathNotAllowed),
+        other => panic!("expected PathNotAllowed for mismatched dev/ino: {other:?}"),
+    }
+}
+
+#[test]
+fn worker_allows_app_defaults_and_json_arrows() {
+    let folder = Folder::new();
+    let db = folder.path().join("data/app.sqlite");
+    seed_db(
+        &db,
+        "CREATE TABLE orders (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             total REAL NOT NULL,
+             created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+             created_day DATE NOT NULL DEFAULT CURRENT_DATE,
+             created_hms TIME NOT NULL DEFAULT CURRENT_TIME,
+             meta TEXT NOT NULL DEFAULT '{\"tier\":\"gold\",\"seats\":3}',
+             tier TEXT GENERATED ALWAYS AS (meta->>'$.tier') VIRTUAL
+         );
+         INSERT INTO orders (total) VALUES (42.5);",
+    );
+
+    let test_reply = folder.run(Job::SqliteTest {
+        path: db.clone(),
+        sidecars: Vec::new(),
+        expected_id: None,
+        timeout_ms: 5_000,
+    });
+    assert!(matches!(test_reply, Reply::SqliteTest(_)), "{test_reply:?}");
+
+    let disc = folder.run(Job::SqliteDiscover {
+        path: db.clone(),
+        sidecars: Vec::new(),
+        expected_id: None,
+        timeout_ms: 5_000,
+    });
+    let Reply::SqliteDiscovered(disc) = disc else {
+        panic!("discover failed: {disc:?}");
+    };
+    assert_eq!(disc.tables.len(), 1);
+    assert_eq!(disc.tables[0].columns.len(), 7);
+
+    let page = folder.run(Job::SqlitePage {
+        path: db.clone(),
+        sidecars: Vec::new(),
+        expected_id: None,
+        table: "orders".to_owned(),
+        offset: 0,
+        limit: 10,
+        sort: Vec::new(),
+        timeout_ms: 5_000,
+    });
+    let Reply::SqliteRows(page) = page else {
+        panic!("preview failed: {page:?}");
+    };
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0][6], SqliteCell::Text("gold".to_owned()));
+
+    let q = folder.run(Job::SqliteQuery {
+        path: db,
+        sidecars: Vec::new(),
+        expected_id: None,
+        sql: "SELECT id, created_at, meta->>'$.tier', meta->'$.seats' FROM orders".to_owned(),
+        params: Vec::new(),
+        max_rows: 10,
+        max_bytes: 1024 * 1024,
+        timeout_ms: 5_000,
+    });
+    let Reply::SqliteRows(q) = q else {
+        panic!("query failed: {q:?}");
+    };
+    assert_eq!(q.rows.len(), 1);
+    assert_eq!(q.rows[0][2], SqliteCell::Text("gold".to_owned()));
+    assert_eq!(q.rows[0][3], SqliteCell::Text("3".to_owned()));
+}
+
+#[test]
+fn worker_handles_all_journal_modes_and_readonly_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let folder = Folder::new();
+    let ro_dir = folder.path().join("data/ro_journals");
+    fs::create_dir_all(&ro_dir).unwrap();
+
+    for mode in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY", "OFF"] {
+        let p = ro_dir.join(format!("{mode}.sqlite"));
+        let conn = Connection::open(&p).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode = {mode};
+             CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+             INSERT INTO t VALUES (1, '{mode}');"
+        ))
+        .unwrap();
+    }
+
+    // Active/hot non-zero rollback journal must be refused as Busy
+    let hot_db = ro_dir.join("hot.sqlite");
+    seed_db(&hot_db, "CREATE TABLE t(id INT); INSERT INTO t VALUES (1);");
+    let mut hot_hdr = vec![0u8; 512];
+    hot_hdr[..8].copy_from_slice(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+    fs::write(ro_dir.join("hot.sqlite-journal"), &hot_hdr).unwrap();
+
+    // Freeze folder read-only (`0o555`) so any accidental unlink or write fails immediately
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    for mode in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY", "OFF"] {
+        let p = ro_dir.join(format!("{mode}.sqlite"));
+        let journal = ro_dir.join(format!("{mode}.sqlite-journal"));
+        let sidecars = journal.exists().then_some(journal).into_iter().collect();
+        let reply = folder.run(Job::SqliteQuery {
+            path: p,
+            sidecars,
+            expected_id: None,
+            sql: "SELECT v FROM t".to_owned(),
+            params: Vec::new(),
+            max_rows: 10,
+            max_bytes: 1024,
+            timeout_ms: 5_000,
+        });
+        let Reply::SqliteRows(rows) = reply else {
+            panic!("mode {mode} failed on read-only dir: {reply:?}");
+        };
+        assert_eq!(rows.rows, vec![vec![SqliteCell::Text(mode.to_owned())]]);
+    }
+
+    let hot_reply = folder.run(Job::SqliteTest {
+        path: hot_db,
+        sidecars: vec![ro_dir.join("hot.sqlite-journal")],
+        expected_id: None,
+        timeout_ms: 5_000,
+    });
+    match hot_reply {
+        Reply::SqliteError(err) => assert_eq!(err.kind, SqliteErrorKind::Busy),
+        other => panic!("expected Busy for hot journal: {other:?}"),
+    }
+
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn worker_interrupts_slow_view_prepare_and_limits_blobs_and_wide_results() {
+    // 1. Slow prepare via exponential 14-level view expansion interrupted promptly
+    let folder = Folder::new();
+    let db = folder.path().join("data/heavy.sqlite");
+    {
+        let mut ddl = String::from(
+            "CREATE TABLE v0(x INTEGER PRIMARY KEY);
+             INSERT INTO v0 VALUES (1),(2);",
+        );
+        for level in 1..=14 {
+            let prev = level - 1;
+            ddl.push_str(&format!(
+                "CREATE VIEW v{level} AS SELECT a.x FROM v{prev} a JOIN v{prev} b ON a.x = b.x;"
+            ));
+        }
+        seed_db(&db, &ddl);
+    }
+    let started = std::time::Instant::now();
+    let reply = folder.run(Job::SqliteQuery {
+        path: db.clone(),
+        sidecars: Vec::new(),
+        expected_id: None,
+        sql: "SELECT count(*) FROM v14".to_owned(),
+        params: Vec::new(),
+        max_rows: 10,
+        max_bytes: 1024 * 1024,
+        timeout_ms: 200,
+    });
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    match reply {
+        Reply::SqliteError(err) => assert!(
+            matches!(
+                err.kind,
+                SqliteErrorKind::Timeout
+                    | SqliteErrorKind::OutOfMemory
+                    | SqliteErrorKind::SyntaxError
+            ),
+            "unexpected reply: {err:?}"
+        ),
+        other => panic!("expected slow prepare error/timeout, got {other:?}"),
+    }
+
+    // 2. Preview of 17 MiB blob and large text shortens cleanly instead of failing with TooLarge
+    let big_db = folder.path().join("data/blobs.sqlite");
+    {
+        let conn = Connection::open(&big_db).unwrap();
+        conn.execute_batch("CREATE TABLE blobs(id INTEGER PRIMARY KEY, data BLOB, note TEXT);")
+            .unwrap();
+        let big_blob = vec![0xABu8; 17 * 1024 * 1024];
+        let big_text = "x".repeat(32_768);
+        conn.execute(
+            "INSERT INTO blobs VALUES (1, ?1, ?2)",
+            rusqlite::params![big_blob, big_text],
+        )
+        .unwrap();
+    }
+    let page = folder.run(Job::SqlitePage {
+        path: big_db.clone(),
+        sidecars: Vec::new(),
+        expected_id: None,
+        table: "blobs".to_owned(),
+        offset: 0,
+        limit: 10,
+        sort: Vec::new(),
+        timeout_ms: 5_000,
+    });
+    let Reply::SqliteRows(page) = page else {
+        panic!("17 MiB blob preview failed: {page:?}");
+    };
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(
+        page.rows[0][1],
+        SqliteCell::Text(format!("[blob, {} bytes]", 17 * 1024 * 1024))
+    );
+    assert!(
+        matches!(&page.rows[0][2], SqliteCell::Text(t) if t.len() < 2000 && t.contains("[32768 bytes]"))
+    );
+
+    // 3. Query with 2,000 empty string/blob columns and row with two 10 MiB blobs enforce wire size
+    // cap INCLUDING row 0 so the serialized reply stays well below 32 MiB.
+    let wide_cols = (0..2000)
+        .map(|i| format!("'' AS c{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let wide_sql = format!(
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 10000) \
+         SELECT {wide_cols} FROM r"
+    );
+    let Reply::SqliteRows(wide_empty) = folder.run(Job::SqliteQuery {
+        path: big_db.clone(),
+        sidecars: Vec::new(),
+        expected_id: None,
+        sql: wide_sql,
+        params: Vec::new(),
+        max_rows: 10_000,
+        max_bytes: 10 * 1024 * 1024,
+        timeout_ms: 15_000,
+    }) else {
+        panic!("expected SqliteRows for 2000 cols");
+    };
+    assert_eq!(wide_empty.cut, Some(Cut::Bytes));
+    let json_len = serde_json::to_vec(&Reply::SqliteRows(wide_empty))
+        .unwrap()
+        .len();
+    assert!(
+        json_len <= 11 * 1024 * 1024,
+        "2000-col JSON too big: {json_len}"
+    );
+
+    let two_10m_db = folder.path().join("data/two10m.sqlite");
+    {
+        let conn = Connection::open(&two_10m_db).unwrap();
+        conn.execute_batch("CREATE TABLE pair(a BLOB, b BLOB);")
+            .unwrap();
+        let ten_m = vec![0x42u8; 10 * 1024 * 1024];
+        conn.execute(
+            "INSERT INTO pair VALUES (?1, ?2)",
+            rusqlite::params![ten_m, ten_m],
+        )
+        .unwrap();
+    }
+    let Reply::SqliteRows(two_blobs) = folder.run(Job::SqliteQuery {
+        path: two_10m_db,
+        sidecars: Vec::new(),
+        expected_id: None,
+        sql: "SELECT a, b FROM pair".to_owned(),
+        params: Vec::new(),
+        max_rows: 100,
+        max_bytes: 10 * 1024 * 1024,
+        timeout_ms: 10_000,
+    }) else {
+        panic!("expected SqliteRows for two 10 MiB blobs");
+    };
+    assert_eq!(two_blobs.cut, Some(Cut::Bytes));
+    assert!(two_blobs.rows.is_empty());
 }

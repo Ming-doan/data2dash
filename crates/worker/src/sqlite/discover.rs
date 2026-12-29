@@ -14,7 +14,7 @@ use data2dash_protocol::{
     },
     worker::{SqliteDiscovery, SqliteError, SqliteErrorKind, SqliteTestInfo},
 };
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, types::ValueRef};
 
 use super::{
     open::{OpenMode, inspect_and_open},
@@ -24,10 +24,11 @@ use super::{
 
 pub fn test_connection(
     path: &Path,
+    expected_id: Option<(u64, u64)>,
     memory_bytes: u64,
     timeout: Duration,
 ) -> Result<SqliteTestInfo, SqliteError> {
-    let opened = inspect_and_open(path, memory_bytes, timeout, OpenMode::Test)?;
+    let opened = inspect_and_open(path, expected_id, memory_bytes, timeout, OpenMode::Test)?;
 
     // Verify schema B-tree is readable.
     let mut stmt = opened
@@ -40,15 +41,40 @@ pub fn test_connection(
 
     // For files up to 16 MiB, also run quick_check(1) to catch data-page corruption early.
     if opened.file_len <= 16 * 1024 * 1024 {
-        let check: String = opened
+        match opened
             .conn
-            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
-            .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
-        if !check.eq_ignore_ascii_case("ok") {
-            return Err(sqlite_error(
-                SqliteErrorKind::Damaged,
-                "the SQLite file failed integrity check",
-            ));
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
+        {
+            Ok(check) => {
+                if !check.eq_ignore_ascii_case("ok") {
+                    return Err(sqlite_error(
+                        SqliteErrorKind::Damaged,
+                        "the SQLite file failed integrity check",
+                    ));
+                }
+            }
+            Err(err) if is_vtab_or_view_check_error(&err) => {
+                // Global quick_check(1) fails if the DB contains an unsupported virtual table such as
+                // rtree (which prepares INSERTs on connect) or missing extension modules. Check every
+                // normal table B-tree individually so corruption in regular tables is still caught.
+                let mut warnings = Vec::new();
+                for entry in list_tables(&opened.conn, &mut warnings)? {
+                    if entry.table_type == "table" {
+                        let sql = format!("PRAGMA quick_check({})", quote_ident(&entry.name));
+                        let check: String = opened
+                            .conn
+                            .query_row(&sql, [], |row| row.get(0))
+                            .map_err(|e| map_sqlite_error(&e, ErrorStage::Step))?;
+                        if !check.eq_ignore_ascii_case("ok") {
+                            return Err(sqlite_error(
+                                SqliteErrorKind::Damaged,
+                                "the SQLite file failed integrity check",
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(err) => return Err(map_sqlite_error(&err, ErrorStage::Step)),
         }
     }
 
@@ -60,47 +86,53 @@ pub fn test_connection(
 
 pub fn discover(
     path: &Path,
+    expected_id: Option<(u64, u64)>,
     memory_bytes: u64,
     timeout: Duration,
 ) -> Result<SqliteDiscovery, SqliteError> {
-    let opened = inspect_and_open(path, memory_bytes, timeout, OpenMode::Discover)?;
+    let opened = inspect_and_open(path, expected_id, memory_bytes, timeout, OpenMode::Discover)?;
     let conn = &opened.conn;
 
-    let mut table_entries = list_tables(conn)?;
+    let mut warnings = Vec::new();
+    let mut table_entries = list_tables(conn, &mut warnings)?;
     table_entries.sort_by(|a, b| a.name.cmp(&b.name));
 
     let row_estimates = load_row_estimates(conn)?;
-    let mut warnings = Vec::new();
     let mut raw_tables: Vec<RawTable> = Vec::with_capacity(table_entries.len());
-    let mut pk_by_table: HashMap<String, Vec<String>> = HashMap::new();
 
     for entry in table_entries {
         if entry.name.contains('\0') {
-            return Err(sqlite_error(
-                SqliteErrorKind::InvalidConfig,
-                "table name contains a NUL character",
+            warnings.push(object_skipped_warning(
+                &entry.name,
+                entry.table_type == "virtual",
+                "invalid_name",
             ));
+            continue;
         }
 
-        let Some(columns) = load_columns(conn, &entry, &mut warnings)? else {
-            continue;
+        let columns = match load_columns(conn, &entry, &mut warnings) {
+            Ok(Some(cols)) => cols,
+            Ok(None) => continue,
+            Err(err) if is_skippable_object_error(&err) => {
+                warnings.push(object_skipped_warning(
+                    &entry.name,
+                    entry.table_type == "virtual",
+                    &err.message,
+                ));
+                continue;
+            }
+            Err(err) => return Err(err),
         };
 
-        let mut pk_cols: Vec<(i64, String)> = columns
-            .iter()
-            .filter_map(|c| {
-                c.primary_key_position
-                    .map(|pos| (i64::from(pos), c.name.clone()))
-            })
-            .collect();
-        pk_cols.sort_by_key(|(pos, _)| *pos);
-        pk_by_table.insert(
-            entry.name.clone(),
-            pk_cols.into_iter().map(|(_, n)| n).collect(),
-        );
-
         let indexed = if entry.table_type == "table" {
-            load_indexed_columns(conn, &entry.name)?
+            match load_indexed_columns(conn, &entry.name) {
+                Ok(idx) => idx,
+                Err(err) if is_skippable_object_error(&err) => {
+                    warnings.push(object_skipped_warning(&entry.name, false, &err.message));
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             HashSet::new()
         };
@@ -113,7 +145,14 @@ pub fn discover(
         }
 
         let raw_fks = if entry.table_type == "table" {
-            load_raw_foreign_keys(conn, &entry.name)?
+            match load_raw_foreign_keys(conn, &entry.name) {
+                Ok(fks) => fks,
+                Err(err) if is_skippable_object_error(&err) => {
+                    warnings.push(object_skipped_warning(&entry.name, false, &err.message));
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             Vec::new()
         };
@@ -133,25 +172,68 @@ pub fn discover(
         });
     }
 
+    let mut targets_by_lower: HashMap<String, TableTarget> =
+        HashMap::with_capacity(raw_tables.len());
+    for raw in &raw_tables {
+        let mut pk_cols: Vec<(i64, String)> = raw
+            .columns
+            .iter()
+            .filter_map(|c| {
+                c.primary_key_position
+                    .map(|pos| (i64::from(pos), c.name.clone()))
+            })
+            .collect();
+        pk_cols.sort_by_key(|(pos, _)| *pos);
+        let cols_by_lower: HashMap<String, String> = raw
+            .columns
+            .iter()
+            .map(|c| (c.name.to_ascii_lowercase(), c.name.clone()))
+            .collect();
+        targets_by_lower.insert(
+            raw.name.to_ascii_lowercase(),
+            TableTarget {
+                real_name: raw.name.clone(),
+                pk_cols: pk_cols.into_iter().map(|(_, n)| n).collect(),
+                cols_by_lower,
+            },
+        );
+    }
+
     let mut check = CatalogCheck::default();
     let mut tables = Vec::with_capacity(raw_tables.len());
 
     for raw in raw_tables {
+        let from_cols_by_lower: HashMap<String, String> = raw
+            .columns
+            .iter()
+            .map(|c| (c.name.to_ascii_lowercase(), c.name.clone()))
+            .collect();
         let mut foreign_keys = Vec::with_capacity(raw.raw_fks.len());
         for fk in raw.raw_fks {
-            let to_columns = resolve_fk_target_columns(&fk, &pk_by_table);
-            let Some(to_columns) = to_columns else {
+            let from_columns: Vec<String> = fk
+                .from_columns
+                .iter()
+                .map(|c| {
+                    from_cols_by_lower
+                        .get(&c.to_ascii_lowercase())
+                        .cloned()
+                        .unwrap_or_else(|| c.clone())
+                })
+                .collect();
+
+            let Some((to_table, to_columns)) =
+                resolve_fk_target(&fk, &from_columns, &targets_by_lower)
+            else {
+                warnings.push(unresolved_fk_warning(&raw.name, &fk.to_table));
                 continue;
             };
-            if to_columns.len() != fk.from_columns.len() {
-                continue;
-            }
+
             foreign_keys.push(DiscoveredForeignKey {
                 constraint_name: format!("fk_{}", fk.id),
-                from_columns: fk.from_columns,
+                from_columns,
                 to_database: String::new(),
                 to_schema: String::new(),
-                to_table: fk.to_table,
+                to_table,
                 to_columns,
             });
         }
@@ -184,47 +266,140 @@ pub fn discover(
     })
 }
 
+fn is_vtab_or_view_check_error(err: &rusqlite::Error) -> bool {
+    match err {
+        rusqlite::Error::SqliteFailure(ffi, Some(msg)) => {
+            matches!(
+                ffi.code,
+                rusqlite::ErrorCode::AuthorizationForStatementDenied
+            ) || msg.contains("no such module")
+                || msg.contains("vtab constructor failed")
+                || msg.contains("not authorized")
+                || msg.contains("no such table")
+                || msg.contains("no such function")
+                || msg.contains("unsafe use of")
+        }
+        rusqlite::Error::SqliteFailure(ffi, None) => {
+            matches!(
+                ffi.code,
+                rusqlite::ErrorCode::AuthorizationForStatementDenied
+            )
+        }
+        _ => false,
+    }
+}
+
+fn is_skippable_object_error(err: &SqliteError) -> bool {
+    matches!(
+        err.kind,
+        SqliteErrorKind::SyntaxError
+            | SqliteErrorKind::ReadOnlyViolation
+            | SqliteErrorKind::InvalidConfig
+    )
+}
+
+fn object_skipped_warning(name: &str, is_virtual: bool, reason: &str) -> SourceWarning {
+    if is_virtual {
+        SourceWarning {
+            code: WarningCode::Custom("sqlite_virtual_table_skipped".to_owned()),
+            severity: WarningSeverity::Warning,
+            message_key: "connectors.sqlite.warnings.virtual_table_skipped".to_owned(),
+            details: Some(serde_json::json!({ "table": name, "reason": reason })),
+        }
+    } else {
+        SourceWarning {
+            code: WarningCode::Custom("sqlite_object_skipped".to_owned()),
+            severity: WarningSeverity::Warning,
+            message_key: "connectors.sqlite.warnings.object_skipped".to_owned(),
+            details: Some(serde_json::json!({ "object": name, "reason": reason })),
+        }
+    }
+}
+
+fn unresolved_fk_warning(table: &str, to_table: &str) -> SourceWarning {
+    SourceWarning {
+        code: WarningCode::Custom("sqlite_unresolved_foreign_key".to_owned()),
+        severity: WarningSeverity::Warning,
+        message_key: "connectors.sqlite.warnings.unresolved_foreign_key".to_owned(),
+        details: Some(serde_json::json!({ "table": table, "to_table": to_table })),
+    }
+}
+
 pub(crate) struct TableEntry {
     pub name: String,
     pub table_type: String,
     pub without_rowid: bool,
 }
 
-pub(crate) fn list_tables(conn: &Connection) -> Result<Vec<TableEntry>, SqliteError> {
+pub(crate) fn list_tables(
+    conn: &Connection,
+    warnings: &mut Vec<SourceWarning>,
+) -> Result<Vec<TableEntry>, SqliteError> {
     let mut stmt = conn
         .prepare("PRAGMA table_list")
         .map_err(|err| map_sqlite_error(&err, ErrorStage::Prepare))?;
-    let rows = stmt
-        .query_map([], |row| {
-            let schema: Option<String> = row.get(0)?;
-            let name: Option<String> = row.get(1)?;
-            let table_type: Option<String> = row.get(2)?;
-            let wr: i64 = row.get(4)?;
-            Ok((schema, name, table_type, wr))
-        })
+    let mut rows = stmt
+        .query([])
         .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
 
     let mut out = Vec::new();
-    for item in rows {
-        let (schema, name, table_type, wr) =
-            item.map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
-        let Some(schema) = schema else { continue };
-        let Some(name) = name else { continue };
-        let Some(table_type) = table_type else {
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?
+    {
+        let Some(schema) = read_utf8_text(
+            row.get_ref(0)
+                .map_err(|e| map_sqlite_error(&e, ErrorStage::Step))?,
+        ) else {
             continue;
         };
-        if schema != "main" || name.starts_with("sqlite_") {
+        let name_ref = row
+            .get_ref(1)
+            .map_err(|e| map_sqlite_error(&e, ErrorStage::Step))?;
+        let Some(table_type) = read_utf8_text(
+            row.get_ref(2)
+                .map_err(|e| map_sqlite_error(&e, ErrorStage::Step))?,
+        ) else {
+            continue;
+        };
+        let wr: i64 = row
+            .get(4)
+            .map_err(|e| map_sqlite_error(&e, ErrorStage::Step))?;
+
+        if schema != "main" || !matches!(table_type.as_str(), "table" | "view" | "virtual") {
             continue;
         }
-        if matches!(table_type.as_str(), "table" | "view" | "virtual") {
-            out.push(TableEntry {
-                name,
-                table_type,
-                without_rowid: wr != 0,
-            });
+        let name = match name_ref {
+            ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+                Ok(s) => s.to_owned(),
+                Err(_) => {
+                    warnings.push(object_skipped_warning(
+                        &String::from_utf8_lossy(bytes),
+                        table_type == "virtual",
+                        "invalid UTF-8 object name",
+                    ));
+                    continue;
+                }
+            },
+            _ => continue,
+        };
+        if name.starts_with("sqlite_") {
+            continue;
         }
+        out.push(TableEntry {
+            name,
+            table_type,
+            without_rowid: wr != 0,
+        });
     }
     Ok(out)
+}
+
+fn read_utf8_text(value: ValueRef<'_>) -> Option<String> {
+    match value {
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok().map(ToOwned::to_owned),
+        _ => None,
+    }
 }
 
 pub(crate) fn load_row_estimates(conn: &Connection) -> Result<HashMap<String, i64>, SqliteError> {
@@ -243,23 +418,37 @@ pub(crate) fn load_row_estimates(conn: &Connection) -> Result<HashMap<String, i6
     let mut stmt = conn
         .prepare("SELECT tbl, stat FROM sqlite_stat1")
         .map_err(|err| map_sqlite_error(&err, ErrorStage::Prepare))?;
-    let rows = stmt
-        .query_map([], |row| {
-            let tbl: Option<String> = row.get(0)?;
-            let stat: Option<String> = row.get(1)?;
-            Ok((tbl, stat))
-        })
+    let mut rows = stmt
+        .query([])
         .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
 
-    let mut estimates = HashMap::new();
-    for item in rows {
-        let (tbl, stat) = item.map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
-        if let (Some(tbl), Some(stat)) = (tbl, stat)
-            && let Some(first) = stat.split_whitespace().next()
+    let mut estimates: HashMap<String, i64> = HashMap::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?
+    {
+        let Some(tbl) = read_utf8_text(
+            row.get_ref(0)
+                .map_err(|e| map_sqlite_error(&e, ErrorStage::Step))?,
+        ) else {
+            continue;
+        };
+        let Some(stat) = read_utf8_text(
+            row.get_ref(1)
+                .map_err(|e| map_sqlite_error(&e, ErrorStage::Step))?,
+        ) else {
+            continue;
+        };
+        if let Some(first) = stat.split_whitespace().next()
             && let Ok(n) = first.parse::<i64>()
             && n >= 0
         {
-            estimates.entry(tbl).or_insert(n);
+            // A table with partial indexes has multiple rows in sqlite_stat1; the largest first
+            // number belongs to the full table/full index rather than a filtered partial index.
+            estimates
+                .entry(tbl)
+                .and_modify(|cur| *cur = (*cur).max(n))
+                .or_insert(n);
         }
     }
     Ok(estimates)
@@ -483,13 +672,43 @@ fn load_raw_foreign_keys(
     Ok(result)
 }
 
-fn resolve_fk_target_columns(
+struct TableTarget {
+    real_name: String,
+    pk_cols: Vec<String>,
+    cols_by_lower: HashMap<String, String>,
+}
+
+fn resolve_fk_target(
     fk: &RawForeignKey,
-    pk_by_table: &HashMap<String, Vec<String>>,
-) -> Option<Vec<String>> {
-    if fk.to_columns.iter().all(Option::is_some) {
-        return Some(fk.to_columns.iter().filter_map(|c| c.clone()).collect());
+    from_columns: &[String],
+    targets_by_lower: &HashMap<String, TableTarget>,
+) -> Option<(String, Vec<String>)> {
+    if let Some(target) = targets_by_lower.get(&fk.to_table.to_ascii_lowercase()) {
+        let to_columns = if fk.to_columns.iter().all(Option::is_some) {
+            let mut resolved = Vec::with_capacity(fk.to_columns.len());
+            for col in fk.to_columns.iter().flatten() {
+                let real_col = target.cols_by_lower.get(&col.to_ascii_lowercase())?.clone();
+                resolved.push(real_col);
+            }
+            resolved
+        } else {
+            // Omitted target column list in SQLite DDL means the primary key of `to_table`.
+            if target.pk_cols.is_empty() {
+                return None;
+            }
+            target.pk_cols.clone()
+        };
+        if to_columns.len() != from_columns.len() {
+            return None;
+        }
+        return Some((target.real_name.clone(), to_columns));
     }
-    // Omitted target column list in SQLite DDL means the primary key of `to_table`.
-    pk_by_table.get(&fk.to_table).cloned()
+
+    // Target table is absent from schema (dropped or skipped): keep explicit column FKs as
+    // catalog metadata, and skip + warn when target columns were omitted.
+    if fk.to_columns.iter().all(Option::is_some) && fk.to_columns.len() == from_columns.len() {
+        let to_columns = fk.to_columns.iter().filter_map(|c| c.clone()).collect();
+        return Some((fk.to_table.clone(), to_columns));
+    }
+    None
 }

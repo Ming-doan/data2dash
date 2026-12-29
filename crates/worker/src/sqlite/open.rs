@@ -3,8 +3,13 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -20,9 +25,135 @@ use super::sqlite_error;
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const HEADER_INSPECT_BYTES: usize = 4096;
+const JOURNAL_HEADER_INSPECT_BYTES: usize = 28;
 const MIN_HEAP_LIMIT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_HEAP_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
+const QUERY_MAX_LENGTH_BYTES: i32 = 16 * 1024 * 1024;
+const PREVIEW_DISCOVER_MAX_LENGTH_BYTES: i32 = 128 * 1024 * 1024;
 const PROGRESS_STEP_INTERVAL: i32 = 10_000;
+
+/// Built-in SQLite functions audited and allowed for read-only queries, views, and defaults.
+pub(crate) const ALLOWED_SQLITE_FUNCTIONS: &[&str] = &[
+    "->",
+    "->>",
+    "abs",
+    "avg",
+    "char",
+    "coalesce",
+    "concat",
+    "concat_ws",
+    "count",
+    "cume_dist",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "date",
+    "datetime",
+    "dense_rank",
+    "first_value",
+    "format",
+    "glob",
+    "group_concat",
+    "hex",
+    "if",
+    "ifnull",
+    "iif",
+    "instr",
+    "json",
+    "json_array",
+    "json_array_insert",
+    "json_array_length",
+    "json_error_position",
+    "json_extract",
+    "json_group_array",
+    "json_group_object",
+    "json_insert",
+    "json_object",
+    "json_patch",
+    "json_pretty",
+    "json_quote",
+    "json_remove",
+    "json_replace",
+    "json_set",
+    "json_type",
+    "json_valid",
+    "jsonb",
+    "jsonb_array",
+    "jsonb_array_insert",
+    "jsonb_extract",
+    "jsonb_group_array",
+    "jsonb_group_object",
+    "jsonb_insert",
+    "jsonb_object",
+    "jsonb_patch",
+    "jsonb_remove",
+    "jsonb_replace",
+    "jsonb_set",
+    "julianday",
+    "lag",
+    "last_value",
+    "lead",
+    "length",
+    "like",
+    "likelihood",
+    "likely",
+    "lower",
+    "ltrim",
+    "max",
+    "min",
+    "nth_value",
+    "ntile",
+    "nullif",
+    "octet_length",
+    "percent_rank",
+    "printf",
+    "quote",
+    "random",
+    "rank",
+    "replace",
+    "round",
+    "row_number",
+    "rtrim",
+    "sign",
+    "soundex",
+    "strftime",
+    "string_agg",
+    "substr",
+    "substring",
+    "subtype",
+    "sum",
+    "time",
+    "timediff",
+    "total",
+    "trim",
+    "typeof",
+    "unhex",
+    "unicode",
+    "unistr",
+    "unistr_quote",
+    "unixepoch",
+    "unlikely",
+    "upper",
+];
+
+/// Built-in SQLite functions explicitly audited and refused in sandboxed connections.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const DENIED_SQLITE_FUNCTIONS: &[&str] = &[
+    "changes",
+    "last_insert_rowid",
+    "load_extension",
+    "randomblob",
+    "sqlite_compileoption_get",
+    "sqlite_compileoption_used",
+    "sqlite_log",
+    "sqlite_source_id",
+    "sqlite_version",
+    "total_changes",
+    "zeroblob",
+];
+
+/// Eponymous table-valued built-ins not listed in `pragma_function_list`.
+const ALLOWED_EPONYMOUS_TVF: &[&str] = &["json_each", "json_tree"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenMode {
@@ -38,19 +169,46 @@ enum WalOpenKind {
     ReadonlyShm,
 }
 
+pub struct InterruptGuard {
+    state: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub struct OpenedSqlite {
     pub conn: Connection,
     pub wal_without_sidecars: bool,
     pub file_len: u64,
+    timed_out: Arc<AtomicBool>,
+    _interrupt_guard: InterruptGuard,
+}
+
+impl OpenedSqlite {
+    pub fn timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::Relaxed)
+    }
 }
 
 pub fn inspect_and_open(
     path: &Path,
+    expected_id: Option<(u64, u64)>,
     memory_bytes: u64,
     timeout: Duration,
     mode: OpenMode,
 ) -> Result<OpenedSqlite, SqliteError> {
-    let inspected = inspect_file(path)?;
+    let inspected = inspect_file(path, expected_id)?;
 
     let mut conn = match inspected.wal_kind {
         WalOpenKind::Normal => Connection::open_with_flags(
@@ -82,12 +240,21 @@ pub fn inspect_and_open(
     }
     .map_err(|err| super::types::map_sqlite_error(&err, super::types::ErrorStage::Open))?;
 
-    harden_connection(&mut conn, memory_bytes, timeout, mode)?;
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let interrupt_guard = harden_connection(
+        &mut conn,
+        memory_bytes,
+        timeout,
+        mode,
+        Arc::clone(&timed_out),
+    )?;
 
     Ok(OpenedSqlite {
         conn,
         wal_without_sidecars: inspected.wal_without_sidecars,
         file_len: inspected.file_len,
+        timed_out,
+        _interrupt_guard: interrupt_guard,
     })
 }
 
@@ -97,7 +264,10 @@ struct InspectedHeader {
     file_len: u64,
 }
 
-fn inspect_file(path: &Path) -> Result<InspectedHeader, SqliteError> {
+fn inspect_file(
+    path: &Path,
+    expected_id: Option<(u64, u64)>,
+) -> Result<InspectedHeader, SqliteError> {
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
     let custom = i32::try_from(flags.bits())
         .map_err(|_| sqlite_error(SqliteErrorKind::PathNotAllowed, "invalid open flags"))?;
@@ -117,6 +287,14 @@ fn inspect_file(path: &Path) -> Result<InspectedHeader, SqliteError> {
         return Err(sqlite_error(
             SqliteErrorKind::PathNotAllowed,
             "the target is not a regular file",
+        ));
+    }
+    if let Some((exp_dev, exp_ino)) = expected_id
+        && (metadata.dev() != exp_dev || metadata.ino() != exp_ino)
+    {
+        return Err(sqlite_error(
+            SqliteErrorKind::PathNotAllowed,
+            "the SQLite file changed while opening",
         ));
     }
 
@@ -185,8 +363,7 @@ fn inspect_file(path: &Path) -> Result<InspectedHeader, SqliteError> {
         ));
     }
 
-    let has_journal = sidecar_exists(path, "-journal");
-    if has_journal {
+    if has_active_journal(path)? {
         return Err(sqlite_error(
             SqliteErrorKind::Busy,
             "the SQLite file has an active journal from another program; close it first",
@@ -276,6 +453,46 @@ fn sidecar_exists(db: &Path, suffix: &str) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+/// Checks whether a `-journal` file represents an active/hot rollback journal requiring recovery.
+/// Leftover journals from `journal_mode=TRUNCATE` (0 bytes) or `journal_mode=PERSIST` (zeroed
+/// header) are not active journals and never require writing beside the user's file.
+fn has_active_journal(db: &Path) -> Result<bool, SqliteError> {
+    let path = sidecar_path(db, "-journal");
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let custom = i32::try_from(flags.bits())
+        .map_err(|_| sqlite_error(SqliteErrorKind::PathNotAllowed, "invalid open flags"))?;
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(custom)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(map_io_open_error(err)),
+    };
+    let meta = file.metadata().map_err(|_| {
+        sqlite_error(
+            SqliteErrorKind::PathNotAllowed,
+            "cannot inspect SQLite journal sidecar",
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(sqlite_error(
+            SqliteErrorKind::PathNotAllowed,
+            "SQLite journal sidecar is not a regular file",
+        ));
+    }
+    let len = meta.len();
+    if len == 0 {
+        return Ok(false);
+    }
+    let to_read = usize::try_from(len.min(JOURNAL_HEADER_INSPECT_BYTES as u64))
+        .unwrap_or(JOURNAL_HEADER_INSPECT_BYTES);
+    let mut header = vec![0u8; to_read];
+    read_prefix(&mut file, &mut header)?;
+    Ok(header.iter().any(|&b| b != 0))
+}
+
 /// Distinguishes high-entropy page-aligned encrypted SQLite databases (such as SQLCipher)
 /// from ordinary non-SQLite files (text, images, archives, etc.).
 fn looks_encrypted(file_len: u64, prefix: &[u8]) -> bool {
@@ -353,7 +570,8 @@ fn harden_connection(
     memory_bytes: u64,
     timeout: Duration,
     mode: OpenMode,
-) -> Result<(), SqliteError> {
+    timed_out: Arc<AtomicBool>,
+) -> Result<InterruptGuard, SqliteError> {
     let internal = |_| {
         sqlite_error(
             SqliteErrorKind::Damaged,
@@ -388,11 +606,16 @@ fn harden_connection(
     ))
     .map_err(|err| super::types::map_sqlite_error(&err, super::types::ErrorStage::Open))?;
 
+    let max_len = match mode {
+        OpenMode::Discover => PREVIEW_DISCOVER_MAX_LENGTH_BYTES,
+        OpenMode::Test | OpenMode::Query => QUERY_MAX_LENGTH_BYTES,
+    };
+
     for (limit, value) in [
         (Limit::SQLITE_LIMIT_ATTACHED, 0),
         (Limit::SQLITE_LIMIT_TRIGGER_DEPTH, 0),
         (Limit::SQLITE_LIMIT_WORKER_THREADS, 0),
-        (Limit::SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024),
+        (Limit::SQLITE_LIMIT_LENGTH, max_len),
         (Limit::SQLITE_LIMIT_SQL_LENGTH, 1_048_576),
         (Limit::SQLITE_LIMIT_COLUMN, 2_000),
         (Limit::SQLITE_LIMIT_EXPR_DEPTH, 200),
@@ -405,16 +628,62 @@ fn harden_connection(
     }
 
     let deadline = Instant::now() + timeout;
+    let timed_out_progress = Arc::clone(&timed_out);
     conn.progress_handler(
         PROGRESS_STEP_INTERVAL,
-        Some(move || Instant::now() >= deadline),
+        Some(move || {
+            if Instant::now() >= deadline {
+                timed_out_progress.store(true, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        }),
     )
     .map_err(internal)?;
 
-    conn.authorizer(Some(move |ctx: AuthContext<'_>| authorize(ctx, mode)))
-        .map_err(internal)?;
+    // Also interrupt prepare() and single long C calls via sqlite3_interrupt when `timeout` expires.
+    let interrupt = conn.get_interrupt_handle();
+    let state = Arc::new((Mutex::new(false), Condvar::new()));
+    let state_bg = Arc::clone(&state);
+    let timed_out_bg = Arc::clone(&timed_out);
+    let thread = thread::spawn(move || {
+        let (lock, cvar) = &*state_bg;
+        if let Ok(mut done) = lock.lock() {
+            while !*done {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    timed_out_bg.store(true, Ordering::Relaxed);
+                    interrupt.interrupt();
+                    break;
+                }
+                let (guard, timeout_res) = match cvar.wait_timeout(done, remaining) {
+                    Ok(res) => res,
+                    Err(_) => break,
+                };
+                done = guard;
+                if timeout_res.timed_out() && !*done {
+                    timed_out_bg.store(true, Ordering::Relaxed);
+                    interrupt.interrupt();
+                    break;
+                }
+            }
+        }
+    });
 
-    Ok(())
+    conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+        if Instant::now() >= deadline {
+            timed_out.store(true, Ordering::Relaxed);
+            return Authorization::Deny;
+        }
+        authorize(ctx, mode)
+    }))
+    .map_err(internal)?;
+
+    Ok(InterruptGuard {
+        state,
+        thread: Some(thread),
+    })
 }
 
 fn authorize(ctx: AuthContext<'_>, mode: OpenMode) -> Authorization {
@@ -437,10 +706,16 @@ fn authorize(ctx: AuthContext<'_>, mode: OpenMode) -> Authorization {
                 return Authorization::Deny;
             }
             let name = pragma_name.to_ascii_lowercase();
+            // Internal read-only counter pragma used by FTS5 cursors during queries/previews.
+            if name == "data_version" && pragma_value.is_none() {
+                return Authorization::Allow;
+            }
             match mode {
                 OpenMode::Query => Authorization::Deny,
                 OpenMode::Test => {
-                    if name == "quick_check" && pragma_value == Some("1") {
+                    if (name == "quick_check" && pragma_value.is_some())
+                        || (name == "table_list" && pragma_value.is_none())
+                    {
                         Authorization::Allow
                     } else {
                         Authorization::Deny
@@ -468,104 +743,46 @@ fn authorize(ctx: AuthContext<'_>, mode: OpenMode) -> Authorization {
     }
 }
 
-/// Safe built-in SQLite scalar, aggregate, window, and JSON functions.
-/// Odd or side-effect/DoS functions (`load_extension`, `fts3_tokenizer`, `fts5`, `zeroblob`,
-/// `randomblob`, `sqlite_version`, `sqlite_compileoption_*`, `edit`, etc.) are denied even when
-/// referenced inside a `VIEW` or `GENERATED` column.
 fn is_allowed_sqlite_function(name: &str) -> bool {
-    matches!(
-        name,
-        "count"
-            | "sum"
-            | "total"
-            | "avg"
-            | "min"
-            | "max"
-            | "group_concat"
-            | "string_agg"
-            | "json_group_array"
-            | "json_group_object"
-            | "jsonb_group_array"
-            | "jsonb_group_object"
-            | "row_number"
-            | "rank"
-            | "dense_rank"
-            | "percent_rank"
-            | "cume_dist"
-            | "ntile"
-            | "lag"
-            | "lead"
-            | "first_value"
-            | "last_value"
-            | "nth_value"
-            | "coalesce"
-            | "ifnull"
-            | "nullif"
-            | "iif"
-            | "typeof"
-            | "likely"
-            | "unlikely"
-            | "likelihood"
-            | "abs"
-            | "random"
-            | "round"
-            | "sign"
-            | "char"
-            | "concat"
-            | "concat_ws"
-            | "format"
-            | "glob"
-            | "hex"
-            | "instr"
-            | "length"
-            | "like"
-            | "lower"
-            | "ltrim"
-            | "octet_length"
-            | "printf"
-            | "quote"
-            | "replace"
-            | "rtrim"
-            | "substr"
-            | "substring"
-            | "trim"
-            | "unhex"
-            | "unicode"
-            | "unistr"
-            | "unistr_quote"
-            | "upper"
-            | "date"
-            | "time"
-            | "datetime"
-            | "julianday"
-            | "unixepoch"
-            | "strftime"
-            | "timediff"
-            | "json"
-            | "jsonb"
-            | "json_array"
-            | "jsonb_array"
-            | "json_array_length"
-            | "json_error_position"
-            | "json_extract"
-            | "jsonb_extract"
-            | "json_insert"
-            | "jsonb_insert"
-            | "json_object"
-            | "jsonb_object"
-            | "json_patch"
-            | "jsonb_patch"
-            | "json_pretty"
-            | "json_quote"
-            | "json_remove"
-            | "jsonb_remove"
-            | "json_replace"
-            | "jsonb_replace"
-            | "json_set"
-            | "jsonb_set"
-            | "json_type"
-            | "json_valid"
-            | "json_each"
-            | "json_tree"
-    )
+    ALLOWED_SQLITE_FUNCTIONS.binary_search(&name).is_ok() || ALLOWED_EPONYMOUS_TVF.contains(&name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn all_builtin_sqlite_functions_are_explicitly_decided() {
+        for slice in [ALLOWED_SQLITE_FUNCTIONS, DENIED_SQLITE_FUNCTIONS] {
+            for pair in slice.windows(2) {
+                assert!(pair[0] < pair[1], "unsorted or duplicate: {pair:?}");
+            }
+        }
+        let allowed: BTreeSet<&str> = ALLOWED_SQLITE_FUNCTIONS.iter().copied().collect();
+        let denied: BTreeSet<&str> = DENIED_SQLITE_FUNCTIONS.iter().copied().collect();
+        let overlap: Vec<&str> = allowed.intersection(&denied).copied().collect();
+        assert!(overlap.is_empty(), "functions in both lists: {overlap:?}");
+
+        let conn = Connection::open_in_memory().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT lower(name) FROM pragma_function_list WHERE builtin != 0 ORDER BY 1")
+            .unwrap();
+        let builtins: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+
+        let undecided: Vec<&str> = builtins
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !allowed.contains(name) && !denied.contains(name))
+            .collect();
+        assert!(
+            undecided.is_empty(),
+            "new or undecided built-in SQLite functions in {}: {undecided:?}",
+            rusqlite::version()
+        );
+    }
 }

@@ -683,6 +683,7 @@ pub struct ImportFilesAnswer {
     #[schema(required)]
     pub message_key: Option<String>,
     pub files: Vec<ImportFileEntryDto>,
+    pub truncated: bool,
 }
 
 impl From<ListImportFilesAnswer> for ImportFilesAnswer {
@@ -700,6 +701,7 @@ impl From<ListImportFilesAnswer> for ImportFilesAnswer {
             message,
             message_key: answer.message_key,
             files: answer.files.into_iter().map(Into::into).collect(),
+            truncated: answer.truncated,
         }
     }
 }

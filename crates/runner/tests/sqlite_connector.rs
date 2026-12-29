@@ -731,3 +731,538 @@ async fn query_timeout_is_respected_and_damaged_files_keep_runner_running() {
         .unwrap_err();
     assert_eq!(err.code, ConnectorErrorCode::QueryTimeout);
 }
+
+#[tokio::test]
+async fn executes_all_sqlguard_reference_queries_including_json_arrows() {
+    let h = Harness::new();
+    let project_id = Uuid::now_v7();
+    let db_path = h.import_dir.join("sqlguard.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE customers (
+                 id INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 country TEXT NOT NULL,
+                 segment TEXT,
+                 email TEXT NOT NULL,
+                 metadata_json TEXT NOT NULL
+             );
+             CREATE TABLE products (
+                 id INTEGER PRIMARY KEY,
+                 sku TEXT NOT NULL,
+                 category TEXT NOT NULL,
+                 attributes_json TEXT NOT NULL DEFAULT '{\"color\":\"blue\"}'
+             );
+             CREATE TABLE orders (
+                 id INTEGER PRIMARY KEY,
+                 customer_id INTEGER NOT NULL REFERENCES customers(id),
+                 status TEXT NOT NULL,
+                 total_cents INTEGER NOT NULL,
+                 discount_cents INTEGER NOT NULL DEFAULT 0,
+                 ordered_at TEXT NOT NULL,
+                 extra_json TEXT NOT NULL DEFAULT '{}'
+             );
+             CREATE INDEX idx_orders_customer_id ON orders(customer_id);
+             CREATE TABLE order_items (
+                 id INTEGER PRIMARY KEY,
+                 order_id INTEGER NOT NULL REFERENCES orders(id),
+                 product_id INTEGER NOT NULL REFERENCES products(id),
+                 quantity INTEGER NOT NULL,
+                 unit_price_cents INTEGER NOT NULL
+             );
+             CREATE TABLE events (
+                 id INTEGER PRIMARY KEY,
+                 customer_id INTEGER NOT NULL REFERENCES customers(id),
+                 event_type TEXT NOT NULL,
+                 occurred_at TEXT NOT NULL,
+                 payload_json TEXT NOT NULL DEFAULT '{\"source\":\"web\"}'
+             );
+             CREATE TABLE daily_metrics (
+                 metric_date TEXT NOT NULL,
+                 country TEXT NOT NULL,
+                 revenue_cents INTEGER NOT NULL,
+                 orders_count INTEGER NOT NULL DEFAULT 1
+             );
+             INSERT INTO customers VALUES
+                 (1, 'An Nguyễn', 'VN', 'pro', 'an@example.com', '{\"plan\":\"pro\",\"limits\":{\"seats\":5}}'),
+                 (2, 'Bob', 'US', '', 'bob@example.com', '{\"plan\":\"free\",\"limits\":{\"seats\":1}}');
+             INSERT INTO products VALUES (1, 'SKU-001', 'Books', '{\"color\":\"red\"}');
+             INSERT INTO orders VALUES
+                 (1, 1, 'paid', 12000, 500, '2026-12-20 10:00:00', '{\"shipping\":{\"country\":\"VN\"},\"tags\":[\"vip\"]}'),
+                 (2, 2, 'refunded', 2500, 0, '2026-12-21 11:00:00', '{\"shipping\":{\"country\":\"US\"},\"tags\":[]}');
+             INSERT INTO order_items VALUES (1, 1, 1, 2, 6000);
+             INSERT INTO events VALUES (1, 1, 'checkout', '2026-12-20 10:05:00', '{\"source\":\"web\"}');
+             INSERT INTO daily_metrics VALUES ('2026-12-20', 'VN', 12000, 1), ('2026-12-21', 'US', 2500, 1);",
+        )
+        .unwrap();
+    }
+
+    let raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../sqlguard/tests/data/sqlite.sql"),
+    )
+    .unwrap();
+    let cfg = json!({ "path": "sqlguard.sqlite" });
+    let secrets = SecretMap::empty();
+    let c = ctx(project_id, None, &cfg, &secrets);
+
+    let mut count = 0usize;
+    for chunk in raw.split("-- ===") {
+        let sql: String = chunk
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_owned();
+        if sql.is_empty() {
+            continue;
+        }
+        count += 1;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let summary = h
+            .connector
+            .query(
+                &c,
+                &QueryRequest {
+                    sql: sql.clone(),
+                    params: Vec::new(),
+                    limits: QueryLimits::default(),
+                },
+                tx,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("sqlguard query #{count} failed (`{sql}`): {err:?}"));
+        while rx.recv().await.is_some() {}
+        assert!(summary.bytes_sent < 64 * 1024 * 1024);
+    }
+    assert!(count >= 100, "expected >= 100 queries, ran {count}");
+}
+
+#[tokio::test]
+async fn discovers_healthy_tables_and_fts5_while_skipping_broken_objects_and_rtree_with_warnings() {
+    let h = Harness::new();
+    let project_id = Uuid::now_v7();
+    let db_path = h.import_dir.join("mixed_objects.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE healthy(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+             INSERT INTO healthy VALUES (1, 'still here');
+
+             CREATE TABLE temp_victim(x INT);
+             CREATE VIEW broken_dropped_tbl AS SELECT * FROM temp_victim;
+             DROP TABLE temp_victim;
+
+             CREATE VIEW broken_app_fn AS SELECT nonexistent_app_fn(name) AS v FROM healthy;
+
+             CREATE VIRTUAL TABLE docs USING fts5(title, body);
+             INSERT INTO docs VALUES ('Manual', 'Full text search works');
+
+             CREATE VIRTUAL TABLE coords USING rtree(id, minX, maxX, minY, maxY);
+             INSERT INTO coords VALUES (1, 0.0, 2.0, 0.0, 2.0);",
+        )
+        .unwrap();
+
+        // Also inject a non-UTF-8 table name via writable_schema so discovery skips it with a
+        // warning without aborting the database.
+        conn.execute_batch(
+            "CREATE TABLE bad_utf8_placeholder(a INT);
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema
+                SET name = CAST(X'626164FF74626C' AS TEXT),
+                    tbl_name = CAST(X'626164FF74626C' AS TEXT),
+                    sql = CAST(X'435245415445205441424C4520626164FF74626C286120494E5429' AS TEXT)
+              WHERE name = 'bad_utf8_placeholder';
+             PRAGMA writable_schema = OFF;",
+        )
+        .unwrap();
+    }
+
+    let cfg = json!({ "path": "mixed_objects.sqlite" });
+    let secrets = SecretMap::empty();
+    let c = ctx(project_id, None, &cfg, &secrets);
+
+    assert!(h.connector.test_connection(&c).await.unwrap().ok);
+
+    let mut sink = CollectSink::default();
+    let summary = h.connector.discover(&c, &mut sink).await.unwrap();
+    let discovered_names: Vec<&str> = sink.tables.iter().map(|t| t.name.as_str()).collect();
+    assert!(
+        discovered_names.contains(&"healthy") && discovered_names.contains(&"docs"),
+        "expected healthy and docs (fts5), got {discovered_names:?}"
+    );
+    // All 4 unreadable/unsupported objects (broken_dropped_tbl, broken_app_fn, coords, bad_utf8)
+    // produced skip warnings without aborting healthy tables.
+    assert!(
+        summary.warnings.len() >= 4,
+        "expected >= 4 warnings, got {:?}",
+        summary.warnings
+    );
+
+    // Both regular healthy table and FTS5 table can be previewed and queried
+    for tbl in ["healthy", "docs"] {
+        let page = h
+            .connector
+            .preview_page(
+                &c,
+                &PreviewRequest {
+                    table: table_ref(tbl),
+                    page_size: 10,
+                    cursor: None,
+                    sort: Vec::new(),
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("preview failed for {tbl}: {e:?}"));
+        assert_eq!(page.rows.len(), 1);
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let q = h
+        .connector
+        .query(
+            &c,
+            &QueryRequest {
+                sql: "SELECT title, body FROM docs".to_owned(),
+                params: Vec::new(),
+                limits: QueryLimits::default(),
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(q.row_count, 1);
+    let chunk = rx.recv().await.unwrap();
+    assert_eq!(chunk.rows[0][0], CellValue::Text("Manual".to_owned()));
+}
+
+#[tokio::test]
+async fn discovers_case_insensitive_fks_warns_unresolved_and_uses_max_stat1() {
+    let h = Harness::new();
+    let project_id = Uuid::now_v7();
+    let db_path = h.import_dir.join("case_fk_stat1.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE \"Users\" (
+                 \"UserId\" INTEGER PRIMARY KEY,
+                 email TEXT NOT NULL,
+                 active INTEGER NOT NULL
+             );
+             CREATE INDEX idx_users_partial ON \"Users\"(email) WHERE active = 1;
+             CREATE TABLE ghost_ref(id INT PRIMARY KEY);
+             CREATE TABLE orders (
+                 id INTEGER PRIMARY KEY,
+                 uid_implicit INTEGER REFERENCES USERS,
+                 uid_explicit INTEGER REFERENCES users(userid),
+                 uid_missing INTEGER REFERENCES ghost_ref
+             );
+             WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 1000)
+             INSERT INTO \"Users\" SELECT x, 'u' || x || '@example.com', CASE WHEN x <= 10 THEN 1 ELSE 0 END FROM cnt;
+             DROP TABLE ghost_ref;
+             ANALYZE;",
+        )
+        .unwrap();
+    }
+
+    let cfg = json!({ "path": "case_fk_stat1.sqlite" });
+    let secrets = SecretMap::empty();
+    let c = ctx(project_id, None, &cfg, &secrets);
+
+    let mut sink = CollectSink::default();
+    let summary = h.connector.discover(&c, &mut sink).await.unwrap();
+
+    let users = sink.tables.iter().find(|t| t.name == "Users").unwrap();
+    assert_eq!(users.row_estimate, Some(1000));
+
+    let orders = sink.tables.iter().find(|t| t.name == "orders").unwrap();
+    assert_eq!(orders.foreign_keys.len(), 2);
+    for fk in &orders.foreign_keys {
+        assert_eq!(fk.to_table, "Users");
+        assert_eq!(fk.to_columns, vec!["UserId"]);
+    }
+    assert!(
+        summary
+            .warnings
+            .iter()
+            .any(|w| w.code == WarningCode::Custom("sqlite_unresolved_foreign_key".to_owned())),
+        "expected unresolved FK warning: {:?}",
+        summary.warnings
+    );
+}
+
+#[tokio::test]
+async fn previews_empty_col_view_wide_1200_col_view_and_nocase_mixed_ties() {
+    let h = Harness::new();
+    let project_id = Uuid::now_v7();
+    let db_path = h.import_dir.join("preview_edge.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let wide_exprs: Vec<String> = (1..=1200).map(|i| format!("{i} AS c{i}")).collect();
+        conn.execute_batch(&format!(
+            "CREATE TABLE empty_src(x INT);
+             INSERT INTO empty_src VALUES (1);
+             CREATE VIEW v_empty_col AS SELECT x AS \"\" FROM empty_src;
+
+             CREATE TABLE wide_src(k INT);
+             INSERT INTO wide_src VALUES (1);
+             CREATE VIEW v_wide AS SELECT {} FROM wide_src;
+
+             CREATE TABLE nocase_mixed (k TEXT COLLATE NOCASE, v BLOB);
+             INSERT INTO nocase_mixed VALUES
+                 ('a', 1), ('A', 1.0), ('a', '1'), ('A', '1.5'), ('a', NULL);",
+            wide_exprs.join(", ")
+        ))
+        .unwrap();
+    }
+
+    let cfg = json!({ "path": "preview_edge.sqlite" });
+    let secrets = SecretMap::empty();
+    let c = ctx(project_id, None, &cfg, &secrets);
+
+    let p1 = h
+        .connector
+        .preview_page(
+            &c,
+            &PreviewRequest {
+                table: table_ref("v_empty_col"),
+                page_size: 10,
+                cursor: None,
+                sort: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(p1.rows, vec![vec![CellValue::Int64(1)]]);
+
+    let p2 = h
+        .connector
+        .preview_page(
+            &c,
+            &PreviewRequest {
+                table: table_ref("v_wide"),
+                page_size: 10,
+                cursor: None,
+                sort: vec![SortSpec {
+                    column: "c1".to_owned(),
+                    direction: SortDirection::Asc,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(p2.columns.len(), 1200);
+    assert_eq!(p2.rows.len(), 1);
+
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    for _ in 0..3 {
+        let page = h
+            .connector
+            .preview_page(
+                &c,
+                &PreviewRequest {
+                    table: table_ref("nocase_mixed"),
+                    page_size: 2,
+                    cursor: cursor.clone(),
+                    sort: vec![SortSpec {
+                        column: "k".to_owned(),
+                        direction: SortDirection::Asc,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        for row in page.rows {
+            assert!(!seen.contains(&row), "duplicate tie row: {row:?}");
+            seen.push(row);
+        }
+        cursor = page.next_cursor;
+    }
+    assert_eq!(seen.len(), 5);
+}
+
+#[tokio::test]
+async fn import_dir_handles_1500_subfolders_without_emfile_and_sets_truncated() {
+    let valid_bytes = {
+        let mut buf = vec![0u8; 4096];
+        buf[..16].copy_from_slice(b"SQLite format 3\0");
+        buf[16] = 0x10; // page size 4096
+        buf
+    };
+
+    // 1. 1,500 subfolders (> typical 1024 NOFILE soft limit): all discovered without EMFILE
+    let many_dirs = Folder::new();
+    for i in 0..1500 {
+        let sub = many_dirs.path().join(format!("d{i:04}"));
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("app.sqlite"), &valid_bytes).unwrap();
+    }
+    let ans = list_import_files(many_dirs.path()).unwrap();
+    assert!(!ans.truncated);
+    assert_eq!(ans.files.len(), 1500);
+
+    // 2. 5,200 files hitting byte/entry cap set `truncated = true` and stay under 256 KiB JSON
+    let flat_many = Folder::new();
+    for i in 0..5200 {
+        fs::write(
+            flat_many
+                .path()
+                .join(format!("customer_export_{i:05}.sqlite")),
+            &valid_bytes,
+        )
+        .unwrap();
+    }
+    fs::write(flat_many.path().join("bad\\backslash.sqlite"), &valid_bytes).unwrap();
+    let cap_ans = list_import_files(flat_many.path()).unwrap();
+    assert!(
+        cap_ans.truncated,
+        "expected truncated=true: {}",
+        cap_ans.files.len()
+    );
+    assert!(!cap_ans.files.iter().any(|f| f.path.contains('\\')));
+    let json_bytes = serde_json::to_vec(&cap_ans).unwrap().len();
+    assert!(
+        json_bytes < data2dash_protocol::limits::MAX_TEXT_BYTES,
+        "import answer exceeds MAX_TEXT_BYTES: {json_bytes}"
+    );
+
+    // 3. Uniform access error for symlink to missing vs existing outside file
+    let h = Harness::new();
+    let project_id = Uuid::now_v7();
+    let outside_exists = h._folder.path().join("out_yes.sqlite");
+    fs::write(&outside_exists, &valid_bytes).unwrap();
+    let outside_missing = h._folder.path().join("out_no.sqlite");
+    symlink(&outside_exists, h.import_dir.join("sym_yes.sqlite")).unwrap();
+    symlink(&outside_missing, h.import_dir.join("sym_no.sqlite")).unwrap();
+
+    let secrets = SecretMap::empty();
+    let e_yes = h
+        .connector
+        .test_connection(&ctx(
+            project_id,
+            None,
+            &json!({ "path": "sym_yes.sqlite" }),
+            &secrets,
+        ))
+        .await
+        .unwrap_err();
+    let e_no = h
+        .connector
+        .test_connection(&ctx(
+            project_id,
+            None,
+            &json!({ "path": "sym_no.sqlite" }),
+            &secrets,
+        ))
+        .await
+        .unwrap_err();
+    let e_plain = h
+        .connector
+        .test_connection(&ctx(
+            project_id,
+            None,
+            &json!({ "path": "nope.sqlite" }),
+            &secrets,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(e_yes.message, e_no.message);
+    assert_eq!(e_yes.message, e_plain.message);
+}
+
+#[tokio::test]
+async fn queries_2000_dense_empty_columns_stay_bounded_for_one_and_four_jobs() {
+    let h = Arc::new(Harness::new());
+    let project_id = Uuid::now_v7();
+    let db_path = h.import_dir.join("dense.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let col_defs = (0..2000)
+            .map(|i| format!("c{i} TEXT NOT NULL DEFAULT ''"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        conn.execute_batch(&format!(
+            "CREATE TABLE wide ({col_defs});
+             WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 1000)
+             INSERT INTO wide(c0) SELECT '' FROM r;"
+        ))
+        .unwrap();
+    }
+    let wide_sql = "SELECT * FROM wide".to_owned();
+
+    let cfg = json!({ "path": "dense.sqlite" });
+    let secrets = SecretMap::empty();
+    let c = ctx(project_id, None, &cfg, &secrets);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    let summary = h
+        .connector
+        .query(
+            &c,
+            &QueryRequest {
+                sql: wide_sql.clone(),
+                params: Vec::new(),
+                limits: QueryLimits::default(),
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+    while rx.recv().await.is_some() {}
+    assert_eq!(
+        summary.truncated,
+        Some(data2dash_runner::connectors::TruncationReason::ByteLimit)
+    );
+    let hwm_one = read_vm_hwm_kib();
+    eprintln!("runner VmHWM after 1 dense 2000-col query: {hwm_one} KiB");
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let h_clone = Arc::clone(&h);
+        let sql_clone = wide_sql.clone();
+        handles.push(tokio::spawn(async move {
+            let cfg = json!({ "path": "dense.sqlite" });
+            let secrets = SecretMap::empty();
+            let c = ctx(project_id, None, &cfg, &secrets);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+            let summary = h_clone
+                .connector
+                .query(
+                    &c,
+                    &QueryRequest {
+                        sql: sql_clone,
+                        params: Vec::new(),
+                        limits: QueryLimits::default(),
+                    },
+                    tx,
+                )
+                .await
+                .unwrap();
+            while rx.recv().await.is_some() {}
+            assert_eq!(
+                summary.truncated,
+                Some(data2dash_runner::connectors::TruncationReason::ByteLimit)
+            );
+        }));
+    }
+    for jh in handles {
+        jh.await.unwrap();
+    }
+    let hwm_four = read_vm_hwm_kib();
+    eprintln!("runner VmHWM after 4 concurrent dense 2000-col queries: {hwm_four} KiB");
+}
+
+fn read_vm_hwm_kib() -> u64 {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(0)
+}
