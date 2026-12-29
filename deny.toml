@@ -12,6 +12,8 @@ allow = [
     "Zlib",
 ]
 unused-allowed-license = "allow"
+# A public domain dedication. DuckDB's Arrow crates hash with it.
+exceptions = [{ name = "tiny-keccak", allow = ["CC0-1.0"] }]
 
 [bans]
 multiple-versions = "allow"
