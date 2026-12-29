@@ -7,12 +7,15 @@ use std::{
     process::{Command, ExitCode},
 };
 
-use data2dash_runner::launcher::{
-    ids::{
-        AGENT_GID, AGENT_UID, D2D_GID, D2D_UID, PROJECT_GID_MAX, PROJECT_GID_MIN, SANDBOX_UID,
-        is_env_key_allowed,
+use data2dash_runner::{
+    launcher::{
+        ids::{
+            AGENT_GID, AGENT_UID, D2D_GID, D2D_UID, PROJECT_GID_MAX, PROJECT_GID_MIN, SANDBOX_UID,
+            is_env_key_allowed,
+        },
+        spec::{EXEC_SPEC_ENV, ExecRequest},
     },
-    spec::{EXEC_SPEC_ENV, ExecRequest},
+    layout::{check_owned, mark},
 };
 use rustix::{
     fd::{AsFd, OwnedFd},
@@ -264,6 +267,7 @@ fn cmd_init_layout(data_dir: &Path) -> Result<(), String> {
     let agent_uid = Uid::from_raw(AGENT_UID);
     let agent_gid = Gid::from_raw(AGENT_GID);
 
+    check_owned(data_dir).map_err(|e| e.to_string())?;
     if !data_dir.exists() {
         fs::create_dir_all(data_dir)
             .map_err(|e| format!("create {} failed: {e}", data_dir.display()))?;
@@ -271,6 +275,7 @@ fn cmd_init_layout(data_dir: &Path) -> Result<(), String> {
     let root_fd = open_dir_nofollow(rustix::fs::CWD, data_dir)?;
     fchown(&root_fd, Some(d2d_uid), Some(d2d_gid)).map_err(|e| format!("chown root: {e}"))?;
     fchmod(&root_fd, Mode::from_raw_mode(0o711)).map_err(|e| format!("chmod root: {e}"))?;
+    mark(data_dir).map_err(|e| e.to_string())?;
 
     for (name, mode) in [("secrets", 0o700), ("state", 0o700), ("projects", 0o711)] {
         let fd = ensure_subdir(&root_fd, name, mode, d2d_uid, d2d_gid)?;
