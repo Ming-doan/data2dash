@@ -136,6 +136,8 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.project_runner_in_use')
     case 'project_no_runner':
       return t('errors.project_no_runner')
+    case 'project_runner_changed':
+      return t('errors.project_runner_changed')
     case 'source_name_invalid':
       return t('errors.source_name_invalid')
     case 'source_name_taken':
