@@ -160,6 +160,7 @@ async fn seed_source_and_catalog(
 
 async fn send_api(
     app: &Router,
+    peer: &str,
     method: &str,
     path: &str,
     cookie: &str,
@@ -177,7 +178,7 @@ async fn send_api(
         }
         None => Body::empty(),
     };
-    let res = support::send(app, "198.51.100.1", builder.body(req_body).unwrap()).await;
+    let res = support::send(app, peer, builder.body(req_body).unwrap()).await;
     let status = res.status();
     let text = support::text(res).await;
     let json = if text.is_empty() {
@@ -226,8 +227,16 @@ async fn every_project_endpoint_matches_the_rights_table(db: PgPool) {
     let state = support::state(db.clone());
     let app = app::router(state);
 
+    let mut peer_index = 0usize;
+    let mut next_peer = || {
+        let peer = format!("198.51.100.{}", (peer_index % 250) + 1);
+        peer_index += 1;
+        peer
+    };
+
     let (status, created) = send_api(
         &app,
+        &next_peer(),
         "POST",
         "/api/v1/projects",
         &actors.owner_cookie,
@@ -330,8 +339,16 @@ async fn every_project_endpoint_matches_the_rights_table(db: PgPool) {
         let body = payload_for(method, template, "Rights Matrix Project");
 
         // 1. Stranger always receives 404 not_found.
-        let (stranger_status, stranger_body) =
-            send_api(&app, method, &path, &actors.stranger_cookie, body.clone()).await;
+        let stranger_peer = next_peer();
+        let (stranger_status, stranger_body) = send_api(
+            &app,
+            &stranger_peer,
+            method,
+            &path,
+            &actors.stranger_cookie,
+            body.clone(),
+        )
+        .await;
         assert_eq!(
             (stranger_status, stranger_body["code"].as_str()),
             (StatusCode::NOT_FOUND, Some("not_found")),
@@ -347,7 +364,9 @@ async fn every_project_endpoint_matches_the_rights_table(db: PgPool) {
         ];
 
         for (role, cookie) in checks {
-            let (status, resp_body) = send_api(&app, method, &path, cookie, body.clone()).await;
+            let role_peer = next_peer();
+            let (status, resp_body) =
+                send_api(&app, &role_peer, method, &path, cookie, body.clone()).await;
             if role.allows(permission) {
                 assert!(
                     !matches!(
