@@ -411,8 +411,25 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** PowerShell installer for Windows. */
+        /** The installer for Windows. */
         get: operations["install_ps1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/install.ps1.sha256": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The SHA-256 checksum of `/install.ps1`. */
+        get: operations["install_ps1_sha256"];
         put?: never;
         post?: never;
         delete?: never;
@@ -428,8 +445,25 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Shell installer for Linux and macOS. */
+        /** The installer for Linux and macOS. */
         get: operations["install_sh"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/install.sh.sha256": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The SHA-256 checksum of `/install.sh`. */
+        get: operations["install_sh_sha256"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1456,7 +1490,45 @@ export interface operations {
             };
         };
     };
+    install_ps1_sha256: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
     install_sh: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    install_sh_sha256: {
         parameters: {
             query?: never;
             header?: never;

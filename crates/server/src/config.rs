@@ -17,7 +17,6 @@ const DEFAULT_RUNNER_SOCKETS_MAX_PER_ADDRESS: usize = 20;
 const DEFAULT_APP_SOCKETS_MAX_PER_ACCOUNT: usize = 20;
 /// Each hash takes 19 MiB, and a few cores are enough for many logins a second.
 const DEFAULT_PASSWORD_HASHES_MAX: usize = 4;
-const DEFAULT_RUNNER_IMAGE: &str = "ghcr.io/ming-doan/data2dash-runner@sha256:e3175d3ca42e0abffd5aa76e7d5c89ae5e2c9314b43edb949f48a8bf0c35c28a";
 
 /// Settings from the environment. No `Debug`, because the database URL holds a password.
 #[derive(Clone)]
@@ -39,8 +38,9 @@ pub struct Config {
     pub app_sockets_max_per_account: usize,
     /// Passwords that are hashed at the same time.
     pub password_hashes_max: usize,
-    /// Pinned runner container image reference served by `/install.sh` and `/install.ps1`.
-    pub runner_image: String,
+    /// The image that `/install.sh` and `/install.ps1` start. The release build of the server
+    /// image sets it to the runner of the same commit.
+    pub runner_image: Option<String>,
     pub mail: MailConfig,
     pub signup: Signup,
     /// The apps at Google and GitHub for login.
@@ -86,10 +86,7 @@ impl Config {
                 DEFAULT_APP_SOCKETS_MAX_PER_ACCOUNT,
             )?,
             password_hashes_max: limit("D2D_PASSWORD_HASHES_MAX", default_password_hashes())?,
-            runner_image: runner_image(
-                optional("D2D_RUNNER_IMAGE").as_deref(),
-                optional("D2D_RUNNER_IMAGE_DIGEST").as_deref(),
-            )?,
+            runner_image: optional("D2D_RUNNER_IMAGE").map(image_name).transpose()?,
             mail: MailConfig::read(optional)?,
             signup: Signup::read(optional)?,
             oauth: OauthClients::read(optional)?,
@@ -142,45 +139,14 @@ fn networks(list: &str) -> Result<Vec<IpNet>, ConfigError> {
         .collect()
 }
 
-fn runner_image(image: Option<&str>, digest: Option<&str>) -> Result<String, ConfigError> {
-    let base = image.map(str::trim).unwrap_or(DEFAULT_RUNNER_IMAGE);
-    let combined = match digest.map(str::trim) {
-        Some(digest) => {
-            if !is_valid_sha256_digest(digest) {
-                return Err(ConfigError::Invalid(
-                    "D2D_RUNNER_IMAGE_DIGEST",
-                    "it must look like sha256:<64 hex characters>".into(),
-                ));
-            }
-            let repo = base.split('@').next().unwrap_or(base);
-            let repo = match repo.rsplit_once(':') {
-                Some((head, tail)) if !tail.contains('/') => head,
-                _ => repo,
-            };
-            format!("{repo}@{digest}")
-        }
-        None => base.to_owned(),
-    };
-    if !is_safe_image_ref(&combined) {
-        return Err(ConfigError::Invalid(
-            "D2D_RUNNER_IMAGE",
-            "it contains unsupported characters".into(),
-        ));
+/// The scripts contain the name, so it has only the characters of an image name.
+fn image_name(name: String) -> Result<String, ConfigError> {
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"._-/:@".contains(&byte);
+    if name.bytes().all(allowed) && name.as_bytes()[0].is_ascii_alphanumeric() {
+        return Ok(name);
     }
-    Ok(combined)
-}
-
-fn is_valid_sha256_digest(value: &str) -> bool {
-    value
-        .strip_prefix("sha256:")
-        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-fn is_safe_image_ref(value: &str) -> bool {
-    !value.is_empty()
-        && value.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':' | b'@')
-        })
+    let reason = format!("{name:?} is not the name of an image");
+    Err(ConfigError::Invalid("D2D_RUNNER_IMAGE", reason))
 }
 
 #[cfg(test)]
@@ -218,22 +184,7 @@ mod tests {
         assert!((1..=4).contains(&config.password_hashes_max));
         assert_eq!(config.mail.port, 587);
         assert!(!config.signup.allows("ada@example.com"));
-        assert!(config.runner_image.contains("@sha256:"));
-    }
-
-    #[test]
-    fn runner_image_accepts_custom_ref_and_digest() {
-        let mut variables = REQUIRED.to_vec();
-        variables.push(("D2D_RUNNER_IMAGE", "ghcr.io/example/runner:1.2.3"));
-        variables.push((
-            "D2D_RUNNER_IMAGE_DIGEST",
-            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        ));
-        let config = read(&variables).ok().unwrap();
-        assert_eq!(
-            config.runner_image,
-            "ghcr.io/example/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        );
+        assert!(config.runner_image.is_none());
     }
 
     #[test]
@@ -325,8 +276,8 @@ mod tests {
             ("D2D_SMTP_PORT", "mail"),
             ("D2D_SIGNUP", "maybe"),
             ("D2D_SIGNUP_ALLOWED_EMAILS", "not-an-address"),
-            ("D2D_RUNNER_IMAGE", "bad image; rm -rf /"),
-            ("D2D_RUNNER_IMAGE_DIGEST", "sha256:not-hex"),
+            ("D2D_RUNNER_IMAGE", "runner; echo no"),
+            ("D2D_RUNNER_IMAGE", "--privileged"),
         ] {
             let mut variables = REQUIRED.to_vec();
             variables.retain(|(key, _)| *key != name);

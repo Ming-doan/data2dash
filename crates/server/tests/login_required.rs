@@ -58,7 +58,9 @@ const ROUTES: &[(&str, &str, Access)] = &[
     ("GET", "/ws/app", LoggedIn),
     ("GET", "/ws/runner", Public),
     ("GET", "/install.sh", Public),
+    ("GET", "/install.sh.sha256", Public),
     ("GET", "/install.ps1", Public),
+    ("GET", "/install.ps1.sha256", Public),
 ];
 
 #[tokio::test]

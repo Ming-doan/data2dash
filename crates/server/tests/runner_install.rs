@@ -1,14 +1,17 @@
-//! Server installer script routes, preflight checks, and runner self-revocation.
+//! The installers as the server sends them, and what they check before they change anything. The
+//! tests in `runner_install_docker` run them to the end.
 
 mod runner_support;
 mod support;
 
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command, time::Duration};
-
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header::CONTENT_TYPE},
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    process::{Command, Output, Stdio},
+    time::Duration,
 };
+
+use axum::http::{StatusCode, header::CONTENT_TYPE};
 use data2dash_runner::{
     client::GaveUp,
     layout::DataLayout,
@@ -17,196 +20,108 @@ use data2dash_runner::{
 use data2dash_server::{app, state::AppState};
 use runner_support::{
     browser::{self, next_event},
+    no_database,
     pairing::{Owner, run, start},
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use support::folder::TestFolder;
 use tokio::time::timeout;
-use uuid::Uuid;
 
-struct TempDir(PathBuf);
+const IMAGE: &str = "ghcr.io/example/data2dash-runner@sha256:0123";
 
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("{prefix}-{}", Uuid::now_v7().simple()));
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-#[sqlx::test]
-async fn install_scripts_are_public_and_rendered_with_origin_and_pinned_image(db: PgPool) {
-    let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let config = support::config(&[
-        ("D2D_RUNNER_IMAGE", "ghcr.io/example/data2dash-runner:1.2.3"),
-        ("D2D_RUNNER_IMAGE_DIGEST", digest),
-    ]);
-    let app = app::router(AppState::new(db, config));
-
-    for path in ["/install.sh", "/install.ps1"] {
-        let response = support::get(&app, path).await;
-        assert_eq!(response.status(), StatusCode::OK, "{path}");
-        assert_eq!(
-            response.headers().get(CONTENT_TYPE).unwrap(),
-            "text/plain; charset=utf-8",
-            "{path}"
-        );
-        let body = support::text(response).await;
-        assert!(
-            body.contains(support::PUBLIC_URL),
-            "{path} missing public origin"
-        );
-        assert!(
-            body.contains(&format!("ghcr.io/example/data2dash-runner@{digest}")),
-            "{path} missing pinned runner image"
-        );
-        assert!(!body.contains("__D2D_SERVER_URL__"), "{path}");
-        assert!(!body.contains("__D2D_RUNNER_IMAGE__"), "{path}");
-    }
-
-    let head = support::send(
-        &app,
-        "198.51.100.1",
-        Request::head("/install.sh").body(Body::empty()).unwrap(),
-    )
-    .await;
-    assert_eq!(head.status(), StatusCode::OK);
-}
-
-#[sqlx::test]
-async fn rendered_install_sh_passes_syntax_check_and_preflight_rejections(db: PgPool) {
-    let app = app::router(support::state(db));
-    let response = support::get(&app, "/install.sh").await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let script = support::text(response).await;
-
-    let dir = TempDir::new("preflight");
-    let script_path = dir.0.join("install.sh");
-    fs::write(&script_path, &script).unwrap();
-
-    // 1. POSIX sh syntax check.
-    let syntax = Command::new("sh")
-        .arg("-n")
-        .arg(&script_path)
-        .output()
-        .unwrap();
-    assert!(
-        syntax.status.success(),
-        "sh -n failed: {}",
-        String::from_utf8_lossy(&syntax.stderr)
+/// What the server sends at `path`.
+async fn download(path: &str, image: &str) -> String {
+    let config = support::config(&[("D2D_RUNNER_IMAGE", image)]);
+    let app = app::router(AppState::new(no_database(), config));
+    let response = support::get(&app, path).await;
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    assert_eq!(
+        response.headers()[CONTENT_TYPE],
+        "text/plain; charset=utf-8"
     );
+    support::text(response).await
+}
 
-    let clean_home = dir.0.join("home");
-    let clean_cfg = dir.0.join("cfg");
-    let clean_bin = dir.0.join("bin");
-    fs::create_dir_all(&clean_home).unwrap();
-
-    let assert_nothing_created = || {
-        assert!(
-            !clean_cfg.exists(),
-            "config dir must not be created on preflight failure"
-        );
-        assert!(
-            !clean_bin.exists(),
-            "bin dir must not be created on preflight failure"
-        );
-        assert_eq!(fs::read_dir(&clean_home).unwrap().count(), 0);
-    };
-
-    // 2. Reject missing Docker before changing anything.
-    let empty_bin = dir.0.join("empty-path");
-    fs::create_dir_all(&empty_bin).unwrap();
-    let missing_docker = Command::new("/bin/sh")
-        .arg(&script_path)
-        .env_clear()
-        .env("PATH", format!("{}:/bin:/usr/bin", empty_bin.display()))
-        .env("HOME", &clean_home)
-        .env("D2D_CONFIG_DIR", &clean_cfg)
-        .env("D2D_BIN_DIR", &clean_bin)
-        .output()
-        .unwrap();
-    // If /usr/bin/docker exists in PATH, test with a shadowed empty PATH containing basic POSIX tools.
-    if !missing_docker.status.success()
-        && String::from_utf8_lossy(&missing_docker.stderr).contains("Docker is not installed")
-    {
-        assert_nothing_created();
-    } else {
-        // Build a minimal PATH with symlinks to sh/printf/awk/sed/command without docker.
-        let no_docker_path = dir.0.join("no-docker-bin");
-        fs::create_dir_all(&no_docker_path).unwrap();
-        for tool in ["sh", "printf", "awk", "sed", "cat", "grep"] {
-            for candidate in [format!("/usr/bin/{tool}"), format!("/bin/{tool}")] {
-                let p = PathBuf::from(&candidate);
-                if p.exists() {
-                    let _ = std::os::unix::fs::symlink(&p, no_docker_path.join(tool));
-                    break;
-                }
-            }
-        }
-        let out = Command::new("/bin/sh")
-            .arg(&script_path)
-            .env_clear()
-            .env("PATH", &no_docker_path)
-            .env("HOME", &clean_home)
-            .env("D2D_CONFIG_DIR", &clean_cfg)
-            .env("D2D_BIN_DIR", &clean_bin)
-            .output()
-            .unwrap();
-        assert!(!out.status.success());
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("Docker is not installed"), "{stderr}");
-        assert!(stderr.contains("docs.docker.com"), "{stderr}");
-        assert_nothing_created();
+/// Runs the installer where `docker` is this script, and nothing else of the machine is found.
+fn install(folder: &TestFolder, script: &str, docker: &str, arguments: &[&str]) -> Output {
+    let programs = folder.join("programs");
+    fs::create_dir_all(&programs).unwrap();
+    if !docker.is_empty() {
+        let program = programs.join("docker");
+        fs::write(&program, format!("#!/bin/sh\n{docker}\n")).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
     }
-
-    // 3. Reject < 4 GB RAM before changing anything.
-    let mock_bin = dir.0.join("mock-bin");
-    fs::create_dir_all(&mock_bin).unwrap();
-    let mock_docker = mock_bin.join("docker");
-    fs::write(
-        &mock_docker,
-        "#!/bin/sh\nif [ \"$1\" = info ]; then echo '2147483648 4'; exit 0; fi\nexit 1\n",
-    )
-    .unwrap();
-    fs::set_permissions(&mock_docker, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let low_mem = Command::new("/bin/sh")
-        .arg(&script_path)
+    for tool in ["cat", "sed", "grep"] {
+        let _ = std::os::unix::fs::symlink(format!("/bin/{tool}"), programs.join(tool));
+    }
+    let path = folder.join("install.sh");
+    fs::write(&path, script).unwrap();
+    Command::new("/bin/sh")
+        .arg(&path)
+        .arg("--non-interactive")
+        .args(arguments)
         .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", mock_bin.display()))
-        .env("HOME", &clean_home)
-        .env("D2D_CONFIG_DIR", &clean_cfg)
-        .env("D2D_BIN_DIR", &clean_bin)
+        .env("PATH", &programs)
+        .env("HOME", folder.join("home"))
+        .env("D2D_BIN_DIR", folder.join("bin"))
+        .stdin(Stdio::null())
         .output()
-        .unwrap();
-    assert!(!low_mem.status.success());
-    let stderr = String::from_utf8_lossy(&low_mem.stderr);
-    assert!(stderr.contains("at least 4 GB"), "{stderr}");
-    assert!(stderr.contains("docs.docker.com"), "{stderr}");
-    assert_nothing_created();
+        .unwrap()
+}
 
-    // 4. Reject --api-key CLI arg immediately.
-    let bad_arg = Command::new("/bin/sh")
-        .arg(&script_path)
-        .arg("--api-key=sk-secret")
-        .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", mock_bin.display()))
-        .env("HOME", &clean_home)
-        .env("D2D_CONFIG_DIR", &clean_cfg)
-        .env("D2D_BIN_DIR", &clean_bin)
-        .output()
-        .unwrap();
-    assert!(!bad_arg.status.success());
-    assert!(String::from_utf8_lossy(&bad_arg.stderr).contains("never pass an API key"));
-    assert_nothing_created();
+#[tokio::test]
+async fn both_installers_name_this_server_its_runner_image_and_their_checksum() {
+    for name in ["install.sh", "install.ps1"] {
+        let script = download(&format!("/{name}"), IMAGE).await;
+        assert!(script.contains(support::PUBLIC_URL), "{name}");
+        assert!(script.contains(IMAGE), "{name}");
+        assert!(!script.contains("__D2D"), "{name} has an empty place");
+
+        let digest = Sha256::digest(&script);
+        let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let checksum = download(&format!("/{name}.sha256"), IMAGE).await;
+        assert_eq!(checksum, format!("{digest}  {name}\n"));
+    }
+}
+
+/// `data2dash update` reads the image from this line of the installer.
+#[tokio::test]
+async fn the_image_is_on_the_line_that_update_reads() {
+    let shell = download("/install.sh", IMAGE).await;
+    let line = format!("IMAGE=${{D2D_RUNNER_IMAGE:-{IMAGE}}}");
+    assert_eq!(shell.lines().filter(|found| *found == line).count(), 1);
+
+    let powershell = download("/install.ps1", IMAGE).await;
+    let line = format!(
+        "$Image = if ($env:D2D_RUNNER_IMAGE) {{ $env:D2D_RUNNER_IMAGE }} else {{ '{IMAGE}' }}"
+    );
+    let lines = powershell.lines().map(str::trim);
+    assert_eq!(lines.filter(|found| *found == line).count(), 1);
+}
+
+#[tokio::test]
+async fn the_installer_stops_before_it_changes_anything() {
+    let script = download("/install.sh", IMAGE).await;
+    let without_image = download("/install.sh", " ").await;
+    let small = "[ $1 = info ] && echo 4 2147483648";
+    let cases = [
+        (&script, "", vec![], "Docker is not installed"),
+        (&script, "exit 1", vec![], "Docker does not answer"),
+        (&script, small, vec![], "needs 4 GB of memory"),
+        (&script, small, vec!["--api-key=x"], "Use --api-key-file"),
+        (&script, small, vec!["--pairing-code"], "needs a value"),
+        (&without_image, small, vec![], "has to set D2D_RUNNER_IMAGE"),
+    ];
+    for (script, docker, arguments, reason) in cases {
+        let folder = TestFolder::new();
+        let output = install(&folder, script, docker, &arguments);
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success(), "{reason}");
+        assert!(message.contains(reason), "{reason}: {message}");
+        assert!(!folder.join("home").exists() && !folder.join("bin").exists());
+    }
 }
 
 #[sqlx::test]
