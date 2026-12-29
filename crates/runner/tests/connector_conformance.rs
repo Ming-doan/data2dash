@@ -24,6 +24,7 @@ use data2dash_runner::{
         source_secrets::{SecretBinding, SourceSecretError, SourceSecrets},
     },
     features::{self, FeatureContext},
+    files::Files,
     identity::IdentityFiles,
     layout::DataLayout,
     projects::ProjectRegistry,
@@ -72,12 +73,14 @@ fn memory_pair() -> (
     let projects = Arc::new(ProjectRegistry::open(&layout, None).unwrap());
     let mut registry = ConnectorRegistry::new();
     registry.register(Arc::new(MemoryConnector::new()));
+    let files = Files::for_tests(&layout, &projects);
 
     let handlers = Arc::new(features::handlers(FeatureContext {
         identity: identity.clone(),
         source_secrets: Arc::new(SourceSecrets::new(secrets.clone())),
         projects,
         connectors: Arc::new(registry),
+        files,
         agents: agents(&layout),
     }));
 

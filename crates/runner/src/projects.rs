@@ -204,7 +204,7 @@ impl ProjectRegistry {
 
         let dir = self.project_dir(project_id, gid);
         ensure_dir(&dir.root, 0o750)?;
-        ensure_dir(&dir.data, 0o750)?;
+        ensure_dir(&dir.data, 0o2750)?;
         ensure_dir(&dir.work, 0o2770)?;
         Ok(())
     }
@@ -301,7 +301,7 @@ mod tests {
         assert_ne!(d1.gid, d2.gid);
 
         assert_eq!(mode(&d1.root), 0o750);
-        assert_eq!(mode(&d1.data), 0o750);
+        assert_eq!(mode(&d1.data), 0o2750);
         assert_eq!(mode(&d1.work), 0o2770);
 
         // Idempotent ensure + reopen keeps exact same GIDs.

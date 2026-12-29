@@ -55,7 +55,7 @@ Without a command, the program is the runner. The installer uses these commands 
 - `state/ai-config.json`: the AI program, its sign-in method, address and model. No key.
 - `state/agents.db`: which session of the AI program belongs to which chat (`d2d`, `0600`).
 - `agent/`: AI CLI binaries (`bin/`), one home for each sign-in method (`home/<method>/`), scratch (`tmp/`), and read-only working directory (`empty/`).
-- `projects/<uuid>/`: per-project read-only `data/` (`0750`) and writable `work/` (`2770`).
+- `projects/<uuid>/`: per-project `data/` (`2750`), which the sandbox user can only read, and writable `work/` (`2770`).
 
 ## Folders
 
@@ -64,6 +64,7 @@ Without a command, the program is the runner. The installer uses these commands 
 - `connect`: the way to the server, with proxy and TLS.
 - `credentials`: pairing and the proof of identity.
 - `features`: one folder for each feature with its request handlers.
+- `files`: uploaded files, see [files](../../docs/files.md).
 - `health`: local Unix socket health server and `health` subcommand.
 - `identity`: the keys and their files.
 - `launcher`: child process isolation, limits, and process-group termination.
@@ -72,3 +73,4 @@ Without a command, the program is the runner. The installer uses these commands 
 - `projects`: persistent per-project GID allocation.
 - `secrets`: XChaCha20-Poly1305 SQLite secret store.
 - `wizard`: the commands of the installer, from the questions to the checked sign-in.
+- `worker`: runs `data2dash-worker` as the sandbox user of a project.

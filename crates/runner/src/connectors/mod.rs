@@ -2,8 +2,10 @@
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod conformance;
+pub mod file;
 #[cfg(any(test, feature = "test-support"))]
 pub mod memory;
+pub mod mysql;
 pub mod postgres;
 pub mod registry;
 pub mod source_secrets;
@@ -393,6 +395,17 @@ pub trait Connector: Send + Sync + 'static {
     fn validate_config(&self, config: &Value) -> Result<(), ConnectorError>;
 
     fn static_warnings(&self, config: &Value) -> Vec<SourceWarning>;
+
+    /// Checks values that name something in the project, such as an uploaded file. It runs before
+    /// the server stores them. With a `source_id`, the source exists and is about to use them.
+    fn check_project(
+        &self,
+        _config: &Value,
+        _project: Option<&ProjectDir>,
+        _source_id: Option<Uuid>,
+    ) -> Result<(), ConnectorError> {
+        Ok(())
+    }
 
     fn test_connection<'a>(
         &'a self,

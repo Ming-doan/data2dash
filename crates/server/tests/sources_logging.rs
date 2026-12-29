@@ -26,6 +26,7 @@ use data2dash_runner::{
     connectors::{ConnectorRegistry, memory::MemoryConnector, source_secrets::SourceSecrets},
     credentials::StoredCredentials,
     features::{self, FeatureContext},
+    files::Files,
     identity::IdentityFiles,
     layout::DataLayout,
     projects::ProjectRegistry,
@@ -121,12 +122,14 @@ async fn source_secrets_never_appear_in_server_database_or_logs(db: PgPool) {
     let projects = Arc::new(ProjectRegistry::open(&layout, None).unwrap());
     let mut registry = ConnectorRegistry::new();
     registry.register(Arc::new(MemoryConnector::new()));
+    let files = Files::for_tests(&layout, &projects);
 
     let handlers = features::handlers(FeatureContext {
         identity,
         source_secrets: Arc::new(SourceSecrets::new(secrets)),
         projects,
         connectors: Arc::new(registry),
+        files,
         agents: agents(&layout),
     });
     let client = Client {

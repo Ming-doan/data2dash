@@ -210,6 +210,11 @@ fn payload_for(method: &str, path: &str, project_name: &str) -> Option<Value> {
             "config": {}
         })),
         ("PATCH", "/api/v1/projects/{project_id}/sources/{source_id}") => Some(json!({})),
+        ("POST", "/api/v1/projects/{project_id}/files") => {
+            Some(json!({ "name": "orders.csv", "size": 10 }))
+        }
+        ("POST", "/api/v1/projects/{project_id}/files/{file_id}/preview")
+        | ("POST", "/api/v1/projects/{project_id}/files/{file_id}/import") => Some(json!({})),
         ("POST", "/api/v1/projects/{project_id}/sources/{source_id}/test") => Some(json!({})),
         ("PATCH", "/api/v1/projects/{project_id}/sources/{source_id}/tables/{table_id}") => {
             Some(json!({ "description": "Orders table" }))
@@ -335,7 +340,9 @@ async fn every_project_endpoint_matches_the_rights_table(db: PgPool) {
             .replace("{invitation_id}", &invitation_id.to_string())
             .replace("{source_id}", &target_source_id.to_string())
             .replace("{table_id}", &table_id.to_string())
-            .replace("{column_id}", &column_id.to_string());
+            .replace("{column_id}", &column_id.to_string())
+            .replace("{file_id}", &Uuid::now_v7().to_string())
+            .replace("{index}", "0");
         let body = payload_for(method, template, "Rights Matrix Project");
 
         // 1. Stranger always receives 404 not_found.

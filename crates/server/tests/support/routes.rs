@@ -169,6 +169,36 @@ pub const ROUTES: &[(&str, &str, RouteAccess)] = &[
         "/api/v1/projects/{project_id}/sources/{source_id}/columns/{column_id}",
         Project(EditDescriptions),
     ),
+    (
+        "POST",
+        "/api/v1/projects/{project_id}/files",
+        Project(ManageSources),
+    ),
+    (
+        "GET",
+        "/api/v1/projects/{project_id}/files/{file_id}",
+        Project(ManageSources),
+    ),
+    (
+        "DELETE",
+        "/api/v1/projects/{project_id}/files/{file_id}",
+        Project(ManageSources),
+    ),
+    (
+        "PUT",
+        "/api/v1/projects/{project_id}/files/{file_id}/pieces/{index}",
+        Project(ManageSources),
+    ),
+    (
+        "POST",
+        "/api/v1/projects/{project_id}/files/{file_id}/preview",
+        Project(ManageSources),
+    ),
+    (
+        "POST",
+        "/api/v1/projects/{project_id}/files/{file_id}/import",
+        Project(ManageSources),
+    ),
     ("GET", "/ws/app", LoggedIn),
     ("GET", "/ws/runner", Public),
     ("GET", "/install.sh", Public),
