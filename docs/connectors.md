@@ -17,6 +17,10 @@ A setting can name something that the runner holds, such as an uploaded file. `c
 
 Pages of a sorted preview never repeat or skip a row. Rows with equal sort values need a second order: a key without NULL, or else a digest of the whole row.
 
+A table with a key without NULL is paged by that key, so that a late page costs as much as the first one. The connector makes the marker of the next page from the sort values and the key of the last row (`protocol/src/keyset.rs`). The marker comes back from the browser: check that it belongs to the order, and bind its values as parameters. A table without a key is paged by offset, up to 10,000 rows.
+
+A preview reads only the start of a long value (`SOURCE_VALUE_BYTES`). The runner cuts the cell and marks it.
+
 ## The form in the web app
 
 The web app builds the screen to add a source from `descriptor()` alone. A new connector needs no code there, only texts.
