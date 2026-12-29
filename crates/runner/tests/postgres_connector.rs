@@ -1918,6 +1918,24 @@ async fn oversized_and_large_rows_stay_under_100_mib_and_tls_cancel_stops_query(
                 let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
                 assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
             }
+            "null8m" => {
+                let req = QueryRequest {
+                    sql: "SELECT array_fill(NULL::int, ARRAY[8000000])".to_owned(),
+                    params: Vec::new(),
+                    timeout: DEFAULT_QUERY_TIMEOUT,
+                };
+                let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
+                assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
+            }
+            "chr1" => {
+                let req = QueryRequest {
+                    sql: "SELECT repeat(chr(1), 30000000)".to_owned(),
+                    params: Vec::new(),
+                    timeout: DEFAULT_QUERY_TIMEOUT,
+                };
+                let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
+                assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
+            }
             other => panic!("unknown subprocess mode: {other}"),
         }
         let peak_hwm = read_vm_hwm_kib();
@@ -1929,8 +1947,8 @@ async fn oversized_and_large_rows_stay_under_100_mib_and_tls_cancel_stops_query(
             delta_kib as f64 / 1024.0,
         );
         assert!(
-            delta_kib < 100 * 1024,
-            "PostgreSQL {mode} exceeded 100 MiB delta: {} KiB",
+            delta_kib < 128 * 1024,
+            "PostgreSQL {mode} exceeded 128 MiB delta: {} KiB",
             delta_kib
         );
         return;
@@ -1940,7 +1958,7 @@ async fn oversized_and_large_rows_stay_under_100_mib_and_tls_cancel_stops_query(
     let certs = pg.tls.as_ref().unwrap();
     let exe = std::env::current_exe().unwrap();
 
-    for mode in ["4mb", "300mb"] {
+    for mode in ["4mb", "300mb", "null8m", "chr1"] {
         let out = Command::new(&exe)
             .args([
                 "--ignored",

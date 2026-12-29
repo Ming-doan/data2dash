@@ -337,8 +337,9 @@ pub async fn preview_page(
         let mut batch_size: i32 = 1;
 
         'preview: loop {
+            let current_batch = batch_size;
             let stream = tx
-                .query_portal_raw(&portal, batch_size)
+                .query_portal_raw(&portal, current_batch)
                 .await
                 .map_err(|err| map_execute_error_with_guard(&err, &page_sql, &rejected))?;
             tokio::pin!(stream);
@@ -374,7 +375,7 @@ pub async fn preview_page(
                 }
             }
 
-            if fetched < batch_size as usize {
+            if fetched < current_batch as usize {
                 break;
             }
         }
