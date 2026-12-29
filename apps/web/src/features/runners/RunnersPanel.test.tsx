@@ -367,6 +367,62 @@ describe('Runner settings', () => {
     await until(() => !find('connect-guide'))
   })
 
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 1200))
+
+  async function pairingStep() {
+    open('/settings?tab=runner')
+    await until(() => Socket.current)
+    Socket.current?.open()
+    await click('runner-add')
+    await click('runner-name-submit')
+    await until(() => find('pairing-code'))
+  }
+
+  /** The pairing step of the installer connects for a moment and leaves. */
+  async function connectsForAMoment() {
+    server.runners = [runner()]
+    Socket.current?.runnerStatus(runner().id, 'online')
+    await until(() => find('runner-status')?.textContent === 'Connected')
+    server.runners = [runner({ status: 'offline' })]
+    Socket.current?.runnerStatus(runner().id, 'offline')
+    await until(() => find('runner-status')?.textContent === 'Offline')
+  }
+
+  it('does not tell to start the runner while its first sign-in runs', async () => {
+    await pairingStep()
+
+    await connectsForAMoment()
+
+    expect(find('guide-paired')).not.toBeNull()
+    expect(find('runner-banner')).toBeNull()
+    expect(document.body.textContent).not.toContain('data2dash logs')
+
+    // Without the guide, nothing else says what to do.
+    await click('guide-close')
+    await until(() => find('runner-banner')?.textContent?.includes('data2dash start'))
+  })
+
+  it('counts a connection only when it stays, then warns when it is lost', async () => {
+    await pairingStep()
+
+    await connectsForAMoment()
+    await settle()
+    flush()
+    expect(find('guide-connected')).toBeNull()
+
+    server.runners = [runner()]
+    Socket.current?.runnerStatus(runner().id, 'online')
+    await until(() => find('runner-status')?.textContent === 'Connected')
+    expect(find('guide-connected')).toBeNull()
+    await until(() => find('guide-connected'))
+
+    server.runners = [runner({ status: 'offline' })]
+    Socket.current?.runnerStatus(runner().id, 'offline')
+    await until(() => !find('guide-connected'))
+    expect(find('guide-paired')).toBeNull()
+    expect(find('runner-row')?.textContent).toContain('Laptop is offline')
+  })
+
   it('keeps the code of a new runner when the list cannot be read, and retries', async () => {
     open('/settings?tab=runner')
     await until(() => find('runners-empty'))

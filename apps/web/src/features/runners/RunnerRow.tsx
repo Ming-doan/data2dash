@@ -7,6 +7,8 @@ import { RunnerStatusBadge } from './RunnerStatusBadge'
 
 export interface RunnerRowProps {
   runner: Runner
+  /** The guide is open for this runner, and its sign-in is not done yet. */
+  signingIn: boolean
   connecting: boolean
   onConnect: () => void
   onRename: () => void
@@ -99,7 +101,10 @@ export function RunnerRow(props: RunnerRowProps) {
         </div>
       </dl>
 
-      <RunnerBanner runner={props.runner} />
+      {/* The guide says what to do then. Starting the runner would be the wrong step. */}
+      <Show when={!(props.signingIn && props.runner.status === 'offline')}>
+        <RunnerBanner runner={props.runner} />
+      </Show>
     </li>
   )
 }

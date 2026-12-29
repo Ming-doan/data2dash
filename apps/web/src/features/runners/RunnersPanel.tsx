@@ -1,4 +1,4 @@
-import { createSignal, For, Show } from 'solid-js'
+import { createEffect, createSignal, For, Show } from 'solid-js'
 import IconCpu from '~icons/lucide/cpu'
 import IconPlus from '~icons/lucide/plus'
 import { translateApiError } from '../../api/errors'
@@ -19,6 +19,12 @@ import { RunnerNameDialog } from './RunnerNameDialog'
 import { RunnerRow } from './RunnerRow'
 import { createRunnerList } from './runnerList'
 
+/**
+ * How long a runner must stay connected to count in the guide. The pairing step of the installer
+ * connects for a moment, before the sign-in.
+ */
+const SETTLED_AFTER_MS = 1000
+
 function shown(pairing: NewPairingCode): ShownCode {
   return { code: pairing.code, expiresAt: Date.now() + pairing.expires_in_seconds * 1000 }
 }
@@ -33,12 +39,31 @@ export function RunnersPanel() {
   const [revoking, setRevoking] = createSignal<Runner | undefined>(undefined)
   const [connectingId, setConnectingId] = createSignal<string | undefined>(undefined)
   const [codeError, setCodeError] = createSignal<string | undefined>(undefined)
+  // The runner of the guide that has stayed connected once. Until then its sign-in runs.
+  const [settledId, setSettledId] = createSignal<string | undefined>(undefined)
+  const guided = () => list.runners()?.find((item) => item.id === guide()?.id)
+  const signingIn = (id: string) => guide()?.id === id && settledId() !== id
+
+  createEffect(
+    () => (guided()?.status === 'online' ? guided()?.id : undefined),
+    (id) => {
+      if (id === undefined) return
+      const timer = setTimeout(() => setSettledId(id), SETTLED_AFTER_MS)
+      return () => clearTimeout(timer)
+    },
+  )
+
+  const openGuide = (id: string, pairing: NewPairingCode) => {
+    setSettledId(undefined)
+    setGuide({ id, pairing: shown(pairing) })
+  }
+
   const add = async (name: string) => {
     const { runner, pairing } = await createRunner(name)
     // The guide needs the new runner in the list, also when the next read fails.
     list.add(runner)
     setCodeError(undefined)
-    setGuide({ id: runner.id, pairing: shown(pairing) })
+    openGuide(runner.id, pairing)
     void list.reload()
   }
 
@@ -48,7 +73,7 @@ export function RunnersPanel() {
     setCodeError(undefined)
     try {
       const pairing = await renewPairingCode(id)
-      setGuide({ id, pairing: shown(pairing) })
+      openGuide(id, pairing)
     } catch (err) {
       const message = translateApiError(t, err)
       setCodeError(message)
@@ -97,7 +122,8 @@ export function RunnersPanel() {
         {(open) => (
           <div class="p-4">
             <ConnectGuide
-              runner={list.runners()?.find((item) => item.id === open().id)}
+              runner={guided()}
+              settled={settledId() === open().id}
               pairing={open().pairing}
               renewing={connectingId() === open().id}
               renewError={codeError()}
@@ -137,6 +163,7 @@ export function RunnersPanel() {
                 {(runner) => (
                   <RunnerRow
                     runner={runner()}
+                    signingIn={signingIn(runner().id)}
                     connecting={connectingId() === runner().id}
                     onConnect={() => void newCode(runner().id)}
                     onRename={() => setRenaming(runner())}

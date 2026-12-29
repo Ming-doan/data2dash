@@ -23,6 +23,8 @@ export interface ShownCode {
 export interface ConnectGuideProps {
   /** Nothing when the runner is gone. */
   runner: Runner | undefined
+  /** The runner has stayed connected once since the guide opened. */
+  settled: boolean
   pairing: ShownCode
   renewing: boolean
   renewError: string | undefined
@@ -87,7 +89,7 @@ function Connection(props: ConnectGuideProps & { expired: boolean }) {
       >
         {(runner) => (
           <Switch>
-            <Match when={runner().status === 'online'}>
+            <Match when={runner().status === 'online' && props.settled}>
               <p
                 class="m-0 flex items-center gap-2 text-sm font-semibold text-status-ok"
                 data-testid="guide-connected"
@@ -107,10 +109,15 @@ function Connection(props: ConnectGuideProps & { expired: boolean }) {
                 </Button>
               </div>
             </Match>
-            <Match when={runner().status === 'update_needed'}>
+            <Match
+              when={
+                runner().status === 'update_needed' ||
+                (runner().status === 'offline' && props.settled)
+              }
+            >
               <RunnerBanner runner={runner()} />
             </Match>
-            <Match when={runner().status === 'offline'}>
+            <Match when={runner().status === 'offline' || runner().status === 'online'}>
               <div class="flex flex-col gap-3" data-testid="guide-paired">
                 <Waiting text={t('runners.guide.paired')} />
                 <Fingerprint runner={runner()} />
