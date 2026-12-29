@@ -18,6 +18,13 @@
 //! 4. [`Checked`] exposes [`Checked::sql`], the **only** SQL text that downstream
 //!    executors (such as the runner in `#26`) may send to the database.
 //!
+//! # Parameters
+//!
+//! [`check_with_params`] takes SQL with `:name` parameters. The lexer of step 1
+//! turns each into the placeholder of the dialect, and steps 1 to 3 then check
+//! the new text as a whole. So a parameter never widens what is allowed. Values
+//! are bound by the caller and are never part of the text.
+//!
 //! # Required connection and engine settings (`#26` and `#27`)
 //!
 //! `sqlguard` is one of four defence-in-depth layers and relies on the runner
@@ -70,6 +77,7 @@ mod error;
 mod functions;
 mod lexer;
 mod mysql_calls;
+mod params;
 mod pg_names;
 mod walker;
 
@@ -79,9 +87,10 @@ use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 pub use dialect::Dialect;
 pub use error::{ErrorCode, GuardError};
 pub use lexer::{
-    MAX_EXPR_DEPTH, MAX_NESTING_DEPTH, MAX_OPERATOR_CHAIN, MAX_SET_OPERATIONS, MAX_SQL_BYTES,
-    MAX_TOKENS,
+    MAX_EXPR_DEPTH, MAX_NESTING_DEPTH, MAX_OPERATOR_CHAIN, MAX_PARAMETER_NAME_BYTES,
+    MAX_PARAMETERS, MAX_SET_OPERATIONS, MAX_SQL_BYTES, MAX_TOKENS,
 };
+pub use params::{CheckedQuery, check_with_params};
 
 use dialect::with_parser_dialect;
 use walker::check_statement;
