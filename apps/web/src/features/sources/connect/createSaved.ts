@@ -24,7 +24,7 @@ export type Catalog =
  */
 export function createSaved(projectId: string) {
   const [catalog, setCatalog] = createSignal<Catalog>({ status: 'reading' })
-  let saved: { id: string; settings: string } | undefined
+  let saved: { id: string; settings: string; config: string } | undefined
   let reading = 0
 
   const read = async (id: string) => {
@@ -59,9 +59,15 @@ export function createSaved(projectId: string) {
   return {
     catalog,
     id: () => saved?.id,
-    /** Creates the source, or changes the one from before a step back. */
-    async save(name: string, { kind, config, envelope }: Prepared): Promise<void> {
+    /**
+     * Creates the source, or changes the one from before a step back. Returns whether the source
+     * now points at other data, so that a choice of tables no longer holds.
+     */
+    async save(name: string, { kind, config, envelope }: Prepared): Promise<boolean> {
       const settings = JSON.stringify([name, config, envelope?.ciphertext])
+      const place = JSON.stringify(config)
+      // A new name, or a password typed again, reads the same data.
+      const moved = saved !== undefined && saved.config !== place
       if (!saved) {
         const source = await createSource(projectId, {
           name,
@@ -69,15 +75,16 @@ export function createSaved(projectId: string) {
           config,
           sealed_secret: envelope ?? null,
         })
-        saved = { id: source.id, settings }
+        saved = { id: source.id, settings, config: place }
       } else if (saved.settings !== settings) {
         await updateSource(projectId, saved.id, { name, config, sealed_secret: envelope ?? null })
         await refreshSource(projectId, saved.id)
-        saved = { id: saved.id, settings }
+        saved = { id: saved.id, settings, config: place }
       } else {
-        return
+        return false
       }
       void read(saved.id)
+      return moved
     },
     /** Reads the database again after it failed, or only asks again after a lost answer. */
     async again(): Promise<void> {

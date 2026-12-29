@@ -43,6 +43,26 @@ export function createLayout(projectId: string) {
     setChanged(true)
   }
 
+  /** Reads a file that was not read before, or again from the start. */
+  const open = (id: string) => {
+    fileId = id
+    setPreview(undefined)
+    setDrafts([])
+    return read({}, [])
+  }
+  /** Another delimiter or encoding finds other tables, so they are detected again. */
+  const detect = (nextDelimiter: string | null, nextEncoding: Encoding) => {
+    setDelimiter(nextDelimiter)
+    setEncoding(nextEncoding)
+    setDrafts([])
+    return read({ delimiter: nextDelimiter, encoding: nextEncoding }, [])
+  }
+  /** Reads the tables as the user changed them. */
+  const apply = () => {
+    const used = drafts().filter((draft) => draft.included)
+    return read(optionsOf(delimiter(), encoding(), used), used)
+  }
+
   return {
     reading: reading.state,
     preview,
@@ -51,25 +71,15 @@ export function createLayout(projectId: string) {
     encoding,
     changed,
     options: () => optionsOf(delimiter(), encoding(), drafts()),
-    /** Reads a file that was not read before, or again from the start. */
-    open(id: string): Promise<boolean> {
-      fileId = id
-      setPreview(undefined)
-      setDrafts([])
-      return read({}, [])
-    },
+    open,
     opened: () => fileId,
-    /** Another delimiter or encoding finds other tables, so they are detected again. */
-    detect(nextDelimiter: string | null, nextEncoding: Encoding) {
-      setDelimiter(nextDelimiter)
-      setEncoding(nextEncoding)
-      setDrafts([])
-      return read({ delimiter: nextDelimiter, encoding: nextEncoding }, [])
-    },
-    /** Reads the tables as the user changed them. */
-    apply(): Promise<boolean> {
-      const used = drafts().filter((draft) => draft.included)
-      return read(optionsOf(delimiter(), encoding(), used), used)
+    detect,
+    apply,
+    /** Reads again after a request failed, with what the user has chosen by now. */
+    retry(): Promise<boolean> {
+      if (!preview()) return fileId ? open(fileId) : Promise.resolve(false)
+      // Without tables, a new detection is what failed.
+      return drafts().length > 0 ? apply() : detect(delimiter(), encoding())
     },
     patch(id: number, patch: Partial<Draft>) {
       change(drafts().map((draft) => (draft.id === id ? { ...draft, ...patch } : draft)))

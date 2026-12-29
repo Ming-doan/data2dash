@@ -182,6 +182,75 @@ describe('a file with tables', () => {
     expect((find('stepform-next') as HTMLButtonElement).disabled).toBe(true)
   })
 
+  const offline = () =>
+    json({ code: 'runner_offline', message_key: 'errors.runner_offline', details: null }, 503)
+
+  /** The next request of this route fails, the ones after it are answered as before. */
+  function failOnce(route: string) {
+    const usual = server.answers[route]
+    server.answers[route] = () => {
+      if (usual) server.answers[route] = usual
+      return offline()
+    }
+  }
+
+  const retry = () => click(() => find('file-failed')?.querySelector('button'))
+  const nextIsOff = () => (find('stepform-next') as HTMLButtonElement).disabled
+
+  async function toTables() {
+    await openFlow('excel', 'file-flow')
+    choose('orders.xlsx')
+    await until(() => find('upload-done'))
+    await next()
+  }
+
+  it('reads again on retry when the first reading failed', async () => {
+    failOnce(`POST files/${FILE_ID}/preview`)
+    await toTables()
+    await until(() => find('file-failed'))
+    expect(nextIsOff()).toBe(true)
+
+    await retry()
+
+    await until(() => find('layout-grid') && !nextIsOff())
+    expect(find('file-failed')).toBeFalsy()
+  })
+
+  it('keeps the corrections when a reading after them failed and is retried', async () => {
+    await toTables()
+    await until(() => find('layout-grid'))
+    type(byLabel('Last row'), '4')
+    failOnce(`POST files/${FILE_ID}/preview`)
+    await next()
+    await until(() => find('file-failed'))
+    expect(byLabel('Last row')?.value).toBe('4')
+
+    await retry()
+
+    await until(() => server.called(`POST files/${FILE_ID}/preview`).length === 3)
+    await until(() => !find('file-failed') && !nextIsOff())
+    const last = server.called(`POST files/${FILE_ID}/preview`)[2]
+    expect(last?.body).toMatchObject({ options: { tables: [{ range: { last_row: 4 } }] } })
+    await next()
+    await until(() => find('source-finish'))
+  })
+
+  it('reads again on retry when asking for the result failed', async () => {
+    const usual = server.answers[`POST files/${FILE_ID}/preview`]
+    server.answers[`POST files/${FILE_ID}/preview`] = (call) => {
+      if (server.called(`POST files/${FILE_ID}/preview`).length === 1) {
+        failOnce(`GET files/${FILE_ID}`)
+      }
+      return usual?.(call) ?? offline()
+    }
+    await toTables()
+    await until(() => find('file-failed'))
+
+    await retry()
+
+    await until(() => find('layout-grid') && !nextIsOff())
+  })
+
   it('refuses another kind of file before it is sent', async () => {
     await openFlow('excel', 'file-flow')
     choose('orders.xls')

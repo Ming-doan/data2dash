@@ -73,7 +73,11 @@ export function LayoutStep(props: { layout: Layout; fallbackName: string }) {
         </div>
       </Show>
 
-      <ReadingStatus reading={layout().reading()} working={t('sources.files.reading')} />
+      <ReadingStatus
+        reading={layout().reading()}
+        working={t('sources.files.reading')}
+        onRetry={() => void layout().retry()}
+      />
 
       <For each={layout().drafts()} keyed={(draft) => draft.id}>
         {(draft) => (
