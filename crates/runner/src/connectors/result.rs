@@ -3,7 +3,8 @@
 use std::io::Write;
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
-use data2dash_protocol::sources::{CanonicalType, ConnectorErrorCode};
+use data2dash_protocol::sources::{CanonicalType, ConnectorErrorCode, ErrorPosition};
+use data2dash_sqlguard::{ErrorCode as GuardErrorCode, GuardError};
 use futures_util::future::BoxFuture;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -356,6 +357,22 @@ pub fn parse_stream_row_line(
     .map_err(|err| err.to_string())?;
     de.end().map_err(|err| err.to_string())?;
     Ok(cells)
+}
+
+/// Maps a [`GuardError`] consistently across every SQL-capable connector.
+#[must_use]
+pub fn map_guard_error(err: GuardError) -> ConnectorError {
+    let code = match err.code {
+        GuardErrorCode::EmptyQuery | GuardErrorCode::TokenizeError | GuardErrorCode::ParseError => {
+            ConnectorErrorCode::SyntaxError
+        }
+        _ => ConnectorErrorCode::ReadOnlyViolation,
+    };
+    let line = u32::try_from(err.line).unwrap_or(u32::MAX);
+    let column = u32::try_from(err.column).unwrap_or(u32::MAX);
+    ConnectorError::new(code, err.detail)
+        .with_position(ErrorPosition { line, column })
+        .with_hint(err.message_key)
 }
 
 struct RowSeed<'a> {

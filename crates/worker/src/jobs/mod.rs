@@ -77,7 +77,7 @@ pub fn run(request: &JobRequest) -> Reply {
     match dispatch(request) {
         Ok(reply) => reply,
         Err(JobError::File(error)) => Reply::File(error),
-        Err(JobError::Query(message)) => Reply::Query(message),
+        Err(JobError::Query { message, .. }) => Reply::Query(message),
     }
 }
 
@@ -116,10 +116,11 @@ pub fn run_stream(request: &JobRequest, out: &mut dyn io::Write) -> io::Result<(
                 Err(JobError::File(error)) => {
                     write_control_line(out, &StreamEnd::FileError { error })
                 }
-                Err(JobError::Query(message)) => write_control_line(
+                Err(JobError::Query { message, position }) => write_control_line(
                     out,
                     &StreamEnd::QueryError {
                         message,
+                        position,
                         row_too_large: false,
                     },
                 ),

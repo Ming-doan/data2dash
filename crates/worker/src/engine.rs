@@ -21,6 +21,7 @@ pub fn open(work: &Path, memory_bytes: u64, inputs: &[&Path]) -> duckdb::Result<
          SET allowed_paths = [{files}];
          SET allowed_directories = [{work}];
          SET enable_external_access = false;
+         SET errors_as_json = true;
          SET lock_configuration = true;",
         mebibytes = memory_bytes / (1024 * 1024),
         temp = path_literal(&work.join("tmp")),

@@ -1,6 +1,6 @@
 use std::{future::Future, io::ErrorKind, time::Duration};
 
-use data2dash_protocol::sources::ConnectorErrorCode;
+use data2dash_protocol::sources::{ConnectorErrorCode, ErrorPosition};
 use mysql_async::{
     Conn, DriverError, Error as MysqlError, IoError, Opts, ServerError, prelude::Queryable,
 };
@@ -191,12 +191,22 @@ pub async fn run_with_cancel<T>(
 }
 
 pub fn map_driver_error(err: MysqlError, cancelled: bool) -> ConnectorError {
+    map_mysql_error(err, None, cancelled)
+}
+
+/// Maps a MySQL/MariaDB query execution error, locating the error position in `sql` when the
+/// server reports a line or unique identifier while never copying row values into the message.
+pub fn map_query_error(err: MysqlError, sql: &str, cancelled: bool) -> ConnectorError {
+    map_mysql_error(err, Some(sql), cancelled)
+}
+
+fn map_mysql_error(err: MysqlError, sql: Option<&str>, cancelled: bool) -> ConnectorError {
     if cancelled {
         return ConnectorError::cancelled();
     }
 
     match err {
-        MysqlError::Server(server) => map_server_error(&server, cancelled),
+        MysqlError::Server(server) => map_server_error(&server, sql, cancelled),
         MysqlError::Io(io_err) => map_io_error(&io_err),
         MysqlError::Driver(driver_err) => map_inner_driver_error(&driver_err),
         MysqlError::Url(_) => ConnectorError::invalid_config("invalid MySQL connection settings"),
@@ -224,8 +234,9 @@ pub fn map_driver_error(err: MysqlError, cancelled: bool) -> ConnectorError {
 
 /// The text of a server error can contain values from rows, such as the key of a duplicate entry.
 /// So only the error number is passed on, never the text.
-fn map_server_error(err: &ServerError, cancelled: bool) -> ConnectorError {
-    match err.code {
+fn map_server_error(err: &ServerError, sql: Option<&str>, cancelled: bool) -> ConnectorError {
+    let position = sql.and_then(|text| extract_mysql_error_position(err, text));
+    let mut mapped = match err.code {
         1045 | 1698 | 1251 | 1820 => {
             ConnectorError::authentication_failed("authentication failed for MySQL server")
         }
@@ -287,7 +298,63 @@ fn map_server_error(err: &ServerError, cancelled: bool) -> ConnectorError {
                 )
             }
         }
+    };
+    if let Some(pos) = position {
+        mapped = mapped.with_position(pos);
     }
+    mapped
+}
+
+fn extract_mysql_error_position(err: &ServerError, sql: &str) -> Option<ErrorPosition> {
+    if let Some((before_line, line_str)) = err.message.rsplit_once(" at line ")
+        && let Ok(line) = line_str.trim().parse::<u32>()
+        && line > 0
+    {
+        let line_text = sql.split('\n').nth((line - 1) as usize).unwrap_or("");
+        let piece = before_line
+            .rsplit_once("near '")
+            .and_then(|(_, rest)| rest.strip_suffix('\''))
+            .unwrap_or("");
+        let column = if !piece.is_empty() {
+            let mut matches = line_text.match_indices(piece);
+            if let Some((byte_idx, _)) = matches.next()
+                && matches.next().is_none()
+            {
+                u32::try_from(line_text[..byte_idx].chars().count() + 1).unwrap_or(1)
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+        return Some(ErrorPosition { line, column });
+    }
+
+    if matches!(err.code, 1054 | 1146 | 1052 | 1305)
+        && let Some(start) = err.message.find('\'')
+        && let Some(end_rel) = err.message[start + 1..].find('\'')
+    {
+        let raw_token = &err.message[start + 1..start + 1 + end_rel];
+        let candidates = [
+            Some(raw_token),
+            raw_token
+                .rsplit_once('.')
+                .map(|(_, unqualified)| unqualified),
+        ];
+        for candidate in candidates.into_iter().flatten() {
+            if candidate.is_empty() {
+                continue;
+            }
+            let mut matches = sql.match_indices(candidate);
+            if let Some((byte_idx, _)) = matches.next()
+                && matches.next().is_none()
+            {
+                return Some(ErrorPosition::from_byte_offset(sql, byte_idx));
+            }
+        }
+    }
+
+    None
 }
 
 fn syntax_error(code: u16, reason: &str) -> ConnectorError {

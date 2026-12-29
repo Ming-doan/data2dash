@@ -433,21 +433,38 @@ pub fn map_connect_error(err: &tokio_postgres::Error) -> ConnectorError {
     )
 }
 
+/// Shift metadata when a PostgreSQL query is wrapped in `SELECT ... FROM (<inner>) AS _d2d_q(...)`.
+#[derive(Clone, Copy, Debug)]
+pub struct SqlWrapperShift {
+    pub prefix_chars: usize,
+    pub inner_chars: usize,
+    pub leading_trimmed_chars: usize,
+}
+
 /// Maps any `tokio_postgres::Error` during a session/query to a safe [`ConnectorError`].
 pub fn map_driver_error(err: &tokio_postgres::Error) -> ConnectorError {
-    map_error(err, None, false)
+    map_error(err, None, None, false)
 }
 
 /// Maps an error of the prepare step and keeps the server's own text for class `42`. PostgreSQL
 /// only analyses the statement there and reads no rows, so that text cannot contain a row value.
 pub fn map_prepare_error(err: &tokio_postgres::Error, sql: &str) -> ConnectorError {
-    map_error(err, Some(sql), true)
+    map_error(err, Some(sql), None, true)
+}
+
+/// Like [`map_prepare_error`], adjusting wrapped-query offsets back into `sql`.
+pub fn map_prepare_error_shifted(
+    err: &tokio_postgres::Error,
+    sql: &str,
+    shift: Option<SqlWrapperShift>,
+) -> ConnectorError {
+    map_error(err, Some(sql), shift, true)
 }
 
 /// Maps an error raised while a statement runs. The server's text is never passed on, because it
 /// can quote row values, even for class `42` (`email::regclass`).
 pub fn map_execute_error(err: &tokio_postgres::Error, sql: &str) -> ConnectorError {
-    map_error(err, Some(sql), false)
+    map_error(err, Some(sql), None, false)
 }
 
 /// Maps an execution error while checking whether [`super::frames::FrameGuard`] closed the stream
@@ -457,18 +474,29 @@ pub fn map_execute_error_with_guard(
     sql: &str,
     rejected: &AtomicUsize,
 ) -> ConnectorError {
+    map_execute_error_with_guard_shifted(err, sql, None, rejected)
+}
+
+/// Like [`map_execute_error_with_guard`], adjusting wrapped-query offsets back into `sql`.
+pub fn map_execute_error_with_guard_shifted(
+    err: &tokio_postgres::Error,
+    sql: &str,
+    shift: Option<SqlWrapperShift>,
+    rejected: &AtomicUsize,
+) -> ConnectorError {
     if err.is_closed() && rejected.load(Ordering::Relaxed) > 0 {
         return ConnectorError::new(
             ConnectorErrorCode::RowTooLarge,
             "PostgreSQL row exceeds the 32 MiB message limit",
         );
     }
-    map_execute_error(err, sql)
+    map_error(err, Some(sql), shift, false)
 }
 
 fn map_error(
     err: &tokio_postgres::Error,
     sql: Option<&str>,
+    shift: Option<SqlWrapperShift>,
     keep_server_text: bool,
 ) -> ConnectorError {
     if let Some(db_err) = err.as_db_error() {
@@ -478,7 +506,8 @@ fn map_error(
                 Some(tokio_postgres::error::ErrorPosition::Original(char_pos)) => *char_pos,
                 _ => return None,
             };
-            char_offset_to_position(text, pos)
+            let adjusted = adjust_char_position(pos, shift)?;
+            char_offset_to_position(text, adjusted)
         });
 
         let query_msg = keep_server_text.then(|| sanitize_db_message(db_err.message()));
@@ -628,22 +657,47 @@ fn is_timeout_io(err: &(dyn std::error::Error + 'static)) -> bool {
 /// Converts a PostgreSQL 1-based character offset into 1-based `(line, column)`.
 #[must_use]
 pub fn char_offset_to_position(sql: &str, char_offset_1based: u32) -> Option<ErrorPosition> {
-    if char_offset_1based == 0 {
-        return None;
-    }
-    let target = (char_offset_1based - 1) as usize;
-    let mut line: u32 = 1;
-    let mut col: u32 = 1;
-    for (idx, ch) in sql.chars().enumerate() {
-        if idx == target {
-            return Some(ErrorPosition { line, column: col });
+    ErrorPosition::from_char_offset_1based(sql, char_offset_1based)
+}
+
+fn adjust_char_position(char_pos_1based: u32, shift: Option<SqlWrapperShift>) -> Option<u32> {
+    match shift {
+        Some(s) => {
+            let pos_usize = char_pos_1based as usize;
+            if pos_usize <= s.prefix_chars || pos_usize > s.prefix_chars + s.inner_chars {
+                return None;
+            }
+            u32::try_from((pos_usize - s.prefix_chars) + s.leading_trimmed_chars).ok()
         }
-        if ch == '\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
+        None => Some(char_pos_1based),
     }
-    Some(ErrorPosition { line, column: col })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_shift_maps_char_position_back_to_user_sql() {
+        let user_sql = "\n  SELECT 'phở',\n    bad_expr FROM sortable;";
+        let inner = user_sql.trim().trim_end_matches(';');
+        let prefix = "SELECT c0::text, c1 FROM (";
+        let wrapped = format!("{prefix}{inner}) AS _d2d_q(c0, c1)");
+        let shift = SqlWrapperShift {
+            prefix_chars: prefix.chars().count(),
+            inner_chars: inner.chars().count(),
+            leading_trimmed_chars: 3, // "\n  "
+        };
+        let bad_char_in_wrapped = u32::try_from(
+            wrapped
+                .char_indices()
+                .position(|(i, _)| wrapped[i..].starts_with("bad_expr"))
+                .unwrap()
+                + 1,
+        )
+        .unwrap();
+        let adjusted = adjust_char_position(bad_char_in_wrapped, Some(shift)).unwrap();
+        let pos = char_offset_to_position(user_sql, adjusted).unwrap();
+        assert_eq!(pos, ErrorPosition { line: 3, column: 5 });
+    }
 }

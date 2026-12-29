@@ -29,5 +29,18 @@ pub(crate) fn sqlite_error(kind: SqliteErrorKind, message: impl Into<String>) ->
     SqliteError {
         kind,
         message: message.into(),
+        position: None,
+    }
+}
+
+pub(crate) fn sqlite_error_at(
+    kind: SqliteErrorKind,
+    message: impl Into<String>,
+    position: Option<data2dash_protocol::sources::ErrorPosition>,
+) -> SqliteError {
+    SqliteError {
+        kind,
+        message: message.into(),
+        position,
     }
 }

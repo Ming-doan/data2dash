@@ -20,7 +20,8 @@ use uuid::Uuid;
 use super::{
     CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow, MAX_PREVIEW_OFFSET,
     PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam, QueryRequest, ResultColumn,
-    ResultSink, SortDirection, TableRef, cell_from_duckdb_str, parse_stream_row_line,
+    ResultSink, SortDirection, TableRef, cell_from_duckdb_str, map_guard_error,
+    parse_stream_row_line,
 };
 use crate::{
     files::{Files, store},
@@ -398,10 +399,8 @@ impl Connector for FileConnector {
         sink: &'a mut dyn ResultSink,
     ) -> BoxFuture<'a, Result<(), ConnectorError>> {
         Box::pin(async move {
-            let sql = data2dash_sqlguard::check(&req.sql, Dialect::DuckDb).map_err(|error| {
-                ConnectorError::read_only_violation("only queries that read are allowed")
-                    .with_hint(error.message_key)
-            })?;
+            let sql =
+                data2dash_sqlguard::check(&req.sql, Dialect::DuckDb).map_err(map_guard_error)?;
             let ready = self.open(ctx.config, ctx.project_dir)?;
             let dir =
                 JobDir::create(ready.project).map_err(|_| internal("cannot prepare the job"))?;
@@ -437,10 +436,15 @@ impl Connector for FileConnector {
                     ConnectorErrorCode::RowTooLarge,
                     "a single row exceeds the maximum byte limit",
                 )),
-                Err(StreamFailure::QueryError { message, .. }) => Err(ConnectorError::new(
-                    ConnectorErrorCode::SyntaxError,
-                    message,
-                )),
+                Err(StreamFailure::QueryError {
+                    message, position, ..
+                }) => {
+                    let mut err = ConnectorError::new(ConnectorErrorCode::SyntaxError, message);
+                    if let Some(pos) = position {
+                        err = err.with_position(pos);
+                    }
+                    Err(err)
+                }
                 Err(StreamFailure::FileError(error))
                     if error.code == FileErrorCode::WorkerOutOfMemory =>
                 {

@@ -1,6 +1,8 @@
 use std::{io::ErrorKind, sync::Arc};
 
-use data2dash_protocol::sources::{CanonicalType, ConnectorErrorCode, FieldGroup, WarningCode};
+use data2dash_protocol::sources::{
+    CanonicalType, ConnectorErrorCode, ErrorPosition, FieldGroup, WarningCode,
+};
 use mysql_async::{
     Column, DriverError, Error as MysqlError, IoError, LocalInfileError, ServerError, Value,
     consts::{ColumnFlags, ColumnType},
@@ -16,7 +18,7 @@ use uuid::Uuid;
 use super::{
     MysqlConnector, READ_ONLY_USER_SQL,
     config::{MysqlConfig, TlsMode, is_local_host, parse_mysql_url},
-    session::{map_driver_error, without_dialect_modes},
+    session::{map_driver_error, map_query_error, without_dialect_modes},
     types::{
         cell_from_mysql, map_discovered_canonical_type, param_to_mysql,
         result_column_canonical_type,
@@ -850,5 +852,66 @@ fn packet_too_large_maps_to_row_too_large() {
     assert_eq!(
         map_driver_error(drv_pkt, false).code,
         ConnectorErrorCode::RowTooLarge
+    );
+}
+
+#[test]
+fn mysql_query_error_position_handles_line_snippet_utf8_and_ambiguity() {
+    let sql_utf8 = "SELECT 'phở bò Hà Nội' bad_tok FROM orders";
+    let err = MysqlError::Server(ServerError {
+        code: 1064,
+        state: "42000".to_owned(),
+        message: "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'bad_tok FROM orders' at line 1".to_owned(),
+    });
+    assert_eq!(
+        map_query_error(err, sql_utf8, false).position,
+        Some(ErrorPosition {
+            line: 1,
+            column: 24,
+        })
+    );
+
+    let sql_dup = "SELECT 1,\n  dup + dup FROM t";
+    let err_dup = MysqlError::Server(ServerError {
+        code: 1064,
+        state: "42000".to_owned(),
+        message: "You have an error in your SQL syntax; near 'dup' at line 2".to_owned(),
+    });
+    assert_eq!(
+        map_query_error(err_dup, sql_dup, false).position,
+        Some(ErrorPosition { line: 2, column: 1 })
+    );
+
+    let sql_eof = "SELECT *\n  FROM t WHERE";
+    let err_eof = MysqlError::Server(ServerError {
+        code: 1064,
+        state: "42000".to_owned(),
+        message: "You have an error in your SQL syntax; near '' at line 2".to_owned(),
+    });
+    assert_eq!(
+        map_query_error(err_eof, sql_eof, false).position,
+        Some(ErrorPosition { line: 2, column: 1 })
+    );
+
+    let sql_col = "SELECT 'phở',\n  nope FROM t";
+    let err_col = MysqlError::Server(ServerError {
+        code: 1054,
+        state: "42S22".to_owned(),
+        message: "Unknown column 'nope' in 'field list'".to_owned(),
+    });
+    assert_eq!(
+        map_query_error(err_col, sql_col, false).position,
+        Some(ErrorPosition { line: 2, column: 3 })
+    );
+
+    let sql_tbl = "SELECT *\n  FROM no_such_tbl";
+    let err_tbl = MysqlError::Server(ServerError {
+        code: 1146,
+        state: "42S02".to_owned(),
+        message: "Table 'analytics.no_such_tbl' doesn't exist".to_owned(),
+    });
+    assert_eq!(
+        map_query_error(err_tbl, sql_tbl, false).position,
+        Some(ErrorPosition { line: 2, column: 8 })
     );
 }

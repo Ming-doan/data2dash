@@ -6,8 +6,8 @@ use std::{collections::HashSet, time::Duration};
 use data2dash_protocol::{
     catalog::CatalogCheck,
     sources::{
-        ConnectorDescriptor, ConnectorErrorCode, DiscoveredTable, FieldGroup, FieldKind, FieldSpec,
-        SqlDialect,
+        ConnectorDescriptor, ConnectorErrorCode, DiscoveredTable, ErrorPosition, FieldGroup,
+        FieldKind, FieldSpec, SqlDialect,
     },
 };
 use futures_util::future::BoxFuture;
@@ -104,6 +104,7 @@ pub async fn run_conformance_suite(connector: &dyn Connector, fixture: &Conforma
     first_row_over_the_byte_limit_is_an_error(connector, fixture).await;
     columns_come_once_even_without_rows(connector, fixture).await;
     query_binds_parameters_safely(connector, fixture).await;
+    query_errors_report_line_and_column(connector, fixture).await;
     query_rejects_write_attempt(connector, fixture).await;
     query_cancellation_stops_promptly(connector, fixture).await;
 }
@@ -503,6 +504,72 @@ async fn columns_come_once_even_without_rows(
     assert!(!sink.columns.is_empty());
     assert!(sink.rows.is_empty());
     assert_eq!(sink.cut(), None);
+}
+
+async fn query_errors_report_line_and_column(
+    connector: &dyn Connector,
+    fixture: &ConformanceFixture,
+) {
+    let ctx = fixture.valid_context();
+    let base = fixture.readonly_select_sql.trim().trim_end_matches(';');
+    let cases = [
+        (
+            "unknown column on line 2",
+            format!("SELECT 1,\n  nope_col_missing FROM ({base}) AS _d2d_err_sub"),
+            Some(ErrorPosition { line: 2, column: 3 }),
+            2u32,
+        ),
+        (
+            "unknown table on line 2",
+            "SELECT *\n  FROM nonexistent_table_d2d".to_owned(),
+            Some(ErrorPosition { line: 2, column: 8 }),
+            2u32,
+        ),
+        (
+            "syntax error at end on line 2",
+            format!("SELECT *\n  FROM ({base}) AS _d2d_end WHERE"),
+            None,
+            2u32,
+        ),
+        (
+            "Vietnamese text before unknown column",
+            format!("SELECT 'phở bò Hà Nội', nope_after_utf8 FROM ({base}) AS _d2d_utf8"),
+            Some(ErrorPosition {
+                line: 1,
+                column: 25,
+            }),
+            1u32,
+        ),
+    ];
+
+    for (label, sql, exact_pos, expected_line) in cases {
+        let req = QueryRequest {
+            sql,
+            params: Vec::new(),
+            timeout: DEFAULT_QUERY_TIMEOUT,
+        };
+        let mut sink = CollectSink::new(ResultLimits::default());
+        let err = connector
+            .query(&ctx, &req, &mut sink)
+            .await
+            .expect_err(&format!("{label} unexpectedly succeeded"));
+        assert!(
+            matches!(
+                err.code,
+                ConnectorErrorCode::SyntaxError | ConnectorErrorCode::TableNotFound
+            ),
+            "{label}: {err:?}"
+        );
+        let pos = err
+            .position
+            .unwrap_or_else(|| panic!("{label} missing error position: {err:?}"));
+        assert_eq!(pos.line, expected_line, "{label}: {err:?}");
+        if let Some(expected) = exact_pos {
+            assert_eq!(pos, expected, "{label}: {err:?}");
+        } else {
+            assert!(pos.column >= 1, "{label}: {err:?}");
+        }
+    }
 }
 
 async fn query_binds_parameters_safely(connector: &dyn Connector, fixture: &ConformanceFixture) {

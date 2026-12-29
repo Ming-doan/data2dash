@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 pub use self::registry::ConnectorRegistry;
 pub use self::result::{
     CollectSink, CutReason, Flow, OverLimit, QueryColumn, ResultLimits, ResultSink, RowBudget,
-    cell_from_duckdb_str, parse_stream_row_line, write_row,
+    cell_from_duckdb_str, map_guard_error, parse_stream_row_line, write_row,
 };
 use crate::projects::ProjectDir;
 

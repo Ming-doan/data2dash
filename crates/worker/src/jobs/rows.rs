@@ -4,7 +4,7 @@ use std::io::Write;
 
 use data2dash_protocol::{
     files::FileErrorCode,
-    sources::CanonicalType,
+    sources::{CanonicalType, ErrorPosition},
     worker::{ColumnInfo, Cut, Param, Rows, StreamEnd, StreamHeader, TableFile},
 };
 use duckdb::{
@@ -17,7 +17,7 @@ use duckdb::{
     params_from_iter,
     types::Value,
 };
-use serde::{Serialize, Serializer, ser::SerializeSeq};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 
 use crate::{
     engine::{identifier, path_literal},
@@ -74,10 +74,11 @@ pub fn stream_query(
         Ok(Some(io_err)) => Err(io_err),
         Ok(None) => Ok(()),
         Err(JobError::File(error)) => write_control_line(out, &StreamEnd::FileError { error }),
-        Err(JobError::Query(message)) => write_control_line(
+        Err(JobError::Query { message, position }) => write_control_line(
             out,
             &StreamEnd::QueryError {
                 message,
+                position,
                 row_too_large: false,
             },
         ),
@@ -118,10 +119,10 @@ fn prepare_and_stream(
 ) -> Result<Option<std::io::Error>> {
     prepare_views(connection, tables)?;
     let params = convert_params(params);
-    let mut statement = connection.prepare(sql).map_err(refused)?;
+    let mut statement = connection.prepare(sql).map_err(|err| refused(sql, err))?;
     let batches = statement
         .stream_arrow(params_from_iter(params))
-        .map_err(refused)?;
+        .map_err(|err| refused(sql, err))?;
     let columns = columns_from_schema(&batches.get_schema());
     if let Err(err) = write_control_line(out, &StreamHeader { columns }) {
         return Ok(Some(err));
@@ -130,7 +131,7 @@ fn prepare_and_stream(
     let options = FormatOptions::default();
     let mut line_writer = BoundedLineWriter::new();
     for batch in batches {
-        let batch = batch.map_err(refused)?;
+        let batch = batch.map_err(|err| refused(sql, err))?;
         let formatters = batch
             .columns()
             .iter()
@@ -150,6 +151,7 @@ fn prepare_and_stream(
                         out,
                         &StreamEnd::QueryError {
                             message: "a single row exceeded the size limit".to_owned(),
+                            position: None,
                             row_too_large: true,
                         },
                     ) {
@@ -213,10 +215,10 @@ fn columns_from_schema(schema: &duckdb::arrow::datatypes::SchemaRef) -> Vec<Colu
 }
 
 fn execute(connection: &Connection, sql: &str, params: Vec<Value>, limits: Limits) -> Result<Rows> {
-    let mut statement = connection.prepare(sql).map_err(refused)?;
+    let mut statement = connection.prepare(sql).map_err(|err| refused(sql, err))?;
     let batches = statement
         .stream_arrow(params_from_iter(params))
-        .map_err(refused)?;
+        .map_err(|err| refused(sql, err))?;
     let columns = columns_from_schema(&batches.get_schema());
     let options = FormatOptions::default();
     let mut result = Rows {
@@ -226,7 +228,7 @@ fn execute(connection: &Connection, sql: &str, params: Vec<Value>, limits: Limit
         cut: None,
     };
     for batch in batches {
-        let batch = batch.map_err(refused)?;
+        let batch = batch.map_err(|err| refused(sql, err))?;
         let formatters = batch
             .columns()
             .iter()
@@ -262,25 +264,60 @@ fn execute(connection: &Connection, sql: &str, params: Vec<Value>, limits: Limit
     Ok(result)
 }
 
+#[derive(Deserialize)]
+struct DuckDbJsonError {
+    exception_type: String,
+    exception_message: String,
+    #[serde(default)]
+    position: Option<String>,
+}
+
 /// The errors that say what is wrong with the query. Others can quote values of rows.
-fn refused(error: duckdb::Error) -> JobError {
-    const SAFE: [&str; 4] = [
-        "Parser Error",
-        "Binder Error",
-        "Catalog Error",
-        "Permission Error",
-    ];
+fn refused(sql: &str, error: duckdb::Error) -> JobError {
+    const SAFE: [&str; 4] = ["Parser", "Binder", "Catalog", "Permission"];
     let text = error.to_string();
     if text.contains("Out of Memory") {
         return FileErrorCode::WorkerOutOfMemory.into();
     }
     let first = text.lines().next().unwrap_or_default();
-    let message = if SAFE.iter().any(|kind| first.contains(kind)) {
+    if let Some(idx) = first.find('{')
+        && let Ok(parsed) = serde_json::from_str::<DuckDbJsonError>(&first[idx..])
+    {
+        if parsed.exception_type == "Out of Memory" {
+            return FileErrorCode::WorkerOutOfMemory.into();
+        }
+        if SAFE.contains(&parsed.exception_type.as_str()) {
+            let position = parsed
+                .position
+                .as_deref()
+                .and_then(|p| p.parse::<usize>().ok())
+                .map(|byte_offset| ErrorPosition::from_byte_offset(sql, byte_offset));
+            return JobError::Query {
+                message: parsed.exception_message,
+                position,
+            };
+        }
+        return JobError::Query {
+            message: "the query failed".to_owned(),
+            position: None,
+        };
+    }
+
+    const PLAIN_SAFE: [&str; 4] = [
+        "Parser Error",
+        "Binder Error",
+        "Catalog Error",
+        "Permission Error",
+    ];
+    let message = if PLAIN_SAFE.iter().any(|kind| first.contains(kind)) {
         first
     } else {
         "the query failed"
     };
-    JobError::Query(message.to_owned())
+    JobError::Query {
+        message: message.to_owned(),
+        position: None,
+    }
 }
 
 fn types(data_type: &DataType) -> (String, CanonicalType) {

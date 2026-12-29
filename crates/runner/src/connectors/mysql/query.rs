@@ -1,19 +1,19 @@
 use std::collections::HashSet;
 
-use data2dash_protocol::sources::{ConnectorErrorCode, ErrorPosition};
-use data2dash_sqlguard::{Dialect, ErrorCode as GuardErrorCode, GuardError};
+use data2dash_protocol::sources::ConnectorErrorCode;
+use data2dash_sqlguard::Dialect;
 use futures_util::TryStreamExt;
 use mysql_async::{Conn, Opts, Params, Row, Value, prelude::Queryable};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     config::MysqlConfig,
-    session::{SessionInfo, map_driver_error, run_with_cancel},
+    session::{SessionInfo, map_driver_error, map_query_error, run_with_cancel},
     types::{cell_from_mysql, param_to_mysql, query_column_from_mysql, result_column_from_mysql},
 };
 use crate::connectors::{
     CellValue, ConnectorError, Flow, MAX_PREVIEW_OFFSET, PageCursor, PreviewPage, PreviewRequest,
-    QueryRequest, ResultSink, SortDirection, SortSpec,
+    QueryRequest, ResultSink, SortDirection, SortSpec, map_guard_error,
 };
 
 /// The server compares only the first `max_sort_length` bytes of a text, 1024 by default.
@@ -302,21 +302,22 @@ pub async fn execute_query(
     };
 
     let run = async {
+        let sql = checked.sql();
         conn.query_drop("START TRANSACTION READ ONLY")
             .await
             .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
 
         let result = conn
-            .exec_iter(checked.sql(), Params::Positional(mysql_params))
+            .exec_iter(sql, Params::Positional(mysql_params))
             .await
-            .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
+            .map_err(|e| map_query_error(e, sql, cancel.is_cancelled()))?;
 
         let mut stopped = false;
 
         if let Some(mut stream) = result
             .stream_and_drop::<Row>()
             .await
-            .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?
+            .map_err(|e| map_query_error(e, sql, cancel.is_cancelled()))?
         {
             let columns: Vec<_> = stream
                 .columns_ref()
@@ -328,7 +329,7 @@ pub async fn execute_query(
             while let Some(row) = stream
                 .try_next()
                 .await
-                .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?
+                .map_err(|e| map_query_error(e, sql, cancel.is_cancelled()))?
             {
                 let raw_cols = row.columns();
                 let values = row.unwrap();
@@ -381,20 +382,6 @@ pub async fn execute_query(
             }
         }
     }
-}
-
-fn map_guard_error(err: GuardError) -> ConnectorError {
-    let code = match err.code {
-        GuardErrorCode::EmptyQuery | GuardErrorCode::ParseError | GuardErrorCode::TokenizeError => {
-            ConnectorErrorCode::SyntaxError
-        }
-        _ => ConnectorErrorCode::ReadOnlyViolation,
-    };
-    let pos = ErrorPosition {
-        line: u32::try_from(err.line).unwrap_or(u32::MAX),
-        column: u32::try_from(err.column).unwrap_or(u32::MAX),
-    };
-    ConnectorError::new(code, err.detail).with_position(pos)
 }
 
 fn quote_ident(name: &str) -> String {

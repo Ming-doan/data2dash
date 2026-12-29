@@ -14,12 +14,12 @@ use data2dash_protocol::{
     files::{FileFormat, FileStatus},
     sources::{
         CatalogHierarchy, ConnectorCategory, ConnectorDescriptor, ConnectorErrorCode,
-        DiscoverSummary, ErrorPosition, FieldGroup, FieldKind, FieldSpec, FieldValidation,
-        SourceWarning, SqlDialect, TestSourceAnswer, WarningCode, WarningSeverity,
+        DiscoverSummary, FieldGroup, FieldKind, FieldSpec, FieldValidation, SourceWarning,
+        SqlDialect, TestSourceAnswer, WarningCode, WarningSeverity,
     },
     worker::{ColumnInfo, Job, Param, Reply, SqliteCell, SqliteError, SqliteErrorKind},
 };
-use data2dash_sqlguard::{Dialect, ErrorCode as GuardErrorCode, GuardError};
+use data2dash_sqlguard::Dialect;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use uuid::Uuid;
@@ -28,7 +28,7 @@ use self::import_dir::{resolve_import_path, validate_relative_path};
 use super::{
     CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow, MAX_PREVIEW_OFFSET,
     PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam, QueryRequest, ResultColumn,
-    ResultSink, SortDirection, parse_stream_row_line,
+    ResultSink, SortDirection, map_guard_error, parse_stream_row_line,
 };
 use crate::{
     files::{Files, store},
@@ -261,24 +261,13 @@ fn map_worker_sqlite_error(err: SqliteError) -> ConnectorError {
         SqliteErrorKind::PathNotAllowed => (ConnectorErrorCode::PathNotAllowed, None),
     };
     let mut out = ConnectorError::new(code, err.message);
+    if let Some(pos) = err.position {
+        out = out.with_position(pos);
+    }
     if let Some(hint_key) = hint {
         out = out.with_hint(hint_key);
     }
     out
-}
-
-fn map_guard_error(err: GuardError) -> ConnectorError {
-    let code = match err.code {
-        GuardErrorCode::EmptyQuery | GuardErrorCode::TokenizeError | GuardErrorCode::ParseError => {
-            ConnectorErrorCode::SyntaxError
-        }
-        _ => ConnectorErrorCode::ReadOnlyViolation,
-    };
-    let line = u32::try_from(err.line).unwrap_or(u32::MAX);
-    let column = u32::try_from(err.column).unwrap_or(u32::MAX);
-    ConnectorError::new(code, err.detail)
-        .with_position(ErrorPosition { line, column })
-        .with_hint(err.message_key)
 }
 
 fn cell_from_sqlite(cell: SqliteCell) -> CellValue {

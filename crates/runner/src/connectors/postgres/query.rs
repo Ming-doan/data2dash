@@ -2,16 +2,17 @@
 
 use std::{sync::Arc, time::Duration};
 
-use data2dash_protocol::sources::{ConnectorErrorCode, ErrorPosition};
-use data2dash_sqlguard::{Dialect, ErrorCode as GuardErrorCode, GuardError};
+use data2dash_protocol::sources::ConnectorErrorCode;
+use data2dash_sqlguard::Dialect;
 use futures_util::TryStreamExt;
 use tokio_postgres::{Statement, Transaction, types::ToSql};
 
 use super::{
     PostgresConfig, require_password,
     tls::{
-        self, DEFAULT_CONNECT_TIMEOUT, map_driver_error, map_execute_error_with_guard,
-        map_prepare_error,
+        self, DEFAULT_CONNECT_TIMEOUT, SqlWrapperShift, map_driver_error,
+        map_execute_error_with_guard, map_execute_error_with_guard_shifted, map_prepare_error,
+        map_prepare_error_shifted,
     },
     types::{
         BoundParam, canonical_type_for, decode_row_cells, is_directly_decodable,
@@ -21,7 +22,7 @@ use super::{
 use crate::connectors::{
     ConnectorContext, ConnectorError, DEFAULT_QUERY_MAX_BYTES, Flow, MAX_PREVIEW_OFFSET,
     PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryRequest, ResultColumn, ResultSink,
-    SortDirection, write_row,
+    SortDirection, map_guard_error, write_row,
 };
 
 const PORTAL_BATCH_SIZE: usize = 64;
@@ -400,7 +401,7 @@ pub async fn run_query(
         }
         let db_tx = tls::begin_read_only_tx(&mut conn.client, remaining).await?;
 
-        let (stmt, result_columns) = prepare_checked_query(&db_tx, &checked_sql).await?;
+        let (stmt, result_columns, shift) = prepare_checked_query(&db_tx, &checked_sql).await?;
 
         if stmt.params().len() != req.params.len() {
             return Err(ConnectorError::invalid_config(format!(
@@ -416,10 +417,9 @@ pub async fn run_query(
             .map(|p| p as &(dyn ToSql + Sync))
             .collect();
 
-        let portal = db_tx
-            .bind(&stmt, &bound_refs)
-            .await
-            .map_err(|err| map_execute_error_with_guard(&err, &checked_sql, &rejected))?;
+        let portal = db_tx.bind(&stmt, &bound_refs).await.map_err(|err| {
+            map_execute_error_with_guard_shifted(&err, &checked_sql, shift, &rejected)
+        })?;
 
         sink.columns(result_columns).await?;
 
@@ -428,15 +428,15 @@ pub async fn run_query(
             let stream = db_tx
                 .query_portal_raw(&portal, PORTAL_BATCH_SIZE as i32)
                 .await
-                .map_err(|err| map_execute_error_with_guard(&err, &checked_sql, &rejected))?;
+                .map_err(|err| {
+                    map_execute_error_with_guard_shifted(&err, &checked_sql, shift, &rejected)
+                })?;
             tokio::pin!(stream);
 
             let mut fetched = 0usize;
-            while let Some(row) = stream
-                .try_next()
-                .await
-                .map_err(|err| map_execute_error_with_guard(&err, &checked_sql, &rejected))?
-            {
+            while let Some(row) = stream.try_next().await.map_err(|err| {
+                map_execute_error_with_guard_shifted(&err, &checked_sql, shift, &rejected)
+            })? {
                 fetched += 1;
                 let cells = decode_row_cells(&row)?;
                 if sink.row(cells).await? == Flow::Stop {
@@ -505,7 +505,7 @@ impl Drop for CancelOnDrop {
 async fn prepare_checked_query(
     db_tx: &Transaction<'_>,
     checked_sql: &str,
-) -> Result<(Statement, Vec<QueryColumn>), ConnectorError> {
+) -> Result<(Statement, Vec<QueryColumn>, Option<SqlWrapperShift>), ConnectorError> {
     let stmt = db_tx
         .prepare(checked_sql)
         .await
@@ -532,7 +532,7 @@ async fn prepare_checked_query(
         .any(|c| !is_directly_decodable(c.type_()));
 
     if !needs_text_cast || cols.is_empty() {
-        return Ok((stmt, cols));
+        return Ok((stmt, cols, None));
     }
 
     let aliases: Vec<String> = (0..cols.len()).map(|i| format!("c{i}")).collect();
@@ -550,30 +550,20 @@ async fn prepare_checked_query(
         })
         .collect();
 
-    let wrapped_sql = format!(
-        "SELECT {} FROM ({}) AS _d2d_q({})",
-        projections.join(", "),
-        checked_sql.trim().trim_end_matches(';'),
-        aliases.join(", ")
-    );
+    let leading_trimmed = checked_sql.len() - checked_sql.trim_start().len();
+    let leading_trimmed_chars = checked_sql[..leading_trimmed].chars().count();
+    let inner = checked_sql.trim().trim_end_matches(';');
+    let prefix = format!("SELECT {} FROM (", projections.join(", "));
+    let shift = SqlWrapperShift {
+        prefix_chars: prefix.chars().count(),
+        inner_chars: inner.chars().count(),
+        leading_trimmed_chars,
+    };
+    let wrapped_sql = format!("{prefix}{inner}) AS _d2d_q({})", aliases.join(", "));
     let wrapped_stmt = db_tx
         .prepare(&wrapped_sql)
         .await
-        .map_err(|err| map_prepare_error(&err, checked_sql))?;
+        .map_err(|err| map_prepare_error_shifted(&err, checked_sql, Some(shift)))?;
 
-    Ok((wrapped_stmt, cols))
-}
-
-fn map_guard_error(err: GuardError) -> ConnectorError {
-    let code = match err.code {
-        GuardErrorCode::EmptyQuery | GuardErrorCode::TokenizeError | GuardErrorCode::ParseError => {
-            ConnectorErrorCode::SyntaxError
-        }
-        _ => ConnectorErrorCode::ReadOnlyViolation,
-    };
-    let line = u32::try_from(err.line).unwrap_or(u32::MAX);
-    let column = u32::try_from(err.column).unwrap_or(u32::MAX);
-    ConnectorError::new(code, err.detail)
-        .with_position(ErrorPosition { line, column })
-        .with_hint(err.message_key)
+    Ok((wrapped_stmt, cols, Some(shift)))
 }

@@ -1717,6 +1717,22 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
     assert_eq!(err.code, ConnectorErrorCode::SyntaxError);
     assert!(!format!("{err:?}").contains("alice"), "{err:?}");
 
+    // Rare type `price` (`MONEY`) triggers `prepare_checked_query` wrapping; position stays
+    // aligned to line 2 in the user's SQL if reported.
+    let wrapped_req = QueryRequest {
+        sql: "SELECT price,\n  ('x' || id)::int AS boom FROM sortable".to_owned(),
+        params: Vec::new(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
+    };
+    let mut wrapped_sink = CollectSink::new(ResultLimits::default());
+    let wrapped_err = connector
+        .query(&ctx, &wrapped_req, &mut wrapped_sink)
+        .await
+        .unwrap_err();
+    if let Some(pos) = wrapped_err.position {
+        assert_eq!(pos.line, 2, "{wrapped_err:?}");
+    }
+
     for column in ["price", "span", "r"] {
         for (direction, expected) in [
             (SortDirection::Asc, [2, 3, 1]),

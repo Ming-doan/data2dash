@@ -19,8 +19,8 @@ use super::{
     sqlite_error,
     types::{
         ErrorStage, PREVIEW_MAX_CELL_BYTES, PREVIEW_TEXT_TRUNCATE_BYTES, canonical_type, copy_row,
-        format_declared_type, map_sqlite_error, param_to_sqlite, quote_ident, shorten_preview_cell,
-        wire_header_json_bytes,
+        format_declared_type, map_sqlite_error, map_sqlite_query_error, param_to_sqlite,
+        quote_ident, shorten_preview_cell, wire_header_json_bytes,
     },
 };
 use crate::stream::{BoundedLineWriter, RowWriteError, write_control_line};
@@ -230,7 +230,7 @@ fn stream_rows_inner(
 ) -> Result<std::io::Result<()>, SqliteError> {
     let mut stmt = conn
         .prepare(sql)
-        .map_err(|err| map_sqlite_error(&err, ErrorStage::Prepare))?;
+        .map_err(|err| map_sqlite_query_error(&err, ErrorStage::Prepare, sql))?;
 
     if stmt.parameter_count() != params.len() {
         return Err(sqlite_error(

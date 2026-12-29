@@ -296,6 +296,51 @@ pub struct ErrorPosition {
     pub column: u32,
 }
 
+impl ErrorPosition {
+    /// Converts a 0-based UTF-8 byte offset in `sql` into 1-based `(line, column)` counting
+    /// Unicode scalar values.
+    #[must_use]
+    pub fn from_byte_offset(sql: &str, byte_offset: usize) -> Self {
+        let mut line: u32 = 1;
+        let mut col: u32 = 1;
+        for (idx, ch) in sql.char_indices() {
+            if idx >= byte_offset {
+                return Self { line, column: col };
+            }
+            if ch == '\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        Self { line, column: col }
+    }
+
+    /// Converts a 1-based character offset in `sql` into 1-based `(line, column)`.
+    #[must_use]
+    pub fn from_char_offset_1based(sql: &str, char_offset_1based: u32) -> Option<Self> {
+        if char_offset_1based == 0 {
+            return None;
+        }
+        let target = (char_offset_1based - 1) as usize;
+        let mut line: u32 = 1;
+        let mut col: u32 = 1;
+        for (idx, ch) in sql.chars().enumerate() {
+            if idx == target {
+                return Some(Self { line, column: col });
+            }
+            if ch == '\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        Some(Self { line, column: col })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorErrorDetail {
     pub code: ConnectorErrorCode,

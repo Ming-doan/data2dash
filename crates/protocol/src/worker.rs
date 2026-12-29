@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     files::{FileError, FileFormat, Preview, ReadOptions, TableChoice},
-    sources::{CanonicalType, DiscoveredTable, SourceWarning},
+    sources::{CanonicalType, DiscoveredTable, ErrorPosition, SourceWarning},
 };
 
 /// A converted table of a file.
@@ -242,6 +242,8 @@ pub enum StreamEnd {
     Ok {},
     QueryError {
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<ErrorPosition>,
         #[serde(default)]
         row_too_large: bool,
     },
@@ -257,6 +259,8 @@ pub enum StreamEnd {
 pub struct SqliteError {
     pub kind: SqliteErrorKind,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<ErrorPosition>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
