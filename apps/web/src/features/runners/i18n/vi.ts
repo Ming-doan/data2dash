@@ -96,6 +96,41 @@ export const runnersVi = {
       removed: 'Runner này đã bị xóa. Hãy thêm runner mới.',
       done: 'Xong',
     },
+    agent: {
+      title: 'Chương trình AI',
+      program: 'Chương trình',
+      version: 'Phiên bản',
+      method: 'Cách đăng nhập',
+      endsAt: 'Đăng nhập hết hạn',
+      noEndDate: 'Không có ngày hết hạn',
+      loadError: 'Không kiểm tra được chương trình AI. {{ reason }}',
+      methods: {
+        claudePlan: 'Gói Claude',
+        console: 'Tài khoản Anthropic Console',
+        anthropicKey: 'API key của Anthropic',
+        openaiKey: 'API key của OpenAI',
+        chatgpt: 'Gói ChatGPT',
+        provider: 'Nhà cung cấp khác',
+        azure: 'Azure OpenAI',
+      },
+      state: {
+        ready: 'Sẵn sàng sử dụng.',
+        notSetUp: 'Chưa thiết lập chương trình AI. Chạy lệnh này trên máy của runner:',
+        notInstalled: 'Chưa cài chương trình AI. Chạy lệnh này trên máy của runner:',
+        outdated:
+          'Chương trình AI đã quá cũ. Cần phiên bản {{ minimum }} trở lên. Chạy lệnh này trên máy của runner:',
+        notLoggedIn: 'Chương trình AI chưa đăng nhập. Chạy lệnh này trên máy của runner:',
+        otherLogin:
+          'Chương trình AI đang đăng nhập theo cách khác với cách đã chọn. Chạy lệnh này trên máy của runner:',
+        notSupported:
+          'Chưa dùng được chương trình AI này. Để chọn chương trình khác, chạy lệnh này trên máy của runner:',
+        unknown: 'Runner không kiểm tra được chương trình AI. Hãy đọc nhật ký trên máy của runner:',
+      },
+    },
+    loginEnds: {
+      text: 'Đăng nhập Claude của bạn sẽ hết hạn khoảng {{ date }}. Hãy chạy lệnh này trên máy của runner trước ngày đó:',
+      loadError: 'Không kiểm tra được đăng nhập AI của bạn. {{ reason }}',
+    },
     signIn: {
       title: 'Terminal sẽ hỏi gì tiếp theo',
       intro: 'Chọn chương trình AI và cách đăng nhập. Hãy chuẩn bị sẵn:',

@@ -15,6 +15,7 @@ import {
 import type { UpdateAccountInput } from '../features/auth/api'
 import { useOptionalAuth } from '../features/auth/context'
 import { notifyProjectsChanged } from '../features/projects/projectEvents'
+import { LoginEndsBanner } from '../features/runners/LoginEndsBanner'
 import { type Locale, useI18n } from '../i18n/context'
 import { type ThemePreference, useTheme } from '../theme/context'
 import { ErrorPage } from './ErrorPage'
@@ -202,6 +203,9 @@ export function AppLayout(props: RouteSectionProps) {
           )}
         </Show>
         <main class="min-w-0 flex-1">
+          <Show when={auth?.user()}>
+            <LoginEndsBanner />
+          </Show>
           <Errored fallback={(_err, reset) => <ErrorPage onReset={reset} />}>
             <Loading>{props.children}</Loading>
           </Errored>

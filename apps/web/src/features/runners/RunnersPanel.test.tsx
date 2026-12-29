@@ -98,6 +98,16 @@ async function answer(request: Request): Promise<Response> {
       return server.listFails
         ? json({ code: 'internal', message: 'Internal Server Error' }, 500)
         : json(server.runners)
+    case 'GET /api/v1/runners/{id}/agent':
+      return json({
+        agent: 'claude',
+        state: 'ready',
+        version: '2.1.355',
+        minimum_version: '2.1.355',
+        login_method: 'claude-plan',
+        login_ends_at: '2027-02-20T12:00:00Z',
+        ends_soon: false,
+      })
     case 'GET /api/v1/runners/install-guide':
       return json({
         server_url: ORIGIN,
@@ -583,6 +593,8 @@ describe('Runner settings', () => {
     flush()
 
     expect(find('runner-banner')).toBeNull()
-    expect(server.calls.some((call) => call.path === '/api/v1/runners')).toBe(false)
+    expect(find('login-ends-banner')).toBeNull()
+    // The member has no runner, so no runner is asked about its sign-in.
+    expect(server.calls.some((call) => call.path.endsWith('/agent'))).toBe(false)
   })
 })
