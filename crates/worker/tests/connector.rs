@@ -7,13 +7,18 @@ mod support;
 
 use std::{sync::Arc, time::Duration};
 
-use data2dash_protocol::files::{
-    ColumnChoice, ColumnType, FileErrorCode, FileState, FileStatus, ReadOptions, TableChoice,
+use data2dash_protocol::{
+    files::{
+        ColumnChoice, ColumnType, FileErrorCode, FileState, FileStatus, ReadOptions, TableChoice,
+    },
+    sources::ConnectorErrorCode,
 };
 use data2dash_runner::{
     connectors::{
         Connector, ConnectorContext, PreviewRequest, QueryParam, SecretMap, TableRef,
-        conformance::{ConformanceFixture, run_conformance_suite},
+        conformance::{
+            ConformanceFixture, assert_query_error_never_leaks_row_value, run_conformance_suite,
+        },
         file,
     },
     files::{Files, Kind},
@@ -177,6 +182,20 @@ async fn file_connectors_pass_the_shared_suite() {
         };
         run_conformance_suite(runner.connector(kind).as_ref(), &fixture).await;
     }
+
+    let bad_csv = b"note\nSECRET-VALUE-123\n";
+    let secret_file = runner.imported(project_id, "secret.csv", bad_csv).await;
+    let secret_cfg = json!({ "file_id": secret_file });
+    let secret_secrets = SecretMap::empty();
+    let project = runner.dir(project_id);
+    assert_query_error_never_leaks_row_value(
+        runner.connector("csv").as_ref(),
+        &context(&secret_cfg, &secret_secrets, &project),
+        "SELECT CAST(note AS BIGINT) FROM secret",
+        ConnectorErrorCode::ValueError,
+        "SECRET-VALUE-123",
+    )
+    .await;
 }
 
 fn context<'a>(

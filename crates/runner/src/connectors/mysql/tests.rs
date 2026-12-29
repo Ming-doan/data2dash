@@ -536,8 +536,8 @@ fn server_error_text_never_reaches_the_message() {
     let cases = [
         (1062, "23000", ConnectorErrorCode::Internal),
         (1105, "HY000", ConnectorErrorCode::Internal),
-        (1292, "22007", ConnectorErrorCode::Internal),
-        (1690, "22003", ConnectorErrorCode::Internal),
+        (1292, "22007", ConnectorErrorCode::ValueError),
+        (1690, "22003", ConnectorErrorCode::ValueError),
         (1064, "42000", ConnectorErrorCode::SyntaxError),
         (1054, "42S22", ConnectorErrorCode::SyntaxError),
         (1139, "42000", ConnectorErrorCode::SyntaxError),
@@ -914,4 +914,16 @@ fn mysql_query_error_position_handles_line_snippet_utf8_and_ambiguity() {
         map_query_error(err_tbl, sql_tbl, false).position,
         Some(ErrorPosition { line: 2, column: 8 })
     );
+}
+
+#[test]
+fn data_conversion_error_maps_to_value_error_and_hides_row_value() {
+    let err = MysqlError::Server(ServerError {
+        code: 1292,
+        state: "22007".to_owned(),
+        message: "Truncated incorrect DOUBLE value: 'SECRET-VALUE-123'".to_owned(),
+    });
+    let mapped = map_query_error(err, "SELECT CAST(txt AS DOUBLE) FROM t", false);
+    assert_eq!(mapped.code, ConnectorErrorCode::ValueError);
+    assert!(!format!("{mapped:?}").contains("SECRET-VALUE-123"));
 }

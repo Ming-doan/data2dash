@@ -10,7 +10,7 @@ use data2dash_protocol::{
         ConnectorErrorCode, DiscoverSummary, DiscoveredColumn, DiscoveredTable, FieldGroup,
         FieldKind, FieldSpec, SourceWarning, SqlDialect, TableKind, TestSourceAnswer,
     },
-    worker::{ColumnInfo, ImportedTable, Job, Param, Reply, Rows, TableFile},
+    worker::{ColumnInfo, ImportedTable, Job, Param, QueryErrorKind, Reply, Rows, TableFile},
 };
 use data2dash_sqlguard::Dialect;
 use futures_util::future::BoxFuture;
@@ -430,14 +430,27 @@ impl Connector for FileConnector {
                 Err(StreamFailure::Sink(err)) => Err(err),
                 Err(StreamFailure::RowTooLarge)
                 | Err(StreamFailure::QueryError {
-                    row_too_large: true,
+                    kind: QueryErrorKind::RowTooLarge,
                     ..
                 }) => Err(ConnectorError::new(
                     ConnectorErrorCode::RowTooLarge,
                     "a single row exceeds the maximum byte limit",
                 )),
                 Err(StreamFailure::QueryError {
-                    message, position, ..
+                    kind: QueryErrorKind::Value,
+                    message,
+                    position,
+                }) => {
+                    let mut err = ConnectorError::new(ConnectorErrorCode::ValueError, message);
+                    if let Some(pos) = position {
+                        err = err.with_position(pos);
+                    }
+                    Err(err)
+                }
+                Err(StreamFailure::QueryError {
+                    kind: QueryErrorKind::Syntax,
+                    message,
+                    position,
                 }) => {
                     let mut err = ConnectorError::new(ConnectorErrorCode::SyntaxError, message);
                     if let Some(pos) = position {

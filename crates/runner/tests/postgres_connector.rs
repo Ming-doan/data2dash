@@ -16,7 +16,10 @@ use data2dash_runner::connectors::{
     CellValue, CollectSink, Connector, ConnectorContext, CutReason, DEFAULT_QUERY_TIMEOUT,
     DiscoverSink, PageCursor, PreviewRequest, QueryParam, QueryRequest, ResultLimits, SecretMap,
     SortDirection, SortSpec, TableRef, check_fields,
-    conformance::{BadCredentials, ConformanceFixture, run_conformance_suite},
+    conformance::{
+        BadCredentials, ConformanceFixture, assert_query_error_never_leaks_row_value,
+        run_conformance_suite,
+    },
     postgres::{
         PostgresConfig, PostgresConnector, READ_ONLY_ROLE_SQL,
         tls::{char_offset_to_position, is_syntactically_local_host, resolve_host},
@@ -1599,7 +1602,7 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
         .batch_execute(
             "
             CREATE TABLE people (email TEXT NOT NULL);
-            INSERT INTO people VALUES ('alice@example.com');
+            INSERT INTO people VALUES ('alice@example.com'), ('SECRET-VALUE-123');
             CREATE VIEW broken_view AS SELECT email::int AS n FROM people;
 
             CREATE TABLE sortable (id INT PRIMARY KEY, price MONEY, span INTERVAL, r INT4RANGE);
@@ -1664,15 +1667,15 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
     for (sql, code) in [
         (
             "SELECT email::int FROM people",
-            ConnectorErrorCode::SyntaxError,
+            ConnectorErrorCode::ValueError,
         ),
         (
             "SELECT email::date FROM people",
-            ConnectorErrorCode::SyntaxError,
+            ConnectorErrorCode::ValueError,
         ),
         (
             "SELECT email::json FROM people",
-            ConnectorErrorCode::SyntaxError,
+            ConnectorErrorCode::ValueError,
         ),
         // Class 42 at run time quotes the value as well.
         (
@@ -1695,6 +1698,15 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
         assert!(!format!("{err:?}").contains("alice"), "{sql}: {err:?}");
     }
 
+    assert_query_error_never_leaks_row_value(
+        &connector,
+        &ctx,
+        "SELECT email::int FROM people WHERE email = 'SECRET-VALUE-123'",
+        ConnectorErrorCode::ValueError,
+        "SECRET-VALUE-123",
+    )
+    .await;
+
     let preview = async |table: &str, sort: Vec<SortSpec>| {
         connector
             .preview_page(
@@ -1714,7 +1726,7 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
     };
 
     let err = preview("broken_view", Vec::new()).await.unwrap_err();
-    assert_eq!(err.code, ConnectorErrorCode::SyntaxError);
+    assert_eq!(err.code, ConnectorErrorCode::ValueError);
     assert!(!format!("{err:?}").contains("alice"), "{err:?}");
 
     // Rare type `price` (`MONEY`) triggers `prepare_checked_query` wrapping; position stays

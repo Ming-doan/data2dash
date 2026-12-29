@@ -116,12 +116,16 @@ pub fn run_stream(request: &JobRequest, out: &mut dyn io::Write) -> io::Result<(
                 Err(JobError::File(error)) => {
                     write_control_line(out, &StreamEnd::FileError { error })
                 }
-                Err(JobError::Query { message, position }) => write_control_line(
+                Err(JobError::Query {
+                    kind,
+                    message,
+                    position,
+                }) => write_control_line(
                     out,
                     &StreamEnd::QueryError {
+                        kind,
                         message,
                         position,
-                        row_too_large: false,
                     },
                 ),
             }

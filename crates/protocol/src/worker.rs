@@ -223,7 +223,18 @@ pub enum SqliteErrorKind {
     OutOfMemory,
     TooLarge,
     RowTooLarge,
+    ValueError,
     PathNotAllowed,
+}
+
+/// Classification of non-file DuckDB query errors streamed from the worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryErrorKind {
+    #[default]
+    Syntax,
+    Value,
+    RowTooLarge,
 }
 
 /// Maximum size in bytes of a single NDJSON line emitted by a streaming query worker.
@@ -242,10 +253,10 @@ pub enum StreamEnd {
     Ok {},
     QueryError {
         message: String,
+        #[serde(default)]
+        kind: QueryErrorKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         position: Option<ErrorPosition>,
-        #[serde(default)]
-        row_too_large: bool,
     },
     FileError {
         error: FileError,

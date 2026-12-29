@@ -287,7 +287,30 @@ fn map_server_error(err: &ServerError, sql: Option<&str>, cancelled: bool) -> Co
             "MySQL server rejected the connection due to connection limits",
         ),
         _ => {
-            if err.state.starts_with("42") {
+            if err.state.starts_with("22")
+                || matches!(
+                    err.code,
+                    1264 | 1265
+                        | 1292
+                        | 1366
+                        | 1411
+                        | 1441
+                        | 1690
+                        | 3140
+                        | 3141
+                        | 3156
+                        | 4037
+                        | 4038
+                )
+            {
+                ConnectorError::new(
+                    ConnectorErrorCode::ValueError,
+                    format!(
+                        "a value is not valid for this operation (MySQL error {})",
+                        err.code
+                    ),
+                )
+            } else if err.state.starts_with("42") {
                 syntax_error(err.code, "the MySQL server refused the query")
             } else if err.state == "28000" {
                 ConnectorError::authentication_failed("authentication failed for MySQL server")

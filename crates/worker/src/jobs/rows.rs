@@ -5,7 +5,7 @@ use std::io::Write;
 use data2dash_protocol::{
     files::FileErrorCode,
     sources::{CanonicalType, ErrorPosition},
-    worker::{ColumnInfo, Cut, Param, Rows, StreamEnd, StreamHeader, TableFile},
+    worker::{ColumnInfo, Cut, Param, QueryErrorKind, Rows, StreamEnd, StreamHeader, TableFile},
 };
 use duckdb::{
     Connection,
@@ -74,12 +74,16 @@ pub fn stream_query(
         Ok(Some(io_err)) => Err(io_err),
         Ok(None) => Ok(()),
         Err(JobError::File(error)) => write_control_line(out, &StreamEnd::FileError { error }),
-        Err(JobError::Query { message, position }) => write_control_line(
+        Err(JobError::Query {
+            kind,
+            message,
+            position,
+        }) => write_control_line(
             out,
             &StreamEnd::QueryError {
+                kind,
                 message,
                 position,
-                row_too_large: false,
             },
         ),
     }
@@ -150,9 +154,9 @@ fn prepare_and_stream(
                     if let Err(io_err) = write_control_line(
                         out,
                         &StreamEnd::QueryError {
+                            kind: QueryErrorKind::RowTooLarge,
                             message: "a single row exceeded the size limit".to_owned(),
                             position: None,
-                            row_too_large: true,
                         },
                     ) {
                         return Ok(Some(io_err));
@@ -275,6 +279,7 @@ struct DuckDbJsonError {
 /// The errors that say what is wrong with the query. Others can quote values of rows.
 fn refused(sql: &str, error: duckdb::Error) -> JobError {
     const SAFE: [&str; 4] = ["Parser", "Binder", "Catalog", "Permission"];
+    const VALUE_TYPES: [&str; 3] = ["Conversion", "Invalid Input", "Out of Range"];
     let text = error.to_string();
     if text.contains("Out of Memory") {
         return FileErrorCode::WorkerOutOfMemory.into();
@@ -293,11 +298,20 @@ fn refused(sql: &str, error: duckdb::Error) -> JobError {
                 .and_then(|p| p.parse::<usize>().ok())
                 .map(|byte_offset| ErrorPosition::from_byte_offset(sql, byte_offset));
             return JobError::Query {
+                kind: QueryErrorKind::Syntax,
                 message: parsed.exception_message,
                 position,
             };
         }
+        if VALUE_TYPES.contains(&parsed.exception_type.as_str()) {
+            return JobError::Query {
+                kind: QueryErrorKind::Value,
+                message: "a value is not valid for this operation".to_owned(),
+                position: None,
+            };
+        }
         return JobError::Query {
+            kind: QueryErrorKind::Syntax,
             message: "the query failed".to_owned(),
             position: None,
         };
@@ -309,12 +323,23 @@ fn refused(sql: &str, error: duckdb::Error) -> JobError {
         "Catalog Error",
         "Permission Error",
     ];
+    if first.contains("Conversion Error")
+        || first.contains("Invalid Input Error")
+        || first.contains("Out of Range Error")
+    {
+        return JobError::Query {
+            kind: QueryErrorKind::Value,
+            message: "a value is not valid for this operation".to_owned(),
+            position: None,
+        };
+    }
     let message = if PLAIN_SAFE.iter().any(|kind| first.contains(kind)) {
         first
     } else {
         "the query failed"
     };
     JobError::Query {
+        kind: QueryErrorKind::Syntax,
         message: message.to_owned(),
         position: None,
     }

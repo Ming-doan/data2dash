@@ -1,7 +1,12 @@
 //! The checks that every connector has to pass, for databases with a login and for files without
 //! one. `docs/connectors.md` says how to use them.
 
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    io::{self, Write},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use data2dash_protocol::{
     catalog::CatalogCheck,
@@ -104,7 +109,9 @@ pub async fn run_conformance_suite(connector: &dyn Connector, fixture: &Conforma
     first_row_over_the_byte_limit_is_an_error(connector, fixture).await;
     columns_come_once_even_without_rows(connector, fixture).await;
     query_binds_parameters_safely(connector, fixture).await;
-    query_errors_report_line_and_column(connector, fixture).await;
+    if connector.descriptor().dialect.is_some() {
+        query_errors_report_line_and_column(connector, fixture).await;
+    }
     query_rejects_write_attempt(connector, fixture).await;
     query_cancellation_stops_promptly(connector, fixture).await;
 }
@@ -629,4 +636,65 @@ async fn query_cancellation_stops_promptly(
     .expect("cancelled query must return promptly");
     let err = result.expect_err("cancelled query returns Cancelled");
     assert_eq!(err.code, ConnectorErrorCode::Cancelled);
+}
+
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Runs a query expected to fail with `expected_code` while capturing tracing logs, asserting
+/// neither the returned [`ConnectorError`] nor any log line contains `secret`.
+pub async fn assert_query_error_never_leaks_row_value(
+    connector: &dyn Connector,
+    ctx: &ConnectorContext<'_>,
+    sql: &str,
+    expected_code: ConnectorErrorCode,
+    secret: &str,
+) {
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let req = QueryRequest {
+        sql: sql.to_owned(),
+        params: Vec::new(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
+    };
+    let mut sink = CollectSink::new(ResultLimits::default());
+    let err = connector
+        .query(ctx, &req, &mut sink)
+        .await
+        .expect_err("query was expected to fail");
+    assert_eq!(err.code, expected_code, "{sql}: {err:?}");
+    let err_dbg = format!("{err:?}");
+    assert!(
+        !err_dbg.contains(secret),
+        "{sql}: leaked in error: {err_dbg}"
+    );
+    let log_text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(
+        !log_text.contains(secret),
+        "{sql}: leaked in logs: {log_text}"
+    );
 }

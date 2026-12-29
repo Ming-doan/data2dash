@@ -545,7 +545,7 @@ fn map_error(
                 "PostgreSQL server rejected connection due to connection limit",
             ),
             s if s.starts_with("22") => {
-                ConnectorError::new(ConnectorErrorCode::SyntaxError, data_error_text(s))
+                ConnectorError::new(ConnectorErrorCode::ValueError, data_error_text(s))
             }
             s if s.starts_with("42") => ConnectorError::new(
                 ConnectorErrorCode::SyntaxError,

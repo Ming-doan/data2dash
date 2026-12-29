@@ -234,7 +234,10 @@ fn map_sqlite_error_with_sql(
     } = err
     {
         if stage == ErrorStage::Step {
-            return sqlite_error(SqliteErrorKind::SyntaxError, "the query failed");
+            return sqlite_error(
+                SqliteErrorKind::ValueError,
+                "a value is not valid for this operation",
+            );
         }
         let source_sql = sql.unwrap_or(err_sql);
         let position = usize::try_from(*offset)
@@ -260,7 +263,10 @@ fn map_sqlite_error_with_sql(
     }
 
     match stage {
-        ErrorStage::Step => sqlite_error(SqliteErrorKind::SyntaxError, "the query failed"),
+        ErrorStage::Step => sqlite_error(
+            SqliteErrorKind::ValueError,
+            "a value is not valid for this operation",
+        ),
         ErrorStage::Open | ErrorStage::Prepare => {
             if matches!(err, rusqlite::Error::NulError(_)) {
                 sqlite_error(
@@ -328,7 +334,10 @@ fn map_ffi_error(
         }
         _ => {
             if stage == ErrorStage::Step {
-                sqlite_error(SqliteErrorKind::SyntaxError, "the query failed")
+                sqlite_error(
+                    SqliteErrorKind::ValueError,
+                    "a value is not valid for this operation",
+                )
             } else {
                 let sanitized = sanitize_prepare_message(msg);
                 if sanitized.contains("not authorized") || sanitized.contains("unsafe use of") {

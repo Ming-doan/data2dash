@@ -258,6 +258,7 @@ fn map_worker_sqlite_error(err: SqliteError) -> ConnectorError {
         SqliteErrorKind::OutOfMemory => (ConnectorErrorCode::Internal, None),
         SqliteErrorKind::TooLarge => (ConnectorErrorCode::CatalogTooLarge, None),
         SqliteErrorKind::RowTooLarge => (ConnectorErrorCode::RowTooLarge, None),
+        SqliteErrorKind::ValueError => (ConnectorErrorCode::ValueError, None),
         SqliteErrorKind::PathNotAllowed => (ConnectorErrorCode::PathNotAllowed, None),
     };
     let mut out = ConnectorError::new(code, err.message);

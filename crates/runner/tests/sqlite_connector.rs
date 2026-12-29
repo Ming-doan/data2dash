@@ -26,7 +26,9 @@ use data2dash_runner::{
         CellValue, CollectSink as QueryCollectSink, Connector, ConnectorContext, ConnectorError,
         CutReason, DEFAULT_QUERY_TIMEOUT, DiscoverSink, PreviewRequest, QueryParam, QueryRequest,
         ResultLimits, SecretMap, SortDirection, SortSpec, TableRef,
-        conformance::{ConformanceFixture, run_conformance_suite},
+        conformance::{
+            ConformanceFixture, assert_query_error_never_leaks_row_value, run_conformance_suite,
+        },
         sqlite::{SqliteConnector, import_dir::list_import_files},
     },
     files::Files,
@@ -1317,4 +1319,22 @@ async fn a_view_that_makes_huge_texts_ends_with_a_clear_error() {
 
     let error = query("SELECT * FROM shared").await.unwrap_err();
     assert_eq!(error.code, ConnectorErrorCode::RowTooLarge, "{error:?}");
+
+    Connection::open(harness.import_dir.join("secrets.sqlite"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE secret_rows(v TEXT);
+             INSERT INTO secret_rows VALUES ('SECRET-VALUE-123');",
+        )
+        .unwrap();
+    let secret_cfg = json!({ "path": "secrets.sqlite" });
+    let secret_ctx = ctx(project_id, None, &secret_cfg, &secrets);
+    assert_query_error_never_leaks_row_value(
+        &harness.connector,
+        &secret_ctx,
+        "SELECT json(v) FROM secret_rows",
+        ConnectorErrorCode::ValueError,
+        "SECRET-VALUE-123",
+    )
+    .await;
 }

@@ -26,7 +26,10 @@ use data2dash_runner::{
         CellValue, CollectSink, Connector, ConnectorContext, ConnectorError, ConnectorRegistry,
         DEFAULT_QUERY_TIMEOUT, DiscoverSink, PreviewRequest, QueryParam, QueryRequest,
         ResultLimits, SecretMap, SortDirection, SortSpec, TableRef,
-        conformance::{BadCredentials, ConformanceFixture, run_conformance_suite},
+        conformance::{
+            BadCredentials, ConformanceFixture, assert_query_error_never_leaks_row_value,
+            run_conformance_suite,
+        },
         mysql::{
             MysqlConnector,
             config::MysqlConfig,
@@ -1073,6 +1076,21 @@ async fn verify_errors_hide_row_values(
         assert!(err.message.contains(number), "{err:?}");
         assert!(!err.message.contains("item-"), "{err:?}");
     }
+
+    // Value/conversion errors return ValueError without quoting row values in errors or logs.
+    let val_sql = if is_mariadb {
+        "SELECT 9223372036854775807 + id, 'SECRET-VALUE-123' FROM analytics.large_items"
+    } else {
+        "SELECT CAST(CONCAT(payload, 'SECRET-VALUE-123') AS JSON) FROM analytics.large_items"
+    };
+    assert_query_error_never_leaks_row_value(
+        connector,
+        ctx,
+        val_sql,
+        ConnectorErrorCode::ValueError,
+        "SECRET-VALUE-123",
+    )
+    .await;
 }
 
 async fn verify_timeout_setting_limits_queries(

@@ -17,8 +17,8 @@ use data2dash_protocol::{
     files::FileError,
     sources::ErrorPosition,
     worker::{
-        ColumnInfo, Job, JobRequest, MAX_STREAM_LINE_BYTES, Reply, SqliteError, StreamEnd,
-        StreamHeader,
+        ColumnInfo, Job, JobRequest, MAX_STREAM_LINE_BYTES, QueryErrorKind, Reply, SqliteError,
+        StreamEnd, StreamHeader,
     },
 };
 use futures_util::future::BoxFuture;
@@ -368,9 +368,9 @@ pub enum StreamFailure {
     Worker(WorkerError),
     RowTooLarge,
     QueryError {
+        kind: QueryErrorKind,
         message: String,
         position: Option<ErrorPosition>,
-        row_too_large: bool,
     },
     FileError(FileError),
     SqliteError(SqliteError),
@@ -446,13 +446,13 @@ fn map_stream_end(end: StreamEnd) -> Result<StreamOutcome, StreamFailure> {
     match end {
         StreamEnd::Ok {} => Ok(StreamOutcome::Complete),
         StreamEnd::QueryError {
+            kind,
             message,
             position,
-            row_too_large,
         } => Err(StreamFailure::QueryError {
+            kind,
             message,
             position,
-            row_too_large,
         }),
         StreamEnd::FileError { error } => Err(StreamFailure::FileError(error)),
         StreamEnd::SqliteError { error } => Err(StreamFailure::SqliteError(error)),
