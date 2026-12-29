@@ -188,6 +188,40 @@ fn column_info_from_logical(name: String, ty: &duckdb::core::LogicalTypeHandle) 
     }
 }
 
+fn probe_real_column_names(
+    connection: &Connection,
+    inner: &str,
+    params: &[Value],
+) -> Option<Vec<String>> {
+    let describe_sql = format!("DESCRIBE {inner}");
+    let mut stmt = connection.prepare(&describe_sql).ok()?;
+    let mut rows = stmt.query(params_from_iter(params.iter().cloned())).ok()?;
+    let mut names = Vec::new();
+    while let Ok(Some(row)) = rows.next() {
+        names.push(row.get::<_, String>(0).ok()?);
+    }
+    Some(names)
+}
+
+fn apply_column_metadata(
+    columns: &mut [ColumnInfo],
+    restored_names: Option<Vec<String>>,
+    overrides: Option<Vec<Option<ColumnInfo>>>,
+) {
+    if let Some(names) = restored_names {
+        for (col, name) in columns.iter_mut().zip(names) {
+            col.name = name;
+        }
+    }
+    if let Some(ov) = overrides {
+        for (col, replacement) in columns.iter_mut().zip(ov) {
+            if let Some(rep) = replacement {
+                *col = rep;
+            }
+        }
+    }
+}
+
 fn prepare_and_stream(
     connection: &Connection,
     tables: &[TableFile],
@@ -201,25 +235,33 @@ fn prepare_and_stream(
     let statement = connection.prepare(sql).map_err(|err| refused(sql, err))?;
 
     let inner = sql.trim().trim_end_matches(';');
+    let real_names = probe_real_column_names(connection, inner, &params);
     let probe_sql = format!("SELECT * FROM ({inner}\n) AS _d2d_probe LIMIT 0");
-    let mut wrapped_info: Option<(String, Vec<Option<ColumnInfo>>)> = None;
+    let mut wrapped_info: Option<(String, Vec<String>, Vec<Option<ColumnInfo>>)> = None;
     if let Ok(mut probe_stmt) = connection.prepare(&probe_sql)
         && let Ok(probe_rows) = probe_stmt.query(params_from_iter(params.iter().cloned()))
         && let Some(exec) = probe_rows.as_ref()
     {
         let count = exec.column_count();
+        let real_names = real_names.filter(|names| names.len() == count);
         let mut any_cast = false;
         let mut aliases = Vec::with_capacity(count);
         let mut projections = Vec::with_capacity(count);
+        let mut column_names = Vec::with_capacity(count);
         let mut overrides = Vec::with_capacity(count);
         for i in 0..count {
             let logical_ty = exec.column_logical_type(i);
-            let col_name = exec
-                .column_name(i)
-                .cloned()
-                .unwrap_or_else(|_| format!("column_{i}"));
+            let col_name = real_names
+                .as_ref()
+                .map(|names| names[i].clone())
+                .unwrap_or_else(|| {
+                    exec.column_name(i)
+                        .cloned()
+                        .unwrap_or_else(|_| format!("column_{i}"))
+                });
             let alias = format!("c{i}");
             aliases.push(alias.clone());
+            column_names.push(col_name.clone());
             if logical_type_needs_varchar(&logical_ty) {
                 any_cast = true;
                 projections.push(format!("CAST({alias} AS VARCHAR)"));
@@ -235,34 +277,29 @@ fn prepare_and_stream(
                 projections.join(", "),
                 aliases.join(", ")
             );
-            wrapped_info = Some((wrapped_sql, overrides));
+            wrapped_info = Some((wrapped_sql, column_names, overrides));
         }
     }
 
-    let (mut exec_stmt, overrides) = match wrapped_info {
-        Some((wrapped_sql, overrides)) => {
+    let (mut exec_stmt, restored_names, overrides) = match wrapped_info {
+        Some((wrapped_sql, column_names, overrides)) => {
             drop(statement);
             (
                 connection
                     .prepare(&wrapped_sql)
                     .map_err(|err| refused(sql, err))?,
+                Some(column_names),
                 Some(overrides),
             )
         }
-        None => (statement, None),
+        None => (statement, None, None),
     };
 
     let batches = exec_stmt
         .stream_arrow(params_from_iter(params))
         .map_err(|err| refused(sql, err))?;
     let mut columns = columns_from_schema(&batches.get_schema());
-    if let Some(ov) = overrides {
-        for (col, replacement) in columns.iter_mut().zip(ov) {
-            if let Some(rep) = replacement {
-                *col = rep;
-            }
-        }
-    }
+    apply_column_metadata(&mut columns, restored_names, overrides);
 
     if let Err(err) = write_control_line(out, &StreamHeader { columns }) {
         return Ok(Some(err));
@@ -1048,4 +1085,93 @@ fn types(data_type: &DataType) -> (String, CanonicalType) {
         _ => ("UNKNOWN", CanonicalType::Unknown),
     };
     (name.to_owned(), canonical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_duckdb_column_names_and_describe() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t(name VARCHAR); INSERT INTO t VALUES ('An');")
+            .unwrap();
+        for sql in [
+            "SELECT 1 AS a, 2 AS a",
+            "SELECT 1 AS \"a\"\"b\", 2 AS 'c\"d'",
+            "WITH x AS (SELECT 1 AS a, 2 AS b) SELECT a, b, a FROM x",
+            "SELECT 1 AS a UNION ALL SELECT 2 AS b",
+            "VALUES (1, 2)",
+            "SELECT name AS dup, name AS dup, INTERVAL '1 day' AS iv FROM t WHERE name = 'An'",
+        ] {
+            let raw_names: Vec<String> = {
+                let mut stmt = conn.prepare(sql).unwrap();
+                let batches = stmt.stream_arrow([]).unwrap();
+                batches
+                    .get_schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().clone())
+                    .collect()
+            };
+            let desc_names = probe_real_column_names(&conn, sql, &[]);
+            assert_eq!(
+                desc_names.as_deref(),
+                Some(raw_names.as_slice()),
+                "sql={sql}"
+            );
+        }
+        // Check DESCRIBE with parameter
+        let sql_p = "SELECT name AS dup, name AS dup, INTERVAL '1 day' AS iv FROM t WHERE name = ?";
+        let desc_p = probe_real_column_names(&conn, sql_p, &[Value::Text("An".to_owned())]);
+        assert_eq!(
+            desc_p.as_deref(),
+            Some(&["dup".to_owned(), "dup".to_owned(), "iv".to_owned()][..])
+        );
+
+        // Verify restoring column metadata preserves empty, duplicate, and quoted names verbatim.
+        let mut cols = vec![
+            ColumnInfo {
+                name: "c0".to_owned(),
+                data_type: "VARCHAR".to_owned(),
+                canonical_type: CanonicalType::Text,
+            },
+            ColumnInfo {
+                name: "c1".to_owned(),
+                data_type: "VARCHAR".to_owned(),
+                canonical_type: CanonicalType::Text,
+            },
+            ColumnInfo {
+                name: "c2".to_owned(),
+                data_type: "VARCHAR".to_owned(),
+                canonical_type: CanonicalType::Text,
+            },
+            ColumnInfo {
+                name: "c3".to_owned(),
+                data_type: "VARCHAR".to_owned(),
+                canonical_type: CanonicalType::Text,
+            },
+        ];
+        apply_column_metadata(
+            &mut cols,
+            Some(vec![
+                String::new(),
+                "a\"b".to_owned(),
+                "dup".to_owned(),
+                "dup".to_owned(),
+            ]),
+            Some(vec![
+                None,
+                None,
+                None,
+                Some(ColumnInfo {
+                    name: "dup".to_owned(),
+                    data_type: "INTERVAL".to_owned(),
+                    canonical_type: CanonicalType::Unknown,
+                }),
+            ]),
+        );
+        let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["", "a\"b", "dup", "dup"]);
+    }
 }

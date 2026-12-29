@@ -392,6 +392,15 @@ async fn duckdb_types_follow_exact_json_table() {
     .unwrap();
 
     assert_eq!(sink.rows.len(), 1);
+    let col_names: Vec<&str> = sink.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        col_names,
+        vec![
+            "tz", "inf_d", "ninf_d", "far_d", "t24", "raw_b", "arr_int", "arr_txt", "st",
+            "ts_half", "ttz", "bits", "nan_v", "flt4",
+        ],
+        "every column must keep its real name when another column is cast"
+    );
     let json_cells: Vec<Value> = sink.rows[0].iter().map(|c| c.to_wire_json()).collect();
     assert_eq!(json_cells[0], json!("2026-01-31T06:05:00Z"), "TIMESTAMPTZ");
     assert_eq!(json_cells[1], json!("infinity"), "infinity DATE");
@@ -416,4 +425,68 @@ async fn duckdb_types_follow_exact_json_table() {
     assert_eq!(json_cells[11], json!("10101"), "BIT as text");
     assert_eq!(json_cells[12], json!("NaN"), "NaN float");
     assert_eq!(json_cells[13], json!(0.1), "FLOAT4 0.1");
+}
+
+#[tokio::test]
+async fn duckdb_query_preserves_duplicate_quoted_and_empty_column_names() {
+    let runner = Runner::new();
+    let project_id = Uuid::now_v7();
+    let shifts = b"name,start,stop\nAn,2026-01-31 08:00:00,2026-01-31 16:30:00\n";
+    let file = runner.imported(project_id, "shifts.csv", shifts).await;
+    let project = runner.dir(project_id);
+    let config = json!({ "file_id": file });
+    let secrets = SecretMap::empty();
+    let csv = runner.connector("csv");
+    let ctx = context(&config, &secrets, &project);
+
+    let cases: &[(&str, Vec<QueryParam>, Vec<&str>)] = &[
+        (
+            "SELECT name, stop - start AS duration FROM shifts",
+            Vec::new(),
+            vec!["name", "duration"],
+        ),
+        (
+            "SELECT name AS dup, name AS dup, stop - start AS duration FROM shifts",
+            Vec::new(),
+            vec!["dup", "dup", "duration"],
+        ),
+        (
+            "SELECT name AS dup, name AS dup, stop - start AS duration FROM shifts WHERE name = ?",
+            vec![QueryParam::Text("An".to_owned())],
+            vec!["dup", "dup", "duration"],
+        ),
+        (
+            "SELECT name AS \"a\"\"b\", stop - start AS \"c\"\"d\" FROM shifts",
+            Vec::new(),
+            vec!["a\"b", "c\"d"],
+        ),
+        (
+            "SELECT name AS \"a'b\", stop - start AS \" \" FROM shifts",
+            Vec::new(),
+            vec!["a'b", " "],
+        ),
+        (
+            "WITH s AS (SELECT name, stop - start AS duration FROM shifts) SELECT name, name, duration FROM s",
+            Vec::new(),
+            vec!["name", "name", "duration"],
+        ),
+    ];
+
+    for (sql, params, expected_names) in cases {
+        let mut sink = CollectSink::new(ResultLimits::default());
+        csv.query(
+            &ctx,
+            &QueryRequest {
+                sql: (*sql).to_owned(),
+                params: params.clone(),
+                timeout: DEFAULT_QUERY_TIMEOUT,
+            },
+            &mut sink,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("query failed for `{sql}`: {err:?}"));
+        let got: Vec<&str> = sink.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(got, *expected_names, "column names mismatch for `{sql}`");
+        assert_eq!(sink.rows.len(), 1, "row count mismatch for `{sql}`");
+    }
 }
