@@ -18,6 +18,7 @@ jobs:
   check:
     name: Check
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     permissions:
       contents: read
     env:
@@ -62,6 +63,7 @@ jobs:
   test:
     name: Unit tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     permissions:
       contents: read
     env:
@@ -97,9 +99,13 @@ jobs:
       - name: Run unit tests
         run: just test
 
+      - name: Verify integration test coverage
+        run: .github/scripts/integration-tests.sh check
+
   web-build:
     name: Web build
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -124,8 +130,17 @@ jobs:
         run: pnpm --filter @data2dash/web build
 
   integration-test:
-    name: Integration tests
+    name: Integration tests (${{ matrix.group }})
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - docker-isolation
+          - databases
+          - server-runner
+          - ai-program
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
@@ -143,22 +158,37 @@ jobs:
 
       # The real Claude Code of the minimum version, for the tests of the runner.
       - name: Cache test programs
+        if: matrix.group == 'ai-program'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/test-programs
           key: claude-code-2.1.355-${{ runner.arch }}
 
-      - name: Install just
-        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+      - name: Set up Docker Buildx
+        if: matrix.group == 'docker-isolation'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build runner image for isolation tests
+        if: matrix.group == 'docker-isolation'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          tool: just
+          context: .
+          file: deploy/docker/runner/Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: data2dash-runner:isolation-test
+          cache-from: type=gha,scope=runner-amd64
 
       - name: Run integration tests
-        run: just test-integration
+        env:
+          D2D_TEST_RUNNER_IMAGE: ${{ matrix.group == 'docker-isolation' && 'data2dash-runner:isolation-test' || '' }}
+        run: .github/scripts/integration-tests.sh run "${{ matrix.group }}"
 
   e2e:
     name: End-to-end tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
@@ -200,6 +230,7 @@ jobs:
   secret-scan:
     name: Secret scan
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -239,6 +270,7 @@ jobs:
             platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -330,6 +362,7 @@ jobs:
       - docker
     if: always()
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions: {}
     steps:
       - name: Verify all CI jobs succeeded
