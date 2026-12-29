@@ -34,6 +34,9 @@ pub const READ_ONLY_USER_SQL: &str = "\
 CREATE USER 'data2dash_ro'@'%' IDENTIFIED BY 'change-this-strong-password';\n\
 GRANT SELECT ON your_database.* TO 'data2dash_ro'@'%';";
 
+/// Overall wall-clock budget for catalog discovery, matching PostgreSQL and SQLite.
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[derive(Default)]
 pub struct MysqlConnector;
 
@@ -41,6 +44,35 @@ impl MysqlConnector {
     #[must_use]
     pub fn new() -> Self {
         Self
+    }
+
+    async fn discover_with_timeout(
+        &self,
+        ctx: &ConnectorContext<'_>,
+        sink: &mut dyn DiscoverSink,
+        discover_timeout: Duration,
+    ) -> Result<DiscoverSummary, ConnectorError> {
+        let cfg = MysqlConfig::parse(ctx.config)?;
+        let password = load_password(ctx)?;
+        let opts = cfg.build_opts(&password)?;
+        let kill_opts = opts.clone();
+        let stmt_timeout = Duration::from_secs(cfg.query_timeout_secs).min(DEFAULT_QUERY_TIMEOUT);
+
+        let deadline = tokio::time::Instant::now() + discover_timeout;
+        let (mut conn, info) =
+            open_readonly_session_until(opts, stmt_timeout, deadline, &ctx.cancel).await?;
+        let summary = run_with_cancel(
+            kill_opts,
+            info.connection_id,
+            deadline,
+            &ctx.cancel,
+            "MySQL discovery exceeded timeout",
+            async { discover_catalog(&mut conn, &cfg, info.kind, ctx, sink).await },
+        )
+        .await?;
+
+        disconnect_clean(conn).await;
+        Ok(summary)
     }
 }
 
@@ -142,27 +174,8 @@ impl Connector for MysqlConnector {
         sink: &'a mut dyn DiscoverSink,
     ) -> BoxFuture<'a, Result<DiscoverSummary, ConnectorError>> {
         Box::pin(async move {
-            let cfg = MysqlConfig::parse(ctx.config)?;
-            let password = load_password(ctx)?;
-            let opts = cfg.build_opts(&password)?;
-            let kill_opts = opts.clone();
-            let timeout = Duration::from_secs(cfg.query_timeout_secs).min(DEFAULT_QUERY_TIMEOUT);
-
-            let deadline = tokio::time::Instant::now() + timeout;
-            let (mut conn, info) =
-                open_readonly_session_until(opts, timeout, deadline, &ctx.cancel).await?;
-            let summary = run_with_cancel(
-                kill_opts,
-                info.connection_id,
-                deadline,
-                &ctx.cancel,
-                "MySQL discovery exceeded timeout",
-                async { discover_catalog(&mut conn, &cfg, info.kind, ctx, sink).await },
-            )
-            .await?;
-
-            disconnect_clean(conn).await;
-            Ok(summary)
+            self.discover_with_timeout(ctx, sink, DISCOVER_TIMEOUT)
+                .await
         })
     }
 

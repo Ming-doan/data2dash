@@ -1300,3 +1300,175 @@ fn unsigned_decimal_precision_does_not_subtract_sign_byte() {
     assert_eq!(q_uint.precision, Some(12));
     assert_eq!(q_uint.scale, Some(0));
 }
+
+#[tokio::test]
+async fn discovery_uses_own_timeout_while_keeping_statement_limit() {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use data2dash_protocol::sources::DiscoveredTable;
+    use futures_util::future::BoxFuture;
+
+    use crate::connectors::{ConnectorError, DiscoverSink};
+
+    struct NoopDiscoverSink;
+    impl DiscoverSink for NoopDiscoverSink {
+        fn push_table<'a>(
+            &'a mut self,
+            _table: DiscoveredTable,
+        ) -> BoxFuture<'a, Result<(), ConnectorError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_max_exec = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_max_exec_srv = Arc::clone(&seen_max_exec);
+
+    let server = tokio::spawn(async move {
+        let caps = mock_server_caps();
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.write_all(&build_handshake_v10(caps)).await.unwrap();
+        let _ = read_client_packet(&mut sock).await.unwrap();
+        sock.write_all(&ok_packet(2)).await.unwrap();
+
+        while let Some((_seq, payload)) = read_client_packet(&mut sock).await {
+            let cmd = payload[0];
+            if cmd == 0x01 {
+                break;
+            }
+            if cmd != 0x03 {
+                let _ = sock.write_all(&ok_packet(1)).await;
+                continue;
+            }
+            // Simulate a high-latency link (~180 ms RTT per statement): across ~10 discovery
+            // round trips the total wall time exceeds query_timeout_secs (1 s), while every
+            // individual statement stays well under 1 s.
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            let body = String::from_utf8_lossy(&payload[1..]).into_owned();
+            if body.contains("max_execution_time") {
+                seen_max_exec_srv.lock().unwrap().push(body.clone());
+                let _ = sock.write_all(&ok_packet(1)).await;
+            } else if body.contains("SELECT VERSION()") {
+                let _ = sock
+                    .write_all(&text_result_one_row(
+                        1,
+                        &["VERSION()", "CONNECTION_ID()", "@@SESSION.sql_mode"],
+                        &["8.0.40", "42", "STRICT_TRANS_TABLES"],
+                    ))
+                    .await;
+            } else if body.contains("@@max_allowed_packet") {
+                let _ = sock
+                    .write_all(&text_result_one_row(
+                        1,
+                        &["@@max_allowed_packet", "@@wait_timeout"],
+                        &["4194304", "28800"],
+                    ))
+                    .await;
+            } else if body.starts_with("SELECT ") || body.starts_with("SHOW ") {
+                let _ = sock.write_all(&mysql_packet(1, &[1u8])).await;
+                let _ = sock.write_all(&col_def_packet(2, "c")).await;
+                let _ = sock.write_all(&eof_ok_packet(3)).await;
+            } else {
+                let _ = sock.write_all(&ok_packet(1)).await;
+            }
+        }
+    });
+
+    let connector = MysqlConnector::new();
+    let config = json!({
+        "host": "127.0.0.1",
+        "port": addr.port(),
+        "username": "ro",
+        "tls_mode": "disable",
+        "query_timeout_secs": 1
+    });
+    let secrets = SecretMap::from_pairs([("password", "secret")]);
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &config,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let mut sink = NoopDiscoverSink;
+    let summary =
+        tokio::time::timeout(Duration::from_secs(10), connector.discover(&ctx, &mut sink))
+            .await
+            .expect("discovery must finish within 10s")
+            .expect("discovery must use its own timeout instead of query_timeout_secs");
+    assert_eq!(summary.table_count, 0);
+
+    let max_execs = seen_max_exec.lock().unwrap().clone();
+    assert!(
+        max_execs
+            .iter()
+            .any(|s| s.contains("SET SESSION max_execution_time = 1000")),
+        "each statement must keep its query_timeout_secs limit, saw: {max_execs:?}"
+    );
+    server.abort();
+
+    // Verify exceeding the discovery timeout itself still stops discovery with QueryTimeout.
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let server2 = tokio::spawn(async move {
+        let caps = mock_server_caps();
+        let (mut sock, _) = listener2.accept().await.unwrap();
+        let _ = sock.write_all(&build_handshake_v10(caps)).await;
+        let _ = read_client_packet(&mut sock).await;
+        let _ = sock.write_all(&ok_packet(2)).await;
+        while let Some((_seq, payload)) = read_client_packet(&mut sock).await {
+            if payload[0] != 0x03 {
+                let _ = sock.write_all(&ok_packet(1)).await;
+                continue;
+            }
+            let body = String::from_utf8_lossy(&payload[1..]);
+            if body.contains("@@max_allowed_packet") {
+                let _ = sock
+                    .write_all(&text_result_one_row(
+                        1,
+                        &["@@max_allowed_packet", "@@wait_timeout"],
+                        &["4194304", "28800"],
+                    ))
+                    .await;
+            } else if body.contains("SELECT VERSION()") {
+                let _ = sock
+                    .write_all(&text_result_one_row(
+                        1,
+                        &["VERSION()", "CONNECTION_ID()", "@@SESSION.sql_mode"],
+                        &["8.0.40", "42", "STRICT_TRANS_TABLES"],
+                    ))
+                    .await;
+            } else if body.contains("information_schema.TABLES") {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                break;
+            } else {
+                let _ = sock.write_all(&ok_packet(1)).await;
+            }
+        }
+    });
+    let config2 = json!({
+        "host": "127.0.0.1",
+        "port": addr2.port(),
+        "username": "ro",
+        "tls_mode": "disable",
+        "query_timeout_secs": 30
+    });
+    let ctx2 = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &config2,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let mut sink2 = NoopDiscoverSink;
+    let err = connector
+        .discover_with_timeout(&ctx2, &mut sink2, Duration::from_millis(150))
+        .await
+        .expect_err("exceeding the discovery deadline must time out");
+    assert_eq!(err.code, ConnectorErrorCode::QueryTimeout);
+    server2.abort();
+}
