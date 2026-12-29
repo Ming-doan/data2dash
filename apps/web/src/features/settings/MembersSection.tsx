@@ -107,6 +107,7 @@ export function MembersSection(props: MembersSectionProps) {
   const [leaving, setLeaving] = createSignal(false)
 
   let activeController: AbortController | undefined
+  onCleanup(() => activeController?.abort())
 
   const loadData = () => {
     activeController?.abort()
@@ -142,7 +143,6 @@ export function MembersSection(props: MembersSectionProps) {
     () => ({ id: props.project.id, role: props.project.role, rev: projectsRevision() }),
     () => {
       loadData()
-      onCleanup(() => activeController?.abort())
     },
   )
 
