@@ -180,7 +180,7 @@ function open(path: string) {
 
 const find = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`)
 
-/** The page is built again when the account arrives, so a click before that is lost. */
+/** The projects page, with the account loaded. */
 async function openProjects() {
   open('/app')
   await until(() => find('topbar-account'))

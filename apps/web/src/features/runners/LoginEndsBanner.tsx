@@ -1,48 +1,27 @@
-import { createEffect, createSignal, For, onSettled, Show } from 'solid-js'
+import { createEffect, For, Show } from 'solid-js'
 import IconTriangleAlert from '~icons/lucide/triangle-alert'
 import { ApiRequestError, translateApiError } from '../../api/errors'
-import { useLiveSocket } from '../../api/wsContext'
 import { Button } from '../../components'
 import { useI18n } from '../../i18n/context'
-import { getRunnerAgent } from './agentApi'
 import { formatDay } from './agentLabels'
+import { useAgentStore } from './agentStore'
 import { CommandLine } from './CommandLine'
 import { createRunnerList } from './runnerList'
-
-interface Answer {
-  /** When the sign-in ends soon. */
-  endsAt?: string | undefined
-  error?: unknown
-}
 
 /** Failures that say nothing new: the runner list and its settings row already show them. */
 const KNOWN = new Set(['runner_offline', 'runner_outdated'])
 
+const isNews = (error: unknown) =>
+  error !== undefined && !(error instanceof ApiRequestError && KNOWN.has(error.code))
+
 /**
  * Warns the owner of a runner before its sign-in ends. The list has only the runners of the
- * account, so nobody else sees this. Each runner is asked once, and again when it connects.
+ * account, so nobody else sees this. It asks about the connected ones.
  */
 export function LoginEndsBanner() {
   const { t, locale } = useI18n()
-  const socket = useLiveSocket()
   const list = createRunnerList()
-  const [answers, setAnswers] = createSignal<Record<string, Answer>>({})
-  // The newest question for each runner. Only its answer counts.
-  const asked = new Map<string, number>()
-
-  const ask = async (id: string) => {
-    const request = (asked.get(id) ?? 0) + 1
-    asked.set(id, request)
-    let answer: Answer
-    try {
-      const agent = await getRunnerAgent(id)
-      answer = { endsAt: agent.ends_soon ? (agent.login_ends_at ?? undefined) : undefined }
-    } catch (error) {
-      if (error instanceof ApiRequestError && KNOWN.has(error.code)) return
-      answer = { error }
-    }
-    if (asked.get(id) === request) setAnswers((all) => ({ ...all, [id]: answer }))
-  }
+  const store = useAgentStore()
 
   createEffect(
     () =>
@@ -50,34 +29,27 @@ export function LoginEndsBanner() {
         .filter((runner) => runner.status === 'online')
         .map((runner) => runner.id),
     (online) => {
-      for (const id of online) if (!asked.has(id)) void ask(id)
+      for (const id of online) store.ensure(id)
     },
-  )
-
-  onSettled(() =>
-    socket.subscribe((message) => {
-      if (message.type === 'runner_status' && message.status === 'online') {
-        void ask(message.runner_id)
-      }
-    }),
   )
 
   const ending = () =>
     (list.runners() ?? []).flatMap((runner) => {
-      const endsAt = answers()[runner.id]?.endsAt
+      const agent = store.entry(runner.id)?.agent
+      const endsAt = agent?.ends_soon ? agent.login_ends_at : undefined
       return endsAt ? [{ id: runner.id, name: runner.name, endsAt }] : []
     })
 
-  const failedIds = () =>
-    (list.runners() ?? [])
-      .filter((runner) => runner.status === 'online' && answers()[runner.id]?.error !== undefined)
-      .map((runner) => runner.id)
+  const failed = () =>
+    (list.runners() ?? []).filter(
+      (runner) => runner.status === 'online' && isNews(store.entry(runner.id)?.error),
+    )
 
-  const failure = () => list.error() ?? answers()[failedIds()[0] ?? '']?.error
+  const failure = () => list.error() ?? store.entry(failed()[0]?.id ?? '')?.error
 
   const retry = () => {
     if (list.error() !== undefined) void list.reload()
-    for (const id of failedIds()) void ask(id)
+    for (const runner of failed()) store.refresh(runner.id)
   }
 
   return (

@@ -42,6 +42,10 @@ const server = {
   agent: agent(),
   /** The code of the error that the status request answers with. */
   failure: undefined as string | undefined,
+  /** How many status requests the rate limit refuses first. */
+  limited: 0,
+  inFlight: 0,
+  mostAtOnce: 0,
   listFails: false,
   asked: 0,
   language: 'en',
@@ -56,8 +60,23 @@ function json(body: unknown, status = 200): Response {
 
 const failed = (code: string) => json({ code, message_key: `errors.${code}` }, 503)
 
+async function status(): Promise<Response> {
+  server.asked++
+  if (server.limited > 0) {
+    server.limited--
+    const body = { code: 'rate_limited', message_key: 'errors.rate_limited' }
+    return json({ ...body, details: { retry_after_seconds: 1 } }, 429)
+  }
+  server.mostAtOnce = Math.max(server.mostAtOnce, ++server.inFlight)
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  server.inFlight--
+  return server.failure ? failed(server.failure) : json(server.agent)
+}
+
 async function answer(request: Request): Promise<Response> {
-  switch (new URL(request.url).pathname) {
+  const { pathname } = new URL(request.url)
+  if (pathname.endsWith('/agent')) return status()
+  switch (pathname) {
     case '/api/v1/auth/me':
       return json({
         id: '01950000-0000-7000-8000-000000000001',
@@ -68,9 +87,6 @@ async function answer(request: Request): Promise<Response> {
       })
     case '/api/v1/runners':
       return server.listFails ? failed('internal_error') : json(server.runners)
-    case `/api/v1/runners/${ID}/agent`:
-      server.asked++
-      return server.failure ? failed(server.failure) : json(server.agent)
     default:
       return json([])
   }
@@ -136,6 +152,9 @@ beforeEach(() => {
     runners: [RUNNER],
     agent: agent(),
     failure: undefined,
+    limited: 0,
+    inFlight: 0,
+    mostAtOnce: 0,
     listFails: false,
     asked: 0,
     language: 'en',
@@ -298,5 +317,46 @@ describe('Sign-in that ends soon', () => {
     flush()
 
     expect(find('login-ends-error')).toBeNull()
+  })
+
+  it('drops an old error when the retry finds the runner offline', async () => {
+    server.failure = 'runner_timeout'
+    open('/app')
+    const retry = await until(() => find('login-ends-retry'))
+
+    server.failure = 'runner_offline'
+    retry.click()
+    await until(() => server.asked === 2)
+
+    await until(() => !find('login-ends-error'))
+  })
+
+  it('asks once for each runner, a few at a time, for the banner and the cards', async () => {
+    server.runners = Array.from({ length: 12 }, (_, i) => ({ ...RUNNER, id: `${ID}-${i}` }))
+    server.agent = agent(ENDING)
+    open('/settings?tab=runner')
+
+    await until(() => document.querySelectorAll('[data-testid="agent-state"]').length === 12)
+
+    expect(document.querySelectorAll('[data-testid="login-ends-banner"]')).toHaveLength(12)
+    expect(server.asked).toBe(12)
+    expect(server.mostAtOnce).toBeLessThanOrEqual(3)
+  })
+
+  it('waits and asks again when the rate limit refuses, without an error', async () => {
+    server.limited = 1
+    server.agent = agent(ENDING)
+    open('/settings?tab=runner')
+    await until(() => server.asked === 1)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    flush()
+    expect(find('login-ends-error')).toBeNull()
+    expect(find('agent-retry')).toBeNull()
+    expect(server.asked).toBe(1)
+
+    await until(() => find('login-ends-banner'))
+
+    expect(find('agent-state')).not.toBeNull()
+    expect(server.asked).toBe(2)
   })
 })

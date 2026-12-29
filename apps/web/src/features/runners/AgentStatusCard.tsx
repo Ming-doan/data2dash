@@ -1,10 +1,10 @@
-import { createSignal, onSettled, Show } from 'solid-js'
+import { onSettled, Show } from 'solid-js'
 import { translateApiError } from '../../api/errors'
-import { useLiveSocket } from '../../api/wsContext'
 import { Button, Skeleton } from '../../components'
 import { useI18n } from '../../i18n/context'
-import { getRunnerAgent, type RunnerAgent } from './agentApi'
+import type { RunnerAgent } from './agentApi'
 import { formatDay, methodLabel, programName, stateStep } from './agentLabels'
+import { useAgentStore } from './agentStore'
 import { CommandLine } from './CommandLine'
 
 function Field(props: { label: string; value: string | undefined; testId: string }) {
@@ -63,36 +63,16 @@ function Status(props: { agent: RunnerAgent }) {
   )
 }
 
-/** The AI program of a connected runner and its sign-in, as the runner reports them now. */
+/** An answer this old is asked for again when the card appears. */
+const FRESH_MS = 30_000
+
+/** The AI program of a connected runner and its sign-in, as the runner reports them. */
 export function AgentStatusCard(props: { runnerId: string }) {
   const { t } = useI18n()
-  const socket = useLiveSocket()
-  const [agent, setAgent] = createSignal<RunnerAgent | undefined>(undefined)
-  const [error, setError] = createSignal<unknown>(undefined)
-  // Answers can come back in another order. Only the newest one counts.
-  let newest = 0
+  const store = useAgentStore()
+  const entry = () => store.entry(props.runnerId)
 
-  const load = async () => {
-    const request = ++newest
-    setError(undefined)
-    try {
-      const answer = await getRunnerAgent(props.runnerId)
-      if (request === newest) setAgent(answer)
-    } catch (err) {
-      if (request !== newest) return
-      setAgent(undefined)
-      setError(() => err)
-    }
-  }
-
-  onSettled(() => {
-    void load()
-    // A runner that connects again can have a new sign-in.
-    return socket.subscribe((message) => {
-      if (message.type !== 'runner_status') return
-      if (message.runner_id === props.runnerId && message.status === 'online') void load()
-    })
-  })
+  onSettled(() => store.ensure(props.runnerId, FRESH_MS))
 
   return (
     <section
@@ -101,9 +81,9 @@ export function AgentStatusCard(props: { runnerId: string }) {
     >
       <h4 class="m-0 text-sm font-semibold text-text">{t('runners.agent.title')}</h4>
       <Show
-        when={agent()}
+        when={entry()?.agent}
         fallback={
-          <Show when={error()} fallback={<Skeleton variant="text" lines={2} />}>
+          <Show when={entry()?.error} fallback={<Skeleton variant="text" lines={2} />}>
             {(failure) => (
               <div class="flex flex-col items-start gap-2">
                 <p role="alert" class="m-0 text-sm text-status-err">
@@ -112,7 +92,7 @@ export function AgentStatusCard(props: { runnerId: string }) {
                 <Button
                   variant="secondary"
                   size="sm"
-                  onClick={() => void load()}
+                  onClick={() => store.refresh(props.runnerId)}
                   data-testid="agent-retry"
                 >
                   {t('runners.retry')}

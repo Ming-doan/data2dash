@@ -5,7 +5,8 @@ import type { RunnerAgent } from './agentApi'
 export function programName(agent: string): string | undefined {
   if (agent === 'claude') return 'Claude Code'
   if (agent === 'codex') return 'Codex'
-  return undefined
+  // A program of a newer runner. It is empty when nothing is set up.
+  return agent || undefined
 }
 
 export function methodLabel(t: AppTranslator, method: string | null): string | undefined {
