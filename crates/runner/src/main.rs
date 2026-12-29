@@ -20,6 +20,7 @@ use data2dash_runner::{
     logging,
     projects::ProjectRegistry,
     secrets::SecretStore,
+    wizard::{self, Failure},
     worker::Worker,
 };
 use tokio::{
@@ -32,8 +33,28 @@ const DEFAULT_HEALTH_SOCKET: &str = "/run/data2dash/health.sock";
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    if std::env::args().nth(1).as_deref() == Some("health") {
-        return run_health().await;
+    let mut args = std::env::args().skip(1);
+    if let Some(sub) = args.next() {
+        if sub == "health" {
+            return run_health().await;
+        }
+        let rest: Vec<String> = args.collect();
+        if matches!(
+            sub.as_str(),
+            "wizard" | "pair" | "setup" | "login" | "config" | "revoke"
+        ) {
+            return match wizard::run_cli(&sub, &rest).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(failure) => {
+                    if let Failure::Other(reason) = &failure {
+                        eprintln!("Error: {reason}");
+                    }
+                    ExitCode::from(failure.exit_code())
+                }
+            };
+        }
+        eprintln!("Unknown command: {sub}");
+        return ExitCode::FAILURE;
     }
 
     logging::init();

@@ -4,6 +4,7 @@
 mod attempts;
 mod auth;
 mod error;
+mod install;
 mod pairing;
 mod queries;
 mod registry;
@@ -40,9 +41,11 @@ const BUFFER_BYTES: usize = 16 * 1024;
 const CODES_BURST: u32 = 20;
 const CODES_REPLENISH: Duration = Duration::from_secs(6);
 
-/// The websocket of the runners. They have no login, so the gateway checks each one itself.
+/// The websocket of the runners and the public host installer scripts.
 pub fn public_routes() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new().route("/ws/runner", get(upgrade))
+    OpenApiRouter::new()
+        .route("/ws/runner", get(upgrade))
+        .merge(install::routes())
 }
 
 /// The routes that need a login.

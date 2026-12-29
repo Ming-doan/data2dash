@@ -1034,3 +1034,36 @@ fn the_worker_reads_the_files_of_its_project_as_the_sandbox_user() {
         assert!(matches!(reply, Reply::Query(_)), "{sql}: {reply:?}");
     }
 }
+
+/// Docker mounts a folder of the host as it is, so the helper must not take over a wrong one.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn a_folder_with_other_files_keeps_its_owner() {
+    let output = Command::new("docker")
+        .args(["run", "--rm", "--entrypoint", "/bin/sh", "--tmpfs"])
+        .args([
+            "/folder:uid=10001,gid=10001,mode=0755",
+            runner_image(),
+            "-c",
+        ])
+        .arg(
+            "set -eu
+             mkdir /folder/photos
+             if /usr/local/libexec/data2dash-exec init-layout /folder; then exit 1; fi
+             test \"$(ls -A /folder)\" = photos
+             test \"$(stat -c %a /folder)\" = 755
+             rmdir /folder/photos
+             /usr/local/libexec/data2dash-exec init-layout /folder
+             test -f /folder/.data2dash-runner
+             mkdir /folder/photos
+             /usr/local/libexec/data2dash-exec init-layout /folder",
+        )
+        .output()
+        .unwrap();
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{message}");
+    assert!(
+        message.contains("do not belong to a Data2Dash runner"),
+        "{message}"
+    );
+}

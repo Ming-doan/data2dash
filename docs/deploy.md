@@ -50,6 +50,8 @@ curl -i http://127.0.0.1:8081/readyz    # use your D2D_PORT
 
 `200 OK` means that the server and the database work.
 
+The server image offers the runner from the same build, so [installing a runner](runner-install.md) needs no setting here.
+
 A value with a `$` needs single quotes, such as `'pa$word'`. Otherwise a part of it is lost.
 
 After a change in `.env`, apply it with `docker compose up -d`. The first `docker compose up -d` after an update restarts the server once, also without a change. For `D2D_SUBNET`, run `docker compose down` first. It keeps the data. Without it, the server no longer finds the database, and the scripts say so.

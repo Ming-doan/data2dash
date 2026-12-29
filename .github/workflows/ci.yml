@@ -286,6 +286,10 @@ jobs:
             test "$out" = "10002"
           '
 
+      - name: Check the setup in the runner image
+        if: matrix.image == 'runner'
+        run: docker run --rm data2dash-runner:ci wizard --help
+
       - name: Check that the server image becomes healthy
         if: matrix.image == 'server'
         run: |

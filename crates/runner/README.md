@@ -1,6 +1,6 @@
 # Runner
 
-The program on the user's machine. It connects to the platform server and works on its requests. See the [protocol](../../docs/protocol.md), [pairing and identity](../../docs/pairing.md) and the [network guide](../../docs/network.md).
+The program on the user's machine. It connects to the platform server and works on its requests. See the [protocol](../../docs/protocol.md), [pairing and identity](../../docs/pairing.md), [how to install it](../../docs/runner-install.md) and the [network guide](../../docs/network.md).
 
 ## Settings
 
@@ -15,6 +15,20 @@ The program on the user's machine. It connects to the platform server and works 
 | `D2D_LOG`                                  | no       | Log levels, default `info`. Libraries never log below `info`, because they would write secrets   |
 
 The runner stops with an error when trying again cannot help, for example after it was revoked or when its code was used already.
+
+## Commands
+
+Without a command, the program is the runner. The installer uses these commands in containers with the same data:
+
+| Command  | What it does                                                                          |
+| -------- | ------------------------------------------------------------------------------------- |
+| `wizard` | Asks the questions and writes the answers to the file of `--plan`. It changes nothing |
+| `pair`   | Pairs the data folder. It ends with code 3 when it needs another pairing code         |
+| `setup`  | Installs the AI program, signs in and checks it                                       |
+| `login`  | Signs in again                                                                        |
+| `config` | Shows or changes the sign-in, with `--json` for scripts                               |
+| `revoke` | Revokes this runner on the platform                                                   |
+| `health` | Shows the state of the running runner                                                 |
 
 ## Running the container
 
@@ -32,14 +46,17 @@ The runner stops with an error when trying again cannot help, for example after 
 
 ## Data volume layout
 
+- `.data2dash-runner`: marks the folder as ours. The runner refuses a folder that has files but not this one. A volume from a build before the installer needs it once: `touch .data2dash-runner` in the volume.
 - `identity.json`, `runner.json`: runner identity and pairing ID (`d2d`, `0600`).
 - `secrets/secrets.key`, `secrets/secrets.db`: master key and encrypted secret store (`d2d`, `0600`).
 - `state/projects.db`: project UUID to Linux GID mapping (`d2d`, `0600`).
-- `agent/`: AI CLI binaries (`bin/`), OAuth home (`home/`), scratch (`tmp/`), and read-only working directory (`empty/`).
+- `state/ai-config.json`: the AI program, its sign-in method, address and model. No key.
+- `agent/`: AI CLI binaries (`bin/`), one home for each sign-in method (`home/<method>/`), scratch (`tmp/`), and read-only working directory (`empty/`).
 - `projects/<uuid>/`: per-project `data/` (`2750`), which the sandbox user can only read, and writable `work/` (`2770`).
 
 ## Folders
 
+- `agents`: Claude Code and Codex, with the home and the variables of each sign-in method.
 - `client`: keeps the connection open.
 - `connect`: the way to the server, with proxy and TLS.
 - `credentials`: pairing and the proof of identity.
@@ -52,4 +69,5 @@ The runner stops with an error when trying again cannot help, for example after 
 - `logging`: structured logging with secret redaction.
 - `projects`: persistent per-project GID allocation.
 - `secrets`: XChaCha20-Poly1305 SQLite secret store.
+- `wizard`: the commands of the installer, from the questions to the checked sign-in.
 - `worker`: runs `data2dash-worker` as the sandbox user of a project.

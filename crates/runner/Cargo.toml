@@ -33,6 +33,7 @@ futures-util.workspace = true
 getrandom.workspace = true
 hpke.workspace = true
 percent-encoding.workspace = true
+reqwest.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true

@@ -1,5 +1,6 @@
 //! The runner: it connects to the platform server and works on its requests.
 
+pub mod agents;
 pub mod client;
 pub mod connect;
 pub mod connectors;
@@ -13,6 +14,7 @@ pub mod layout;
 pub mod logging;
 pub mod projects;
 pub mod secrets;
+pub mod wizard;
 pub mod worker;
 
 mod backoff;

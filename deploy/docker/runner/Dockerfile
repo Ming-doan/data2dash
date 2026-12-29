@@ -58,7 +58,9 @@ RUN chown root:d2d /usr/local/bin/data2dash-runner /usr/local/libexec/data2dash-
         /var/lib/data2dash/agent/tmp \
         /var/lib/data2dash/agent/empty \
         /run/data2dash/tmp && \
-    chown d2d:d2d /var/lib/data2dash /var/lib/data2dash/secrets /var/lib/data2dash/state /var/lib/data2dash/projects && \
+    printf 'This folder belongs to a Data2Dash runner. Do not delete this file.\n' \
+        >/var/lib/data2dash/.data2dash-runner && \
+    chown d2d:d2d /var/lib/data2dash/.data2dash-runner /var/lib/data2dash /var/lib/data2dash/secrets /var/lib/data2dash/state /var/lib/data2dash/projects && \
     chmod 0711 /var/lib/data2dash /var/lib/data2dash/projects && \
     chmod 0700 /var/lib/data2dash/secrets /var/lib/data2dash/state && \
     chown d2d:agent /var/lib/data2dash/agent /var/lib/data2dash/agent/empty && \

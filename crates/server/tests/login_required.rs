@@ -144,6 +144,10 @@ const ROUTES: &[(&str, &str, Access)] = &[
     ),
     ("GET", "/ws/app", LoggedIn),
     ("GET", "/ws/runner", Public),
+    ("GET", "/install.sh", Public),
+    ("GET", "/install.sh.sha256", Public),
+    ("GET", "/install.ps1", Public),
+    ("GET", "/install.ps1.sha256", Public),
 ];
 
 #[tokio::test]
@@ -154,7 +158,7 @@ async fn every_operation_is_listed() {
         .collect();
     let mut listed: Vec<_> = ROUTES
         .iter()
-        .filter(|(_, path, _)| path.starts_with("/api"))
+        .filter(|(_, path, _)| !path.starts_with("/ws"))
         .map(|(method, path, _)| format!("{method} {path}"))
         .collect();
     served.sort();
