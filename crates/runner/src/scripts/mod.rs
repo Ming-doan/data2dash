@@ -56,6 +56,8 @@ use crate::{
 
 pub const DEFAULT_DENO_BIN: &str = "/usr/local/bin/deno";
 pub const DEFAULT_SANDBOX_DIR: &str = "/usr/local/share/data2dash/sandbox";
+const NATIVE_DENO_BIN: &str = "/usr/libexec/data2dash/deno";
+const NATIVE_SANDBOX_DIR: &str = "/usr/share/data2dash/sandbox";
 
 #[derive(Clone, Debug)]
 pub struct ScriptLimits {
@@ -474,11 +476,15 @@ pub fn config_from_env() -> ScriptConfig {
         && !bin.trim().is_empty()
     {
         config.deno_bin = PathBuf::from(bin);
+    } else if !config.deno_bin.is_file() && std::path::Path::new(NATIVE_DENO_BIN).is_file() {
+        config.deno_bin = PathBuf::from(NATIVE_DENO_BIN);
     }
     if let Ok(dir) = std::env::var("D2D_SANDBOX_DIR")
         && !dir.trim().is_empty()
     {
         config.sandbox_dir = PathBuf::from(dir);
+    } else if !config.sandbox_dir.is_dir() && std::path::Path::new(NATIVE_SANDBOX_DIR).is_dir() {
+        config.sandbox_dir = PathBuf::from(NATIVE_SANDBOX_DIR);
     }
     config
 }

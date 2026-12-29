@@ -9,10 +9,7 @@ use std::{
 
 use data2dash_runner::{
     launcher::{
-        ids::{
-            AGENT_GID, AGENT_UID, D2D_GID, D2D_UID, PROJECT_GID_MAX, PROJECT_GID_MIN, SANDBOX_UID,
-            SCRIPT_UID_MAX, SCRIPT_UID_MIN, is_env_key_allowed,
-        },
+        ids::{ResolvedIds, is_env_key_allowed, is_gid_used, read_host_used_gids},
         spec::{EXEC_SPEC_ENV, ExecRequest, FsLock},
     },
     layout::{check_owned, mark},
@@ -75,13 +72,18 @@ fn cmd_run(same_user: bool, foreground: bool) -> Result<(), String> {
     let caller_uid = getuid().as_raw();
     let caps = capabilities(None).map_err(|e| format!("capget failed: {e}"))?;
 
-    if same_user {
+    let ids = if same_user {
         if caller_uid != 0 && (!caps.permitted.is_empty() || !caps.effective.is_empty()) {
             return Err("--same-user is forbidden when capabilities are present".to_owned());
         }
-    } else if caller_uid != D2D_UID {
-        return Err(format!("caller UID must be {D2D_UID}"));
-    }
+        None
+    } else {
+        let ids = ResolvedIds::resolve().map_err(|e| e.to_string())?;
+        if caller_uid != ids.d2d_uid {
+            return Err(format!("caller UID must be {}", ids.d2d_uid));
+        }
+        Some(ids)
+    };
 
     let raw_spec = Zeroizing::new(
         env::var(EXEC_SPEC_ENV).map_err(|_| format!("{EXEC_SPEC_ENV} is required"))?,
@@ -90,20 +92,24 @@ fn cmd_run(same_user: bool, foreground: bool) -> Result<(), String> {
         serde_json::from_str(&raw_spec).map_err(|_| "invalid exec spec".to_owned())?;
     drop(raw_spec);
 
-    if !same_user {
+    if let Some(ids) = ids {
         match spec.uid {
-            AGENT_UID => {
-                if spec.gid != AGENT_GID {
+            uid if uid == ids.agent_uid => {
+                if spec.gid != ids.agent_gid {
                     return Err("invalid agent GID".to_owned());
                 }
             }
-            SANDBOX_UID => {
-                if !(PROJECT_GID_MIN..=PROJECT_GID_MAX).contains(&spec.gid) {
+            uid if uid == ids.sandbox_uid => {
+                if !ids.is_valid_project_gid(spec.gid) {
                     return Err("invalid project GID".to_owned());
                 }
+                let used = read_host_used_gids().map_err(|e| e.to_string())?;
+                if is_gid_used(spec.gid, &used) {
+                    return Err(format!("project GID {} collides with a host group", spec.gid));
+                }
             }
-            uid if (SCRIPT_UID_MIN..=SCRIPT_UID_MAX).contains(&uid) => {
-                if spec.gid != uid {
+            uid if ids.is_script_uid(uid) => {
+                if !ids.is_valid_script_pair(uid, spec.gid) {
                     return Err("invalid script sandbox GID".to_owned());
                 }
             }
@@ -146,7 +152,8 @@ fn cmd_run(same_user: bool, foreground: bool) -> Result<(), String> {
         .map_err(|e| format!("PR_SET_DUMPABLE failed: {e}"))?;
     set_no_new_privs(true).map_err(|e| format!("PR_SET_NO_NEW_PRIVS failed: {e}"))?;
 
-    if (SCRIPT_UID_MIN..=SCRIPT_UID_MAX).contains(&spec.uid) || spec.fs_lock.is_some() {
+    let is_script = ids.is_some_and(|ids| ids.is_script_uid(spec.uid));
+    if is_script || spec.fs_lock.is_some() {
         apply_fs_lock(&spec)?;
     }
 
@@ -223,17 +230,17 @@ fn cmd_kill(pid_str: &str, sig_str: &str) -> Result<(), String> {
         ));
     }
 
-    if caller_uid == D2D_UID && (!caps.permitted.is_empty() || !caps.effective.is_empty()) {
+    if caller_uid != 0 && (!caps.permitted.is_empty() || !caps.effective.is_empty()) {
+        let ids = ResolvedIds::resolve().map_err(|e| e.to_string())?;
+        if caller_uid != ids.d2d_uid {
+            return Err("unsupported caller UID".to_owned());
+        }
         let valid_target = uids.iter().all(|&uid| {
-            uid == AGENT_UID
-                || uid == SANDBOX_UID
-                || (SCRIPT_UID_MIN..=SCRIPT_UID_MAX).contains(&uid)
+            uid == ids.agent_uid || uid == ids.sandbox_uid || ids.is_script_uid(uid)
         });
         if !valid_target {
             return Err("refusing to signal process not owned by agent or sandbox".to_owned());
         }
-    } else if caller_uid != 0 && (!caps.permitted.is_empty() || !caps.effective.is_empty()) {
-        return Err("unsupported caller UID".to_owned());
     } else {
         let same_uid = uids.iter().all(|&uid| uid == caller_uid);
         if !same_uid {
@@ -272,11 +279,11 @@ fn parse_proc_status(status: &str) -> Result<(i32, [u32; 4]), String> {
 }
 
 fn cmd_init_layout(data_dir: &Path) -> Result<(), String> {
-    require_d2d_caller()?;
-    let d2d_uid = Uid::from_raw(D2D_UID);
-    let d2d_gid = Gid::from_raw(D2D_GID);
-    let agent_uid = Uid::from_raw(AGENT_UID);
-    let agent_gid = Gid::from_raw(AGENT_GID);
+    let ids = require_d2d_caller()?;
+    let d2d_uid = Uid::from_raw(ids.d2d_uid);
+    let d2d_gid = Gid::from_raw(ids.d2d_gid);
+    let agent_uid = Uid::from_raw(ids.agent_uid);
+    let agent_gid = Gid::from_raw(ids.agent_gid);
 
     check_owned(data_dir).map_err(|e| e.to_string())?;
     if !data_dir.exists() {
@@ -289,46 +296,51 @@ fn cmd_init_layout(data_dir: &Path) -> Result<(), String> {
     mark(data_dir).map_err(|e| e.to_string())?;
 
     for (name, mode) in [("secrets", 0o700), ("state", 0o700), ("projects", 0o711)] {
-        let fd = ensure_subdir(&root_fd, name, mode, d2d_uid, d2d_gid)?;
+        let fd = ensure_subdir(&root_fd, name, mode, d2d_uid, d2d_gid, d2d_uid, d2d_gid)?;
         drop(fd);
     }
 
     // agent/ is d2d:agent 0750 so agent can traverse it without replacing empty/ or planting symlinks.
-    let agent_fd = ensure_subdir(&root_fd, "agent", 0o750, d2d_uid, agent_gid)?;
+    let agent_fd = ensure_subdir(&root_fd, "agent", 0o750, d2d_uid, agent_gid, d2d_uid, d2d_gid)?;
     for name in ["bin", "home", "tmp"] {
-        let child = ensure_subdir(&agent_fd, name, 0o700, agent_uid, agent_gid)?;
+        let child = ensure_subdir(&agent_fd, name, 0o700, agent_uid, agent_gid, d2d_uid, d2d_gid)?;
         drop(child);
     }
-    let empty_fd = ensure_subdir(&agent_fd, "empty", 0o550, d2d_uid, agent_gid)?;
+    let empty_fd = ensure_subdir(&agent_fd, "empty", 0o550, d2d_uid, agent_gid, d2d_uid, d2d_gid)?;
     drop(empty_fd);
     Ok(())
 }
 
 fn cmd_prepare_project(data_dir: &Path, project_uuid: &str, gid_str: &str) -> Result<(), String> {
-    require_d2d_caller()?;
+    let ids = require_d2d_caller()?;
     let uuid = uuid::Uuid::parse_str(project_uuid)
         .map_err(|_| "invalid project UUID".to_owned())?
         .to_string();
     let gid_raw: u32 = gid_str
         .parse()
         .map_err(|_| "invalid project GID".to_owned())?;
-    if !(PROJECT_GID_MIN..=PROJECT_GID_MAX).contains(&gid_raw) {
+    if !ids.is_valid_project_gid(gid_raw) {
         return Err(format!(
-            "project GID {gid_raw} outside {PROJECT_GID_MIN}..={PROJECT_GID_MAX}"
+            "project GID {gid_raw} outside {}..={}",
+            ids.project_gid_min, ids.project_gid_max
         ));
     }
+    let used = read_host_used_gids().map_err(|e| e.to_string())?;
+    if is_gid_used(gid_raw, &used) {
+        return Err(format!("project GID {gid_raw} collides with a host group"));
+    }
 
-    let d2d_uid = Uid::from_raw(D2D_UID);
-    let d2d_gid = Gid::from_raw(D2D_GID);
+    let d2d_uid = Uid::from_raw(ids.d2d_uid);
+    let d2d_gid = Gid::from_raw(ids.d2d_gid);
     let proj_gid = Gid::from_raw(gid_raw);
 
     let root_fd = open_dir_nofollow(rustix::fs::CWD, data_dir)?;
-    let projects_fd = ensure_subdir(&root_fd, "projects", 0o711, d2d_uid, d2d_gid)?;
-    let proj_fd = ensure_subdir(&projects_fd, &uuid, 0o750, d2d_uid, proj_gid)?;
+    let projects_fd = ensure_subdir(&root_fd, "projects", 0o711, d2d_uid, d2d_gid, d2d_uid, d2d_gid)?;
+    let proj_fd = ensure_subdir(&projects_fd, &uuid, 0o750, d2d_uid, proj_gid, d2d_uid, d2d_gid)?;
     // Setgid on both: what the runner writes in `data/` belongs to the project, so that its
     // sandbox user can read it.
-    let data_fd = ensure_subdir(&proj_fd, "data", 0o750, d2d_uid, proj_gid)?;
-    let work_fd = ensure_subdir(&proj_fd, "work", 0o770, d2d_uid, proj_gid)?;
+    let data_fd = ensure_subdir(&proj_fd, "data", 0o750, d2d_uid, proj_gid, d2d_uid, d2d_gid)?;
+    let work_fd = ensure_subdir(&proj_fd, "work", 0o770, d2d_uid, proj_gid, d2d_uid, d2d_gid)?;
     // Match effective GID to proj_gid so Linux fchmod preserves S_ISGID without CAP_FSETID.
     set_thread_res_gid(None, Some(proj_gid), None)
         .map_err(|e| format!("set egid {gid_raw}: {e}"))?;
@@ -341,12 +353,13 @@ fn cmd_prepare_project(data_dir: &Path, project_uuid: &str, gid_str: &str) -> Re
     Ok(())
 }
 
-fn require_d2d_caller() -> Result<(), String> {
+fn require_d2d_caller() -> Result<ResolvedIds, String> {
+    let ids = ResolvedIds::resolve().map_err(|e| e.to_string())?;
     let caller_uid = getuid().as_raw();
-    if caller_uid != D2D_UID {
-        return Err(format!("caller UID must be {D2D_UID}"));
+    if caller_uid != ids.d2d_uid {
+        return Err(format!("caller UID must be {}", ids.d2d_uid));
     }
-    Ok(())
+    Ok(ids)
 }
 
 fn ensure_subdir<Fd: AsFd>(
@@ -355,6 +368,8 @@ fn ensure_subdir<Fd: AsFd>(
     mode: u32,
     uid: Uid,
     gid: Gid,
+    d2d_uid: Uid,
+    d2d_gid: Gid,
 ) -> Result<OwnedFd, String> {
     match mkdirat(&parent, name, Mode::from_raw_mode(mode & 0o777)) {
         Ok(()) => {}
@@ -367,8 +382,8 @@ fn ensure_subdir<Fd: AsFd>(
                     chownat(
                         &parent,
                         name,
-                        Some(Uid::from_raw(D2D_UID)),
-                        Some(Gid::from_raw(D2D_GID)),
+                        Some(d2d_uid),
+                        Some(d2d_gid),
                         AtFlags::SYMLINK_NOFOLLOW,
                     )
                     .map_err(|e| format!("chownat {name}: {e}"))?;

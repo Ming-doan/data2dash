@@ -3,6 +3,7 @@
 use std::{
     fs::{self, DirBuilder, OpenOptions, Permissions},
     io,
+    ops::RangeInclusive,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
@@ -13,7 +14,9 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{
-    launcher::ids::{PROJECT_GID_MAX, PROJECT_GID_MIN},
+    launcher::ids::{
+        IdError, PROJECT_GID_MAX, PROJECT_GID_MIN, ResolvedIds, is_gid_used, read_host_used_gids,
+    },
     layout::DataLayout,
 };
 
@@ -37,22 +40,34 @@ pub enum ProjectError {
     Io { path: PathBuf, source: io::Error },
     #[error("project registry database operation failed")]
     Database,
-    #[error("project GID pool ({PROJECT_GID_MIN}..={PROJECT_GID_MAX}) is exhausted")]
-    GidPoolExhausted,
+    #[error("project GID pool ({min}..={max}) is exhausted")]
+    GidPoolExhausted { min: u32, max: u32 },
+    #[error("cannot resolve host identities: {0}")]
+    Identity(#[from] IdError),
     #[error("project directory helper {} failed: {message}", helper.display())]
     Helper { helper: PathBuf, message: String },
 }
 
-/// Maps project UUIDs to persistent Linux GIDs (`20000..=59999`) in `$D2D_DATA_DIR/state/projects.db`.
+/// Maps project UUIDs to persistent Linux GIDs in `$D2D_DATA_DIR/state/projects.db`.
 pub struct ProjectRegistry {
     layout: DataLayout,
     helper: Option<PathBuf>,
+    gid_min: u32,
+    gid_max: u32,
+    check_host_gids: bool,
     conn: Mutex<Connection>,
 }
 
 impl ProjectRegistry {
     /// Opens or initializes `projects.db` inside `layout.state_dir()`.
     pub fn open(layout: &DataLayout, helper: Option<PathBuf>) -> Result<Self, ProjectError> {
+        let (gid_min, gid_max, check_host_gids) = if helper.is_some() {
+            let ids = ResolvedIds::resolve()?;
+            (ids.project_gid_min, ids.project_gid_max, true)
+        } else {
+            (PROJECT_GID_MIN, PROJECT_GID_MAX, false)
+        };
+
         let state_dir = layout.state_dir();
         DirBuilder::new()
             .recursive(true)
@@ -96,13 +111,21 @@ impl ProjectRegistry {
         Ok(Self {
             layout: layout.clone(),
             helper,
+            gid_min,
+            gid_max,
+            check_host_gids,
             conn: Mutex::new(conn),
         })
     }
 
     /// Idempotently allocates a persistent GID for `project_id` and prepares `data/` + `work/`.
     pub fn ensure(&self, project_id: Uuid) -> Result<ProjectDir, ProjectError> {
-        let gid = self.allocate_gid(project_id, PROJECT_GID_MAX)?;
+        let used = if self.check_host_gids {
+            read_host_used_gids()?
+        } else {
+            Vec::new()
+        };
+        let gid = self.allocate_gid(project_id, self.gid_min, self.gid_max, &used)?;
         self.prepare_dirs(project_id, gid)?;
         Ok(self.project_dir(project_id, gid))
     }
@@ -133,7 +156,13 @@ impl ProjectRegistry {
         }
     }
 
-    fn allocate_gid(&self, project_id: Uuid, max_gid: u32) -> Result<u32, ProjectError> {
+    fn allocate_gid(
+        &self,
+        project_id: Uuid,
+        min_gid: u32,
+        max_gid: u32,
+        used_gids: &[RangeInclusive<u32>],
+    ) -> Result<u32, ProjectError> {
         let id_str = project_id.to_string();
         let mut conn = self.conn.lock().map_err(|_| ProjectError::Database)?;
         let tx = conn
@@ -155,18 +184,18 @@ impl ProjectRegistry {
         let max_existing: Option<u32> = tx
             .query_row("SELECT MAX(gid) FROM projects", [], |row| row.get(0))
             .map_err(|_| ProjectError::Database)?;
-        let next = match max_existing {
-            None => PROJECT_GID_MIN,
-            Some(max) => {
-                let candidate = max.saturating_add(1);
-                if candidate > max_gid {
-                    return Err(ProjectError::GidPoolExhausted);
-                }
-                candidate
-            }
+        let mut next = match max_existing {
+            None => min_gid,
+            Some(max) => max.max(min_gid.saturating_sub(1)).saturating_add(1),
         };
+        while next <= max_gid && is_gid_used(next, used_gids) {
+            next = next.saturating_add(1);
+        }
         if next > max_gid {
-            return Err(ProjectError::GidPoolExhausted);
+            return Err(ProjectError::GidPoolExhausted {
+                min: min_gid,
+                max: max_gid,
+            });
         }
 
         tx.execute(
@@ -321,11 +350,31 @@ mod tests {
         let registry = ProjectRegistry::open(&layout, None).unwrap();
 
         let p1 = Uuid::now_v7();
-        let gid = registry.allocate_gid(p1, PROJECT_GID_MIN).unwrap();
+        let gid = registry
+            .allocate_gid(p1, PROJECT_GID_MIN, PROJECT_GID_MIN, &[])
+            .unwrap();
         assert_eq!(gid, PROJECT_GID_MIN);
 
         let p2 = Uuid::now_v7();
-        let err = registry.allocate_gid(p2, PROJECT_GID_MIN).unwrap_err();
-        assert!(matches!(err, ProjectError::GidPoolExhausted));
+        let err = registry
+            .allocate_gid(p2, PROJECT_GID_MIN, PROJECT_GID_MIN, &[])
+            .unwrap_err();
+        assert!(matches!(err, ProjectError::GidPoolExhausted { .. }));
+    }
+
+    #[test]
+    fn skips_host_used_gids_and_subgid_ranges() {
+        let dir = TempDir::new();
+        let layout = DataLayout::init(&dir.0, None).unwrap();
+        let registry = ProjectRegistry::open(&layout, None).unwrap();
+
+        let used = vec![65536..=65536, 65538..=65540];
+        let p1 = Uuid::now_v7();
+        let p2 = Uuid::now_v7();
+
+        let g1 = registry.allocate_gid(p1, 65536, 65550, &used).unwrap();
+        let g2 = registry.allocate_gid(p2, 65536, 65550, &used).unwrap();
+        assert_eq!(g1, 65537);
+        assert_eq!(g2, 65541);
     }
 }

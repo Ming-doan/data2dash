@@ -22,10 +22,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use self::{
-    ids::{
-        AGENT_GID, AGENT_UID, PROJECT_GID_MAX, PROJECT_GID_MIN, SANDBOX_UID, SCRIPT_SLOTS,
-        SCRIPT_UID_MIN, is_env_key_allowed,
-    },
+    ids::{IdError, ResolvedIds, is_env_key_allowed},
     spec::{EXEC_SPEC_ENV, ExecRequest, FsLock, LaunchSpec, ResourceLimits, Role},
 };
 use crate::layout::DataLayout;
@@ -45,10 +42,12 @@ pub enum UserSwitch {
 pub enum LaunchError {
     #[error("environment variable {0:?} is not allowed for child processes")]
     InvalidEnvKey(String),
-    #[error("project GID {0} is outside {PROJECT_GID_MIN}..={PROJECT_GID_MAX}")]
-    InvalidProjectGid(u32),
-    #[error("script slot {0} is outside 0..{SCRIPT_SLOTS}")]
+    #[error("project GID {0} is outside {1}..={2}")]
+    InvalidProjectGid(u32, u32, u32),
+    #[error("script slot {0} is outside 0..{slot_count}", slot_count = ids::SCRIPT_SLOTS)]
     InvalidScriptSlot(u8),
+    #[error("cannot resolve Data2Dash system identities: {0}")]
+    Identity(#[from] IdError),
     #[error("cannot locate data2dash-exec helper binary")]
     MissingHelper,
     #[error("cannot start or manage child process: {0}")]
@@ -231,6 +230,13 @@ impl Launcher {
         }
     }
 
+    fn resolved_ids(&self) -> Result<ResolvedIds, LaunchError> {
+        match &self.user_switch {
+            UserSwitch::Helper(_) => Ok(ResolvedIds::resolve()?),
+            UserSwitch::CurrentUser => Ok(ResolvedIds::container_defaults()),
+        }
+    }
+
     fn build_request(&self, spec: LaunchSpec) -> Result<ExecRequest, LaunchError> {
         for (key, _) in &spec.env {
             if !is_env_key_allowed(key) {
@@ -238,10 +244,11 @@ impl Launcher {
             }
         }
 
+        let ids = self.resolved_ids()?;
         let (uid, gid, umask, default_home, default_tmp, default_path) = match &spec.role {
             Role::Agent => (
-                AGENT_UID,
-                AGENT_GID,
+                ids.agent_uid,
+                ids.agent_gid,
                 0o077,
                 self.layout.agent_home_dir(),
                 self.layout.agent_tmp_dir(),
@@ -254,8 +261,12 @@ impl Launcher {
                 project_id,
                 project_gid,
             } => {
-                if !(*project_gid >= PROJECT_GID_MIN && *project_gid <= PROJECT_GID_MAX) {
-                    return Err(LaunchError::InvalidProjectGid(*project_gid));
+                if !ids.is_valid_project_gid(*project_gid) {
+                    return Err(LaunchError::InvalidProjectGid(
+                        *project_gid,
+                        ids.project_gid_min,
+                        ids.project_gid_max,
+                    ));
                 }
                 let work_dir = self
                     .layout
@@ -263,7 +274,7 @@ impl Launcher {
                     .join(project_id.to_string())
                     .join("work");
                 (
-                    SANDBOX_UID,
+                    ids.sandbox_uid,
                     *project_gid,
                     0o027,
                     work_dir.clone(),
@@ -272,13 +283,12 @@ impl Launcher {
                 )
             }
             Role::ScriptSandbox { slot } => {
-                if usize::from(*slot) >= SCRIPT_SLOTS {
-                    return Err(LaunchError::InvalidScriptSlot(*slot));
-                }
-                let uid = SCRIPT_UID_MIN + u32::from(*slot);
+                let (uid, gid) = ids
+                    .script_slot(*slot)
+                    .ok_or(LaunchError::InvalidScriptSlot(*slot))?;
                 (
                     uid,
-                    uid,
+                    gid,
                     0o077,
                     PathBuf::new(),
                     PathBuf::from("/dev/null/tmp"),
@@ -445,6 +455,14 @@ fn find_current_user_helper() -> Option<PathBuf> {
             }
         }
     }
-    let system = PathBuf::from("/usr/local/libexec/data2dash-exec");
-    system.is_file().then_some(system)
+    for candidate in [
+        "/usr/libexec/data2dash/data2dash-exec",
+        "/usr/local/libexec/data2dash-exec",
+    ] {
+        let path = PathBuf::from(candidate);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
 }

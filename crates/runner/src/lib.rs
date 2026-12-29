@@ -12,6 +12,7 @@ pub mod identity;
 pub mod launcher;
 pub mod layout;
 pub mod logging;
+pub mod migrate;
 pub mod net;
 pub mod projects;
 pub mod scripts;
