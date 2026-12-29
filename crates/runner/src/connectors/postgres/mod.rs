@@ -9,9 +9,9 @@ pub mod warnings;
 use std::time::{Duration, Instant};
 
 use data2dash_protocol::sources::{
-    CatalogHierarchy, ConnectorCategory, ConnectorDescriptor, ConnectorErrorCode, ConnectorPreset,
-    FieldGroup, FieldKind, FieldSpec, FieldValidation, SelectOption, SourceWarning, SqlDialect,
-    TestSourceAnswer, WarningCode, WarningSeverity,
+    CatalogHierarchy, ConnectionUrlSpec, ConnectorCategory, ConnectorDescriptor,
+    ConnectorErrorCode, ConnectorPreset, FieldGroup, FieldKind, FieldSpec, FieldValidation,
+    SelectOption, SourceWarning, SqlDialect, TestSourceAnswer, WarningCode, WarningSeverity,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -401,6 +401,12 @@ impl Connector for PostgresConnector {
                     }),
                 },
             ],
+            connection_url: Some(ConnectionUrlSpec {
+                schemes: vec!["postgres".to_owned(), "postgresql".to_owned()],
+                field: None,
+            }),
+            file_input: None,
+            read_only_sql: Some(READ_ONLY_ROLE_SQL.to_owned()),
         }
     }
 

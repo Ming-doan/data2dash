@@ -8,6 +8,9 @@ const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const repoRoot = resolve(webRoot, '../..')
 const srcRoot = join(webRoot, 'src')
 const serverSrcRoot = join(repoRoot, 'crates/server/src')
+// The keys of the forms of the connectors. A test of the runner keeps the list complete.
+const connectorKeyList = join(srcRoot, 'features/sources/i18n/connector-keys.json')
+const runnerSrcRoots = ['crates/runner/src', 'crates/worker/src'].map((dir) => join(repoRoot, dir))
 
 function collectLeafEntries(value, prefix = '', entries = new Map()) {
   if (typeof value === 'string') {
@@ -190,6 +193,26 @@ export function collectServerErrorCodes(dir = serverSrcRoot) {
   return codes
 }
 
+/** Text keys that the runner or the worker write out, such as warnings and hints of errors. */
+export function extractConnectorKeys(content) {
+  return [...content.matchAll(/"((?:connectors|warnings)\.[a-z0-9_.]+)"/g)].map((match) => match[1])
+}
+
+function collectConnectorKeys() {
+  const keys = new Set(JSON.parse(readFileSync(connectorKeyList, 'utf8')))
+  for (const dir of runnerSrcRoots) {
+    // The connector in memory is only for tests.
+    for (const filePath of walkFiles(dir, (name) => name.endsWith('.rs') && name !== 'memory.rs')) {
+      for (const key of extractConnectorKeys(readFileSync(filePath, 'utf8'))) keys.add(key)
+    }
+  }
+  // Every warning also says what to do.
+  for (const key of [...keys]) {
+    if (/(^|\.)warnings\./.test(key)) keys.add(`${key}_action`)
+  }
+  return keys
+}
+
 async function main() {
   const errors = []
   const { en, vi } = await loadDictionaries()
@@ -226,6 +249,11 @@ async function main() {
     (name) => /\.(ts|tsx)$/.test(name) && !/\.test\.(ts|tsx)$/.test(name) && name !== 'schema.d.ts',
   )
   const { used, dynamicCalls, hardcodedJsx } = collectSourceUsage(sourceFiles)
+
+  // These are looked up by the key that the runner names.
+  for (const key of collectConnectorKeys()) {
+    used.add(key)
+  }
 
   for (const location of dynamicCalls) {
     errors.push(`Dynamic translation key is not allowed at ${location}`)

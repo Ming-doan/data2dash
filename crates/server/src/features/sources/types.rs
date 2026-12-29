@@ -2,10 +2,11 @@ use std::fmt;
 
 use axum::http::StatusCode;
 use data2dash_protocol::sources::{
-    CatalogHierarchy, ConnectorCategory, ConnectorDescriptor, ConnectorErrorCode,
-    ConnectorErrorDetail, ConnectorPreset, ErrorPosition, FieldGroup, FieldKind, FieldSpec,
-    FieldValidation, ImportFileEntry, InvalidSealedSecret, ListImportFilesAnswer, SealedSecret,
-    SelectOption, SourceWarning, SqlDialect, TestSourceAnswer, WarningCode, WarningSeverity,
+    CatalogHierarchy, ConnectionUrlSpec, ConnectorCategory, ConnectorDescriptor,
+    ConnectorErrorCode, ConnectorErrorDetail, ConnectorPreset, ErrorPosition, FieldGroup,
+    FieldKind, FieldSpec, FieldValidation, FileInputSpec, ImportFileEntry, InvalidSealedSecret,
+    ListImportFilesAnswer, SealedSecret, SelectOption, SourceWarning, SqlDialect, TestSourceAnswer,
+    WarningCode, WarningSeverity,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -263,6 +264,45 @@ impl From<ConnectorPreset> for ConnectorPresetDto {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct ConnectionUrlSpecDto {
+    pub schemes: Vec<String>,
+    /// A field that takes such a URL. The browser fills the other fields from it and does not
+    /// send it.
+    #[schema(required)]
+    pub field: Option<String>,
+}
+
+impl From<ConnectionUrlSpec> for ConnectionUrlSpecDto {
+    fn from(value: ConnectionUrlSpec) -> Self {
+        Self {
+            schemes: value.schemes,
+            field: value.field,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct FileInputSpecDto {
+    /// Endings of the file names, without the dot.
+    pub extensions: Vec<String>,
+    /// The upload is previewed and converted into tables before a source can use it.
+    pub tables: bool,
+    /// A field that takes a path in the import folder of the runner, instead of an upload.
+    #[schema(required)]
+    pub import_field: Option<String>,
+}
+
+impl From<FileInputSpec> for FileInputSpecDto {
+    fn from(value: FileInputSpec) -> Self {
+        Self {
+            extensions: value.extensions,
+            tables: value.tables,
+            import_field: value.import_field,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct ConnectorDescriptorDto {
     pub kind: String,
     pub display_name_key: String,
@@ -275,6 +315,12 @@ pub struct ConnectorDescriptorDto {
     pub supports_query: bool,
     pub fields: Vec<FieldSpecDto>,
     pub presets: Vec<ConnectorPresetDto>,
+    #[schema(required)]
+    pub connection_url: Option<ConnectionUrlSpecDto>,
+    #[schema(required)]
+    pub file_input: Option<FileInputSpecDto>,
+    #[schema(required)]
+    pub read_only_sql: Option<String>,
 }
 
 impl From<ConnectorDescriptor> for ConnectorDescriptorDto {
@@ -290,6 +336,9 @@ impl From<ConnectorDescriptor> for ConnectorDescriptorDto {
             supports_query: value.supports_query,
             fields: value.fields.into_iter().map(Into::into).collect(),
             presets: value.presets.into_iter().map(Into::into).collect(),
+            connection_url: value.connection_url.map(Into::into),
+            file_input: value.file_input.map(Into::into),
+            read_only_sql: value.read_only_sql,
         }
     }
 }

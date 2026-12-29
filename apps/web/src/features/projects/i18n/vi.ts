@@ -64,12 +64,5 @@ export const projectsVi: MatchDictionary<typeof projectsEn> = {
       sourcesTitle: 'Nguồn dữ liệu và bảng điều khiển',
       sourcesBody: 'Kết nối, truy vấn và bảng điều khiển sẽ xuất hiện tại đây.',
     },
-    sources: {
-      title: 'Nguồn dữ liệu',
-      subtitle: 'Quản lý kết nối dữ liệu cho {{ name }}.',
-      emptyTitle: 'Chưa có nguồn dữ liệu',
-      emptyDescription: 'Kết nối cơ sở dữ liệu và tệp tin sẽ được thêm ở Giai đoạn 2.',
-      projectSettings: 'Cài đặt dự án',
-    },
   },
 }

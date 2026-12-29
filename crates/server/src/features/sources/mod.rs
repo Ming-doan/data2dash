@@ -5,6 +5,7 @@ mod deletions;
 mod discovery;
 mod queries;
 mod routes;
+mod selection;
 mod types;
 
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -31,6 +32,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(routes::test_saved_source))
         .routes(routes!(routes::refresh_source))
+        .routes(routes!(selection::get_selection, selection::put_selection))
         .routes(routes!(routes::list_schemas))
         .routes(routes!(routes::list_tables))
         .routes(routes!(routes::list_columns))

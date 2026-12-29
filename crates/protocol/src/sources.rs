@@ -188,6 +188,29 @@ pub struct ConnectorPreset {
     pub defaults: Value,
 }
 
+/// The source can be filled in from a URL such as `postgres://user@host:5432/database`. The
+/// browser reads it into the fields `host`, `port`, `database`, `username`, `tls_mode` and the
+/// secret `password`, so that a password in it never leaves the browser in clear text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionUrlSpec {
+    pub schemes: Vec<String>,
+    /// A declared field that takes such a URL. The browser does not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+}
+
+/// What the browser has to know about the field of kind `file_path`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileInputSpec {
+    /// Endings of the file names, without the dot.
+    pub extensions: Vec<String>,
+    /// The upload is previewed and converted into tables before a source can use it.
+    pub tables: bool,
+    /// A field that takes a path in the import folder of the runner, instead of an upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_field: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorDescriptor {
     pub kind: String,
@@ -202,6 +225,13 @@ pub struct ConnectorDescriptor {
     pub fields: Vec<FieldSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub presets: Vec<ConnectorPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_url: Option<ConnectionUrlSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_input: Option<FileInputSpec>,
+    /// SQL that creates a login which can only read, ready to copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_sql: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

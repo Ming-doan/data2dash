@@ -8,8 +8,8 @@ use data2dash_protocol::{
     sources::{
         CanonicalType, CheckSourceConfig, ConnectorCategory, ConnectorDescriptor,
         ConnectorErrorCode, DeleteSourceSecret, DiscoverSource, DiscoverSummary, DiscoveredTable,
-        FieldGroup, FieldKind, FieldSpec, ListConnectors, PutSourceSecret, SealedSecret,
-        SourceWarning, TestSource, TestSourceAnswer, secret_aad,
+        FieldGroup, FieldKind, FieldSpec, FileInputSpec, ListConnectors, PutSourceSecret,
+        SealedSecret, SourceWarning, TestSource, TestSourceAnswer, secret_aad,
     },
     transport::Transport,
 };
@@ -270,6 +270,11 @@ fn file_form(descriptor: &mut ConnectorDescriptor) {
     };
     descriptor.category = ConnectorCategory::File;
     descriptor.fields = vec![path];
+    descriptor.file_input = Some(FileInputSpec {
+        extensions: vec!["csv".to_owned()],
+        tables: false,
+        import_field: None,
+    });
 }
 
 #[tokio::test]

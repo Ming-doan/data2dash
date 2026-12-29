@@ -11,8 +11,8 @@ mod tests;
 use std::time::{Duration, Instant};
 
 use data2dash_protocol::sources::{
-    CatalogHierarchy, ConnectorCategory, ConnectorDescriptor, ConnectorPreset, DiscoverSummary,
-    SourceWarning, SqlDialect, TestSourceAnswer,
+    CatalogHierarchy, ConnectionUrlSpec, ConnectorCategory, ConnectorDescriptor, ConnectorPreset,
+    DiscoverSummary, SourceWarning, SqlDialect, TestSourceAnswer,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -72,6 +72,12 @@ impl Connector for MysqlConnector {
                     "port": 3306
                 }),
             }],
+            connection_url: Some(ConnectionUrlSpec {
+                schemes: vec!["mysql".to_owned(), "mariadb".to_owned()],
+                field: Some("connection_url".to_owned()),
+            }),
+            file_input: None,
+            read_only_sql: Some(READ_ONLY_USER_SQL.to_owned()),
         }
     }
 

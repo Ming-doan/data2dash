@@ -98,7 +98,7 @@ export function Sidebar(props: SidebarProps) {
 
   const sourcesActive = createMemo(() => {
     const id = activeProjectId()
-    return id ? props.pathname === `/projects/${id}/sources` : false
+    return id ? /^\/projects\/[^/]+\/sources(\/|$)/.test(props.pathname) : false
   })
 
   const settingsHref = createMemo(() => {

@@ -177,22 +177,6 @@ fn local_host_rule_and_tls_validation() {
     assert!(pg.static_warnings(&with_tls).is_empty());
 }
 
-#[test]
-fn read_only_role_sql_matches_the_web_snippet() {
-    let web = include_str!("../../../apps/web/src/features/sources/postgresSetup.ts");
-    let (_, list) = web
-        .split_once("POSTGRES_READ_ONLY_ROLE_SQL = [")
-        .expect("web snippet");
-    let lines: Vec<&str> = list
-        .lines()
-        .map(str::trim)
-        .take_while(|line| !line.starts_with(']'))
-        .filter(|line| !line.is_empty())
-        .map(|line| line.trim_end_matches(',').trim_matches(['\'', '"']))
-        .collect();
-    assert_eq!(lines.join("\n"), READ_ONLY_ROLE_SQL);
-}
-
 #[tokio::test]
 async fn resolve_host_refuses_non_loopback_when_loopback_required() {
     let err = resolve_host("192.0.2.1", 5432, true)
