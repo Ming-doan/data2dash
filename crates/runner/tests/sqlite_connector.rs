@@ -1338,3 +1338,77 @@ async fn a_view_that_makes_huge_texts_ends_with_a_clear_error() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn real_values_round_trip_bit_exact_through_stream() {
+    let harness = Harness::new();
+    let project_id = Uuid::now_v7();
+    let mut expected: Vec<f64> = vec![
+        42.666502702759324,
+        0.1,
+        -0.1,
+        1e-308,
+        1.7976931348623157e308,
+        5e-324,
+        std::f64::consts::PI,
+    ];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    for _ in 0..2000 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let value = f64::from_bits(state);
+        if value.is_finite() {
+            expected.push(value);
+        }
+    }
+
+    {
+        let conn = Connection::open(harness.import_dir.join("floats.sqlite")).unwrap();
+        conn.execute_batch("CREATE TABLE floats(i INTEGER PRIMARY KEY, v REAL NOT NULL);")
+            .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        let mut stmt = tx
+            .prepare("INSERT INTO floats(i, v) VALUES (?1, ?2)")
+            .unwrap();
+        for (idx, val) in expected.iter().enumerate() {
+            stmt.execute(rusqlite::params![idx as i64, *val]).unwrap();
+        }
+        drop(stmt);
+        tx.commit().unwrap();
+    }
+
+    let config = json!({ "path": "floats.sqlite" });
+    let secrets = SecretMap::default();
+    let context = ctx(project_id, None, &config, &secrets);
+    let mut sink = QueryCollectSink::new(ResultLimits {
+        max_rows: 5_000,
+        ..ResultLimits::default()
+    });
+    harness
+        .connector
+        .query(
+            &context,
+            &QueryRequest {
+                sql: "SELECT v FROM floats ORDER BY i".to_owned(),
+                params: Vec::new(),
+                timeout: DEFAULT_QUERY_TIMEOUT,
+            },
+            &mut sink,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(sink.rows.len(), expected.len());
+    for (idx, (row, orig)) in sink.rows.iter().zip(expected.iter()).enumerate() {
+        let got = match row[0] {
+            CellValue::Float64(v) => v,
+            ref other => panic!("row {idx}: expected Float64, got {other:?}"),
+        };
+        assert_eq!(
+            got.to_bits(),
+            orig.to_bits(),
+            "row {idx}: {orig:?} != {got:?}"
+        );
+    }
+}
