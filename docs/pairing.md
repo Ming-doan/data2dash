@@ -97,16 +97,28 @@ The sealing key is an X25519 key for HPKE. Before the browser uses it:
 2. Show the fingerprint of the two keys that are really used, calculated in the browser.
 3. Expect that HPKE fails. The server does not check whether a runner signed a sealing key that is useless, such as one with only zeros.
 
+The content is JSON, with the passwords and the settings that decide where they go:
+
+```json
+{
+  "secrets": { "password": "…" },
+  "destination": { "host": "db.example.com", "port": 5432, "tls_mode": "require" }
+}
+```
+
+The project and the kind of connector are part of the additional data of the encryption. The runner refuses the passwords for any other project, kind or destination, see [Where a password may go](connectors.md#where-a-password-may-go).
+
 ## What is stored
 
-| Where                              | What                                                                                  |
-| ---------------------------------- | ------------------------------------------------------------------------------------- |
-| Server, table `runners`            | Account, name, public keys, SHA-256 of the newest code, times, version of the program |
-| Server, in memory                  | Counted attempts, open connections                                                    |
-| Runner, `identity.json`, mode 0600 | Both private keys and the fingerprint                                                 |
-| Runner, `runner.json`, mode 0600   | The ID from the pairing and the fingerprint                                           |
+| Where                              | What                                                                                              |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Server, table `runners`            | Account, name, public keys, SHA-256 of the newest code, times, version of the program             |
+| Server, in memory                  | Counted attempts, open connections                                                                |
+| Runner, `identity.json`, mode 0600 | Both private keys and the fingerprint                                                             |
+| Runner, `runner.json`, mode 0600   | The ID from the pairing and the fingerprint                                                       |
+| Runner, `secrets.db`, encrypted    | Passwords of sources, each with its project, kind and destination, and the IDs of deleted sources |
 
-Both files are written once: to a draft, then to the disk, and only then they get their name. An existing file is never replaced, so the folder must be on a file system with hard links. The fingerprint in the files shows damage. A backup of the folder is as good as the runner itself, so keep it safe.
+Both JSON files are written once: to a draft, then to the disk, and only then they get their name. An existing file is never replaced, so the folder must be on a file system with hard links. The fingerprint in the files shows damage. A backup of the folder is as good as the runner itself, so keep it safe.
 
 A runner that is killed while it writes can leave a draft, with a private key in it. The next start removes it, but only when the real file is there. Then no draft can become that file any more.
 

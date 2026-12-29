@@ -40,6 +40,10 @@ The types go in `crates/protocol/src/<feature>.rs`, the handler in `crates/runne
 - Events for open browsers: `state.live.publish(account_id, &event)`. Keep them small.
 - Check that the user may use the runner before you call it.
 
+## Add a connector
+
+The rules are in [docs/connectors.md](docs/connectors.md). Declare every setting, mark the fields that decide where a password goes with `destination`, and pass the shared suite.
+
 ## Web pages and the Content-Security-Policy
 
 No inline scripts and no scripts from other sites. A script that must run before first paint, such as the theme, is a file in `apps/web/public` that `index.html` loads in `<head>`, for example `<script src="/theme.js"></script>`.

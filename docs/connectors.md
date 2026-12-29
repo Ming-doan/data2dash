@@ -1,0 +1,87 @@
+# Connectors
+
+A connector is the code in the runner for one kind of source, such as a database or a file. The rest of the app knows only the trait `Connector` in `crates/runner/src/connectors/mod.rs`, so a new connector changes nothing there.
+
+## Add a connector
+
+1. Write a type that implements `Connector`, in a folder of its own in `crates/runner/src/connectors/`.
+2. Declare **every** setting in `descriptor()`. The runner refuses settings that are not declared, because a password in an unknown field would reach the database of the server.
+3. Mark passwords with `secret` and the fields that decide where they go with `destination`. See [Where a password may go](#where-a-password-may-go).
+4. Register it in `crates/runner/src/main.rs`.
+5. Add a test that calls `run_conformance_suite` with a `ConformanceFixture`. Every connector must pass it.
+
+An error message never contains a password, a token or a value from a row.
+
+## Where a password may go
+
+The browser encrypts a password for the runner. But the server chooses the settings of each request, and it is not trusted to choose where the password goes. So the browser seals the password **together with its destination**, and the runner stores both.
+
+The runner uses a stored password only when all of these are the same as when it was entered:
+
+- the source,
+- the project,
+- the kind of connector,
+- every field with `destination`, with the same value and the same JSON type. A field that is left out is not the same as a field with its default value.
+
+Otherwise it answers `source_secret_required`, connects to nothing, and the user has to enter the password again. This holds for a test, a discovery and a change of the settings. The same check is made for a sealed password that was not stored yet.
+
+The runner takes the list of fields from its own connector, not from the server. When the server shows other fields to the browser, the destinations differ and the runner refuses the password.
+
+### Which fields are a destination
+
+| Field                                                                                   | `destination` |
+| --------------------------------------------------------------------------------------- | ------------- |
+| Host, port, socket, URL, proxy                                                          | yes           |
+| TLS mode, CA certificate, expected name of the server                                   | yes           |
+| Name of the database, because a proxy in front of databases can choose the server by it | yes           |
+| Free options that are passed on to the driver                                           | yes           |
+| Schemas to show, time limits, texts                                                     | no            |
+| User name                                                                               | no            |
+
+The suite requires it for every field without a secret in the groups `Connection` and `Tls`, when the connector has a secret field. Mark a field in another group yourself when the driver could send the password somewhere else because of it.
+
+A connector without a secret field, such as a file, needs no destination.
+
+Code in the runner reads passwords only with `SourceSecrets::load`, which makes the check.
+
+### What this does not stop
+
+- A web app that was changed by the operator of the platform. See [What the fingerprint protects against](pairing.md#what-the-fingerprint-protects-against).
+- An old envelope that the server kept. It can store an old password again, but only for the same project, kind and destination.
+
+## Deleting a password
+
+When a source is deleted, the server queues the deletion of its password in the same transaction. The queue is worked off at once, or when the runner connects again.
+
+When the answer to a new password is missing, it is not known whether the runner has stored it. The server then deletes the new source in the same way. The runner remembers the IDs of deleted sources and refuses a password that arrives late.
+
+## The catalog
+
+`discover` pushes one table after the other. The rules are in `crates/protocol/src/catalog.rs`. The runner checks them while it sends, and the server checks them again.
+
+- Tables have different names in their schema. Columns and foreign keys have different names in their table. No name is empty.
+- When the source has no such names, the connector makes them up. Foreign keys in SQLite have no names, and headers in CSV and Excel files can repeat. The same source must give the same names each time, because descriptions of the user belong to names.
+- A foreign key has as many columns on one side as on the other.
+- No text contains the character NUL.
+
+| What                        | Limit       |
+| --------------------------- | ----------- |
+| One table as a line of JSON | 4 MiB       |
+| All tables of a discovery   | 64 MiB      |
+| Tables                      | 20,000      |
+| Columns                     | 500,000     |
+| Foreign keys                | 100,000     |
+| One name                    | 1,024 bytes |
+
+Over a limit the discovery ends with `catalog_too_large`, and other broken rules give `invalid_catalog`. The old catalog stays.
+
+## The suite
+
+The descriptor decides what the fixture must contain:
+
+- **With a secret field**, `bad_credentials` is required. The source must refuse them, and the answer must not contain them.
+- **Without a secret field**, `bad_credentials` must be `None`.
+- A connector for PostgreSQL or MySQL must have a secret field, so it cannot leave out this check.
+- `project_dir` is the folder of the project, for a connector that reads files from it. `ProjectRegistry::ensure` makes one for a test.
+
+All other checks are the same for every connector: the form, the catalog, pages of a preview, limits, bound parameters, no writing, and a prompt stop.
