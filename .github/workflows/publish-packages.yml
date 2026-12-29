@@ -1,0 +1,151 @@
+name: Publish native Linux packages
+
+# Builds glibc-2.35-compatible .deb and .rpm packages for amd64 and arm64, verifies them in
+# throwaway Debian, Ubuntu, and Fedora containers, and creates SHA256SUMS + build provenance.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Package version without leading v (e.g. 0.1.0)
+        type: string
+        required: true
+      attest:
+        description: Attest package provenance with actions/attest-build-provenance
+        type: boolean
+        required: true
+    outputs:
+      artifact:
+        description: Name of the combined artifact containing .deb, .rpm, and SHA256SUMS
+        value: runner-packages
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build packages (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            rpm_arch: x86_64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            rpm_arch: aarch64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build .deb and .rpm packages
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: packaging/linux/Dockerfile.build
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            CARGO_BUILD_JOBS=2
+            PKG_VERSION=${{ inputs.version }}
+          outputs: type=local,dest=${{ runner.temp }}/packages
+          cache-from: type=gha,scope=pkg-${{ matrix.arch }}
+          cache-to: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=pkg-{0}', matrix.arch) || '' }}
+
+      - name: Smoke-test packages in Debian, Ubuntu, and Fedora containers
+        env:
+          PKG_DIR: ${{ runner.temp }}/packages
+          DEB_ARCH: ${{ matrix.arch }}
+          RPM_ARCH: ${{ matrix.rpm_arch }}
+        run: |
+          set -euo pipefail
+          deb_file=$(ls "$PKG_DIR"/data2dash-runner_*_"${DEB_ARCH}".deb)
+          rpm_file=$(ls "$PKG_DIR"/data2dash-runner-*-1."${RPM_ARCH}".rpm)
+
+          for img in debian:bookworm-slim debian:trixie-slim ubuntu:24.04; do
+            docker run --rm --memory 1g --memory-swap 1g \
+              -v "$deb_file:/pkg.deb:ro" \
+              "$img" sh -ec '
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get update -qq
+                apt-get install -y -qq --no-install-recommends systemd util-linux ca-certificates tar gzip libcap2-bin libstdc++6
+                dpkg -i /pkg.deb
+                id data2dash && id data2dash-agent && id data2dash-sandbox && id data2dash-script-0 && id data2dash-script-3
+                test "$(stat -c "%a" /usr/libexec/data2dash/deno)" = "711"
+                getcap /usr/libexec/data2dash/data2dash-exec | grep -q cap_setuid
+                /usr/bin/data2dash --help >/dev/null
+                /usr/libexec/data2dash/data2dash-runner wizard --help >/dev/null
+                /usr/libexec/data2dash/deno --version >/dev/null
+              '
+          done
+
+          docker run --rm --memory 1g --memory-swap 1g \
+            -v "$rpm_file:/pkg.rpm:ro" \
+            fedora:42 sh -ec '
+              dnf install -y -q systemd util-linux ca-certificates tar gzip libcap libstdc++
+              rpm -ivh /pkg.rpm
+              id data2dash && id data2dash-agent && id data2dash-sandbox && id data2dash-script-0 && id data2dash-script-3
+              test "$(stat -c "%a" /usr/libexec/data2dash/deno)" = "711"
+              getcap /usr/libexec/data2dash/data2dash-exec | grep -q cap_setuid
+              /usr/bin/data2dash --help >/dev/null
+              /usr/libexec/data2dash/data2dash-runner wizard --help >/dev/null
+              /usr/libexec/data2dash/deno --version >/dev/null
+            '
+
+      - name: Upload architecture packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runner-packages-${{ matrix.arch }}
+          path: ${{ runner.temp }}/packages/*
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  finalize:
+    name: Checksums and provenance
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download architecture packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/dist
+          pattern: runner-packages-*
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/dist"
+          LC_ALL=C sha256sum *.deb *.rpm > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum --check SHA256SUMS
+
+      - name: Attest package provenance
+        if: inputs.attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/dist/*
+
+      - name: Upload combined packages and SHA256SUMS
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runner-packages
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true

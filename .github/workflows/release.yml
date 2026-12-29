@@ -30,6 +30,8 @@ jobs:
     outputs:
       owner: ${{ steps.meta.outputs.owner }}
       push: ${{ steps.meta.outputs.push }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Validate release target and publish mode
         id: meta
@@ -45,15 +47,18 @@ jobs:
 
           is_main=false
           is_tag=false
+          pkg_version="0.0.0"
           if [ "$REF" = "refs/heads/main" ]; then
             is_main=true
-          elif [[ "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          elif [[ "$REF" =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
             is_tag=true
+            pkg_version="${BASH_REMATCH[1]}"
           elif [[ "$REF" == refs/tags/* ]]; then
             echo "Invalid release tag '$REF': expected vX.Y.Z or vX.Y.Z-prerelease." >&2
             exit 1
           fi
           echo "is_tag=${is_tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${pkg_version}" >> "$GITHUB_OUTPUT"
 
           if [ "$EVENT_NAME" = "push" ] || [ "$DRY_RUN" = "false" ]; then
             if [ "$is_main" != "true" ] && [ "$is_tag" != "true" ]; then
@@ -169,6 +174,18 @@ jobs:
           IMAGE: ghcr.io/${{ needs.prepare.outputs.owner }}/data2dash-runner@${{ needs.runner.outputs.digest }}
         run: docker run --rm "$IMAGE" wizard --help
 
+  packages:
+    name: Runner packages
+    needs: prepare
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/publish-packages.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      attest: ${{ needs.prepare.outputs.push == 'true' && needs.prepare.outputs.is_tag == 'true' }}
+
   server:
     name: Server image
     needs: [prepare, runner, runner-setup]
@@ -186,10 +203,12 @@ jobs:
       push: ${{ needs.prepare.outputs.push == 'true' }}
       build-args: |
         RUNNER_IMAGE=${{ needs.prepare.outputs.push == 'true' && format('ghcr.io/{0}/data2dash-runner@{1}', needs.prepare.outputs.owner, needs.runner.outputs.digest) || '' }}
+        RUNNER_PACKAGES_URL=${{ needs.prepare.outputs.push == 'true' && needs.prepare.outputs.is_tag == 'true' && format('https://github.com/{0}/releases/download/{1}', github.repository, github.ref_name) || '' }}
+        RUNNER_VERSION=${{ needs.prepare.outputs.push == 'true' && needs.prepare.outputs.is_tag == 'true' && needs.prepare.outputs.version || '' }}
 
   release:
     name: Create GitHub release
-    needs: [prepare, server]
+    needs: [prepare, packages, server]
     if: ${{ !failure() && !cancelled() && needs.prepare.outputs.push == 'true' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -201,7 +220,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Create release for tag
+      - name: Download runner packages and SHA256SUMS
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.packages.outputs.artifact }}
+          path: ${{ runner.temp }}/packages
+
+      - name: Create release for tag and upload packages
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -211,5 +236,7 @@ jobs:
             if [[ "$GITHUB_REF_NAME" == *-* ]]; then
               args+=(--prerelease)
             fi
-            gh release create "$GITHUB_REF_NAME" "${args[@]}"
+            gh release create "$GITHUB_REF_NAME" "${args[@]}" "${RUNNER_TEMP}/packages/"*
+          else
+            gh release upload "$GITHUB_REF_NAME" --clobber "${RUNNER_TEMP}/packages/"*
           fi

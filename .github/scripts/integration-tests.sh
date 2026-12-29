@@ -5,6 +5,7 @@ set -euo pipefail
 # ci.yml makes one job for each group.
 INTEGRATION_GROUPS=(
   "docker-isolation:docker_isolation"
+  "native-systemd:native_systemd_isolation"
   "databases:postgres_connector"
   "databases:mysql_connector"
   "databases:readonly_db"

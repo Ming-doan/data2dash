@@ -28,7 +28,13 @@ docker rm -f <container>
 docker volume rm <volume>
 ```
 
-Without Docker, stop the runner and delete the folder in `D2D_DATA_DIR`. This also removes everything else the runner stored.
+Without Docker, stop the runner and delete its data:
+
+```sh
+sudo data2dash stop --prune
+```
+
+Or stop the service and remove `/var/lib/data2dash`. This also removes everything else the runner stored.
 
 ## What the fingerprint protects against
 
