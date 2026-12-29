@@ -231,6 +231,29 @@ describe('the connection test', () => {
     expect((find('stepform-next') as HTMLButtonElement).disabled).toBe(true)
   })
 
+  it.each([
+    ['dns_failed', 'server name', 'Check the spelling.'],
+    ['network_unreachable', 'network and port', 'Check the server name and the port'],
+    ['tls_error', 'encryption (TLS)', 'Check that the server offers TLS'],
+    ['database_not_found', 'database', 'Check the name.'],
+    ['permission_denied', 'rights', 'Give it the right to connect and to read'],
+  ])('names the part and the fix of %s', async (code, part, fix) => {
+    server.answers['POST sources/test'] = () =>
+      json({
+        ok: false,
+        server_version: null,
+        latency_ms: null,
+        warnings: [],
+        error: { code, message: 'raw text of the server', hint_key: null, position: null },
+      })
+    await fillPostgres()
+    await next()
+    const failed = await until(() => find('test-failed'))
+    expect(failed.textContent).toContain(`The test failed: ${part}`)
+    expect(failed.textContent).toContain(fix)
+    expect(pageText()).not.toContain('raw text of the server')
+  })
+
   it('can be cancelled, and run again with the same sealed password', async () => {
     let hang = true
     server.answers['POST sources/test'] = (call) =>
