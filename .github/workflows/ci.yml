@@ -32,7 +32,7 @@ jobs:
       - name: Setup Rust toolchain and cache
         uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
-          cache-key: check
+          cache-key: check-coldrun
           # Only main saves: the caches of pull requests would fill the 10 GB of the repository.
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -79,7 +79,7 @@ jobs:
       - name: Setup Rust toolchain and cache
         uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
-          cache-key: test
+          cache-key: test-coldrun
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Setup pnpm
@@ -178,7 +178,7 @@ jobs:
         with:
           # The cache of the unit test job, which builds every test target. Its name there is
           # its key and its job ID. Only that job writes it.
-          cache-shared-key: test-test
+          cache-shared-key: test-coldrun-test
           cache-save-if: false
 
       # The real Claude Code of the minimum version, for the tests of the runner.
@@ -237,7 +237,7 @@ jobs:
       - name: Setup Rust toolchain and cache
         uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
-          cache-key: e2e
+          cache-key: e2e-coldrun
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Setup pnpm
@@ -328,8 +328,8 @@ jobs:
           push: false
           load: true
           tags: data2dash-${{ matrix.image }}:ci
-          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
-          cache-to: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope={0}-{1}', matrix.image, matrix.arch) || '' }}
+          cache-from: type=gha,scope=coldrun-${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=coldrun-{0}-{1}', matrix.image, matrix.arch) || '' }}
 
       - name: Verify runner image users, capabilities, and isolation
         if: matrix.image == 'runner'
