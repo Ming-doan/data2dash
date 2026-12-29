@@ -21,6 +21,20 @@ pub struct Login {
     pub model: Option<String>,
 }
 
+impl Login {
+    /// Enough to find the files of a sign-in. It cannot ask the AI service anything.
+    #[must_use]
+    pub fn without_key(method: AuthMethod, home: PathBuf) -> Self {
+        Self {
+            method,
+            home,
+            key: None,
+            provider_url: None,
+            model: None,
+        }
+    }
+}
+
 /// The program's own ID of a session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionId(pub String);

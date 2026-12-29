@@ -21,6 +21,7 @@ use data2dash_protocol::{
     },
 };
 use data2dash_runner::{
+    agents::{Agents, Chats, TurnLimits},
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
     connectors::{
@@ -152,6 +153,7 @@ async fn start_runner_with(
         source_secrets: Arc::new(SourceSecrets::new(secrets.clone())),
         projects,
         connectors: Arc::new(registry),
+        agents: agents(&layout),
     });
     let network = Network {
         proxy: ProxySettings::default(),
@@ -1429,4 +1431,11 @@ async fn a_runner_that_does_not_answer_does_not_hold_up_the_deletion(db: PgPool)
         .expect("the runner was asked");
     assert_eq!(count(&db, "users").await, 0);
     assert!(setup.server.state.runners.get(setup.runner_id).is_none());
+}
+
+/// No AI program: these tests are about data sources.
+fn agents(layout: &DataLayout) -> Arc<Agents> {
+    let chats = Chats::open(layout).unwrap();
+    let limits = TurnLimits::default();
+    Arc::new(Agents::new(layout.clone(), chats, limits, Vec::new()))
 }

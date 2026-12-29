@@ -19,7 +19,7 @@ pub use self::{
     adapter::{AgentAdapter, AgentEvent, Login, SessionId, ToolServer, Turn},
     chats::{ChatRow, Chats},
     error::AgentError,
-    probe::{Reply, ask},
+    probe::{Reply, ask, signed_in},
     turns::{Agents, RunningTurn, TurnLimits},
 };
 use crate::{
@@ -177,7 +177,7 @@ fn key_env(
     Ok(Some((name.to_owned(), Zeroizing::new(key.to_owned()))))
 }
 
-async fn run_as_agent(
+pub(crate) async fn run_as_agent(
     launcher: &Launcher,
     layout: &DataLayout,
     script: &str,

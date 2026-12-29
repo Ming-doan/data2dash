@@ -6,6 +6,10 @@ use std::{
 };
 
 use data2dash_runner::{
+    agents::{
+        Agents, Chats, TurnLimits,
+        claude::{ClaudeAdapter, ClaudeOptions},
+    },
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
     connectors::{ConnectorRegistry, source_secrets::SourceSecrets},
@@ -13,11 +17,12 @@ use data2dash_runner::{
     features::{self, FeatureContext},
     health::{HealthServer, HealthState, check_health},
     identity::IdentityFiles,
+    launcher::{Launcher, UserSwitch},
     layout::DataLayout,
     logging,
     projects::ProjectRegistry,
     secrets::SecretStore,
-    wizard::{self, Failure},
+    wizard::{self, Failure, config_store::AgentKind},
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
@@ -37,7 +42,14 @@ async fn main() -> ExitCode {
         let rest: Vec<String> = args.collect();
         if matches!(
             sub.as_str(),
-            "wizard" | "pair" | "setup" | "login" | "config" | "revoke"
+            "wizard"
+                | "pair"
+                | "setup"
+                | "login"
+                | "config"
+                | "revoke"
+                | "update-agent"
+                | "agent-check"
         ) {
             return match wizard::run_cli(&sub, &rest).await {
                 Ok(()) => ExitCode::SUCCESS,
@@ -111,6 +123,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let identity = credentials.identity_arc();
     let secrets = Arc::new(SecretStore::open(&layout.secrets_dir())?);
     let source_secrets = Arc::new(SourceSecrets::new(secrets));
+    let switch = helper
+        .clone()
+        .map_or(UserSwitch::CurrentUser, UserSwitch::Helper);
+    let agents = Arc::new(open_agents(&layout, switch)?);
     let projects = Arc::new(ProjectRegistry::open(&layout, helper)?);
     let connectors = Arc::new(ConnectorRegistry::new());
 
@@ -124,6 +140,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         source_secrets,
         projects,
         connectors,
+        agents,
     });
     let client = Client::new(server, network, credentials, handlers);
 
@@ -141,4 +158,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
     client.run(status_tx, stop).await?;
     tracing::info!("stopped");
     Ok(())
+}
+
+fn open_agents(layout: &DataLayout, switch: UserSwitch) -> Result<Agents, Box<dyn Error>> {
+    let launcher = Launcher::new(layout.clone(), switch);
+    let claude = ClaudeAdapter::new(layout.clone(), launcher, ClaudeOptions::default());
+    Ok(Agents::new(
+        layout.clone(),
+        Chats::open(layout)?,
+        TurnLimits::default(),
+        vec![(AgentKind::Claude, Arc::new(claude))],
+    ))
 }

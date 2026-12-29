@@ -315,13 +315,7 @@ impl Agents {
         let Some(adapter) = self.adapter(row.agent) else {
             return Ok(());
         };
-        let login = Login {
-            method: row.login,
-            home: login_home(&self.layout, row.login),
-            key: None,
-            provider_url: None,
-            model: None,
-        };
+        let login = Login::without_key(row.login, login_home(&self.layout, row.login));
         adapter.delete_session(&login, &row.session).await
     }
 
