@@ -927,3 +927,350 @@ fn data_conversion_error_maps_to_value_error_and_hides_row_value() {
     assert_eq!(mapped.code, ConnectorErrorCode::ValueError);
     assert!(!format!("{mapped:?}").contains("SECRET-VALUE-123"));
 }
+
+fn mock_server_caps() -> u32 {
+    0x0000_0200 | 0x0008_0000 | 0x0100_0000 | 0x0000_8000 | 0x0000_0001
+}
+
+fn col_def_packet(seq: u8, name: &str) -> Vec<u8> {
+    let mut c = Vec::new();
+    for part in ["def", "", "", "", name, name] {
+        c.push(part.len() as u8);
+        c.extend_from_slice(part.as_bytes());
+    }
+    c.push(0x0c);
+    c.extend_from_slice(&45u16.to_le_bytes());
+    c.extend_from_slice(&20u32.to_le_bytes());
+    c.push(0x08);
+    c.extend_from_slice(&0u16.to_le_bytes());
+    c.push(0);
+    c.extend_from_slice(&[0, 0]);
+    mysql_packet(seq, &c)
+}
+
+#[tokio::test]
+async fn kill_query_completes_even_when_caller_future_is_dropped() {
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let exec_started = Arc::new(Notify::new());
+    let kill_accepted = Arc::new(Notify::new());
+    let kill_received = Arc::new(Notify::new());
+
+    let exec_started_srv = exec_started.clone();
+    let kill_accepted_srv = kill_accepted.clone();
+    let kill_received_srv = kill_received.clone();
+
+    let server = tokio::spawn(async move {
+        let caps = mock_server_caps();
+        // Connection 1: run query and stall on COM_STMT_EXECUTE
+        let (mut sock1, _) = listener.accept().await.unwrap();
+        let conn1 = tokio::spawn(async move {
+            sock1.write_all(&build_handshake_v10(caps)).await.unwrap();
+            let _ = read_client_packet(&mut sock1).await.unwrap();
+            sock1.write_all(&ok_packet(2)).await.unwrap();
+
+            while let Some((_seq, payload)) = read_client_packet(&mut sock1).await {
+                let cmd = payload[0];
+                let body = String::from_utf8_lossy(&payload[1..]);
+                if cmd == 0x03 {
+                    if body.contains("SELECT VERSION()") {
+                        sock1
+                            .write_all(&text_result_one_row(
+                                1,
+                                &["VERSION()", "CONNECTION_ID()", "@@SESSION.sql_mode"],
+                                &["8.0.40", "42", "STRICT_TRANS_TABLES"],
+                            ))
+                            .await
+                            .unwrap();
+                    } else {
+                        sock1.write_all(&ok_packet(1)).await.unwrap();
+                    }
+                } else if cmd == 0x16 {
+                    let mut prepare_ok = vec![0x00];
+                    prepare_ok.extend_from_slice(&1u32.to_le_bytes());
+                    prepare_ok.extend_from_slice(&1u16.to_le_bytes());
+                    prepare_ok.extend_from_slice(&0u16.to_le_bytes());
+                    prepare_ok.push(0);
+                    prepare_ok.extend_from_slice(&0u16.to_le_bytes());
+                    sock1
+                        .write_all(&mysql_packet(1, &prepare_ok))
+                        .await
+                        .unwrap();
+                    sock1.write_all(&col_def_packet(2, "x")).await.unwrap();
+                } else if cmd == 0x17 {
+                    exec_started_srv.notify_one();
+                    // Hold connection 1 open until test completes.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    break;
+                }
+            }
+        });
+
+        // Connection 2: kill connection
+        let (mut sock2, _) = listener.accept().await.unwrap();
+        kill_accepted_srv.notify_one();
+        // Give caller a moment to drop the outer query future mid-kill handshake.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        if sock2.write_all(&build_handshake_v10(caps)).await.is_ok()
+            && read_client_packet(&mut sock2).await.is_some()
+            && sock2.write_all(&ok_packet(2)).await.is_ok()
+        {
+            while let Some((_seq, payload)) = read_client_packet(&mut sock2).await {
+                let body = String::from_utf8_lossy(&payload[1..]);
+                if payload[0] == 0x03 && body.contains("KILL QUERY 42") {
+                    kill_received_srv.notify_one();
+                    let _ = sock2.write_all(&ok_packet(1)).await;
+                } else if payload[0] == 0x01 {
+                    break;
+                } else {
+                    let _ = sock2.write_all(&ok_packet(1)).await;
+                }
+            }
+        }
+
+        conn1.abort();
+    });
+
+    let config = json!({
+        "host": "127.0.0.1",
+        "port": addr.port(),
+        "username": "ro",
+        "tls_mode": "disable"
+    });
+    let secrets = SecretMap::from_pairs([("password", "secret")]);
+    let cancel = CancellationToken::new();
+    let cancel_task = cancel.clone();
+
+    let query_handle = tokio::spawn(async move {
+        let connector = MysqlConnector::new();
+        let ctx = ConnectorContext {
+            project_id: Uuid::now_v7(),
+            source_id: None,
+            config: &config,
+            secrets: &secrets,
+            project_dir: None,
+            cancel: cancel_task,
+        };
+        let mut sink = CollectSink::new(ResultLimits::default());
+        let req = QueryRequest {
+            sql: "SELECT 1".to_owned(),
+            params: Vec::new(),
+            timeout: Duration::from_secs(5),
+        };
+        let _ = connector.query(&ctx, &req, &mut sink).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), exec_started.notified())
+        .await
+        .expect("query never started");
+    cancel.cancel();
+
+    // As soon as the kill TCP connection starts, drop the outer caller future!
+    tokio::time::timeout(Duration::from_secs(2), kill_accepted.notified())
+        .await
+        .expect("kill connection never opened");
+    query_handle.abort();
+
+    tokio::time::timeout(Duration::from_secs(2), kill_received.notified())
+        .await
+        .expect("KILL QUERY must still complete in its own task after caller drop");
+    server.abort();
+}
+
+#[tokio::test]
+async fn session_setup_respects_query_timeout() {
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let caps = mock_server_caps();
+        sock.write_all(&build_handshake_v10(caps)).await.unwrap();
+        let _ = read_client_packet(&mut sock).await.unwrap();
+        sock.write_all(&ok_packet(2)).await.unwrap();
+        // Complete `Conn::new` and earlier session statements, then stall on `SET SESSION TRANSACTION READ ONLY`.
+        while let Some((_seq, payload)) = read_client_packet(&mut sock).await {
+            let body = String::from_utf8_lossy(&payload[1..]);
+            if payload[0] == 0x03 && body.contains("@@max_allowed_packet") {
+                sock.write_all(&text_result_one_row(
+                    1,
+                    &["@@max_allowed_packet", "@@wait_timeout"],
+                    &["4194304", "28800"],
+                ))
+                .await
+                .unwrap();
+            } else if payload[0] == 0x03 && body.contains("TRANSACTION READ ONLY") {
+                break;
+            } else {
+                sock.write_all(&ok_packet(1)).await.unwrap();
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let connector = MysqlConnector::new();
+    let config = json!({
+        "host": "127.0.0.1",
+        "port": addr.port(),
+        "username": "ro",
+        "tls_mode": "disable"
+    });
+    let secrets = SecretMap::from_pairs([("password", "secret")]);
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &config,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let mut sink = CollectSink::new(ResultLimits::default());
+    let req = QueryRequest {
+        sql: "SELECT 1".to_owned(),
+        params: Vec::new(),
+        timeout: Duration::from_millis(150),
+    };
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(1),
+        connector.query(&ctx, &req, &mut sink),
+    )
+    .await
+    .expect("session setup must not outlive query timeout")
+    .expect_err("stalled session setup must time out");
+    assert_eq!(err.code, ConnectorErrorCode::QueryTimeout);
+    server.abort();
+}
+
+#[tokio::test]
+async fn stalled_rollback_respects_timeout_kills_and_closes_connection() {
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let kill_received = Arc::new(Notify::new());
+    let conn1_closed = Arc::new(Notify::new());
+    let kill_received_srv = kill_received.clone();
+    let conn1_closed_srv = conn1_closed.clone();
+
+    let server = tokio::spawn(async move {
+        let caps = mock_server_caps();
+        let (mut sock1, _) = listener.accept().await.unwrap();
+        let conn1 = tokio::spawn(async move {
+            sock1.write_all(&build_handshake_v10(caps)).await.unwrap();
+            let _ = read_client_packet(&mut sock1).await.unwrap();
+            sock1.write_all(&ok_packet(2)).await.unwrap();
+
+            while let Some((_seq, payload)) = read_client_packet(&mut sock1).await {
+                let cmd = payload[0];
+                let body = String::from_utf8_lossy(&payload[1..]);
+                if cmd == 0x03 {
+                    if body.contains("SELECT VERSION()") {
+                        sock1
+                            .write_all(&text_result_one_row(
+                                1,
+                                &["VERSION()", "CONNECTION_ID()", "@@SESSION.sql_mode"],
+                                &["8.0.40", "42", "STRICT_TRANS_TABLES"],
+                            ))
+                            .await
+                            .unwrap();
+                    } else if body.eq_ignore_ascii_case("ROLLBACK") {
+                        // Stall on ROLLBACK until client closes the socket!
+                        while read_client_packet(&mut sock1).await.is_some() {}
+                        conn1_closed_srv.notify_one();
+                        break;
+                    } else {
+                        sock1.write_all(&ok_packet(1)).await.unwrap();
+                    }
+                } else if cmd == 0x16 {
+                    let mut prepare_ok = vec![0x00];
+                    prepare_ok.extend_from_slice(&1u32.to_le_bytes());
+                    prepare_ok.extend_from_slice(&1u16.to_le_bytes());
+                    prepare_ok.extend_from_slice(&0u16.to_le_bytes());
+                    prepare_ok.push(0);
+                    prepare_ok.extend_from_slice(&0u16.to_le_bytes());
+                    sock1
+                        .write_all(&mysql_packet(1, &prepare_ok))
+                        .await
+                        .unwrap();
+                    sock1.write_all(&col_def_packet(2, "x")).await.unwrap();
+                } else if cmd == 0x17 {
+                    // Empty resultset: 1 col, 1 col def, EOF
+                    sock1.write_all(&mysql_packet(1, &[1u8])).await.unwrap();
+                    sock1.write_all(&col_def_packet(2, "x")).await.unwrap();
+                    sock1.write_all(&eof_ok_packet(3)).await.unwrap();
+                } else if cmd == 0x01 {
+                    conn1_closed_srv.notify_one();
+                    break;
+                }
+            }
+        });
+
+        let (mut sock2, _) = listener.accept().await.unwrap();
+        if sock2.write_all(&build_handshake_v10(caps)).await.is_ok()
+            && read_client_packet(&mut sock2).await.is_some()
+            && sock2.write_all(&ok_packet(2)).await.is_ok()
+        {
+            while let Some((_seq, payload)) = read_client_packet(&mut sock2).await {
+                let body = String::from_utf8_lossy(&payload[1..]);
+                if payload[0] == 0x03 && body.contains("KILL QUERY 42") {
+                    kill_received_srv.notify_one();
+                    let _ = sock2.write_all(&ok_packet(1)).await;
+                } else if payload[0] == 0x01 {
+                    break;
+                } else {
+                    let _ = sock2.write_all(&ok_packet(1)).await;
+                }
+            }
+        }
+        let _ = conn1.await;
+    });
+
+    let connector = MysqlConnector::new();
+    let config = json!({
+        "host": "127.0.0.1",
+        "port": addr.port(),
+        "username": "ro",
+        "tls_mode": "disable"
+    });
+    let secrets = SecretMap::from_pairs([("password", "secret")]);
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &config,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let mut sink = CollectSink::new(ResultLimits::default());
+    let req = QueryRequest {
+        sql: "SELECT 1".to_owned(),
+        params: Vec::new(),
+        timeout: Duration::from_millis(200),
+    };
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(1),
+        connector.query(&ctx, &req, &mut sink),
+    )
+    .await
+    .expect("ROLLBACK must run inside the query time limit")
+    .expect_err("stalled ROLLBACK must fail with timeout");
+    assert_eq!(err.code, ConnectorErrorCode::QueryTimeout);
+
+    tokio::time::timeout(Duration::from_secs(1), kill_received.notified())
+        .await
+        .expect("stalled ROLLBACK must trigger KILL QUERY");
+    tokio::time::timeout(Duration::from_secs(1), conn1_closed.notified())
+        .await
+        .expect("connection after stalled ROLLBACK must be closed immediately");
+    server.abort();
+}

@@ -181,6 +181,10 @@ impl PgCancelHandle {
         };
         let _ = tokio::time::timeout(CANCEL_TIMEOUT, fut).await;
     }
+
+    pub fn spawn_cancel(self) -> JoinHandle<()> {
+        tokio::spawn(self.cancel())
+    }
 }
 
 pub struct PostgresConnection {

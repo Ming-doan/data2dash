@@ -8,7 +8,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     config::MysqlConfig,
-    session::{SessionInfo, map_driver_error, map_query_error, run_with_cancel},
+    session::{
+        KillOnDrop, SessionInfo, disconnect_clean, map_driver_error, map_query_error,
+        run_with_cancel,
+    },
     types::{cell_from_mysql, param_to_mysql, query_column_from_mysql, result_column_from_mysql},
 };
 use crate::connectors::{
@@ -20,12 +23,13 @@ use crate::connectors::{
 const MAX_FULLY_SORTED_CHARS: u64 = 255;
 
 pub async fn execute_preview(
-    conn: &mut Conn,
+    mut conn: Conn,
     config: &MysqlConfig,
     req: &PreviewRequest,
     info: &SessionInfo,
     cancel: &CancellationToken,
     kill_opts: Opts,
+    deadline: tokio::time::Instant,
 ) -> Result<PreviewPage, ConnectorError> {
     let offset = match &req.cursor {
         None => 0u64,
@@ -63,25 +67,38 @@ pub async fn execute_preview(
         ));
     }
 
-    run_with_cancel(kill_opts, info.connection_id, cancel, async {
-        conn.query_drop("START TRANSACTION READ ONLY")
-            .await
-            .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
+    let page = run_with_cancel(
+        kill_opts,
+        info.connection_id,
+        deadline,
+        cancel,
+        "MySQL preview exceeded timeout",
+        async {
+            conn.query_drop("START TRANSACTION READ ONLY")
+                .await
+                .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
 
-        let res = preview_inside_tx(
-            conn,
-            db_name,
-            &req.table.name,
-            page_size,
-            offset,
-            req,
-            cancel,
-        )
-        .await;
-        let _ = conn.query_drop("ROLLBACK").await;
-        res
-    })
-    .await
+            let page = preview_inside_tx(
+                &mut conn,
+                db_name,
+                &req.table.name,
+                page_size,
+                offset,
+                req,
+                cancel,
+            )
+            .await?;
+
+            conn.query_drop("ROLLBACK")
+                .await
+                .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
+            Ok(page)
+        },
+    )
+    .await?;
+
+    disconnect_clean(conn).await;
+    Ok(page)
 }
 
 async fn preview_inside_tx(
@@ -256,30 +273,6 @@ fn row_digest<'a>(columns: impl Iterator<Item = &'a PreviewColumn>) -> String {
     format!("SHA2(CONCAT_WS(',', {}), 256)", digests.join(", "))
 }
 
-struct KillOnDrop {
-    opts: Option<Opts>,
-    connection_id: u32,
-}
-
-impl KillOnDrop {
-    fn disarm(&mut self) {
-        self.opts = None;
-    }
-}
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        if let Some(opts) = self.opts.take() {
-            let id = self.connection_id;
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    super::session::kill_query(opts, id).await;
-                });
-            }
-        }
-    }
-}
-
 pub async fn execute_query(
     mut conn: Conn,
     req: &QueryRequest,
@@ -296,10 +289,7 @@ pub async fn execute_query(
         .map(param_to_mysql)
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut drop_guard = KillOnDrop {
-        opts: Some(kill_opts.clone()),
-        connection_id: info.connection_id,
-    };
+    let mut drop_guard = KillOnDrop::new(kill_opts, info.connection_id);
 
     let run = async {
         let sql = checked.sql();
@@ -346,6 +336,12 @@ pub async fn execute_query(
             sink.columns(Vec::new()).await?;
         }
 
+        if !stopped {
+            conn.query_drop("ROLLBACK")
+                .await
+                .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
+        }
+
         Ok::<bool, ConnectorError>(stopped)
     };
 
@@ -361,20 +357,23 @@ pub async fn execute_query(
     match outcome {
         Ok(false) => {
             drop_guard.disarm();
-            let _ = conn.query_drop("ROLLBACK").await;
-            let _ = conn.disconnect().await;
+            disconnect_clean(conn).await;
             Ok(())
         }
         Ok(true) => {
-            drop_guard.disarm();
-            super::session::kill_query(kill_opts, info.connection_id).await;
+            let kill_task = drop_guard.trigger();
             drop(conn);
+            if let Some(handle) = kill_task {
+                let _ = handle.await;
+            }
             Ok(())
         }
         Err(err) => {
-            drop_guard.disarm();
-            super::session::kill_query(kill_opts, info.connection_id).await;
+            let kill_task = drop_guard.trigger();
             drop(conn);
+            if let Some(handle) = kill_task {
+                let _ = handle.await;
+            }
             if cancel.is_cancelled() {
                 Err(ConnectorError::cancelled())
             } else {

@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::connectors::ConnectorError;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DISCONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Modes that change how the server reads SQL text. The guard reads it with the default rules, so
@@ -47,12 +48,23 @@ pub async fn open_readonly_session(
     query_timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<(Conn, SessionInfo), ConnectorError> {
+    let deadline = tokio::time::Instant::now() + query_timeout;
+    open_readonly_session_until(opts, query_timeout, deadline, cancel).await
+}
+
+pub async fn open_readonly_session_until(
+    opts: Opts,
+    query_timeout: Duration,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+) -> Result<(Conn, SessionInfo), ConnectorError> {
     if cancel.is_cancelled() {
         return Err(ConnectorError::cancelled());
     }
 
+    let connect_deadline = (tokio::time::Instant::now() + CONNECT_TIMEOUT).min(deadline);
     let mut conn = tokio::select! {
-        res = tokio::time::timeout(CONNECT_TIMEOUT, Conn::new(opts)) => {
+        res = tokio::time::timeout_at(connect_deadline, Conn::new(opts)) => {
             match res {
                 Ok(Ok(conn)) => conn,
                 Ok(Err(err)) => return Err(map_driver_error(err, cancel.is_cancelled())),
@@ -69,13 +81,14 @@ pub async fn open_readonly_session(
         }
     };
 
-    let info = configure_conn_settings(&mut conn, query_timeout, cancel).await?;
+    let info = configure_conn_settings(&mut conn, query_timeout, deadline, cancel).await?;
     Ok((conn, info))
 }
 
 async fn configure_conn_settings(
     conn: &mut Conn,
     query_timeout: Duration,
+    deadline: tokio::time::Instant,
     cancel: &CancellationToken,
 ) -> Result<SessionInfo, ConnectorError> {
     let run = async {
@@ -139,7 +152,15 @@ async fn configure_conn_settings(
     tokio::select! {
         res = run => res,
         () = cancel.cancelled() => Err(ConnectorError::cancelled()),
+        () = tokio::time::sleep_until(deadline) => Err(ConnectorError::new(
+            ConnectorErrorCode::QueryTimeout,
+            "MySQL session setup exceeded timeout",
+        )),
     }
+}
+
+pub async fn disconnect_clean(conn: Conn) {
+    let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, conn.disconnect()).await;
 }
 
 /// `None` when the mode already reads SQL the way the guard does.
@@ -153,39 +174,108 @@ pub(super) fn without_dialect_modes(sql_mode: &str) -> Option<String> {
     (!dialect.is_empty()).then(|| kept.join(","))
 }
 
-/// Sends `KILL QUERY <connection_id>` on a dedicated second connection so the target query
-/// stops promptly inside MySQL/MariaDB without affecting other connections.
-pub async fn kill_query(opts: Opts, connection_id: u32) {
-    let _ = tokio::time::timeout(KILL_TIMEOUT, async {
-        if let Ok(mut kill_conn) = Conn::new(opts).await {
-            let _ = kill_conn
-                .query_drop(format!("KILL QUERY {connection_id}"))
-                .await;
-            let _ = kill_conn.disconnect().await;
-        }
+/// Sends `KILL QUERY <connection_id>` in its own task on a dedicated second connection so the
+/// target query stops within [`KILL_TIMEOUT`] even if the caller future is dropped mid-cancel.
+pub fn spawn_kill_query(opts: Opts, connection_id: u32) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(KILL_TIMEOUT, async {
+            if let Ok(mut kill_conn) = Conn::new(opts).await {
+                let _ = kill_conn
+                    .query_drop(format!("KILL QUERY {connection_id}"))
+                    .await;
+                let _ = kill_conn.disconnect().await;
+            }
+        })
+        .await;
     })
-    .await;
 }
 
-/// Runs `fut` while watching `cancel`. On cancellation, issues `KILL QUERY <connection_id>` on a
-/// second connection before returning [`ConnectorError::cancelled`].
+/// Sends `KILL QUERY <connection_id>` on a dedicated second connection and waits for the kill
+/// task to finish.
+pub async fn kill_query(opts: Opts, connection_id: u32) {
+    let _ = spawn_kill_query(opts, connection_id).await;
+}
+
+pub(super) struct KillOnDrop {
+    opts: Option<Opts>,
+    connection_id: u32,
+}
+
+impl KillOnDrop {
+    pub(super) fn new(opts: Opts, connection_id: u32) -> Self {
+        Self {
+            opts: Some(opts),
+            connection_id,
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.opts = None;
+    }
+
+    pub(super) fn trigger(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.opts
+            .take()
+            .map(|opts| spawn_kill_query(opts, self.connection_id))
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(opts) = self.opts.take() {
+            let id = self.connection_id;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tokio::time::timeout(KILL_TIMEOUT, async {
+                        if let Ok(mut kill_conn) = Conn::new(opts).await {
+                            let _ = kill_conn.query_drop(format!("KILL QUERY {id}")).await;
+                            let _ = kill_conn.disconnect().await;
+                        }
+                    })
+                    .await;
+                });
+            }
+        }
+    }
+}
+
+/// Runs `fut` while watching `cancel` and `deadline`. On cancellation or timeout, issues
+/// `KILL QUERY <connection_id>` on a second connection in an independent task.
 pub async fn run_with_cancel<T>(
     kill_opts: Opts,
     connection_id: u32,
+    deadline: tokio::time::Instant,
     cancel: &CancellationToken,
+    timeout_msg: &'static str,
     fut: impl Future<Output = Result<T, ConnectorError>>,
 ) -> Result<T, ConnectorError> {
+    let mut guard = KillOnDrop::new(kill_opts, connection_id);
     tokio::select! {
         res = fut => {
             if cancel.is_cancelled() {
+                if let Some(handle) = guard.trigger() {
+                    let _ = handle.await;
+                }
                 Err(ConnectorError::cancelled())
             } else {
+                guard.disarm();
                 res
             }
         }
         () = cancel.cancelled() => {
-            kill_query(kill_opts, connection_id).await;
+            if let Some(handle) = guard.trigger() {
+                let _ = handle.await;
+            }
             Err(ConnectorError::cancelled())
+        }
+        () = tokio::time::sleep_until(deadline) => {
+            if let Some(handle) = guard.trigger() {
+                let _ = handle.await;
+            }
+            Err(ConnectorError::new(
+                ConnectorErrorCode::QueryTimeout,
+                timeout_msg,
+            ))
         }
     }
 }

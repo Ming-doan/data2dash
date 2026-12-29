@@ -21,7 +21,7 @@ use self::{
     config::{MysqlConfig, descriptor_fields},
     discover::discover_catalog,
     query::{execute_preview, execute_query},
-    session::{open_readonly_session, run_with_cancel},
+    session::{disconnect_clean, open_readonly_session_until, run_with_cancel},
     warnings::collect_warnings,
 };
 use super::{
@@ -96,20 +96,29 @@ impl Connector for MysqlConnector {
             let timeout = Duration::from_secs(cfg.query_timeout_secs).min(DEFAULT_QUERY_TIMEOUT);
 
             let started = Instant::now();
-            let (mut conn, info) = open_readonly_session(opts, timeout, &ctx.cancel).await?;
+            let deadline = tokio::time::Instant::now() + timeout;
+            let (mut conn, info) =
+                open_readonly_session_until(opts, timeout, deadline, &ctx.cancel).await?;
 
-            let warnings = run_with_cancel(kill_opts, info.connection_id, &ctx.cancel, async {
-                collect_warnings(
-                    &mut conn,
-                    info.kind,
-                    cfg.database.as_deref(),
-                    cfg.static_warnings(),
-                )
-                .await
-            })
+            let warnings = run_with_cancel(
+                kill_opts,
+                info.connection_id,
+                deadline,
+                &ctx.cancel,
+                "MySQL connection check exceeded timeout",
+                async {
+                    collect_warnings(
+                        &mut conn,
+                        info.kind,
+                        cfg.database.as_deref(),
+                        cfg.static_warnings(),
+                    )
+                    .await
+                },
+            )
             .await?;
 
-            let _ = conn.disconnect().await;
+            disconnect_clean(conn).await;
 
             Ok(TestSourceAnswer {
                 ok: true,
@@ -133,13 +142,20 @@ impl Connector for MysqlConnector {
             let kill_opts = opts.clone();
             let timeout = Duration::from_secs(cfg.query_timeout_secs).min(DEFAULT_QUERY_TIMEOUT);
 
-            let (mut conn, info) = open_readonly_session(opts, timeout, &ctx.cancel).await?;
-            let summary = run_with_cancel(kill_opts, info.connection_id, &ctx.cancel, async {
-                discover_catalog(&mut conn, &cfg, info.kind, ctx, sink).await
-            })
+            let deadline = tokio::time::Instant::now() + timeout;
+            let (mut conn, info) =
+                open_readonly_session_until(opts, timeout, deadline, &ctx.cancel).await?;
+            let summary = run_with_cancel(
+                kill_opts,
+                info.connection_id,
+                deadline,
+                &ctx.cancel,
+                "MySQL discovery exceeded timeout",
+                async { discover_catalog(&mut conn, &cfg, info.kind, ctx, sink).await },
+            )
             .await?;
 
-            let _ = conn.disconnect().await;
+            disconnect_clean(conn).await;
             Ok(summary)
         })
     }
@@ -156,10 +172,10 @@ impl Connector for MysqlConnector {
             let kill_opts = opts.clone();
             let timeout = Duration::from_secs(cfg.query_timeout_secs).min(DEFAULT_QUERY_TIMEOUT);
 
-            let (mut conn, info) = open_readonly_session(opts, timeout, &ctx.cancel).await?;
-            let page = execute_preview(&mut conn, &cfg, req, &info, &ctx.cancel, kill_opts).await?;
-            let _ = conn.disconnect().await;
-            Ok(page)
+            let deadline = tokio::time::Instant::now() + timeout;
+            let (conn, info) =
+                open_readonly_session_until(opts, timeout, deadline, &ctx.cancel).await?;
+            execute_preview(conn, &cfg, req, &info, &ctx.cancel, kill_opts, deadline).await
         })
     }
 
@@ -179,7 +195,8 @@ impl Connector for MysqlConnector {
                 .min(Duration::from_secs(cfg.query_timeout_secs));
             let deadline = tokio::time::Instant::now() + timeout;
 
-            let (conn, info) = open_readonly_session(opts, timeout, &ctx.cancel).await?;
+            let (conn, info) =
+                open_readonly_session_until(opts, timeout, deadline, &ctx.cancel).await?;
             execute_query(conn, req, &info, sink, &ctx.cancel, kill_opts, deadline).await
         })
     }

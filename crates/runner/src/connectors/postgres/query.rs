@@ -116,6 +116,9 @@ pub async fn preview_page(
     let connect_budget = DEFAULT_CONNECT_TIMEOUT.min(PREVIEW_TIMEOUT);
     let mut conn = tls::connect(&cfg, password, &ctx.cancel, connect_budget).await?;
     let cancel_handle = conn.cancel_handle.clone();
+    let mut drop_guard = CancelOnDrop {
+        handle: Some(cancel_handle),
+    };
     let rejected = Arc::clone(&conn.rejected);
 
     let run = async {
@@ -342,7 +345,7 @@ pub async fn preview_page(
             && next_offset <= MAX_PREVIEW_OFFSET)
             .then_some(PageCursor::Offset(next_offset));
 
-        let _ = tx.rollback().await;
+        tx.rollback().await.map_err(|err| map_driver_error(&err))?;
 
         Ok(PreviewPage {
             columns: original_cols,
@@ -352,18 +355,27 @@ pub async fn preview_page(
         })
     };
 
-    tokio::select! {
+    let outcome = tokio::select! {
         res = run => res,
-        () = ctx.cancel.cancelled() => {
-            cancel_handle.cancel().await;
-            Err(ConnectorError::cancelled())
+        () = ctx.cancel.cancelled() => Err(ConnectorError::cancelled()),
+        () = tokio::time::sleep_until(deadline) => Err(ConnectorError::new(
+            ConnectorErrorCode::QueryTimeout,
+            "PostgreSQL preview exceeded timeout",
+        )),
+    };
+
+    match outcome {
+        Ok(page) => {
+            drop_guard.disarm();
+            Ok(page)
         }
-        () = tokio::time::sleep_until(deadline) => {
-            cancel_handle.cancel().await;
-            Err(ConnectorError::new(
-                ConnectorErrorCode::QueryTimeout,
-                "PostgreSQL preview exceeded timeout",
-            ))
+        Err(err) => {
+            let cancel_task = drop_guard.trigger();
+            drop(conn);
+            if let Some(handle) = cancel_task {
+                let _ = handle.await;
+            }
+            Err(err)
         }
     }
 }
@@ -385,10 +397,9 @@ pub async fn run_query(
     let connect_budget = DEFAULT_CONNECT_TIMEOUT.min(timeout);
 
     let mut conn = tls::connect(&cfg, password, &ctx.cancel, connect_budget).await?;
-    let cancel_handle = conn.cancel_handle.clone();
     let rejected = Arc::clone(&conn.rejected);
     let mut drop_guard = CancelOnDrop {
-        handle: Some(cancel_handle.clone()),
+        handle: Some(conn.cancel_handle.clone()),
     };
 
     let run = async {
@@ -452,7 +463,10 @@ pub async fn run_query(
 
         if !stopped {
             drop(portal);
-            let _ = db_tx.rollback().await;
+            db_tx
+                .rollback()
+                .await
+                .map_err(|err| map_driver_error(&err))?;
         }
         Ok::<bool, ConnectorError>(stopped)
     };
@@ -466,17 +480,25 @@ pub async fn run_query(
         )),
     };
 
-    drop_guard.disarm();
     match outcome {
-        Ok(false) => Ok(()),
+        Ok(false) => {
+            drop_guard.disarm();
+            Ok(())
+        }
         Ok(true) => {
-            cancel_handle.cancel().await;
+            let cancel_task = drop_guard.trigger();
             drop(conn);
+            if let Some(handle) = cancel_task {
+                let _ = handle.await;
+            }
             Ok(())
         }
         Err(err) => {
-            cancel_handle.cancel().await;
+            let cancel_task = drop_guard.trigger();
             drop(conn);
+            if let Some(handle) = cancel_task {
+                let _ = handle.await;
+            }
             Err(err)
         }
     }
@@ -489,6 +511,10 @@ struct CancelOnDrop {
 impl CancelOnDrop {
     fn disarm(&mut self) {
         self.handle = None;
+    }
+
+    fn trigger(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.handle.take().map(tls::PgCancelHandle::spawn_cancel)
     }
 }
 
