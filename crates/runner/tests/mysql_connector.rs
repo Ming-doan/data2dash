@@ -524,7 +524,8 @@ async fn verify_image(image: &str) {
         parameterized_params: vec![QueryParam::Text("ok".to_owned())],
         expected_parameterized_min_rows: 3,
         write_attempt_sql: "DELETE FROM analytics.orders WHERE id = 1".to_owned(),
-        slow_query_sql: "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 400) SELECT COUNT(*) FROM r a JOIN r b ON 1 = 1 JOIN r c ON 1 = 1".to_owned(),
+        // Runs for minutes on any machine, so that a time limit or a cancel always comes first.
+        slow_query_sql: "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 400) SELECT COUNT(*) FROM r a JOIN r b ON 1 = 1 JOIN r c ON 1 = 1 JOIN r d ON 1 = 1".to_owned(),
     };
     run_conformance_suite(&connector, &fixture).await;
 
