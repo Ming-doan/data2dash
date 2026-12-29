@@ -83,7 +83,9 @@ export const settingsEn = {
       deleteAccountAction: 'Delete account',
       deleteDialogTitle: 'Delete your account',
       deleteDialogDescription:
-        'This action cannot be undone. All of your projects and data are removed immediately.',
+        'This action cannot be undone. All of your projects and data are removed from the server immediately.',
+      deleteOfflineSecrets:
+        'A runner of yours is offline. It keeps the saved passwords of its data sources until you delete its data folder.',
       deleteEmailPrompt: 'Type your email address to confirm:',
       deleteEmailLabel: 'Confirm email address',
       deletePasswordLabel: 'Current password',

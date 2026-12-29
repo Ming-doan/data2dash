@@ -49,7 +49,7 @@ function fakeServer(options: {
   account: Account
   loggedIn?: boolean
   password?: boolean
-  answer?: (request: Sent) => Response | undefined
+  answer?: (request: Sent) => Response | Promise<Response> | undefined
 }) {
   let account = options.account
   let loggedIn = options.loggedIn ?? true
@@ -68,9 +68,18 @@ function fakeServer(options: {
     switch (`${entry.method} ${path}`) {
       case 'GET /api/v1/auth/me':
         return loggedIn ? json(account) : failure(401, 'not_logged_in')
-      case 'PATCH /api/v1/auth/me':
-        account = { ...account, ...(entry.body as Partial<Account>) }
+      case 'PATCH /api/v1/auth/me': {
+        const { only_if_unset, ...changes } = entry.body as Partial<Account> & {
+          only_if_unset?: boolean
+        }
+        const set = Object.entries(changes).filter(
+          ([key]) => !only_if_unset || account[key as keyof Account] === null,
+        )
+        account = { ...account, ...Object.fromEntries(set) }
         return json(account)
+      }
+      case 'GET /api/v1/auth/account':
+        return json({ offline_secrets: false })
       case 'POST /api/v1/auth/login':
       case 'POST /api/v1/auth/verify':
         loggedIn = true
@@ -218,7 +227,9 @@ describe('the account holds no choice yet', () => {
     ;(await find('verify-submit')).click()
     await find('verify-signed-in')
 
-    await vi.waitFor(() => expect(server.saved()).toEqual([{ language: 'vi', theme: 'dark' }]))
+    await vi.waitFor(() =>
+      expect(server.saved()).toEqual([{ only_if_unset: true, language: 'vi', theme: 'dark' }]),
+    )
     expect(shown()).toEqual(VI_DARK)
   })
 
@@ -227,7 +238,7 @@ describe('the account holds no choice yet', () => {
     const server = fakeServer({ account: accountWith({ language: 'vi' }) })
     open('/app')
 
-    await vi.waitFor(() => expect(server.saved()).toEqual([{ theme: 'dark' }]))
+    await vi.waitFor(() => expect(server.saved()).toEqual([{ only_if_unset: true, theme: 'dark' }]))
     await vi.waitFor(() => expect(shown()).toEqual(VI_DARK))
   })
 
@@ -239,6 +250,56 @@ describe('the account holds no choice yet', () => {
     await settle()
     expect(server.saved()).toEqual([])
     expect(shown()).toMatchObject({ storedLocale: null, storedTheme: null })
+  })
+})
+
+describe('two quick choices', () => {
+  /** A server that answers the first save only when told to. */
+  function slowFirstSave() {
+    let release = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let saves = 0
+    const account = accountWith({ language: 'en', theme: 'light' })
+    const server = fakeServer({
+      account,
+      answer: ({ method }) => {
+        if (method !== 'PATCH' || ++saves > 1) return undefined
+        return held.then(() => json({ ...account, theme: 'dark' }))
+      },
+    })
+    return { ...server, release }
+  }
+
+  it('sends the second save after the answer to the first', async () => {
+    const server = slowFirstSave()
+    open('/app')
+
+    await find('topbar-account')
+    await choose('theme-select', 'Dark')
+    await choose('theme-select', 'System')
+    expect(server.saved()).toEqual([{ theme: 'dark' }])
+
+    server.release()
+    await vi.waitFor(() => expect(server.saved()).toEqual([{ theme: 'dark' }, { theme: 'system' }]))
+    await settle()
+    expect(shown().storedTheme).toBe('system')
+  })
+
+  it('drops a waiting save at logout', async () => {
+    const server = slowFirstSave()
+    open('/app')
+
+    await find('topbar-account')
+    await choose('theme-select', 'Dark')
+    await choose('theme-select', 'System')
+    ;(await find('topbar-logout')).click()
+    await find('login-page')
+
+    server.release()
+    await settle()
+    expect(server.saved()).toEqual([{ theme: 'dark' }])
   })
 })
 
@@ -304,6 +365,30 @@ describe('personal settings', () => {
       expect((await find<HTMLButtonElement>('delete-account-open')).disabled).toBe(false)
     })
     expect(document.body.querySelector('[data-testid="login-methods-error"]')).toBeNull()
+  })
+
+  it('warns before deletion that an offline runner keeps its passwords', async () => {
+    fakeServer({
+      account: accountWith(),
+      answer: ({ method, path }) =>
+        method === 'GET' && path === '/api/v1/auth/account'
+          ? json({ offline_secrets: true })
+          : undefined,
+    })
+    open('/settings?tab=personal')
+
+    const openButton = await find<HTMLButtonElement>('delete-account-open')
+    await vi.waitFor(() => {
+      flush()
+      expect(openButton.disabled).toBe(false)
+    })
+    openButton.click()
+
+    await vi.waitFor(async () => {
+      expect((await find('delete-account-dialog')).textContent).toContain(
+        'A runner of yours is offline.',
+      )
+    })
   })
 
   it('lets an account without a password log in again to delete itself', async () => {

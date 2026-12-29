@@ -87,7 +87,9 @@ export const settingsVi: MatchDictionary<typeof settingsEn> = {
       deleteAccountAction: 'Xóa tài khoản',
       deleteDialogTitle: 'Xóa tài khoản của bạn',
       deleteDialogDescription:
-        'Hành động này không thể hoàn tác. Toàn bộ dự án và dữ liệu của bạn sẽ bị xóa ngay lập tức.',
+        'Hành động này không thể hoàn tác. Toàn bộ dự án và dữ liệu của bạn sẽ bị xóa khỏi máy chủ ngay lập tức.',
+      deleteOfflineSecrets:
+        'Một runner của bạn đang ngoại tuyến. Runner đó vẫn giữ mật khẩu đã lưu của các nguồn dữ liệu cho đến khi bạn xóa thư mục dữ liệu của nó.',
       deleteEmailPrompt: 'Nhập địa chỉ email của bạn để xác nhận:',
       deleteEmailLabel: 'Xác nhận địa chỉ email',
       deletePasswordLabel: 'Mật khẩu hiện tại',

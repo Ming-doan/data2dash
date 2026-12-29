@@ -2,7 +2,7 @@ import { createEffect, createSignal, Show } from 'solid-js'
 import { ApiRequestError, translateApiError } from '../../api/errors'
 import { Button, Dialog, Input } from '../../components'
 import { useI18n } from '../../i18n/context'
-import { deleteAccount } from '../auth/api'
+import { deleteAccount, fetchDeletionPreview } from '../auth/api'
 import { AuthAlert } from '../auth/components/AuthAlert'
 import { PasswordInput } from '../auth/components/PasswordInput'
 
@@ -24,6 +24,7 @@ export function DeleteAccountDialog(props: DeleteAccountDialogProps) {
   const [submitting, setSubmitting] = createSignal(false)
   const [error, setError] = createSignal<string | undefined>()
   const [staleLogin, setStaleLogin] = createSignal(false)
+  const [offlineSecrets, setOfflineSecrets] = createSignal(false)
 
   createEffect(
     () => props.open,
@@ -34,6 +35,11 @@ export function DeleteAccountDialog(props: DeleteAccountDialogProps) {
         setError(undefined)
         setStaleLogin(false)
         setSubmitting(false)
+        setOfflineSecrets(false)
+        // Only a warning: deleting works without it.
+        fetchDeletionPreview()
+          .then((preview) => setOfflineSecrets(preview.offline_secrets))
+          .catch(() => {})
       }
     },
   )
@@ -102,6 +108,9 @@ export function DeleteAccountDialog(props: DeleteAccountDialogProps) {
       }
     >
       <form id={DELETE_ACCOUNT_FORM_ID} class="flex flex-col gap-3" onSubmit={handleSubmit}>
+        <Show when={offlineSecrets()}>
+          <AuthAlert variant="info" message={t('settings.personal.deleteOfflineSecrets')} />
+        </Show>
         <Show when={error()}>{(message) => <AuthAlert variant="err" message={message()} />}</Show>
         <Show when={staleLogin()}>
           <Button

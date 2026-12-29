@@ -118,6 +118,12 @@ export async function updateAccountSettings(body: UpdateAccountInput): Promise<A
   throw toApiError(response.status, error)
 }
 
+export async function fetchDeletionPreview(): Promise<components['schemas']['DeletionPreview']> {
+  const { data, error, response } = await apiClient.GET('/api/v1/auth/account')
+  if (data) return data
+  throw toApiError(response.status, error)
+}
+
 export async function deleteAccount(body: DeleteAccountInput): Promise<void> {
   const { error, response } = await apiClient.DELETE('/api/v1/auth/account', { body })
   if (response.ok) return

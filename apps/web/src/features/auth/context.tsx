@@ -48,18 +48,35 @@ export function AuthProvider(props: ParentProps) {
   let inFlight: Promise<Account | null> | null = null
   let previousWsState: WsConnectionState = 'disconnected'
   let prefSeq = 0
+  // Kept beside `user`, which shows a new value only after the next flush.
+  let accountId: string | null = null
+  let lastSave: Promise<unknown> = Promise.resolve()
+
+  const dropAccount = () => {
+    accountId = null
+    setUser(null)
+  }
 
   const showAccount = (account: Account) => {
+    accountId = account.id
     setUser(account)
     if (account.language) i18n?.setLocale(account.language)
     if (account.theme) themeCtx?.setTheme(account.theme)
   }
 
-  const savePreferences = async (patch: UpdateAccountInput): Promise<void> => {
+  // One at a time, so that the server applies the choices in the order they were made.
+  const savePreferences = (patch: UpdateAccountInput): Promise<void> => {
     const seq = ++prefSeq
-    const updated = await updateAccountSettings(patch)
-    // A later save, a logout or another login makes this answer old.
-    if (seq === prefSeq && user()?.id === updated.id) showAccount(updated)
+    const owner = accountId
+    const save = lastSave.then(async () => {
+      // A choice must not reach the account of whoever logged in while it waited.
+      if (accountId !== owner) return
+      const updated = await updateAccountSettings(patch)
+      // A later save, a logout or another login makes this answer old.
+      if (seq === prefSeq && accountId === updated.id) showAccount(updated)
+    })
+    lastSave = save.catch(() => {})
+    return save
   }
 
   /**
@@ -68,7 +85,8 @@ export function AuthProvider(props: ParentProps) {
    */
   const adoptAccount = (account: Account) => {
     showAccount(account)
-    const chosen: UpdateAccountInput = {}
+    // Another browser may have saved a choice since the account was read.
+    const chosen: UpdateAccountInput = { only_if_unset: true }
     const locale = account.language ? null : readStoredLocale()
     const theme = account.theme ? null : readStoredThemeChoice()
     if (locale) chosen.language = locale
@@ -93,7 +111,7 @@ export function AuthProvider(props: ParentProps) {
           if (user() !== null) {
             setSessionExpired(true)
           }
-          setUser(null)
+          dropAccount()
           setChecked(true)
           return null
         }
@@ -122,7 +140,7 @@ export function AuthProvider(props: ParentProps) {
 
   const clearAccountAfterDelete = () => {
     clearPendingEmail()
-    setUser(null)
+    dropAccount()
     setChecked(true)
     setSessionExpired(false)
     liveSocket.disconnect()
@@ -137,7 +155,7 @@ export function AuthProvider(props: ParentProps) {
       await logoutSession()
     } finally {
       clearPendingEmail()
-      setUser(null)
+      dropAccount()
       setChecked(true)
       setSessionExpired(false)
     }
