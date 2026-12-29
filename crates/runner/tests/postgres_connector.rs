@@ -1,0 +1,1231 @@
+//! Unit and Dockerized PostgreSQL 14 & 19 integration tests for the PostgreSQL connector.
+
+use std::{
+    net::TcpListener,
+    path::PathBuf,
+    process::Command,
+    sync::atomic::{AtomicU16, Ordering},
+    time::{Duration, Instant},
+};
+
+use data2dash_protocol::sources::{
+    CanonicalType, ConnectorErrorCode, SqlDialect, TableKind, WarningCode,
+};
+use data2dash_runner::connectors::{
+    CellValue, Connector, ConnectorContext, DiscoverSink, QueryLimits, QueryParam, QueryRequest,
+    SecretMap, TableRef, check_fields,
+    conformance::{BadCredentials, ConformanceFixture, run_conformance_suite},
+    postgres::{
+        PostgresConfig, PostgresConnector, READ_ONLY_ROLE_SQL,
+        tls::{char_offset_to_position, is_syntactically_local_host, resolve_host},
+        types::decode_numeric,
+    },
+};
+use futures_util::future::BoxFuture;
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, SanType};
+use serde_json::json;
+use tokio::sync::mpsc;
+use tokio_postgres::{Config as PgClientConfig, NoTls, config::SslMode};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+// ============================================================================
+// Pure unit tests (no Docker required)
+// ============================================================================
+
+#[test]
+fn descriptor_meets_conformance_and_declares_all_settings() {
+    let pg = PostgresConnector::new();
+    let desc = pg.descriptor();
+    assert_eq!(desc.kind, "postgres");
+    assert_eq!(desc.dialect, Some(SqlDialect::PostgreSql));
+    assert!(desc.supports_preview);
+    assert!(desc.supports_query);
+
+    let preset_ids: Vec<&str> = desc.presets.iter().map(|p| p.id.as_str()).collect();
+    assert!(preset_ids.contains(&"supabase"));
+    assert!(preset_ids.contains(&"neon"));
+
+    let find = |key: &str| desc.fields.iter().find(|f| f.key == key).unwrap();
+    assert!(find("host").destination);
+    assert!(find("port").destination);
+    assert!(find("database").destination);
+    assert!(find("tls_mode").destination);
+    assert!(find("ca_cert").destination);
+    assert!(!find("username").destination);
+    assert!(find("password").secret);
+    assert!(!find("password").destination);
+
+    let valid = json!({
+        "host": "db.example.com",
+        "port": 5432,
+        "database": "analytics",
+        "username": "reader",
+        "tls_mode": "require",
+    });
+    check_fields(&desc, &valid).unwrap();
+    pg.validate_config(&valid).unwrap();
+
+    // Unknown fields and secret fields in config are rejected.
+    let unknown = json!({
+        "host": "db.example.com",
+        "port": 5432,
+        "database": "analytics",
+        "username": "reader",
+        "sslmode": "disable",
+    });
+    assert!(check_fields(&desc, &unknown).is_err());
+
+    let leaked_pw = json!({
+        "host": "db.example.com",
+        "port": 5432,
+        "database": "analytics",
+        "username": "reader",
+        "password": "secret",
+    });
+    assert!(check_fields(&desc, &leaked_pw).is_err());
+}
+
+#[test]
+fn local_host_rule_and_tls_validation() {
+    for local in [
+        "127.0.0.1",
+        "127.0.1.5",
+        "::1",
+        "[::1]",
+        "localhost",
+        "LOCALHOST",
+        "localhost.",
+    ] {
+        assert!(
+            is_syntactically_local_host(local),
+            "{local} should be local"
+        );
+        let cfg = json!({
+            "host": local,
+            "port": 5432,
+            "database": "postgres",
+            "username": "reader",
+            "tls_mode": "disable",
+        });
+        PostgresConfig::parse(&cfg).unwrap_or_else(|e| panic!("{local} should allow disable: {e}"));
+    }
+
+    for remote in [
+        "0.0.0.0",
+        "::",
+        "192.0.2.10",
+        "10.0.0.5",
+        "172.17.0.1",
+        "host.docker.internal",
+        "evil.localhost",
+        "localhost.example.com",
+        "db.example.com",
+    ] {
+        assert!(
+            !is_syntactically_local_host(remote),
+            "{remote} must not be local"
+        );
+        let cfg = json!({
+            "host": remote,
+            "port": 5432,
+            "database": "postgres",
+            "username": "reader",
+            "tls_mode": "disable",
+        });
+        let err = PostgresConfig::parse(&cfg).expect_err("non-local host cannot disable TLS");
+        assert_eq!(err.code, ConnectorErrorCode::InvalidConfig);
+    }
+
+    // Invalid ports, unix sockets, bad PEM, and static warnings.
+    for bad in [
+        json!({ "host": "/var/run/postgresql", "port": 5432, "database": "pg", "username": "u" }),
+        json!({ "host": "a.example.com,b.example.com", "port": 5432, "database": "pg", "username": "u" }),
+        json!({ "host": "db.example.com", "port": 0, "database": "pg", "username": "u" }),
+        json!({ "host": "db.example.com", "port": 70000, "database": "pg", "username": "u" }),
+        json!({ "host": "db.example.com", "port": "5432", "database": "pg", "username": "u" }),
+        json!({ "host": "db.example.com", "port": 5432, "database": "pg", "username": "u", "tls_mode": "prefer" }),
+        json!({ "host": "db.example.com", "port": 5432, "database": "pg", "username": "u", "ca_cert": "not-a-pem" }),
+    ] {
+        assert!(
+            PostgresConfig::parse(&bad).is_err(),
+            "expected invalid: {bad}"
+        );
+    }
+
+    let pg = PostgresConnector::new();
+    let local_no_tls = json!({
+        "host": "127.0.0.1",
+        "port": 5432,
+        "database": "postgres",
+        "username": "reader",
+        "tls_mode": "disable",
+    });
+    let warnings = pg.static_warnings(&local_no_tls);
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].code, WarningCode::TlsDisabled);
+
+    let with_tls = json!({
+        "host": "127.0.0.1",
+        "port": 5432,
+        "database": "postgres",
+        "username": "reader",
+        "tls_mode": "require",
+    });
+    assert!(pg.static_warnings(&with_tls).is_empty());
+}
+
+#[tokio::test]
+async fn resolve_host_refuses_non_loopback_when_loopback_required() {
+    let err = resolve_host("192.0.2.1", 5432, true)
+        .await
+        .expect_err("non-loopback IP must be rejected when TLS disabled");
+    assert_eq!(err.code, ConnectorErrorCode::TlsError);
+
+    let ips = resolve_host("localhost", 5432, true)
+        .await
+        .expect("localhost resolves");
+    assert!(!ips.is_empty());
+    assert!(ips.iter().all(|ip| ip.is_loopback()));
+}
+
+#[test]
+fn numeric_binary_decoding_preserves_full_precision_and_special_values() {
+    let encode_raw = |ndigits: u16, weight: i16, sign: u16, dscale: u16, digits: &[u16]| {
+        let mut out = Vec::new();
+        out.extend_from_slice(&ndigits.to_be_bytes());
+        out.extend_from_slice(&weight.to_be_bytes());
+        out.extend_from_slice(&sign.to_be_bytes());
+        out.extend_from_slice(&dscale.to_be_bytes());
+        for d in digits {
+            out.extend_from_slice(&d.to_be_bytes());
+        }
+        out
+    };
+
+    assert_eq!(
+        decode_numeric(&encode_raw(0, 0, 0x0000, 0, &[])).unwrap(),
+        "0"
+    );
+    assert_eq!(
+        decode_numeric(&encode_raw(0, 0, 0x0000, 2, &[])).unwrap(),
+        "0.00"
+    );
+    assert_eq!(
+        decode_numeric(&encode_raw(3, 1, 0x0000, 2, &[1, 2345, 6700])).unwrap(),
+        "12345.67"
+    );
+    assert_eq!(
+        decode_numeric(&encode_raw(1, -2, 0x4000, 8, &[12])).unwrap(),
+        "-0.00000012"
+    );
+    assert_eq!(
+        decode_numeric(&encode_raw(0, 0, 0xC000, 0, &[])).unwrap(),
+        "NaN"
+    );
+    assert_eq!(
+        decode_numeric(&encode_raw(0, 0, 0xD000, 0, &[])).unwrap(),
+        "Infinity"
+    );
+    assert_eq!(
+        decode_numeric(&encode_raw(0, 0, 0xF000, 0, &[])).unwrap(),
+        "-Infinity"
+    );
+}
+
+#[test]
+fn char_offset_to_position_maps_multiline_queries() {
+    let sql = "SELECT 1\nFROM nonexistent_table\nWHERE id = 1";
+    assert_eq!(char_offset_to_position(sql, 1).unwrap().line, 1);
+    assert_eq!(char_offset_to_position(sql, 1).unwrap().column, 1);
+    // Offset 15 points to 'n' in nonexistent_table on line 2, col 6.
+    let pos = char_offset_to_position(sql, 15).unwrap();
+    assert_eq!(pos.line, 2);
+    assert_eq!(pos.column, 6);
+}
+
+// ============================================================================
+// Dockerized PostgreSQL 14 & 19 integration tests
+// ============================================================================
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct GeneratedTls {
+    ca_pem: String,
+    wrong_ca_pem: String,
+    _cert_dir: TempDir,
+}
+
+fn generate_runtime_certs(server_sans: &[&str]) -> GeneratedTls {
+    let cert_dir = TempDir::new("d2d-19-tls");
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "Data2Dash Test Root CA");
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = Issuer::new(ca_params, ca_key);
+
+    let mut wrong_ca_params = CertificateParams::default();
+    wrong_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    wrong_ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "Data2Dash Untrusted CA");
+    let wrong_ca_key = KeyPair::generate().unwrap();
+    let wrong_ca_cert = wrong_ca_params.self_signed(&wrong_ca_key).unwrap();
+
+    let mut srv_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    srv_params
+        .distinguished_name
+        .push(DnType::CommonName, server_sans[0]);
+    for san in server_sans {
+        if let Ok(ip) = san.parse::<std::net::IpAddr>() {
+            srv_params.subject_alt_names.push(SanType::IpAddress(ip));
+        } else {
+            srv_params
+                .subject_alt_names
+                .push(SanType::DnsName((*san).try_into().unwrap()));
+        }
+    }
+    let srv_key = KeyPair::generate().unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+    std::fs::write(cert_dir.0.join("server.crt"), srv_cert.pem()).unwrap();
+    std::fs::write(cert_dir.0.join("server.key"), srv_key.serialize_pem()).unwrap();
+
+    GeneratedTls {
+        ca_pem: ca_cert.pem(),
+        wrong_ca_pem: wrong_ca_cert.pem(),
+        _cert_dir: cert_dir,
+    }
+}
+
+fn pick_port() -> u16 {
+    static NEXT_PORT: AtomicU16 = AtomicU16::new(19710);
+    for _ in 0..40 {
+        let candidate = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+        let port = 19710 + (candidate - 19710) % 40;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+struct PgContainer {
+    name: String,
+    port: u16,
+    admin_password: String,
+    tls: Option<GeneratedTls>,
+}
+
+impl PgContainer {
+    async fn start(image: &str, tls_sans: Option<&[&str]>) -> Self {
+        let port = pick_port();
+        let name = format!("d2d-19-pg-{}", Uuid::now_v7().simple());
+        let admin_password = "admin-test-password-19".to_owned();
+        let tls = tls_sans.map(generate_runtime_certs);
+
+        let mut cmd = Command::new("docker");
+        cmd.args([
+            "run",
+            "-d",
+            "--name",
+            &name,
+            "-p",
+            &format!("127.0.0.1:{port}:5432"),
+            "-e",
+            &format!("POSTGRES_PASSWORD={admin_password}"),
+            "-e",
+            "POSTGRES_DB=analytics",
+        ]);
+
+        if let Some(ref certs) = tls {
+            let src = certs._cert_dir.0.to_str().unwrap();
+            cmd.args([
+                "-v",
+                &format!("{src}:/tmp/tls-src:ro"),
+                "--entrypoint",
+                "sh",
+                image,
+                "-c",
+                "mkdir -p /tmp/pg-tls && cp /tmp/tls-src/* /tmp/pg-tls/ && \
+                 chown postgres:postgres /tmp/pg-tls/* && chmod 600 /tmp/pg-tls/server.key && \
+                 exec docker-entrypoint.sh postgres -c ssl=on \
+                 -c ssl_cert_file=/tmp/pg-tls/server.crt \
+                 -c ssl_key_file=/tmp/pg-tls/server.key",
+            ]);
+        } else {
+            cmd.arg(image);
+        }
+
+        let out = cmd.output().expect("docker run postgres");
+        assert!(
+            out.status.success(),
+            "docker run {image} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let container = Self {
+            name,
+            port,
+            admin_password,
+            tls,
+        };
+        container.wait_ready().await;
+        container
+    }
+
+    async fn wait_ready(&self) {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < deadline {
+            let mut cfg = PgClientConfig::new();
+            cfg.host("127.0.0.1")
+                .port(self.port)
+                .user("postgres")
+                .password(&self.admin_password)
+                .dbname("analytics")
+                .ssl_mode(SslMode::Disable);
+            if let Ok((client, conn)) = cfg.connect(NoTls).await {
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                if client.simple_query("SELECT 1").await.is_ok() {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let logs = Command::new("docker")
+            .args(["logs", &self.name])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+            .unwrap_or_default();
+        panic!(
+            "postgres container {} did not become ready:\n{logs}",
+            self.name
+        );
+    }
+
+    async fn admin_client(&self) -> tokio_postgres::Client {
+        let mut cfg = PgClientConfig::new();
+        cfg.host("127.0.0.1")
+            .port(self.port)
+            .user("postgres")
+            .password(&self.admin_password)
+            .dbname("analytics")
+            .ssl_mode(SslMode::Disable);
+        let (client, conn) = cfg.connect(NoTls).await.expect("connect admin");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        client
+    }
+}
+
+impl Drop for PgContainer {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", "-v", &self.name])
+            .output();
+    }
+}
+
+#[derive(Default)]
+struct CaptureSink {
+    tables: Vec<data2dash_protocol::sources::DiscoveredTable>,
+}
+
+impl DiscoverSink for CaptureSink {
+    fn push_table<'a>(
+        &'a mut self,
+        table: data2dash_protocol::sources::DiscoveredTable,
+    ) -> BoxFuture<'a, Result<(), data2dash_runner::connectors::ConnectorError>> {
+        Box::pin(async move {
+            self.tables.push(table);
+            Ok(())
+        })
+    }
+}
+
+async fn seed_standard_schema(admin: &tokio_postgres::Client) {
+    let ro_sql = READ_ONLY_ROLE_SQL
+        .replace("'change-me'", "'reader-secret-pw'")
+        .replace("your_database", "analytics");
+
+    admin
+        .batch_execute(&format!(
+            "
+            CREATE TABLE customers (
+                id BIGINT PRIMARY KEY,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL
+            );
+            COMMENT ON TABLE customers IS 'Registered customers';
+            COMMENT ON COLUMN customers.email IS 'Primary contact email';
+
+            CREATE TABLE orders (
+                id BIGINT PRIMARY KEY,
+                customer_id BIGINT NOT NULL REFERENCES customers(id),
+                label TEXT NOT NULL,
+                amount NUMERIC(18, 4) NOT NULL
+            );
+            COMMENT ON TABLE orders IS 'Customer orders';
+
+            CREATE VIEW order_summary AS
+            SELECT id, customer_id, label, amount FROM orders;
+
+            CREATE TABLE big_items (
+                id BIGINT PRIMARY KEY,
+                label TEXT NOT NULL
+            );
+            INSERT INTO customers VALUES (1, 'Alice', 'alice@example.com'), (2, 'Binh', 'binh@example.com');
+            INSERT INTO orders VALUES
+                (1, 1, 'ok', 100.50),
+                (2, 1, 'ok', 200.75),
+                (3, 2, 'ok', 300.00),
+                (4, 2, 'other', 400.25);
+            INSERT INTO big_items SELECT g, 'item-' || g FROM generate_series(1, 10050) AS g;
+            ANALYZE;
+
+            {ro_sql}
+            "
+        ))
+        .await
+        .expect("seed standard schema");
+}
+
+async fn run_full_suite_for_image(image: &str, expected_major_prefix: &str) {
+    let pg = PgContainer::start(image, Some(&["localhost", "127.0.0.1"])).await;
+    let admin = pg.admin_client().await;
+    seed_standard_schema(&admin).await;
+
+    let ca_pem = pg.tls.as_ref().unwrap().ca_pem.clone();
+    let config = json!({
+        "host": "localhost",
+        "port": pg.port,
+        "database": "analytics",
+        "username": "data2dash_reader",
+        "tls_mode": "require",
+        "ca_cert": ca_pem,
+    });
+    let secrets = SecretMap::from_pairs([("password", "reader-secret-pw")]);
+
+    let connector = PostgresConnector::new();
+    let fixture = ConformanceFixture {
+        project_id: Uuid::now_v7(),
+        project_dir: None,
+        valid_config: config.clone(),
+        valid_secrets: secrets.clone(),
+        bad_credentials: Some(BadCredentials {
+            secrets: SecretMap::from_pairs([("password", "bad-secret-needle-xyz")]),
+            needle: "bad-secret-needle-xyz".to_owned(),
+        }),
+        expected_schema: "public".to_owned(),
+        expected_table: TableRef {
+            database_name: "analytics".to_owned(),
+            schema_name: "public".to_owned(),
+            name: "orders".to_owned(),
+        },
+        expected_columns: vec![
+            "id".to_owned(),
+            "customer_id".to_owned(),
+            "label".to_owned(),
+            "amount".to_owned(),
+        ],
+        large_table: Some(TableRef {
+            database_name: "analytics".to_owned(),
+            schema_name: "public".to_owned(),
+            name: "big_items".to_owned(),
+        }),
+        readonly_select_sql: "SELECT id, label FROM orders ORDER BY id".to_owned(),
+        parameterized_sql: "SELECT id FROM orders WHERE label = $1 ORDER BY id".to_owned(),
+        parameterized_params: vec![QueryParam::Text("ok".to_owned())],
+        expected_parameterized_min_rows: 3,
+        write_attempt_sql: "DELETE FROM orders".to_owned(),
+        slow_query_sql: "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 50000000) SELECT count(*) FROM r".to_owned(),
+    };
+
+    run_conformance_suite(&connector, &fixture).await;
+
+    // Verify server version, zero warnings for READ_ONLY_ROLE_SQL + TLS, and discovery metadata.
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: Some(Uuid::now_v7()),
+        config: &config,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+
+    let test_ans = connector.test_connection(&ctx).await.unwrap();
+    assert!(test_ans.ok);
+    assert!(
+        test_ans
+            .server_version
+            .as_deref()
+            .unwrap()
+            .starts_with(expected_major_prefix),
+        "unexpected version: {:?}",
+        test_ans.server_version
+    );
+    assert!(
+        test_ans.warnings.is_empty(),
+        "READ_ONLY_ROLE_SQL + TLS should yield zero warnings, got {:?}",
+        test_ans.warnings
+    );
+
+    let mut sink = CaptureSink::default();
+    let summary = connector.discover(&ctx, &mut sink).await.unwrap();
+    assert!(summary.table_count >= 4);
+    let orders = sink.tables.iter().find(|t| t.name == "orders").unwrap();
+    assert_eq!(orders.kind, TableKind::Table);
+    assert_eq!(orders.comment.as_deref(), Some("Customer orders"));
+    assert!(orders.row_estimate.unwrap_or(0) >= 4);
+    assert_eq!(orders.foreign_keys.len(), 1);
+    assert_eq!(orders.foreign_keys[0].to_table, "customers");
+    assert_eq!(orders.foreign_keys[0].from_columns, vec!["customer_id"]);
+    assert_eq!(orders.foreign_keys[0].to_columns, vec!["id"]);
+
+    let id_col = orders.columns.iter().find(|c| c.name == "id").unwrap();
+    assert!(id_col.is_primary_key);
+    assert_eq!(id_col.primary_key_position, Some(1));
+    assert!(id_col.is_indexed);
+
+    let view = sink
+        .tables
+        .iter()
+        .find(|t| t.name == "order_summary")
+        .unwrap();
+    assert_eq!(view.kind, TableKind::View);
+
+    let customers = sink.tables.iter().find(|t| t.name == "customers").unwrap();
+    let email_col = customers
+        .columns
+        .iter()
+        .find(|c| c.name == "email")
+        .unwrap();
+    assert_eq!(email_col.comment.as_deref(), Some("Primary contact email"));
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn conformance_suite_passes_on_postgres_14() {
+    run_full_suite_for_image("postgres:14-alpine", "14.").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn conformance_suite_passes_on_postgres_19() {
+    run_full_suite_for_image("postgres:19-alpine", "19.").await;
+}
+
+async fn verify_types_on_image(image: &str) {
+    let pg = PgContainer::start(image, None).await;
+    let admin = pg.admin_client().await;
+
+    admin
+        .batch_execute(
+            "
+            CREATE TYPE mood_enum AS ENUM ('happy', 'neutral', 'curious');
+            CREATE DOMAIN pos_num_domain AS numeric(20, 4) CHECK (VALUE > 0);
+            CREATE TYPE pair_composite AS (a int, b text);
+            CREATE TABLE all_types (
+                id INT PRIMARY KEY,
+                num_precise NUMERIC(60, 20),
+                num_nan NUMERIC,
+                num_pinf NUMERIC,
+                num_ninf NUMERIC,
+                big_pos BIGINT,
+                big_neg BIGINT,
+                ts_tz TIMESTAMPTZ,
+                ts_inf TIMESTAMPTZ,
+                js JSON,
+                jsb JSONB,
+                arr_big BIGINT[],
+                arr_num NUMERIC[],
+                arr_2d INT[][],
+                arr_empty INT[],
+                uid UUID,
+                raw_bytes BYTEA,
+                mood mood_enum,
+                dom_val pos_num_domain,
+                null_col TEXT,
+                rng INT4RANGE,
+                comp pair_composite
+            );
+            INSERT INTO all_types VALUES (
+                1,
+                1234567890123456789012345678901234567890.12345678901234567890,
+                'NaN',
+                'Infinity',
+                '-Infinity',
+                9223372036854775807,
+                -9223372036854775808,
+                '2026-12-29T03:44:46.123456+00:00',
+                'infinity',
+                '{\"k\":\"v\",\"n\":1}',
+                '{\"tags\":[\"a\",\"b\"]}',
+                ARRAY[9007199254740993, NULL, -9223372036854775808],
+                ARRAY[123456789012345678901234567890.987654321, 'NaN'::numeric, NULL],
+                ARRAY[[1, 2], [3, 4]],
+                '{}'::int[],
+                '01900000-0000-7000-8000-000000000042',
+                E'\\\\xDEADBEEF',
+                'curious',
+                42.1250,
+                NULL,
+                '[1,10)',
+                ROW(7, 'hello')::pair_composite
+            );
+            ",
+        )
+        .await
+        .expect("seed all_types");
+
+    let config = json!({
+        "host": "127.0.0.1",
+        "port": pg.port,
+        "database": "analytics",
+        "username": "postgres",
+        "tls_mode": "disable",
+    });
+    let secrets = SecretMap::from_pairs([("password", pg.admin_password.as_str())]);
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: Some(Uuid::now_v7()),
+        config: &config,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let connector = PostgresConnector::new();
+
+    // Check discovery canonical types on enum, domain, array, numeric, timestamptz, unknown.
+    let mut sink = CaptureSink::default();
+    connector.discover(&ctx, &mut sink).await.unwrap();
+    let table = sink.tables.iter().find(|t| t.name == "all_types").unwrap();
+    let col_type = |name: &str| {
+        table
+            .columns
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap()
+            .canonical_type
+    };
+    assert_eq!(col_type("num_precise"), CanonicalType::Decimal);
+    assert_eq!(col_type("big_pos"), CanonicalType::Int64);
+    assert_eq!(col_type("ts_tz"), CanonicalType::TimestampTz);
+    assert_eq!(col_type("js"), CanonicalType::Json);
+    assert_eq!(col_type("arr_big"), CanonicalType::Array);
+    assert_eq!(col_type("uid"), CanonicalType::Uuid);
+    assert_eq!(col_type("raw_bytes"), CanonicalType::Binary);
+    assert_eq!(col_type("mood"), CanonicalType::Text);
+    assert_eq!(col_type("dom_val"), CanonicalType::Decimal);
+    assert_eq!(col_type("rng"), CanonicalType::Unknown);
+    assert_eq!(col_type("comp"), CanonicalType::Unknown);
+
+    // Check query() values & wire JSON fidelity.
+    let req = QueryRequest {
+        sql: "SELECT num_precise, num_nan, num_pinf, num_ninf, big_pos, big_neg, ts_tz, ts_inf, js, jsb, arr_big, arr_num, arr_2d, arr_empty, uid, raw_bytes, mood, dom_val, null_col, rng, comp FROM all_types".to_owned(),
+        params: Vec::new(),
+        limits: QueryLimits::default(),
+    };
+    let (tx, mut rx) = mpsc::channel(8);
+    let summary = connector.query(&ctx, &req, tx).await.unwrap();
+    assert_eq!(summary.row_count, 1);
+
+    let chunk = rx.recv().await.unwrap();
+    let row = &chunk.rows[0];
+    assert_eq!(
+        row[0].to_wire_json(),
+        json!("1234567890123456789012345678901234567890.12345678901234567890")
+    );
+    assert_eq!(row[1].to_wire_json(), json!("NaN"));
+    assert_eq!(row[2].to_wire_json(), json!("Infinity"));
+    assert_eq!(row[3].to_wire_json(), json!("-Infinity"));
+    assert_eq!(row[4].to_wire_json(), json!("9223372036854775807"));
+    assert_eq!(row[5].to_wire_json(), json!("-9223372036854775808"));
+    assert_eq!(row[6].to_wire_json(), json!("2026-12-29T03:44:46.123456Z"));
+    assert_eq!(row[7].to_wire_json(), json!("infinity"));
+    assert_eq!(row[8].to_wire_json(), json!({"k": "v", "n": 1}));
+    assert_eq!(row[9].to_wire_json(), json!({"tags": ["a", "b"]}));
+    assert_eq!(
+        row[10].to_wire_json(),
+        json!(["9007199254740993", null, "-9223372036854775808"])
+    );
+    assert_eq!(
+        row[11].to_wire_json(),
+        json!(["123456789012345678901234567890.987654321", "NaN", null])
+    );
+    assert_eq!(row[12].to_wire_json(), json!([["1", "2"], ["3", "4"]]));
+    assert_eq!(row[13].to_wire_json(), json!([]));
+    assert_eq!(
+        row[14].to_wire_json(),
+        json!("01900000-0000-7000-8000-000000000042")
+    );
+    assert_eq!(row[15], CellValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+    assert_eq!(row[16].to_wire_json(), json!("curious"));
+    assert_eq!(row[17].to_wire_json(), json!("42.1250"));
+    assert_eq!(row[18], CellValue::Null);
+    assert_eq!(row[19].to_wire_json(), json!("[1,10)"));
+    assert_eq!(row[20].to_wire_json(), json!("(7,hello)"));
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn types_arrive_without_loss_on_postgres_14_and_19() {
+    verify_types_on_image("postgres:14-alpine").await;
+    verify_types_on_image("postgres:19-alpine").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn tls_verification_and_no_silent_fallback() {
+    let connector = PostgresConnector::new();
+
+    // 1. Server with cert SAN = other.example.com only (mismatch for localhost & 127.0.0.1).
+    let pg_tls = PgContainer::start("postgres:19-alpine", Some(&["other.example.com"])).await;
+    let certs = pg_tls.tls.as_ref().unwrap();
+    let secrets = SecretMap::from_pairs([("password", pg_tls.admin_password.as_str())]);
+
+    // Wrong hostname fails with TlsError.
+    let wrong_host_cfg = json!({
+        "host": "localhost",
+        "port": pg_tls.port,
+        "database": "analytics",
+        "username": "postgres",
+        "tls_mode": "require",
+        "ca_cert": certs.ca_pem,
+    });
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &wrong_host_cfg,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let err = connector.test_connection(&ctx).await.unwrap_err();
+    assert_eq!(err.code, ConnectorErrorCode::TlsError);
+
+    // Wrong CA fails with TlsError.
+    let pg_valid =
+        PgContainer::start("postgres:19-alpine", Some(&["localhost", "127.0.0.1"])).await;
+    let valid_certs = pg_valid.tls.as_ref().unwrap();
+    let valid_secrets = SecretMap::from_pairs([("password", pg_valid.admin_password.as_str())]);
+
+    let wrong_ca_cfg = json!({
+        "host": "localhost",
+        "port": pg_valid.port,
+        "database": "analytics",
+        "username": "postgres",
+        "tls_mode": "require",
+        "ca_cert": valid_certs.wrong_ca_pem,
+    });
+    let ctx_wrong_ca = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &wrong_ca_cfg,
+        secrets: &valid_secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let err = connector.test_connection(&ctx_wrong_ca).await.unwrap_err();
+    assert_eq!(err.code, ConnectorErrorCode::TlsError);
+
+    // Valid CA + matching host succeeds.
+    let ok_cfg = json!({
+        "host": "127.0.0.1",
+        "port": pg_valid.port,
+        "database": "analytics",
+        "username": "postgres",
+        "tls_mode": "require",
+        "ca_cert": valid_certs.ca_pem,
+    });
+    let ctx_ok = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &ok_cfg,
+        secrets: &valid_secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    assert!(connector.test_connection(&ctx_ok).await.unwrap().ok);
+
+    // 2. Non-TLS server with tls_mode = require must NOT silently fall back to plaintext.
+    let pg_plain = PgContainer::start("postgres:19-alpine", None).await;
+    let plain_secrets = SecretMap::from_pairs([("password", pg_plain.admin_password.as_str())]);
+    let require_on_plain = json!({
+        "host": "127.0.0.1",
+        "port": pg_plain.port,
+        "database": "analytics",
+        "username": "postgres",
+        "tls_mode": "require",
+    });
+    let ctx_plain = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &require_on_plain,
+        secrets: &plain_secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let err = connector.test_connection(&ctx_plain).await.unwrap_err();
+    assert_eq!(err.code, ConnectorErrorCode::TlsError);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn warnings_detect_superuser_write_rights_roles_default_grants_and_ownership() {
+    // Use PG 14 so we also prove default PUBLIC CREATE on schema public is caught!
+    let pg = PgContainer::start("postgres:14-alpine", None).await;
+    let admin = pg.admin_client().await;
+    admin
+        .batch_execute(
+            "
+            CREATE TABLE t1 (id INT PRIMARY KEY);
+            CREATE SCHEMA isolated;
+            CREATE TABLE isolated.t2 (id INT PRIMARY KEY);
+
+            -- 1. User with direct write grant
+            CREATE ROLE direct_writer WITH LOGIN PASSWORD 'pw-test';
+            REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+            GRANT USAGE ON SCHEMA public TO direct_writer;
+            GRANT SELECT, INSERT ON t1 TO direct_writer;
+
+            -- 2. User inheriting write rights via NOINHERIT role
+            CREATE ROLE group_writer;
+            GRANT USAGE ON SCHEMA public TO group_writer;
+            GRANT UPDATE ON t1 TO group_writer;
+            CREATE ROLE role_member WITH LOGIN NOINHERIT PASSWORD 'pw-test';
+            GRANT group_writer TO role_member;
+
+            -- 3. User with ALTER DEFAULT PRIVILEGES write grant (even before new tables exist)
+            CREATE ROLE default_writer WITH LOGIN PASSWORD 'pw-test';
+            GRANT USAGE ON SCHEMA isolated TO default_writer;
+            GRANT SELECT ON isolated.t2 TO default_writer;
+            ALTER DEFAULT PRIVILEGES IN SCHEMA isolated GRANT DELETE ON TABLES TO default_writer;
+
+            -- 4. Table owner without extra grants
+            CREATE ROLE table_owner_u WITH LOGIN PASSWORD 'pw-test';
+            CREATE TABLE owned_t (id INT PRIMARY KEY);
+            ALTER TABLE owned_t OWNER TO table_owner_u;
+
+            -- 5. Read-only user who still inherits PUBLIC schema CREATE if not revoked
+            CREATE SCHEMA open_schema;
+            GRANT CREATE ON SCHEMA open_schema TO PUBLIC;
+            CREATE ROLE public_create_u WITH LOGIN PASSWORD 'pw-test';
+            GRANT USAGE ON SCHEMA public TO public_create_u;
+            GRANT SELECT ON t1 TO public_create_u;
+            ",
+        )
+        .await
+        .unwrap();
+
+    let connector = &PostgresConnector::new();
+    let test_user = |username: &str, pw: &str| {
+        let cfg = json!({
+            "host": "127.0.0.1",
+            "port": pg.port,
+            "database": "analytics",
+            "username": username,
+            "tls_mode": "disable",
+        });
+        let secrets = SecretMap::from_pairs([("password", pw)]);
+        async move {
+            let ctx = ConnectorContext {
+                project_id: Uuid::now_v7(),
+                source_id: None,
+                config: &cfg,
+                secrets: &secrets,
+                project_dir: None,
+                cancel: CancellationToken::new(),
+            };
+            connector.test_connection(&ctx).await.unwrap()
+        }
+    };
+
+    let su = test_user("postgres", &pg.admin_password).await;
+    assert!(su.warnings.iter().any(|w| w.code == WarningCode::Superuser));
+
+    let dw = test_user("direct_writer", "pw-test").await;
+    assert!(
+        dw.warnings
+            .iter()
+            .any(|w| w.code == WarningCode::WriteRights)
+    );
+
+    let rm = test_user("role_member", "pw-test").await;
+    assert!(
+        rm.warnings
+            .iter()
+            .any(|w| w.code == WarningCode::WriteRights)
+    );
+
+    let def = test_user("default_writer", "pw-test").await;
+    assert!(
+        def.warnings
+            .iter()
+            .any(|w| w.code == WarningCode::WriteRights)
+    );
+
+    let own = test_user("table_owner_u", "pw-test").await;
+    assert!(
+        own.warnings
+            .iter()
+            .any(|w| w.code == WarningCode::TableOwner)
+    );
+
+    let pub_create = test_user("public_create_u", "pw-test").await;
+    assert!(
+        pub_create
+            .warnings
+            .iter()
+            .any(|w| w.code == WarningCode::WriteRights)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn cancellation_timeout_streaming_and_error_redaction() {
+    let pg = PgContainer::start("postgres:19-alpine", None).await;
+    let admin = pg.admin_client().await;
+    admin
+        .batch_execute(
+            "CREATE TABLE items (id INT PRIMARY KEY); INSERT INTO items VALUES (1), (2);",
+        )
+        .await
+        .unwrap();
+
+    let connector = PostgresConnector::new();
+    let cfg = json!({
+        "host": "127.0.0.1",
+        "port": pg.port,
+        "database": "analytics",
+        "username": "postgres",
+        "tls_mode": "disable",
+    });
+    let secrets = SecretMap::from_pairs([("password", pg.admin_password.as_str())]);
+
+    // 1. 100-million-row generation with row limit stops promptly without buffering all rows.
+    let ctx_stream = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &cfg,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let req_stream = QueryRequest {
+        sql: "SELECT g FROM generate_series(1, 100000000) AS g".to_owned(),
+        params: Vec::new(),
+        limits: QueryLimits {
+            max_rows: 25,
+            ..QueryLimits::default()
+        },
+    };
+    let (tx, mut rx) = mpsc::channel(8);
+    let summary = connector.query(&ctx_stream, &req_stream, tx).await.unwrap();
+    assert_eq!(summary.row_count, 25);
+    assert!(summary.truncated.is_some());
+    let chunk = rx.recv().await.unwrap();
+    assert_eq!(chunk.rows.len(), 25);
+
+    // 1b. ByteLimit truncation and runtime SQL error position mapping.
+    let req_bytes = QueryRequest {
+        sql: "SELECT repeat('x', 40) FROM generate_series(1, 10)".to_owned(),
+        params: Vec::new(),
+        limits: QueryLimits {
+            max_bytes: 90,
+            ..QueryLimits::default()
+        },
+    };
+    let (tx_b, _rx_b) = mpsc::channel(8);
+    let byte_summary = connector
+        .query(&ctx_stream, &req_bytes, tx_b)
+        .await
+        .unwrap();
+    assert_eq!(
+        byte_summary.truncated,
+        Some(data2dash_runner::connectors::TruncationReason::ByteLimit)
+    );
+    assert!(byte_summary.row_count >= 1 && byte_summary.row_count < 10);
+
+    let req_missing = QueryRequest {
+        sql: "SELECT 1\nFROM does_not_exist_tbl".to_owned(),
+        params: Vec::new(),
+        limits: QueryLimits::default(),
+    };
+    let (tx_m, _rx_m) = mpsc::channel(8);
+    let tbl_err = connector
+        .query(&ctx_stream, &req_missing, tx_m)
+        .await
+        .unwrap_err();
+    assert_eq!(tbl_err.code, ConnectorErrorCode::TableNotFound);
+    let pos = tbl_err
+        .position
+        .expect("PostgreSQL provides error position");
+    assert_eq!(pos.line, 2);
+    assert_eq!(pos.column, 6);
+
+    // 1c. Even with a superuser login, the DB-side READ ONLY transaction blocks writes directly.
+    let pg_cfg = PostgresConfig::parse(&cfg).unwrap();
+    let mut raw_conn = data2dash_runner::connectors::postgres::tls::connect(
+        &pg_cfg,
+        pg.admin_password.as_str(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let ro_tx = data2dash_runner::connectors::postgres::tls::begin_read_only_tx(
+        &mut raw_conn.client,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let ro_err = ro_tx
+        .batch_execute("INSERT INTO items VALUES (999)")
+        .await
+        .unwrap_err();
+    let mapped_ro = data2dash_runner::connectors::postgres::tls::map_driver_error(&ro_err);
+    assert_eq!(mapped_ro.code, ConnectorErrorCode::ReadOnlyViolation);
+    let _ = ro_tx.rollback().await;
+
+    // 2. Statement timeout enforces query timeout on database.
+    let req_timeout = QueryRequest {
+        sql: "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 200000000) SELECT count(*) FROM r".to_owned(),
+        params: Vec::new(),
+        limits: QueryLimits {
+            timeout: Duration::from_millis(150),
+            ..QueryLimits::default()
+        },
+    };
+    let (tx, _rx) = mpsc::channel(8);
+    let err = connector
+        .query(&ctx_stream, &req_timeout, tx)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ConnectorErrorCode::QueryTimeout);
+
+    // 3. Cancellation stops query in pg_stat_activity within 2 seconds.
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    let ctx_cancel = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &cfg,
+        secrets: &secrets,
+        project_dir: None,
+        cancel,
+    };
+    let marker = "d2d_cancel_marker_19";
+    let req_cancel = QueryRequest {
+        sql: format!(
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 500000000) SELECT count(*), '{marker}' FROM r"
+        ),
+        params: Vec::new(),
+        limits: QueryLimits::default(),
+    };
+    let (tx, _rx) = mpsc::channel(8);
+    let query_fut = async {
+        tokio::time::timeout(
+            Duration::from_secs(6),
+            connector.query(&ctx_cancel, &req_cancel, tx),
+        )
+        .await
+    };
+    let monitor_fut = async {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_active = false;
+        while Instant::now() < deadline {
+            let active: i64 = admin
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1",
+                    &[&format!("%{marker}%")],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if active > 0 {
+                saw_active = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            saw_active,
+            "expected slow query to appear in pg_stat_activity"
+        );
+        let cancel_started = Instant::now();
+        cancel_trigger.cancel();
+        cancel_started
+    };
+
+    let (query_res, cancel_started) = tokio::join!(query_fut, monitor_fut);
+    assert!(
+        cancel_started.elapsed() < Duration::from_secs(2),
+        "cancellation took too long: {:?}",
+        cancel_started.elapsed()
+    );
+    let err = query_res
+        .expect("query must return promptly after cancellation")
+        .unwrap_err();
+    assert_eq!(err.code, ConnectorErrorCode::Cancelled);
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let remaining: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1",
+            &[&format!("%{marker}%")],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(remaining, 0, "cancelled query must stop on PostgreSQL");
+
+    // 4. Error mapping never exposes password or host/port.
+    let unreachable_port = pick_port();
+    let bad_cfg = json!({
+        "host": "127.0.0.1",
+        "port": unreachable_port,
+        "database": "analytics",
+        "username": "postgres",
+        "tls_mode": "disable",
+    });
+    let bad_secrets = SecretMap::from_pairs([("password", "ultra-secret-leak-check")]);
+    let ctx_unreachable = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &bad_cfg,
+        secrets: &bad_secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let net_err = PostgresConnector::new()
+        .test_connection(&ctx_unreachable)
+        .await
+        .unwrap_err();
+    assert_eq!(net_err.code, ConnectorErrorCode::NetworkUnreachable);
+    let rendered = format!("{net_err:?}");
+    assert!(!rendered.contains("ultra-secret-leak-check"));
+    assert!(!rendered.contains(&unreachable_port.to_string()));
+    assert!(!rendered.contains("127.0.0.1"));
+}
