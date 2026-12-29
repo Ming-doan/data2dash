@@ -13,6 +13,7 @@ pub mod peer;
 pub mod preview;
 pub mod request;
 pub mod runners;
+pub mod scripts;
 pub mod sources;
 pub mod transport;
 pub mod version;

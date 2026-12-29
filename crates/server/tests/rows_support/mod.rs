@@ -265,6 +265,10 @@ pub async fn start_runner(
         connectors: Arc::new(registry),
         files,
         agents: Arc::new(agents),
+        scripts: data2dash_runner::scripts::unavailable_for_context(
+            &layout,
+            data2dash_runner::launcher::UserSwitch::CurrentUser,
+        ),
     });
     let network = Network {
         proxy: ProxySettings::default(),

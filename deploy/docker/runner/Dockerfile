@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1
 
+FROM denoland/deno:bin-2.9.10@sha256:dcadea25f8b10026c9242f00d966e51563ef3adaee5d25cc9d2ae416835980c6 AS deno-bin
+
 FROM rust:1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS rust-base
 WORKDIR /app
 
@@ -54,14 +56,24 @@ RUN apt-get update && \
     groupadd --system --gid 10002 agent && \
     useradd --system --uid 10002 --gid agent --home-dir /var/lib/data2dash/agent/home --shell /usr/sbin/nologin agent && \
     groupadd --system --gid 10003 sandbox && \
-    useradd --system --uid 10003 --gid sandbox --home-dir /nonexistent --shell /usr/sbin/nologin sandbox
+    useradd --system --uid 10003 --gid sandbox --home-dir /nonexistent --shell /usr/sbin/nologin sandbox && \
+    for i in 0 1 2 3; do \
+        uid=$((10100 + i)); \
+        groupadd --system --gid "$uid" "script-$i" && \
+        useradd --system --uid "$uid" --gid "script-$i" --home-dir /dev/null/deno --shell /usr/sbin/nologin "script-$i"; \
+    done
 
+COPY --from=deno-bin --chown=root:root --chmod=0711 /deno /usr/local/bin/deno
 COPY --from=rust-builder /usr/local/bin/data2dash-runner /usr/local/bin/data2dash-runner
 COPY --from=rust-builder /usr/local/libexec/data2dash-exec /usr/local/libexec/data2dash-exec
 # The sandbox user runs it, so it is open to everyone. It can do nothing that its user cannot.
 COPY --from=rust-builder --chmod=0755 /usr/local/bin/data2dash-worker /usr/local/bin/data2dash-worker
+COPY --chown=root:root --chmod=0444 crates/runner/sandbox/harness.ts crates/runner/sandbox/blocked.js crates/runner/sandbox/import_map.json /usr/local/share/data2dash/sandbox/
+COPY --chown=root:root --chmod=0444 crates/runner/sandbox/libs/lib_html.mjs crates/runner/sandbox/libs/lib_csv.mjs crates/runner/sandbox/libs/lib_date.mjs crates/runner/sandbox/libs/lib_stats.mjs crates/runner/sandbox/libs/THIRD_PARTY_NOTICES.md /usr/local/share/data2dash/sandbox/libs/
 
-RUN chown root:d2d /usr/local/bin/data2dash-runner /usr/local/libexec/data2dash-exec && \
+RUN chmod 0755 /usr/local/share/data2dash && \
+    chmod 0555 /usr/local/share/data2dash/sandbox /usr/local/share/data2dash/sandbox/libs && \
+    chown root:d2d /usr/local/bin/data2dash-runner /usr/local/libexec/data2dash-exec && \
     chmod 0750 /usr/local/bin/data2dash-runner /usr/local/libexec/data2dash-exec && \
     setcap cap_chown,cap_setgid,cap_setuid,cap_kill=ep /usr/local/libexec/data2dash-exec && \
     apt-get purge -y --auto-remove libcap2-bin && \
@@ -94,6 +106,8 @@ RUN chown root:d2d /usr/local/bin/data2dash-runner /usr/local/libexec/data2dash-
 ENV D2D_DATA_DIR=/var/lib/data2dash
 ENV D2D_HEALTH_SOCKET=/run/data2dash/health.sock
 ENV D2D_EXEC_HELPER=/usr/local/libexec/data2dash-exec
+ENV D2D_DENO_BIN=/usr/local/bin/deno
+ENV D2D_SANDBOX_DIR=/usr/local/share/data2dash/sandbox
 ENV TMPDIR=/run/data2dash/tmp
 
 VOLUME ["/var/lib/data2dash"]

@@ -82,6 +82,10 @@ fn memory_pair() -> (
         connectors: Arc::new(registry),
         files,
         agents: agents(&layout),
+        scripts: data2dash_runner::scripts::unavailable_for_context(
+            &layout,
+            data2dash_runner::launcher::UserSwitch::CurrentUser,
+        ),
     }));
 
     let (a_tx, mut b_rx) = mpsc::channel(16);

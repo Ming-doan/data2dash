@@ -9,6 +9,10 @@ pub const AGENT_GID: u32 = 10002;
 pub const SANDBOX_UID: u32 = 10003;
 pub const SANDBOX_GID: u32 = 10003;
 
+pub const SCRIPT_UID_MIN: u32 = 10100;
+pub const SCRIPT_UID_MAX: u32 = 10103;
+pub const SCRIPT_SLOTS: usize = (SCRIPT_UID_MAX - SCRIPT_UID_MIN + 1) as usize;
+
 pub const PROJECT_GID_MIN: u32 = 20000;
 pub const PROJECT_GID_MAX: u32 = 59999;
 
