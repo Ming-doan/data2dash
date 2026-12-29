@@ -183,9 +183,11 @@ impl<'a> FromSql<'a> for DecodedCell {
     }
 }
 
-fn decode_value(ty: &Type, raw: &[u8]) -> Result<CellValue, Box<dyn StdError + Sync + Send>> {
+fn decode_value(mut ty: &Type, raw: &[u8]) -> Result<CellValue, Box<dyn StdError + Sync + Send>> {
+    while let Kind::Domain(base) = ty.kind() {
+        ty = base;
+    }
     match ty.kind() {
-        Kind::Domain(base) => return decode_value(base, raw),
         Kind::Enum(_) => {
             let text = std::str::from_utf8(raw)?.to_owned();
             return Ok(CellValue::Text(text));
@@ -504,6 +506,8 @@ fn decode_bit(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
     Ok(out)
 }
 
+const MAX_PG_ARRAY_DIMS: i32 = 6;
+
 pub fn decode_array(
     elem_ty: &Type,
     raw: &[u8],
@@ -512,7 +516,7 @@ pub fn decode_array(
         return Err("invalid array header".into());
     }
     let ndim = i32::from_be_bytes(raw[0..4].try_into()?);
-    if ndim < 0 {
+    if !(0..=MAX_PG_ARRAY_DIMS).contains(&ndim) {
         return Err("invalid array dimensions".into());
     }
     let ndim = ndim as usize;
@@ -601,19 +605,21 @@ pub fn decode_array(
     if dims.len() == 1 {
         return Ok(CellValue::Array(flat));
     }
-    let mut iter = flat.into_iter();
-    let nested = reshape_array(&dims, &mut iter);
-    Ok(nested)
-}
-
-fn reshape_array(dims: &[usize], iter: &mut impl Iterator<Item = CellValue>) -> CellValue {
-    match dims {
-        [] => iter.next().unwrap_or(CellValue::Null),
-        [len] => CellValue::Array((0..*len).filter_map(|_| iter.next()).collect()),
-        [len, rest @ ..] => {
-            CellValue::Array((0..*len).map(|_| reshape_array(rest, iter)).collect())
-        }
+    if dims.contains(&0) {
+        return Ok(CellValue::Array(Vec::new()));
     }
+
+    let mut current = flat;
+    for &dim_len in dims.iter().skip(1).rev() {
+        let groups = current.len() / dim_len;
+        let mut next = Vec::with_capacity(groups);
+        let mut iter = current.into_iter();
+        for _ in 0..groups {
+            next.push(CellValue::Array(iter.by_ref().take(dim_len).collect()));
+        }
+        current = next;
+    }
+    Ok(CellValue::Array(current))
 }
 
 /// Wrapper implementing [`ToSql`] for [`QueryParam`] according to the prepared PostgreSQL
@@ -876,6 +882,56 @@ mod tests {
         assert!(
             delta_kib < 16 * 1024,
             "decode_array allocated {delta_kib} KiB before rejecting oversized null array: {err}"
+        );
+    }
+
+    #[test]
+    fn array_over_six_dimensions_is_rejected() {
+        let ndim = 7usize;
+        let mut raw = Vec::with_capacity(12 + ndim * 8 + 4);
+        raw.extend_from_slice(&(ndim as i32).to_be_bytes());
+        raw.extend_from_slice(&0i32.to_be_bytes());
+        raw.extend_from_slice(&23i32.to_be_bytes());
+        for _ in 0..ndim {
+            raw.extend_from_slice(&1i32.to_be_bytes()); // dim_len = 1
+            raw.extend_from_slice(&1i32.to_be_bytes()); // lower_bound = 1
+        }
+        raw.extend_from_slice(&4i32.to_be_bytes());
+        raw.extend_from_slice(&42i32.to_be_bytes());
+
+        let err = decode_array(&Type::INT4, &raw).unwrap_err();
+        assert!(
+            err.to_string().contains("dimensions"),
+            "unexpected error for >6 dimensions: {err}"
+        );
+
+        // 2x3 matrix reshapes iteratively into nested rows.
+        let mut mat = Vec::new();
+        mat.extend_from_slice(&2i32.to_be_bytes());
+        mat.extend_from_slice(&0i32.to_be_bytes());
+        mat.extend_from_slice(&23i32.to_be_bytes());
+        mat.extend_from_slice(&2i32.to_be_bytes());
+        mat.extend_from_slice(&1i32.to_be_bytes());
+        mat.extend_from_slice(&3i32.to_be_bytes());
+        mat.extend_from_slice(&1i32.to_be_bytes());
+        for v in 1..=6i32 {
+            mat.extend_from_slice(&4i32.to_be_bytes());
+            mat.extend_from_slice(&v.to_be_bytes());
+        }
+        assert_eq!(
+            decode_array(&Type::INT4, &mat).unwrap(),
+            CellValue::Array(vec![
+                CellValue::Array(vec![
+                    CellValue::Int64(1),
+                    CellValue::Int64(2),
+                    CellValue::Int64(3)
+                ]),
+                CellValue::Array(vec![
+                    CellValue::Int64(4),
+                    CellValue::Int64(5),
+                    CellValue::Int64(6)
+                ]),
+            ])
         );
     }
 }
