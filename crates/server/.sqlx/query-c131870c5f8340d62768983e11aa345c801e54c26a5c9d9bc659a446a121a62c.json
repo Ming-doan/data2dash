@@ -1,0 +1,161 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.id, c.table_id, c.name, c.ordinal_position, c.data_type, c.canonical_type,\n                c.nullable, c.is_primary_key, c.primary_key_position, c.is_indexed,\n                c.source_comment, c.user_description\n         FROM catalog_columns c\n         JOIN catalog_tables t ON t.id = c.table_id\n         WHERE c.table_id = $1 AND t.source_id = $2\n         ORDER BY c.ordinal_position, c.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "table_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "table_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "ordinal_position",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "ordinal_position"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "data_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "data_type"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "canonical_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "canonical_type"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "nullable",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "nullable"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "is_primary_key",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "is_primary_key"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "primary_key_position",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "primary_key_position"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "is_indexed",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "is_indexed"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "source_comment",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "source_comment"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "user_description",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "user_description"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "c131870c5f8340d62768983e11aa345c801e54c26a5c9d9bc659a446a121a62c"
+}

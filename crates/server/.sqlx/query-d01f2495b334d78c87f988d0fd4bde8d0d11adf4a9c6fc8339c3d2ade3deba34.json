@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sources\n         SET discovery_status = 'succeeded',\n             discovery_error_code = NULL,\n             last_discovered_at = now(),\n             warnings = $2,\n             updated_at = now()\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d01f2495b334d78c87f988d0fd4bde8d0d11adf4a9c6fc8339c3d2ade3deba34"
+}

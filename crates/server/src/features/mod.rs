@@ -6,6 +6,7 @@ pub mod health;
 pub mod live;
 pub mod projects;
 pub mod runners;
+pub mod sources;
 
 use std::sync::Arc;
 
@@ -47,6 +48,7 @@ fn private_routes() -> OpenApiRouter<AppState> {
         .merge(live::routes())
         .merge(projects::routes())
         .merge(runners::routes())
+        .merge(sources::routes())
 }
 
 /// The routes of all features, with the login in front of the private ones.

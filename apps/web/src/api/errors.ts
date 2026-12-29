@@ -120,6 +120,30 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.display_name_invalid')
     case 'account_email_mismatch':
       return t('errors.account_email_mismatch')
+    case 'project_no_runner':
+      return t('errors.project_no_runner')
+    case 'source_name_invalid':
+      return t('errors.source_name_invalid')
+    case 'source_name_taken':
+      return t('errors.source_name_taken')
+    case 'too_many_sources':
+      return t('errors.too_many_sources')
+    case 'connector_not_found':
+      return t('errors.connector_not_found')
+    case 'source_config_invalid':
+      return t('errors.source_config_invalid')
+    case 'secret_decryption_failed':
+      return t('errors.secret_decryption_failed')
+    case 'source_secret_required':
+      return t('errors.source_secret_required')
+    case 'invalid_catalog':
+      return t('errors.invalid_catalog')
+    case 'catalog_too_large':
+      return t('errors.catalog_too_large')
+    case 'discovery_interrupted':
+      return t('errors.discovery_interrupted')
+    case 'description_too_long':
+      return t('errors.description_too_long')
     case 'network_error':
       return t('errors.network_error')
     default:

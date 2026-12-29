@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM catalog_schemas WHERE source_id = $1 AND NOT (id = ANY($2::uuid[]))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "23ed91851fe40c1e258ecb8b154b4b1e9022565ab7a819741ede8f9b0fb28d5a"
+}

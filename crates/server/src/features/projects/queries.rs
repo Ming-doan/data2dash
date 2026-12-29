@@ -106,19 +106,65 @@ pub async fn update(
     .await
 }
 
+pub struct PendingSecretDeletion {
+    pub id: Uuid,
+    pub runner_id: Uuid,
+    pub source_id: Uuid,
+}
+
 pub async fn delete_with_name(
     db: &PgPool,
     project_id: Uuid,
     confirm_name: &str,
-) -> Result<bool, sqlx::Error> {
-    let deleted = sqlx::query!(
-        "DELETE FROM projects WHERE id = $1 AND name = $2 RETURNING id",
+) -> Result<Option<Vec<PendingSecretDeletion>>, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let locked = sqlx::query!(
+        "SELECT id FROM projects WHERE id = $1 AND name = $2 FOR UPDATE",
         project_id,
         confirm_name
     )
-    .fetch_optional(db)
+    .fetch_optional(&mut *tx)
     .await?;
-    Ok(deleted.is_some())
+    if locked.is_none() {
+        return Ok(None);
+    }
+
+    let source_rows = sqlx::query!(
+        "SELECT runner_id, id AS source_id FROM sources WHERE project_id = $1",
+        project_id
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut deletions = Vec::with_capacity(source_rows.len());
+    if !source_rows.is_empty() {
+        let mut ids = Vec::with_capacity(source_rows.len());
+        let mut runner_ids = Vec::with_capacity(source_rows.len());
+        let mut source_ids = Vec::with_capacity(source_rows.len());
+        for row in source_rows {
+            ids.push(Uuid::now_v7());
+            runner_ids.push(row.runner_id);
+            source_ids.push(row.source_id);
+        }
+        deletions = sqlx::query_as!(
+            PendingSecretDeletion,
+            "INSERT INTO pending_secret_deletions (id, runner_id, source_id)
+             SELECT * FROM UNNEST($1::uuid[], $2::uuid[], $3::uuid[])
+             ON CONFLICT (runner_id, source_id) DO UPDATE SET id = pending_secret_deletions.id
+             RETURNING id, runner_id, source_id",
+            &ids,
+            &runner_ids,
+            &source_ids
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+    }
+
+    sqlx::query!("DELETE FROM projects WHERE id = $1", project_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Some(deletions))
 }
 
 pub async fn exists(db: &PgPool, project_id: Uuid) -> Result<bool, sqlx::Error> {

@@ -34,4 +34,8 @@ impl Statement {
     pub fn hash(&self) -> [u8; 32] {
         Sha256::digest(&self.0).into()
     }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
 }
