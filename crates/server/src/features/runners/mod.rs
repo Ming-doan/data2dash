@@ -56,6 +56,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .layer(rate_limit::per_client(CODES_REPLENISH, CODES_BURST));
 
     OpenApiRouter::new()
+        .routes(routes!(install::install_guide))
         .routes(routes!(routes::list_runners))
         .routes(routes!(routes::rename_runner, routes::revoke_runner))
         .merge(new_codes)

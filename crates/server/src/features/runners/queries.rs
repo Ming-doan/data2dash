@@ -115,18 +115,47 @@ pub async fn exists(db: &PgPool, account_id: Uuid, id: Uuid) -> Result<bool, sql
     .await
 }
 
+pub struct UsingProject {
+    pub runner_id: Uuid,
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// The projects of the account that use a runner: it is theirs, or holds one of their sources.
+pub async fn projects_using(
+    db: &PgPool,
+    account_id: Uuid,
+) -> Result<Vec<UsingProject>, sqlx::Error> {
+    sqlx::query_as!(
+        UsingProject,
+        r#"SELECT used.runner_id AS "runner_id!", p.id, p.name
+           FROM projects p
+           JOIN (SELECT id AS project_id, runner_id FROM projects
+                 UNION
+                 SELECT project_id, runner_id FROM sources) used ON used.project_id = p.id
+           WHERE p.owner_id = $1 AND used.runner_id IS NOT NULL
+           ORDER BY p.name, p.id"#,
+        account_id
+    )
+    .fetch_all(db)
+    .await
+}
+
 /// Whether the account had this runner. A runner without keys is deleted. The row of a paired one
-/// stays, so that its keys can never be paired again, and revoking it twice is fine.
+/// stays, so that its keys can never be paired again, and revoking it twice is fine. No project
+/// keeps a runner that can never come back.
 pub async fn revoke(db: &PgPool, account_id: Uuid, id: Uuid) -> Result<bool, sqlx::Error> {
+    let mut tx = db.begin().await?;
     // It waits for a pairing that is under way. Then it finds nothing, and the update does.
     let deleted = sqlx::query!(
         "DELETE FROM runners WHERE id = $1 AND account_id = $2 AND paired_at IS NULL",
         id,
         account_id
     )
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
     if deleted.rows_affected() == 1 {
+        tx.commit().await?;
         return Ok(true);
     }
     let done = sqlx::query!(
@@ -135,9 +164,19 @@ pub async fn revoke(db: &PgPool, account_id: Uuid, id: Uuid) -> Result<bool, sql
         id,
         account_id
     )
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
-    Ok(done.rows_affected() == 1)
+    if done.rows_affected() != 1 {
+        return Ok(false);
+    }
+    sqlx::query!(
+        "UPDATE projects SET runner_id = NULL, updated_at = now() WHERE runner_id = $1",
+        id
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Uses up a code that is still good and registers the keys. Of two runners with one code, only

@@ -213,7 +213,7 @@ async fn validation_runner_rejection_delete_confirmation_and_cap(db: PgPool) {
         assert_eq!(error(res).await, (400, "project_name_invalid".into()));
     }
 
-    // Non-null runner_id is rejected before M2-4.
+    // A runner that the account does not have.
     let bad_runner = api
         .request(
             Method::POST,
@@ -230,7 +230,7 @@ async fn validation_runner_rejection_delete_confirmation_and_cap(db: PgPool) {
     assert_eq!(status, StatusCode::CREATED);
     let project_id = project["id"].as_str().unwrap();
 
-    // Invalid names and non-null runner_id on PATCH.
+    // Invalid names and an unknown runner on PATCH.
     for bad_name in ["", "   ", &"a".repeat(81), "line\tbreak"] {
         let res = api
             .request(

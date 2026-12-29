@@ -88,9 +88,10 @@ pub async fn run(mut transport: Transport, address: ClientIp, state: &AppState) 
             running.await
         }
     };
-    drop(presence);
-    // For the time of the last contact. The cause of a failure is in the log already.
+    // For the time of the last contact, stored before the browsers hear that the runner is gone
+    // and read it. The cause of a failure is in the log already.
     let _ = seen().await;
+    drop(presence);
     tracing::info!(%runner_id, reason = %ended, "a runner connection ended");
 }
 

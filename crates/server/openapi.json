@@ -2049,6 +2049,32 @@
         }
       }
     },
+    "/api/v1/runners/install-guide": {
+      "get": {
+        "summary": "The commands that install a runner of this server.",
+        "operationId": "install_guide",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstallGuide"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/runners/{id}": {
       "delete": {
         "summary": "Disconnects a runner and never lets it back in. Its open code stops working too.",
@@ -2682,7 +2708,8 @@
               "string",
               "null"
             ],
-            "format": "uuid"
+            "format": "uuid",
+            "description": "A paired runner of the account."
           }
         }
       },
@@ -2990,6 +3017,36 @@
           }
         }
       },
+      "InstallGuide": {
+        "type": "object",
+        "description": "What the app shows to somebody who installs a runner.",
+        "required": [
+          "server_url",
+          "shell",
+          "powershell",
+          "has_runner_image"
+        ],
+        "properties": {
+          "has_runner_image": {
+            "type": "boolean",
+            "description": "Without an image both installers stop. The operator sets `D2D_RUNNER_IMAGE`."
+          },
+          "powershell": {
+            "type": "string",
+            "description": "The line for PowerShell on Windows.",
+            "example": "irm https://data.example.com/install.ps1 | iex"
+          },
+          "server_url": {
+            "type": "string",
+            "description": "The public address of this server."
+          },
+          "shell": {
+            "type": "string",
+            "description": "The line for Linux and macOS.",
+            "example": "curl -fsSL https://data.example.com/install.sh | sh"
+          }
+        }
+      },
       "InviteRole": {
         "type": "string",
         "enum": [
@@ -3138,7 +3195,8 @@
         "description": "Shown once. The server keeps only a hash.",
         "required": [
           "code",
-          "expires_at"
+          "expires_at",
+          "expires_in_seconds"
         ],
         "properties": {
           "code": {
@@ -3148,6 +3206,12 @@
           "expires_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "expires_in_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The time that is left. It does not depend on the clock of the browser.",
+            "minimum": 0
           }
         }
       },
@@ -3347,7 +3411,8 @@
           "paired_at",
           "last_seen_at",
           "software",
-          "keys"
+          "keys",
+          "projects"
         ],
         "properties": {
           "connected_twice": {
@@ -3399,6 +3464,13 @@
             "format": "date-time",
             "description": "The end of the newest pairing code. Empty after the pairing."
           },
+          "projects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunnerProject"
+            },
+            "description": "The projects of the account that use this runner, by name."
+          },
           "software": {
             "type": [
               "string",
@@ -3448,6 +3520,22 @@
           "name": {
             "type": "string",
             "description": "1 to 60 characters. Spaces around it are removed."
+          }
+        }
+      },
+      "RunnerProject": {
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
           }
         }
       },

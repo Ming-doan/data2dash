@@ -4,11 +4,14 @@
 use std::fmt::Write as _;
 
 use axum::{
+    Json,
     extract::State,
     http::header::CONTENT_TYPE,
     response::{IntoResponse, Response},
 };
+use serde::Serialize;
 use sha2::{Digest, Sha256};
+use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{config::Config, state::AppState};
@@ -17,6 +20,37 @@ const SHELL: &str = include_str!("install.sh");
 const SHELL_COMMAND: &str = include_str!("data2dash.sh");
 const POWERSHELL: &str = include_str!("install.ps1");
 const POWERSHELL_COMMAND: &str = include_str!("data2dash.ps1");
+
+/// What the app shows to somebody who installs a runner.
+#[derive(Serialize, ToSchema)]
+pub struct InstallGuide {
+    /// The public address of this server.
+    server_url: String,
+    /// The line for Linux and macOS.
+    #[schema(example = "curl -fsSL https://data.example.com/install.sh | sh")]
+    shell: String,
+    /// The line for PowerShell on Windows.
+    #[schema(example = "irm https://data.example.com/install.ps1 | iex")]
+    powershell: String,
+    /// Without an image both installers stop. The operator sets `D2D_RUNNER_IMAGE`.
+    has_runner_image: bool,
+}
+
+/// The commands that install a runner of this server.
+#[utoipa::path(
+    get,
+    path = "/api/v1/runners/install-guide",
+    responses((status = OK, body = InstallGuide), (status = "4XX", body = crate::error::ErrorBody)),
+)]
+pub(super) async fn install_guide(State(state): State<AppState>) -> Json<InstallGuide> {
+    let server_url = state.config.public_origin.clone();
+    Json(InstallGuide {
+        shell: format!("curl -fsSL {server_url}/install.sh | sh"),
+        powershell: format!("irm {server_url}/install.ps1 | iex"),
+        has_runner_image: state.config.runner_image.is_some(),
+        server_url,
+    })
+}
 
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()

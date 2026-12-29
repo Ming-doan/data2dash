@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{
     auth::RunnerIdentity,
-    queries::{self, RunnerRow},
+    queries::{self, RunnerRow, UsingProject},
     registry::Runners,
 };
 use crate::{
@@ -73,6 +73,14 @@ pub struct Runner {
     /// Empty before the pairing.
     #[schema(required)]
     keys: Option<RunnerKeys>,
+    /// The projects of the account that use this runner, by name.
+    projects: Vec<RunnerProject>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct RunnerProject {
+    id: Uuid,
+    name: String,
 }
 
 /// The public keys as the runner sent them, in base64. `docs/pairing.md` says how to check them.
@@ -95,6 +103,18 @@ pub struct NewPairingCode {
     code: String,
     #[serde(with = "time::serde::rfc3339")]
     expires_at: OffsetDateTime,
+    /// The time that is left. It does not depend on the clock of the browser.
+    expires_in_seconds: u64,
+}
+
+impl NewPairingCode {
+    fn new(code: &PairingCode, expires_at: OffsetDateTime) -> Self {
+        Self {
+            code: code.to_string(),
+            expires_at,
+            expires_in_seconds: CODE_LIFETIME.as_secs(),
+        }
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -115,7 +135,7 @@ impl From<PublicKeys> for RunnerKeys {
 }
 
 impl Runner {
-    fn new(row: RunnerRow, runners: &Runners) -> Result<Self, ApiError> {
+    fn new(row: RunnerRow, runners: &Runners, used: &[UsingProject]) -> Result<Self, ApiError> {
         let connection = runners.connection(row.id);
         let keys = match (
             &row.signing_key,
@@ -146,6 +166,14 @@ impl Runner {
             paired_at: row.paired_at,
             last_seen_at: row.last_seen_at,
             keys: keys.map(RunnerKeys::from),
+            projects: used
+                .iter()
+                .filter(|project| project.runner_id == row.id)
+                .map(|project| RunnerProject {
+                    id: project.id,
+                    name: project.name.clone(),
+                })
+                .collect(),
         })
     }
 }
@@ -192,11 +220,8 @@ pub(super) async fn create_runner(
     let row = queries::create(&state.db, user.id, name, &code.hash(), seconds, MAX_RUNNERS)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "too_many_runners"))?;
-    let pairing = NewPairingCode {
-        code: code.to_string(),
-        expires_at: row.pairing_expires_at,
-    };
-    let runner = Runner::new(row, &state.runners)?;
+    let pairing = NewPairingCode::new(&code, row.pairing_expires_at);
+    let runner = Runner::new(row, &state.runners, &[])?;
     Ok((StatusCode::CREATED, Json(NewRunner { runner, pairing })))
 }
 
@@ -211,7 +236,10 @@ pub(super) async fn list_runners(
     user: CurrentUser,
 ) -> Result<Json<Vec<Runner>>, ApiError> {
     let rows = queries::list(&state.db, user.id).await?;
-    let runners = rows.into_iter().map(|row| Runner::new(row, &state.runners));
+    let used = queries::projects_using(&state.db, user.id).await?;
+    let runners = rows
+        .into_iter()
+        .map(|row| Runner::new(row, &state.runners, &used));
     Ok(Json(runners.collect::<Result<_, _>>()?))
 }
 
@@ -232,7 +260,8 @@ pub(super) async fn rename_runner(
     let row = queries::rename(&state.db, user.id, id, body.checked()?)
         .await?
         .ok_or_else(not_found)?;
-    Ok(Json(Runner::new(row, &state.runners)?))
+    let used = queries::projects_using(&state.db, user.id).await?;
+    Ok(Json(Runner::new(row, &state.runners, &used)?))
 }
 
 /// Disconnects a runner and never lets it back in. Its open code stops working too.
@@ -293,8 +322,5 @@ pub(super) async fn renew_pairing_code(
             not_found()
         });
     };
-    Ok(Json(NewPairingCode {
-        code: code.to_string(),
-        expires_at,
-    }))
+    Ok(Json(NewPairingCode::new(&code, expires_at)))
 }
