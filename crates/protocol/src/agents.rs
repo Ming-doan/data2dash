@@ -50,6 +50,9 @@ impl Request for RunTurn {
 /// Forgets the session of a chat. An unknown chat is fine.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeleteSession {
+    /// New for each delete, and the same when it is tried again. A chat can be used again after
+    /// a delete, so its own ID would not do.
+    pub idempotency_key: Uuid,
     pub chat_id: Uuid,
 }
 
@@ -59,7 +62,7 @@ impl Request for DeleteSession {
     type Answer = ();
 
     fn idempotency_key(&self) -> Option<Uuid> {
-        Some(self.chat_id)
+        Some(self.idempotency_key)
     }
 }
 

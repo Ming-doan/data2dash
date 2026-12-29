@@ -8,7 +8,7 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duratio
 use axum::http::{Method, StatusCode};
 use data2dash_protocol::{
     Failure, Handlers, Item,
-    agents::{AgentState, AgentStatus, GetAgentStatus, RunTurn, TurnEvent},
+    agents::{AgentState, AgentStatus, DeleteSession, GetAgentStatus, RunTurn, TurnEvent},
     identity::PairingCode,
 };
 use data2dash_runner::{
@@ -191,16 +191,22 @@ async fn an_older_runner_is_reported_as_outdated(db: PgPool) {
     );
 }
 
-/// The handlers of the real runner, with a script in the place of Claude Code. The script starts
-/// an answer and then never ends.
-fn runner_with_program(layout: &DataLayout, credentials: &StoredCredentials) -> Handlers {
-    let recording = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../runner/tests/claude/recorded/text.jsonl"
-    );
+/// An answer of the real program.
+const RECORDING: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../runner/tests/claude/recorded/text.jsonl"
+);
+
+/// The handlers of the real runner, with a script in the place of Claude Code. `message` is what
+/// the script does for a message.
+fn runner_with_program(
+    layout: &DataLayout,
+    credentials: &StoredCredentials,
+    message: &str,
+) -> Handlers {
     let script = format!(
         "#!/bin/sh\ncase $1 in\n--version) echo '2.1.355 (Claude Code)' ;;\n\
-         *) echo $$ > \"$0.pid\"; head -n 1 '{recording}'; exec sleep 60 ;;\nesac\n"
+         *) {message} ;;\nesac\n"
     );
     let program = layout.agent_bin_dir().join("claude");
     fs::write(&program, script).unwrap();
@@ -256,7 +262,9 @@ async fn a_dropped_turn_stops_the_ai_program(db: PgPool) {
     // Before the first file in the folder, or it looks like the folder of something else.
     let layout = DataLayout::init(&folder, None).unwrap();
     let credentials = credentials(&server, &folder, Some(&code));
-    let handlers = runner_with_program(&layout, &credentials);
+    // It starts an answer and then never ends.
+    let message = format!("echo $$ > \"$0.pid\"; head -n 1 '{RECORDING}'; exec sleep 60");
+    let handlers = runner_with_program(&layout, &credentials, &message);
     let _runner = connect(&server, credentials, handlers).await;
     let peer = known(&server.state, runner_id).await;
     let turn = RunTurn {
@@ -284,4 +292,46 @@ async fn a_dropped_turn_stops_the_ai_program(db: PgPool) {
     })
     .await
     .expect("the program stops within 3 seconds");
+}
+
+#[sqlx::test]
+async fn a_chat_that_is_used_again_can_be_deleted_again(db: PgPool) {
+    let server = start(db).await;
+    let owner = Owner::new(&server).await;
+    let (runner_id, code) = owner.create().await;
+    let folder = TestFolder::new();
+    let layout = DataLayout::init(&folder, None).unwrap();
+    let credentials = credentials(&server, &folder, Some(&code));
+    let message = format!("cat '{RECORDING}'");
+    let handlers = runner_with_program(&layout, &credentials, &message);
+    let _runner = connect(&server, credentials, handlers).await;
+    let peer = known(&server.state, runner_id).await;
+    let chats = Chats::open(&layout).unwrap();
+    let (chat_id, project_id) = (Uuid::now_v7(), Uuid::now_v7());
+
+    for round in 1..=2 {
+        let turn = RunTurn {
+            turn_id: Uuid::now_v7(),
+            chat_id,
+            project_id,
+            text: "hi".to_owned(),
+        };
+        let call = peer.call(turn, Duration::from_secs(60)).await.unwrap();
+        timeout(PATIENCE, call.answer())
+            .await
+            .expect("it ends")
+            .unwrap();
+        assert!(chats.find(chat_id).unwrap().is_some(), "turn {round}");
+
+        let delete = DeleteSession {
+            idempotency_key: Uuid::now_v7(),
+            chat_id,
+        };
+        let call = peer.call(delete, Duration::from_secs(60)).await.unwrap();
+        timeout(PATIENCE, call.answer())
+            .await
+            .expect("it ends")
+            .unwrap();
+        assert!(chats.find(chat_id).unwrap().is_none(), "delete {round}");
+    }
 }
