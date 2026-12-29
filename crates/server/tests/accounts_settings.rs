@@ -84,6 +84,67 @@ async fn send_req(
     support::send(router, "198.51.100.1", builder.body(body).unwrap()).await
 }
 
+/// One row in every table that hangs on a source.
+async fn add_source_data(db: &PgPool, project: Uuid, runner: Uuid) {
+    let [source, schema, table] = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+    sqlx::query(
+        "INSERT INTO sources (id, project_id, runner_id, name, kind)
+         VALUES ($1, $2, $3, 'Sales', 'postgres')",
+    )
+    .bind(source)
+    .bind(project)
+    .bind(runner)
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO catalog_schemas (id, source_id) VALUES ($1, $2)")
+        .bind(schema)
+        .bind(source)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO catalog_tables (id, source_id, schema_id, name, kind)
+         VALUES ($1, $2, $3, 'orders', 'table')",
+    )
+    .bind(table)
+    .bind(source)
+    .bind(schema)
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO catalog_columns (id, table_id, name, ordinal_position, data_type,
+             canonical_type, nullable, is_primary_key, is_indexed)
+         VALUES ($1, $2, 'id', 1, 'bigint', 'int64', false, true, true)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(table)
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO catalog_foreign_keys (id, source_id, from_table_id, constraint_name,
+             from_columns, to_table, to_columns)
+         VALUES ($1, $2, $3, 'orders_customer', '{customer_id}', 'customers', '{id}')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(source)
+    .bind(table)
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO pending_secret_deletions (id, runner_id, source_id) VALUES ($1, $2, $3)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(runner)
+    .bind(Uuid::now_v7())
+    .execute(db)
+    .await
+    .unwrap();
+}
+
 #[sqlx::test]
 async fn personal_settings_persist_and_follow_new_sessions(db: PgPool) {
     let api = Api::new(db);
@@ -245,6 +306,11 @@ async fn deleting_account_requires_confirmation_and_removes_all_data_and_connect
     )
     .await;
     assert_eq!(project_res.status(), StatusCode::CREATED);
+    let project_id: Uuid = support::json(project_res).await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
 
     let user_id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
         .bind(&email)
@@ -309,6 +375,8 @@ async fn deleting_account_requires_confirmation_and_removes_all_data_and_connect
     let mut runner = run(&server, &folder, Some(&pairing_code));
     runner.online().await;
     assert!(server.state.runners.get(runner_id).is_some());
+
+    add_source_data(&db, project_id, runner_id).await;
 
     // Open a live websocket on the second session.
     let mut socket_b = connect_ws(&server, &session_b).await;
@@ -402,6 +470,12 @@ async fn deleting_account_requires_confirmation_and_removes_all_data_and_connect
         "oauth_flows",
         "projects",
         "runners",
+        "sources",
+        "catalog_schemas",
+        "catalog_tables",
+        "catalog_columns",
+        "catalog_foreign_keys",
+        "pending_secret_deletions",
     ] {
         assert_eq!(count(&db, table).await, 0, "table {table} should be empty");
     }
