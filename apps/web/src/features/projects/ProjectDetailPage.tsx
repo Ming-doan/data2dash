@@ -8,6 +8,7 @@ import { NotFoundPage } from '../../app/NotFoundPage'
 import { Badge, Button, Skeleton } from '../../components'
 import { seedGradient } from '../../design/seedGradient'
 import { useI18n } from '../../i18n/context'
+import { ProjectRunner } from '../runners/ProjectRunner'
 import { getProject, type ProjectRole } from './api'
 import { DeleteProjectDialog } from './DeleteProjectDialog'
 import { notifyProjectsChanged, projectsRevision } from './projectEvents'
@@ -99,13 +100,13 @@ function ProjectDetailContent(props: { projectId: string }) {
                   </Badge>
                 </Show>
               </div>
-              <p class="m-0 mt-1 text-xs text-text-muted">
-                <Show when={project().role !== 'owner'} fallback={t('projects.noRunner')}>
+              <Show when={project().role !== 'owner'}>
+                <p class="m-0 mt-1 text-xs text-text-muted">
                   {t('projects.ownerLabel', {
                     name: project().owner_name?.trim() || t('projects.unnamedOwner'),
                   })}
-                </Show>
-              </p>
+                </p>
+              </Show>
             </div>
             <div class="flex flex-wrap items-center gap-2">
               <Button
@@ -138,6 +139,7 @@ function ProjectDetailContent(props: { projectId: string }) {
               </Show>
             </div>
           </div>
+          <ProjectRunner project={project()} />
           <div class="p-4">
             <h2 class="m-0 text-sm font-semibold text-text">{t('projects.detail.sourcesTitle')}</h2>
             <p class="m-0 mt-1 text-sm text-text-muted">{t('projects.detail.sourcesBody')}</p>

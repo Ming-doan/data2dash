@@ -2,12 +2,14 @@ import { useNavigate } from '@solidjs/router'
 import { createEffect, createSignal, Show, untrack } from 'solid-js'
 import IconTrash2 from '~icons/lucide/trash-2'
 import { ApiRequestError, translateApiError } from '../../api/errors'
-import { Badge, Button, Input, Select, showToast } from '../../components'
+import { Badge, Button, Input, showToast } from '../../components'
 import { useI18n } from '../../i18n/context'
 import { AuthAlert } from '../auth/components/AuthAlert'
 import { type Project, type ProjectRole, updateProject } from '../projects/api'
 import { DeleteProjectDialog } from '../projects/DeleteProjectDialog'
 import { notifyProjectsChanged } from '../projects/projectEvents'
+import { NO_RUNNER, RunnerSelect } from '../runners/RunnerSelect'
+import { createRunnerList } from '../runners/runnerList'
 import { MembersSection } from './MembersSection'
 
 export interface ProjectSettingsTabProps {
@@ -39,6 +41,10 @@ export function ProjectSettingsTab(props: ProjectSettingsTabProps) {
   const [formError, setFormError] = createSignal<string | undefined>()
   const [saving, setSaving] = createSignal(false)
   const [deleting, setDeleting] = createSignal(false)
+  const runners = createRunnerList(isOwner)
+  // Nothing until the owner picks one, so that a change from elsewhere shows.
+  const [picked, setPicked] = createSignal<string | undefined>()
+  const runnerId = () => picked() ?? props.project.runner_id ?? NO_RUNNER
 
   createEffect(
     () => props.project.id,
@@ -46,6 +52,7 @@ export function ProjectSettingsTab(props: ProjectSettingsTabProps) {
       setName(props.project.name)
       setNameError(undefined)
       setFormError(undefined)
+      setPicked(undefined)
     },
   )
 
@@ -64,7 +71,13 @@ export function ProjectSettingsTab(props: ProjectSettingsTabProps) {
 
     setSaving(true)
     try {
-      const updated = await updateProject(props.project.id, { name: trimmed })
+      const chosen = runnerId()
+      const runner = chosen === NO_RUNNER ? null : chosen
+      const updated = await updateProject(props.project.id, {
+        name: trimmed,
+        ...(runner === props.project.runner_id ? {} : { runner_id: runner }),
+      })
+      setPicked(undefined)
       setName(updated.name)
       props.onProjectUpdated(updated)
       notifyProjectsChanged()
@@ -142,13 +155,12 @@ export function ProjectSettingsTab(props: ProjectSettingsTabProps) {
               data-testid="settings-project-name"
             />
 
-            <Select
-              id="settings-project-runner"
+            <RunnerSelect
               label={t('settings.project.runnerLabel')}
-              placeholder={t('settings.project.runnerPlaceholder')}
               description={t('settings.project.runnerDescription')}
-              options={[]}
-              disabled
+              runners={runners.runners()}
+              value={runnerId()}
+              onChange={setPicked}
               data-testid="settings-project-runner"
             />
 

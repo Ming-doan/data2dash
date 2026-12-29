@@ -19,8 +19,7 @@ export const settingsEn = {
       nameLabel: 'Project name',
       namePlaceholder: 'Enter a project name',
       runnerLabel: 'Default runner',
-      runnerPlaceholder: 'No runners available',
-      runnerDescription: 'Runner selection will be enabled when runner attachment lands in M2.',
+      runnerDescription: 'Its sources and AI program run on this runner.',
       save: 'Save changes',
       saving: 'Saving...',
       savedToast: 'Project updated',
@@ -68,11 +67,6 @@ export const settingsEn = {
       logRoleChanged: '{{ actor }} changed {{ target }} from {{ oldRole }} to {{ newRole }}',
       logRemoved: '{{ actor }} removed {{ target }}',
       logLeft: '{{ target }} left the project',
-    },
-    runner: {
-      title: 'Runner settings',
-      description: 'Runner settings coming soon.',
-      detail: 'Pairing and managing local runners will be available here in Milestone 2.',
     },
     personal: {
       profileTitle: 'Profile and preferences',

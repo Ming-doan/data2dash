@@ -13,6 +13,7 @@ export const projectsEn = {
     emptyDescription:
       'Create a project to connect data sources, run queries, and build dashboards.',
     noRunner: 'No runner',
+    hasRunner: 'Has a runner',
     updatedAt: 'Updated {{ date }}',
     cardMenu: 'Project actions for {{ name }}',
     open: 'Open',
@@ -40,7 +41,6 @@ export const projectsEn = {
       namePlaceholder: 'Enter a project name',
       reroll: 'Generate another name',
       runnerLabel: 'Runner',
-      runnerPlaceholder: 'No runners yet',
       runnerDescription: 'You can attach a runner later in Settings.',
       cancel: 'Cancel',
       confirm: 'Create project',

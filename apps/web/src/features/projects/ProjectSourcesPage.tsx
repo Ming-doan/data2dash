@@ -7,6 +7,7 @@ import { ApiRequestError, translateApiError } from '../../api/errors'
 import { NotFoundPage } from '../../app/NotFoundPage'
 import { Button, EmptyState, Skeleton } from '../../components'
 import { useI18n } from '../../i18n/context'
+import { ProjectRunner } from '../runners/ProjectRunner'
 import { getProject } from './api'
 import { projectsRevision } from './projectEvents'
 
@@ -93,6 +94,7 @@ function ProjectSourcesContent(props: { projectId: string }) {
               </Button>
             </div>
           </div>
+          <ProjectRunner project={project()} />
           <div class="p-4">
             <EmptyState
               icon={<IconDatabase class="size-4" aria-hidden="true" />}

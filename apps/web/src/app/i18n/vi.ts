@@ -105,6 +105,8 @@ export const shellVi: MatchDictionary<typeof shellEn> = {
     too_many_projects: 'Bạn đã đạt giới hạn dự án. Hãy xóa bớt một dự án trước.',
     display_name_invalid: 'Hãy nhập tên hiển thị có từ 1 đến 80 ký tự.',
     account_email_mismatch: 'Địa chỉ email vừa nhập không khớp với tài khoản của bạn.',
+    project_runner_in_use:
+      'Dự án này có nguồn dữ liệu trên runner hiện tại. Chưa thể chuyển dự án sang runner khác.',
     project_no_runner: 'Hãy gắn một runner vào dự án này trước khi thêm nguồn dữ liệu.',
     source_name_invalid: 'Hãy nhập tên nguồn dữ liệu có từ 1 đến 80 ký tự.',
     source_name_taken: 'Một nguồn dữ liệu khác trong dự án này đã dùng tên đó.',
