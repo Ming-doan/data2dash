@@ -404,6 +404,101 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts an upload, or continues the unfinished one of the file with the same name and size. The
+         *     answer says which pieces the runner has.
+         */
+        post: operations["create_file"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/files/{file_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The state of a file, with its preview when there is one. */
+        get: operations["get_file"];
+        put?: never;
+        post?: never;
+        /** Removes a file that no source uses, for example an upload that the user stopped. */
+        delete: operations["delete_file"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/files/{file_id}/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts to convert a file into the tables that queries read. A source can use the file when its
+         *     status is `ready`.
+         */
+        post: operations["import_file"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/files/{file_id}/pieces/{index}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Stores one piece of an upload. The server passes it to the runner while it arrives. */
+        put: operations["put_piece"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/files/{file_id}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts to detect the tables of a file, or to read it as the body says. `get_file` tells when it
+         *     is done.
+         */
+        post: operations["preview_file"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{project_id}/invitations": {
         parameters: {
             query?: never;
@@ -929,8 +1024,65 @@ export interface components {
             source_id: string;
             user_description: string | null;
         };
+        /** @description A block of cells. Rows and columns count from 1, and both ends belong to the block. */
+        CellRange: {
+            /** Format: int32 */
+            first_column: number;
+            /** Format: int32 */
+            first_row: number;
+            /** Format: int32 */
+            last_column: number;
+            /** Format: int32 */
+            last_row: number;
+        };
         ChangeMemberRole: {
             role: components["schemas"]["InviteRole"];
+        };
+        ColumnChoice: {
+            /**
+             * Format: int32
+             * @description The column of the sheet, counted from 1.
+             */
+            column: number;
+            type: components["schemas"]["ColumnType"];
+        };
+        /** @enum {string} */
+        ColumnIssue: "mixed_dates" | "ambiguous_dates";
+        ColumnPreview: {
+            /** Format: int32 */
+            column: number;
+            /** @description The type of the column after the import, as DuckDB names it. */
+            data_type: string;
+            /**
+             * Format: int64
+             * @description Values that do not fit a chosen type. The import is refused while there are any.
+             */
+            invalid_count: number;
+            invalid_examples: string[];
+            issue?: components["schemas"]["ColumnIssue"] | null;
+            name: string;
+            type?: components["schemas"]["ColumnType"] | null;
+        };
+        ColumnType: {
+            /** @enum {string} */
+            kind: "text";
+        } | {
+            /** @enum {string} */
+            kind: "integer";
+        } | {
+            /** @enum {string} */
+            kind: "number";
+        } | {
+            /** @enum {string} */
+            kind: "boolean";
+        } | {
+            /** @enum {string} */
+            kind: "date";
+            order: components["schemas"]["DateOrder"];
+        } | {
+            /** @enum {string} */
+            kind: "timestamp";
+            order: components["schemas"]["DateOrder"];
         };
         /** @enum {string} */
         ConnectorCategoryDto: "database" | "file" | "cloud" | "api";
@@ -959,6 +1111,12 @@ export interface components {
             id: string;
             label_key: string;
         };
+        CreateFileInput: {
+            /** @description The name of the file on the machine of the user. Its ending says the format. */
+            name: string;
+            /** Format: int64 */
+            size: number;
+        };
         CreateInvitation: {
             email: string;
             role: components["schemas"]["InviteRole"];
@@ -983,6 +1141,11 @@ export interface components {
             email: string;
             password: string;
         };
+        /**
+         * @description Which of the two numbers of a date such as `01/02/2026` is the day.
+         * @enum {string}
+         */
+        DateOrder: "dmy" | "mdy";
         DeleteAccount: {
             /** @description Must match the account's email address. */
             confirm_email: string;
@@ -1057,6 +1220,36 @@ export interface components {
             min?: number | null;
             pattern?: string | null;
         };
+        FileDetail: components["schemas"]["FileState"] & {
+            preview?: components["schemas"]["Preview"] | null;
+        };
+        /** @description Why a preview or an import failed. It holds no value of the file. */
+        FileError: {
+            code: components["schemas"]["FileErrorCode"];
+            /** @description The column of `values_do_not_fit`. */
+            column?: string | null;
+            /** Format: int64 */
+            count?: number | null;
+        };
+        /** @enum {string} */
+        FileErrorCode: "file_corrupted" | "file_empty" | "unsupported_format" | "encoding_invalid" | "too_many_rows" | "too_many_columns" | "too_many_sheets" | "too_many_tables" | "unpacked_too_large" | "values_do_not_fit" | "table_choice_invalid" | "worker_timeout" | "worker_out_of_memory" | "worker_failed" | "interrupted";
+        /** @enum {string} */
+        FileFormat: "csv" | "tsv" | "excel" | "parquet";
+        FileState: {
+            error?: components["schemas"]["FileError"] | null;
+            /** Format: uuid */
+            file_id: string;
+            format: components["schemas"]["FileFormat"];
+            name: string;
+            /** Format: int64 */
+            piece_bytes: number;
+            pieces: components["schemas"]["Piece"][];
+            /** Format: int64 */
+            size: number;
+            status: components["schemas"]["FileStatus"];
+        };
+        /** @enum {string} */
+        FileStatus: "uploading" | "uploaded" | "previewing" | "previewed" | "importing" | "ready" | "failed";
         Identity: {
             /** Format: date-time */
             created_at: string;
@@ -1131,6 +1324,19 @@ export interface components {
             current_password: string;
             new_password: string;
         };
+        /** @description A piece that the runner has stored. */
+        Piece: {
+            /** Format: int32 */
+            index: number;
+            /** @description SHA-256 in lower case hexadecimal. A browser that continues an upload compares it. */
+            sha256: string;
+        };
+        Preview: {
+            delimiter?: string | null;
+            encoding?: components["schemas"]["TextEncoding"] | null;
+            sheets: components["schemas"]["SheetHead"][];
+            tables: components["schemas"]["TablePreview"][];
+        };
         Project: {
             /** Format: date-time */
             created_at: string;
@@ -1175,6 +1381,22 @@ export interface components {
         Provider: "google" | "github";
         Providers: {
             providers: components["schemas"]["Provider"][];
+        };
+        ReadFileInput: {
+            options?: components["schemas"]["ReadOptions"];
+            /**
+             * Format: uuid
+             * @description The file that this one is going to replace.
+             */
+            replaces?: string | null;
+        };
+        /** @description How to read a file. A part that is left out is detected. */
+        ReadOptions: {
+            /** @description One character. Only for CSV and TSV. */
+            delimiter?: string | null;
+            encoding?: components["schemas"]["TextEncoding"] | null;
+            /** @description Empty means the detected tables. */
+            tables?: components["schemas"]["TableChoice"][];
         };
         Runner: {
             /**
@@ -1276,6 +1498,16 @@ export interface components {
             member_count: number;
             name: string;
         };
+        /** @description The top left corner of a sheet, so that the user can choose a range and a header row. */
+        SheetHead: {
+            /** Format: int32 */
+            columns: number;
+            head: (string | null)[][];
+            /** @description `None` for CSV and TSV. */
+            name?: string | null;
+            /** Format: int32 */
+            rows: number;
+        };
         Source: {
             config: unknown;
             /** Format: date-time */
@@ -1308,6 +1540,33 @@ export interface components {
             /** @description The path of the web app to open after the login. Default `/app`. */
             next?: string | null;
         };
+        /** @description One table as the user wants it. */
+        TableChoice: {
+            /** @description Types that the user chose. The other columns get the detected type. */
+            columns?: components["schemas"]["ColumnChoice"][];
+            /**
+             * Format: int32
+             * @description The row with the names of the columns, or `None` when the table has none. The data starts
+             *     below it.
+             */
+            header_row?: number | null;
+            name: string;
+            range: components["schemas"]["CellRange"];
+            /** @description Only for Excel. */
+            sheet?: string | null;
+        };
+        TablePreview: {
+            columns: components["schemas"]["ColumnPreview"][];
+            /** Format: int32 */
+            header_row?: number | null;
+            name: string;
+            range: components["schemas"]["CellRange"];
+            /** Format: int64 */
+            row_count: number;
+            /** @description The first rows, as the text in the file. */
+            sample: (string | null)[][];
+            sheet?: string | null;
+        };
         TestSavedSourceInput: {
             config?: unknown;
             sealed_secret?: components["schemas"]["SealedSecretInput"] | null;
@@ -1325,6 +1584,8 @@ export interface components {
             server_version: string | null;
             warnings: components["schemas"]["SourceWarningDto"][];
         };
+        /** @enum {string} */
+        TextEncoding: "utf8" | "utf16_le" | "utf16_be" | "windows1258";
         /** @enum {string} */
         ThemePreference: "system" | "light" | "dark";
         /** @description The token from a link in an email, and the new password. */
@@ -2187,6 +2448,202 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConnectorDescriptorDto"][];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    create_file: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateFileInput"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileState"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_file: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileDetail"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    delete_file: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    import_file: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReadFileInput"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileState"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    put_piece: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description SHA-256 of the piece in lower case hexadecimal */
+                "x-piece-sha256": string;
+            };
+            path: {
+                project_id: string;
+                file_id: string;
+                /** @description Counted from 0 */
+                index: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/octet-stream": number[];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    preview_file: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReadFileInput"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileState"];
                 };
             };
             "4XX": {

@@ -14,8 +14,13 @@ argon2 = "0.6"
 axum = "0.8"
 base64 = "0.22"
 bytes = "1"
+calamine = "0.41"
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+csv = "1.4"
+# DuckDB 2.0.1, built from its source. `json` and the other extensions are not needed.
+duckdb = { version = "1.20001", default-features = false, features = ["bundled", "parquet"] }
 ed25519-dalek = "3"
+encoding_rs = "0.8"
 fastrand = "2"
 flate2 = "1"
 futures-util = { version = "0.3", features = ["sink"] }
@@ -25,6 +30,8 @@ hpke = { version = "0.15", default-features = false, features = ["alloc", "x2551
 icu_normalizer = "2"
 idna = "1"
 ipnet = "2"
+landlock = "0.4"
+libc = "0.2"
 lettre = { version = "0.11", default-features = false, features = [
     "builder",
     "pool",
@@ -46,7 +53,9 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 rustix = { version = "1.1", features = ["fs", "process", "termios", "thread"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-native-certs = "0.8"
+rust_xlsxwriter = "0.107"
 rustls-pki-types = "1"
+seccompiler = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"
@@ -78,11 +87,15 @@ utoipa-axum = "0.3"
 uuid = { version = "1", features = ["serde", "v7"] }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 zeroize = { version = "1", features = ["serde"] }
+zip = { version = "9.1", default-features = false, features = ["deflate"] }
 
 # Password hashing is far too slow without optimisation.
 [profile.dev.package]
 argon2.opt-level = 3
 blake2.opt-level = 3
+# DuckDB is very slow without optimisation, and its debug data takes gigabytes. Level 3 builds
+# far longer than level 1.
+libduckdb-sys = { opt-level = 1, debug = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -919,6 +919,320 @@
         }
       }
     },
+    "/api/v1/projects/{project_id}/files": {
+      "post": {
+        "summary": "Starts an upload, or continues the unfinished one of the file with the same name and size. The\nanswer says which pieces the runner has.",
+        "operationId": "create_file",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateFileInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileState"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/files/{file_id}": {
+      "get": {
+        "summary": "The state of a file, with its preview when there is one.",
+        "operationId": "get_file",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileDetail"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Removes a file that no source uses, for example an upload that the user stopped.",
+        "operationId": "delete_file",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/files/{file_id}/import": {
+      "post": {
+        "summary": "Starts to convert a file into the tables that queries read. A source can use the file when its\nstatus is `ready`.",
+        "operationId": "import_file",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReadFileInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileState"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/files/{file_id}/pieces/{index}": {
+      "put": {
+        "summary": "Stores one piece of an upload. The server passes it to the runner while it arrives.",
+        "operationId": "put_piece",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "index",
+            "in": "path",
+            "description": "Counted from 0",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "x-piece-sha256",
+            "in": "header",
+            "description": "SHA-256 of the piece in lower case hexadecimal",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/files/{file_id}/preview": {
+      "post": {
+        "summary": "Starts to detect the tables of a file, or to read it as the body says. `get_file` tells when it\nis done.",
+        "operationId": "preview_file",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReadFileInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileState"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/{project_id}/invitations": {
       "get": {
         "summary": "Lists unexpired pending invitations for the project owner.",
@@ -2574,6 +2888,38 @@
           }
         }
       },
+      "CellRange": {
+        "type": "object",
+        "description": "A block of cells. Rows and columns count from 1, and both ends belong to the block.",
+        "required": [
+          "first_row",
+          "last_row",
+          "first_column",
+          "last_column"
+        ],
+        "properties": {
+          "first_column": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "first_row": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "last_column": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "last_row": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
       "ChangeMemberRole": {
         "type": "object",
         "required": [
@@ -2584,6 +2930,184 @@
             "$ref": "#/components/schemas/InviteRole"
           }
         }
+      },
+      "ColumnChoice": {
+        "type": "object",
+        "required": [
+          "column",
+          "type"
+        ],
+        "properties": {
+          "column": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The column of the sheet, counted from 1.",
+            "minimum": 0
+          },
+          "type": {
+            "$ref": "#/components/schemas/ColumnType"
+          }
+        }
+      },
+      "ColumnIssue": {
+        "type": "string",
+        "enum": [
+          "mixed_dates",
+          "ambiguous_dates"
+        ]
+      },
+      "ColumnPreview": {
+        "type": "object",
+        "required": [
+          "column",
+          "name",
+          "data_type",
+          "invalid_count",
+          "invalid_examples"
+        ],
+        "properties": {
+          "column": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "data_type": {
+            "type": "string",
+            "description": "The type of the column after the import, as DuckDB names it."
+          },
+          "invalid_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Values that do not fit a chosen type. The import is refused while there are any.",
+            "minimum": 0
+          },
+          "invalid_examples": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "issue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ColumnIssue"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ColumnType",
+                "description": "`None` when the type comes from the file and cannot be changed."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ColumnType": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "text"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "integer"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "number"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "boolean"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "order",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "date"
+                ]
+              },
+              "order": {
+                "$ref": "#/components/schemas/DateOrder"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "order",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "timestamp"
+                ]
+              },
+              "order": {
+                "$ref": "#/components/schemas/DateOrder"
+              }
+            }
+          }
+        ]
       },
       "ConnectorCategoryDto": {
         "type": "string",
@@ -2728,6 +3252,24 @@
           }
         }
       },
+      "CreateFileInput": {
+        "type": "object",
+        "required": [
+          "name",
+          "size"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The name of the file on the machine of the user. Its ending says the format."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "CreateInvitation": {
         "type": "object",
         "required": [
@@ -2804,6 +3346,14 @@
             "type": "string"
           }
         }
+      },
+      "DateOrder": {
+        "type": "string",
+        "description": "Which of the two numbers of a date such as `01/02/2026` is the day.",
+        "enum": [
+          "dmy",
+          "mdy"
+        ]
       },
       "DeleteAccount": {
         "type": "object",
@@ -3051,6 +3601,149 @@
           }
         }
       },
+      "FileDetail": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/FileState"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "preview": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Preview"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "FileError": {
+        "type": "object",
+        "description": "Why a preview or an import failed. It holds no value of the file.",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/FileErrorCode"
+          },
+          "column": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The column of `values_do_not_fit`."
+          },
+          "count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "FileErrorCode": {
+        "type": "string",
+        "enum": [
+          "file_corrupted",
+          "file_empty",
+          "unsupported_format",
+          "encoding_invalid",
+          "too_many_rows",
+          "too_many_columns",
+          "too_many_sheets",
+          "too_many_tables",
+          "unpacked_too_large",
+          "values_do_not_fit",
+          "table_choice_invalid",
+          "worker_timeout",
+          "worker_out_of_memory",
+          "worker_failed",
+          "interrupted"
+        ]
+      },
+      "FileFormat": {
+        "type": "string",
+        "enum": [
+          "csv",
+          "tsv",
+          "excel",
+          "parquet"
+        ]
+      },
+      "FileState": {
+        "type": "object",
+        "required": [
+          "file_id",
+          "name",
+          "format",
+          "size",
+          "piece_bytes",
+          "pieces",
+          "status"
+        ],
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FileError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "file_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "format": {
+            "$ref": "#/components/schemas/FileFormat"
+          },
+          "name": {
+            "type": "string"
+          },
+          "piece_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pieces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Piece"
+            }
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "status": {
+            "$ref": "#/components/schemas/FileStatus"
+          }
+        }
+      },
+      "FileStatus": {
+        "type": "string",
+        "enum": [
+          "uploading",
+          "uploaded",
+          "previewing",
+          "previewed",
+          "importing",
+          "ready",
+          "failed"
+        ]
+      },
       "Identity": {
         "type": "object",
         "required": [
@@ -3295,6 +3988,62 @@
           }
         }
       },
+      "Piece": {
+        "type": "object",
+        "description": "A piece that the runner has stored.",
+        "required": [
+          "index",
+          "sha256"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string",
+            "description": "SHA-256 in lower case hexadecimal. A browser that continues an upload compares it."
+          }
+        }
+      },
+      "Preview": {
+        "type": "object",
+        "required": [
+          "sheets",
+          "tables"
+        ],
+        "properties": {
+          "delimiter": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "encoding": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TextEncoding"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sheets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SheetHead"
+            }
+          },
+          "tables": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TablePreview"
+            }
+          }
+        }
+      },
       "Project": {
         "type": "object",
         "required": [
@@ -3446,6 +4195,53 @@
             "items": {
               "$ref": "#/components/schemas/Provider"
             }
+          }
+        }
+      },
+      "ReadFileInput": {
+        "type": "object",
+        "properties": {
+          "options": {
+            "$ref": "#/components/schemas/ReadOptions"
+          },
+          "replaces": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The file that this one is going to replace."
+          }
+        }
+      },
+      "ReadOptions": {
+        "type": "object",
+        "description": "How to read a file. A part that is left out is detected.",
+        "properties": {
+          "delimiter": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One character. Only for CSV and TSV."
+          },
+          "encoding": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TextEncoding",
+                "description": "Only for CSV and TSV."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tables": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TableChoice"
+            },
+            "description": "Empty means the detected tables."
           }
         }
       },
@@ -3742,6 +4538,46 @@
           }
         }
       },
+      "SheetHead": {
+        "type": "object",
+        "description": "The top left corner of a sheet, so that the user can choose a range and a header row.",
+        "required": [
+          "rows",
+          "columns",
+          "head"
+        ],
+        "properties": {
+          "columns": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "head": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`None` for CSV and TSV."
+          },
+          "rows": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
       "Source": {
         "type": "object",
         "required": [
@@ -3851,6 +4687,101 @@
           }
         }
       },
+      "TableChoice": {
+        "type": "object",
+        "description": "One table as the user wants it.",
+        "required": [
+          "name",
+          "range"
+        ],
+        "properties": {
+          "columns": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ColumnChoice"
+            },
+            "description": "Types that the user chose. The other columns get the detected type."
+          },
+          "header_row": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The row with the names of the columns, or `None` when the table has none. The data starts\nbelow it.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "range": {
+            "$ref": "#/components/schemas/CellRange"
+          },
+          "sheet": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only for Excel."
+          }
+        }
+      },
+      "TablePreview": {
+        "type": "object",
+        "required": [
+          "name",
+          "range",
+          "row_count",
+          "columns",
+          "sample"
+        ],
+        "properties": {
+          "columns": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ColumnPreview"
+            }
+          },
+          "header_row": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "range": {
+            "$ref": "#/components/schemas/CellRange"
+          },
+          "row_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "sample": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "description": "The first rows, as the text in the file."
+          },
+          "sheet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "TestSavedSourceInput": {
         "type": "object",
         "properties": {
@@ -3933,6 +4864,15 @@
             }
           }
         }
+      },
+      "TextEncoding": {
+        "type": "string",
+        "enum": [
+          "utf8",
+          "utf16_le",
+          "utf16_be",
+          "windows1258"
+        ]
       },
       "ThemePreference": {
         "type": "string",
