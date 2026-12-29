@@ -14,16 +14,13 @@ INTEGRATION_GROUPS=(
   "ai-program:claude_program"
 )
 
-# The whole workspace, so that cargo picks the same features as the unit test job and can use
-# its cache.
-ignored_tests() {
-  cargo test --workspace --locked "$@" -- --ignored
-}
-
 # Prints the names of the ignored tests of one target and fails when it has none.
+# `--workspace`, here and in `run_group`, so that cargo picks the same features as the unit test
+# job and can use its cache.
 list_target() {
   local test_name="$1" listed
-  listed=$(ignored_tests --test "$test_name" --list | sed -n 's/: test$//p')
+  listed=$(cargo test --workspace --locked --test "$test_name" -- --ignored --list |
+    sed -n 's/: test$//p')
   if [ -z "$listed" ]; then
     echo "Error: the test target ${test_name} has no #[ignore] test." >&2
     return 1
@@ -46,7 +43,7 @@ run_group() {
       found=1
       echo "::group::${test_name}"
       list_target "$test_name"
-      ignored_tests --test "$test_name"
+      cargo test --workspace --locked --test "$test_name" -- --ignored
       echo "::endgroup::"
     fi
   done
@@ -63,7 +60,8 @@ check_coverage() {
   tmp_covered=$(mktemp)
   trap 'rm -f "$tmp_all" "$tmp_covered"' RETURN
 
-  ignored_tests --list | sed -n 's/: test$//p' | LC_ALL=C sort > "$tmp_all"
+  cargo test --workspace --locked -- --ignored --list |
+    sed -n 's/: test$//p' | LC_ALL=C sort > "$tmp_all"
 
   for entry in "${INTEGRATION_GROUPS[@]}"; do
     IFS=: read -r group test_name <<< "$entry"
