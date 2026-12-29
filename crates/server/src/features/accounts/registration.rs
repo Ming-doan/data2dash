@@ -135,7 +135,7 @@ pub(super) async fn verify_email(
     if !queries::take_token(&mut tx, &token_hash, Purpose::Confirm).await? {
         return Err(link_invalid());
     }
-    let email = queries::confirm_account(&mut tx, id, &password_hash)
+    let row = queries::confirm_account(&mut tx, id, &password_hash)
         .await?
         .ok_or_else(link_invalid)?;
     queries::delete_tokens(&mut tx, id).await?;
@@ -144,7 +144,7 @@ pub(super) async fn verify_email(
         .await?
         .ok_or_else(link_invalid)?;
     tx.commit().await?;
-    Ok((cookie, Json(Account { id, email })))
+    Ok((cookie, Json(Account::from(row))))
 }
 
 /// Used, expired and unknown links are refused alike.

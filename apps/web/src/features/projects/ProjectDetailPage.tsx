@@ -1,6 +1,7 @@
 import { useNavigate, useParams } from '@solidjs/router'
 import { createMemo, createSignal, Errored, Loading, Show } from 'solid-js'
 import IconArrowLeft from '~icons/lucide/arrow-left'
+import IconSettings from '~icons/lucide/settings'
 import IconTrash2 from '~icons/lucide/trash-2'
 import { ApiRequestError, translateApiError } from '../../api/errors'
 import { NotFoundPage } from '../../app/NotFoundPage'
@@ -9,6 +10,7 @@ import { seedGradient } from '../../design/seedGradient'
 import { useI18n } from '../../i18n/context'
 import { getProject } from './api'
 import { DeleteProjectDialog } from './DeleteProjectDialog'
+import { notifyProjectsChanged } from './projectEvents'
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -87,6 +89,15 @@ function ProjectDetailContent(props: { projectId: string }) {
                 {t('projects.detail.back')}
               </Button>
               <Button
+                variant="secondary"
+                size="sm"
+                href={`/projects/${project().id}/settings`}
+                leadingIcon={<IconSettings class="size-3.5" aria-hidden="true" />}
+                data-testid="project-detail-settings"
+              >
+                {t('projects.detail.settings')}
+              </Button>
+              <Button
                 variant="danger"
                 size="sm"
                 onClick={() => setDeleting(true)}
@@ -109,6 +120,7 @@ function ProjectDetailContent(props: { projectId: string }) {
             }}
             onDeleted={() => {
               setDeleting(false)
+              notifyProjectsChanged()
               navigate('/app', { replace: true })
             }}
           />

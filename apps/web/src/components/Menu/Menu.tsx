@@ -26,14 +26,27 @@ export type MenuItemEntry = MenuActionItem | MenuSeparatorItem
 
 /** A text button with an arrow, or an icon button that has the label as its name. */
 type MenuTrigger =
-  | { iconOnly: true; icon: JSX.Element; size?: IconButtonSize | undefined }
+  | {
+      iconOnly: true
+      icon: JSX.Element
+      size?: IconButtonSize | undefined
+      tooltipPlacement?: 'top' | 'bottom' | 'left' | 'right' | undefined
+    }
   | { iconOnly?: false | undefined; icon?: JSX.Element | undefined; size?: ButtonSize | undefined }
 
 export type MenuProps = MenuTrigger & {
   label: string
   variant?: ButtonVariant | undefined
   items: readonly MenuItemEntry[]
-  placement?: 'bottom-start' | 'bottom-end' | 'top-start' | 'top-end' | undefined
+  placement?:
+    | 'bottom-start'
+    | 'bottom-end'
+    | 'top-start'
+    | 'top-end'
+    | 'right-start'
+    | 'right-end'
+    | undefined
+  triggerClass?: string | undefined
   'data-testid'?: string | undefined
   triggerTestId?: string | undefined
 }
@@ -59,6 +72,7 @@ export function Menu(props: MenuProps) {
         icon={props.icon}
         variant={props.variant}
         size={props.size}
+        tooltipPlacement={props.tooltipPlacement}
         data-testid={props.triggerTestId}
       />
     ) : (
@@ -68,6 +82,7 @@ export function Menu(props: MenuProps) {
         size={props.size ?? 'sm'}
         leadingIcon={props.icon}
         trailingIcon={<IconChevronDown class="size-3.5 shrink-0" aria-hidden="true" />}
+        class={props.triggerClass}
         data-testid={props.triggerTestId}
       >
         {props.label}

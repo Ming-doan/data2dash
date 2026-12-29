@@ -137,21 +137,6 @@ pub async fn session_owner(
     .await
 }
 
-pub async fn session_is_younger(
-    db: &PgPool,
-    session_id: Uuid,
-    seconds: f64,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar!(
-        r#"SELECT EXISTS (SELECT 1 FROM sessions
-           WHERE id = $1 AND created_at > now() - make_interval(secs => $2)) AS "young!""#,
-        session_id,
-        seconds
-    )
-    .fetch_one(db)
-    .await
-}
-
 /// Locks the account, so that changes of its login methods happen one after the other. Returns
 /// whether it has a password.
 pub async fn lock_user(tx: &mut PgConnection, user_id: Uuid) -> Result<bool, sqlx::Error> {

@@ -3,8 +3,9 @@ export type ResolvedTheme = 'light' | 'dark'
 
 const THEME_STORAGE_KEY = 'd2d.theme'
 
-function readStoredTheme(): ThemePreference {
-  if (typeof window === 'undefined') return 'system'
+/** The theme chosen in this browser, if one was. */
+export function readStoredThemeChoice(): ThemePreference | null {
+  if (typeof window === 'undefined') return null
   try {
     const stored = window.localStorage.getItem(THEME_STORAGE_KEY)
     if (stored === 'light' || stored === 'dark' || stored === 'system') {
@@ -13,7 +14,11 @@ function readStoredTheme(): ThemePreference {
   } catch {
     // Ignore storage errors when access is restricted.
   }
-  return 'system'
+  return null
+}
+
+function readStoredTheme(): ThemePreference {
+  return readStoredThemeChoice() ?? 'system'
 }
 
 function readSystemTheme(): ResolvedTheme {

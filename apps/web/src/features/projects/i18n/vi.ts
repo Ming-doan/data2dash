@@ -42,15 +42,18 @@ export const projectsVi: MatchDictionary<typeof projectsEn> = {
     },
     detail: {
       back: 'Tất cả dự án',
+      settings: 'Cài đặt',
       loading: 'Đang tải dự án...',
       loadError: 'Không thể tải dự án: {{ reason }}',
       sourcesTitle: 'Nguồn dữ liệu và bảng điều khiển',
       sourcesBody: 'Kết nối, truy vấn và bảng điều khiển sẽ xuất hiện tại đây.',
     },
-    settingsStub: {
-      title: 'Cài đặt',
-      description: 'Cài đặt tài khoản, runner và dự án sẽ xuất hiện tại đây.',
-      back: 'Quay lại dự án',
+    sources: {
+      title: 'Nguồn dữ liệu',
+      subtitle: 'Quản lý kết nối dữ liệu cho {{ name }}.',
+      emptyTitle: 'Chưa có nguồn dữ liệu',
+      emptyDescription: 'Kết nối cơ sở dữ liệu và tệp tin sẽ được thêm ở Giai đoạn 2.',
+      projectSettings: 'Cài đặt dự án',
     },
   },
 }

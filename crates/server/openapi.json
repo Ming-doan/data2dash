@@ -72,6 +72,58 @@
         }
       }
     },
+    "/api/v1/auth/account": {
+      "get": {
+        "summary": "What to tell the user before the account is deleted.",
+        "operationId": "deletion_preview",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletionPreview"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Permanently deletes the logged-in account and all of its data.",
+        "operationId": "delete_account",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeleteAccount"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/auth/forgot-password": {
       "post": {
         "summary": "Emails a link that sets a new password. The answer is the same without an account.",
@@ -268,6 +320,40 @@
       "get": {
         "summary": "The logged-in account.",
         "operationId": "me",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Account"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "summary": "Updates the logged-in user's display name, language, or theme.",
+        "operationId": "update_me",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateAccount"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -1690,15 +1776,46 @@
         "type": "object",
         "required": [
           "id",
-          "email"
+          "email",
+          "display_name",
+          "language",
+          "theme"
         ],
         "properties": {
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "email": {
             "type": "string"
           },
           "id": {
             "type": "string",
             "format": "uuid"
+          },
+          "language": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LanguagePreference",
+                "description": "`null` until the account has a choice."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "theme": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ThemePreference",
+                "description": "`null` until the account has a choice."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -2084,6 +2201,25 @@
           }
         }
       },
+      "DeleteAccount": {
+        "type": "object",
+        "required": [
+          "confirm_email"
+        ],
+        "properties": {
+          "confirm_email": {
+            "type": "string",
+            "description": "Must match the account's email address."
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Required when the account has a password. One without has to have logged in within the\nlast 10 minutes."
+          }
+        }
+      },
       "DeleteProject": {
         "type": "object",
         "required": [
@@ -2093,6 +2229,19 @@
           "confirm_name": {
             "type": "string",
             "description": "Must match the project's current name."
+          }
+        }
+      },
+      "DeletionPreview": {
+        "type": "object",
+        "description": "What deleting the account cannot remove.",
+        "required": [
+          "offline_secrets"
+        ],
+        "properties": {
+          "offline_secrets": {
+            "type": "boolean",
+            "description": "A runner that is not connected holds passwords of sources."
           }
         }
       },
@@ -2306,6 +2455,13 @@
           }
         }
       },
+      "LanguagePreference": {
+        "type": "string",
+        "enum": [
+          "en",
+          "vi"
+        ]
+      },
       "LinkRequest": {
         "type": "object",
         "properties": {
@@ -2314,7 +2470,7 @@
               "string",
               "null"
             ],
-            "description": "The path of the web app to open afterwards, also after a failure. Default `/`."
+            "description": "The path of the web app to open afterwards, also after a failure. Default `/app`."
           },
           "password": {
             "type": [
@@ -2751,7 +2907,7 @@
               "string",
               "null"
             ],
-            "description": "The path of the web app to open after the login. Default `/`."
+            "description": "The path of the web app to open after the login. Default `/app`."
           }
         }
       },
@@ -2838,6 +2994,14 @@
           }
         }
       },
+      "ThemePreference": {
+        "type": "string",
+        "enum": [
+          "system",
+          "light",
+          "dark"
+        ]
+      },
       "TokenAndPassword": {
         "type": "object",
         "description": "The token from a link in an email, and the new password.",
@@ -2863,6 +3027,42 @@
               "null"
             ],
             "description": "Needed when the account has a password."
+          }
+        }
+      },
+      "UpdateAccount": {
+        "type": "object",
+        "properties": {
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "1 to 80 characters after trimming. Send `null` or an empty string to clear."
+          },
+          "language": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LanguagePreference"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "only_if_unset": {
+            "type": "boolean",
+            "description": "Save `language` and `theme` only where the account has no choice yet."
+          },
+          "theme": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ThemePreference"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },

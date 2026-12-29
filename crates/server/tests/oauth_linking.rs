@@ -56,7 +56,7 @@ async fn a_change_of_login_methods_needs_the_password(db: PgPool) {
 
     // The address at the provider may differ: the logged-in owner says which one to add.
     let added = link(&api, &fake, "github", &person, &session, password()).await;
-    assert_eq!(added.page(), "/");
+    assert_eq!(added.page(), "/app");
     assert_eq!(added.session, None, "a link starts no session");
 
     let answer = unlink(&api, "github", &session, json!({})).await;
@@ -179,7 +179,7 @@ async fn one_provider_id_belongs_to_one_account(db: PgPool) {
     assert_eq!(full.error().as_deref(), Some("oauth_provider_linked"));
     // To add the same one again changes nothing.
     let again = link(&api, &fake, "google", &first_person, &first, json!({})).await;
-    assert_eq!(again.page(), "/");
+    assert_eq!(again.page(), "/app");
     assert_eq!(count(&db, "identities").await, 1);
 }
 
