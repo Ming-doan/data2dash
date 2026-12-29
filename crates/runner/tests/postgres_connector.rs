@@ -1433,7 +1433,7 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
         .query(&ctx_stream, &req_div_zero, &mut dz_sink)
         .await
         .unwrap_err();
-    assert_eq!(dz_err.code, ConnectorErrorCode::SyntaxError);
+    assert_eq!(dz_err.code, ConnectorErrorCode::ValueError);
     assert!(dz_err.message.contains("zero"), "{dz_err:?}");
 
     let req_missing = QueryRequest {
