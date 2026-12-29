@@ -38,6 +38,10 @@ struct Runner {
 
 impl Runner {
     fn new() -> Self {
+        Self::with_wall_time(ClaudeOptions::default().limits.wall_time)
+    }
+
+    fn with_wall_time(wall_time: Duration) -> Self {
         let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(Uuid::now_v7().to_string());
         let layout = DataLayout::init(&folder, None).unwrap();
         let options = ClaudeOptions {
@@ -45,6 +49,7 @@ impl Runner {
             limits: ResourceLimits {
                 // Without separate users the limit counts everything that the developer runs.
                 max_processes: 4096,
+                wall_time,
                 ..ClaudeOptions::default().limits
             },
         };
@@ -175,6 +180,41 @@ async fn an_old_version_starts_nothing() {
     let status = runner.adapter.check(&runner.login()).await.unwrap();
     assert_eq!(status.state, AgentState::Outdated);
     assert_eq!(status.version.as_deref(), Some("2.1.354"));
+}
+
+#[tokio::test]
+async fn a_version_check_that_hangs_is_not_an_old_version() {
+    let runner = Runner::with_wall_time(Duration::from_secs(1));
+    runner.install("exec sleep 60");
+
+    let status = runner.adapter.check(&runner.login()).await;
+
+    assert!(matches!(status, Err(AgentError::Failed(_))), "{status:?}");
+}
+
+#[tokio::test]
+async fn a_process_that_left_the_group_does_not_hold_the_turn() {
+    let runner = Runner::new();
+    // It keeps only the error output, and fails without a result.
+    runner.install(&format!(
+        r#"case $1 in
+--version) {VERSION} ;;
+*) setsid sh -c 'echo $$ > "$1"; exec sleep 30' sh "$0.left" > /dev/null &
+while [ ! -s "$0.left" ]; do sleep 0.02; done
+exit 1 ;;
+esac"#
+    ));
+    let (sender, _events) = mpsc::channel(64);
+
+    let started = Instant::now();
+    let result = runner.turn(sender, CancellationToken::new()).await;
+
+    let took = started.elapsed();
+    let left = fs::read_to_string(runner.beside("left")).unwrap();
+    let ended = std::process::Command::new("kill").arg(left.trim()).status();
+    assert!(matches!(result, Err(AgentError::Failed(_))), "{result:?}");
+    assert!(took < Duration::from_secs(15), "{took:?}");
+    assert!(ended.unwrap().success(), "it lived through the whole turn");
 }
 
 #[tokio::test]

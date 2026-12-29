@@ -9,7 +9,11 @@ use std::{path::PathBuf, time::Duration};
 
 use data2dash_protocol::agents::{AgentState, AgentStatus, TurnDone};
 use futures_util::{StreamExt, future::BoxFuture};
-use tokio::{io::AsyncWriteExt, sync::mpsc, time::sleep};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::mpsc,
+    time::{sleep, timeout},
+};
 use tokio_util::{
     codec::{FramedRead, LinesCodec},
     sync::CancellationToken,
@@ -45,6 +49,8 @@ const MAX_INSTRUCTION_BYTES: usize = 64 * 1024;
 const QUICK_LIMIT: Duration = Duration::from_secs(30);
 /// For the program to end after its result.
 const END_GRACE: Duration = Duration::from_secs(5);
+/// For the rest of the error output after the end of the program.
+const ERRORS_GRACE: Duration = Duration::from_secs(1);
 /// The script ends with this when there is no program.
 const NO_PROGRAM: i32 = 3;
 
@@ -81,14 +87,7 @@ impl Default for ClaudeOptions {
     fn default() -> Self {
         Self {
             api_address: None,
-            limits: ResourceLimits {
-                // The program reserves far more address space than it uses.
-                memory_bytes: None,
-                // It counts the threads of all turns and checks together, and each program
-                // starts about one for each CPU.
-                max_processes: 1024,
-                ..ResourceLimits::agent_default()
-            },
+            limits: ResourceLimits::ai_program(),
         }
     }
 }
@@ -148,7 +147,7 @@ impl ClaudeAdapter {
     fn quick(&self, program: PathBuf, args: &[&str], env: Env) -> LaunchSpec {
         let args = args.iter().map(|arg| (*arg).to_owned()).collect();
         let mut spec = self.spec(program, args, env);
-        spec.limits.wall_time = QUICK_LIMIT;
+        spec.limits.wall_time = spec.limits.wall_time.min(QUICK_LIMIT);
         spec
     }
 
@@ -177,6 +176,12 @@ impl ClaudeAdapter {
         let output = self.output(spec, stop).await?;
         if output.cancelled {
             return Err(AgentError::Cancelled);
+        }
+        // Not the same as old: an update would not help.
+        if output.timed_out {
+            return Err(AgentError::Failed(
+                "the program did not say its version".to_owned(),
+            ));
         }
         if output.status.and_then(|status| status.code()) == Some(NO_PROGRAM) {
             return Err(AgentError::NotInstalled);
@@ -276,12 +281,13 @@ impl ClaudeAdapter {
         let result = read(&mut child, parser, &events, &stop).await;
         let ended = child.kill_tree().await;
         if let Err(AgentError::Failed(_)) = result {
+            // A process that left the group can hold the output open for as long as it lives.
             let error_bytes = match errors {
-                Some(task) => task.await.unwrap_or_default(),
-                None => 0,
+                Some(task) => timeout(ERRORS_GRACE, task).await.ok().and_then(Result::ok),
+                None => None,
             };
             let status = ended.map(|status| status.to_string()).unwrap_or_default();
-            tracing::warn!(%status, error_bytes, "the AI program failed");
+            tracing::warn!(%status, ?error_bytes, "the AI program failed");
         }
         result
     }

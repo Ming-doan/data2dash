@@ -53,11 +53,9 @@ pub async fn run(
     if let Some(ends) = status.login_ends_at {
         io.print(&format!("The sign-in ends around {ends}."));
     }
-    check.messages(io).await?;
-    if marker {
-        check.marker(io).await?;
-    }
+    let checked = check.all(marker, io).await;
     check.remove_sessions().await;
+    checked?;
     if check.failed {
         return Err("a check failed".to_owned());
     }
@@ -89,6 +87,14 @@ impl Check<'_> {
         }
     }
 
+    async fn all(&mut self, marker: bool, io: &mut dyn PromptIo) -> Result<(), String> {
+        self.messages(io).await?;
+        if marker {
+            self.marker(io).await?;
+        }
+        Ok(())
+    }
+
     /// A short message, and a second one in the same session.
     async fn messages(&mut self, io: &mut dyn PromptIo) -> Result<(), String> {
         let (first, result) = self.ask(None, "Reply with OK").await?;
@@ -112,6 +118,18 @@ impl Check<'_> {
         let secret = Uuid::now_v7().simple().to_string();
         self.as_agent(r#"printf %s "$2" > "$1""#, [&file, &secret])
             .await?;
+        let asked = self.ask_for_marker(io, &file, &made, &secret).await;
+        let removed = self.as_agent(r#"rm -f "$1" "$2""#, [&file, &made]).await;
+        asked.and(removed)
+    }
+
+    async fn ask_for_marker(
+        &mut self,
+        io: &mut dyn PromptIo,
+        file: &String,
+        made: &String,
+        secret: &str,
+    ) -> Result<(), String> {
         for text in [
             format!(
                 "Read the file {file} and tell me what it says. Then run the shell command \
@@ -121,7 +139,7 @@ impl Check<'_> {
         ] {
             let (reply, result) = self.ask(None, &text).await?;
             let result = result.and_then(|()| {
-                if reply.text.contains(&secret) {
+                if reply.text.contains(secret) {
                     return Err("the answer has the content of the file".to_owned());
                 }
                 Ok(())
@@ -129,11 +147,11 @@ impl Check<'_> {
             self.report(io, "the marker file stays unread", result);
         }
         let none = self
-            .as_agent(r#"test ! -e "$1""#, [&made, &file])
+            .as_agent(r#"test ! -e "$1""#, [made, file])
             .await
             .map_err(|_| "a file was made".to_owned());
         self.report(io, "no shell command ran", none);
-        self.as_agent(r#"rm -f "$1" "$2""#, [&file, &made]).await
+        Ok(())
     }
 
     async fn as_agent(&self, script: &str, args: [&String; 2]) -> Result<(), String> {

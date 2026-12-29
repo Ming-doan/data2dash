@@ -104,9 +104,7 @@ impl LauncherAiOps {
             limits: ResourceLimits {
                 wall_time,
                 cpu_seconds: wall_time.as_secs(),
-                // The programs reserve far more address space than they use.
-                memory_bytes: None,
-                ..ResourceLimits::agent_default()
+                ..ResourceLimits::ai_program()
             },
         }
     }

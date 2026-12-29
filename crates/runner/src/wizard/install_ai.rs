@@ -108,9 +108,7 @@ impl<'a> Installer<'a> {
             env: Vec::new(),
             limits: ResourceLimits {
                 wall_time: VERSION_LIMIT,
-                // The program reserves far more address space than it uses.
-                memory_bytes: None,
-                ..ResourceLimits::agent_default()
+                ..ResourceLimits::ai_program()
             },
         };
         let stop = CancellationToken::new();
