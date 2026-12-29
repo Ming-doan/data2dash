@@ -142,10 +142,12 @@ async fn discover_inside_tx(
 
     let mut indexed_cols: HashSet<(String, String, String)> = HashSet::new();
     for row in stats_rows {
-        let schema: String = row.get(0).unwrap_or_default();
-        let table: String = row.get(1).unwrap_or_default();
-        let col: String = row.get(2).unwrap_or_default();
-        indexed_cols.insert((schema, table, col));
+        let schema = text(&row, 0).unwrap_or_default();
+        let table = text(&row, 1).unwrap_or_default();
+        // A functional key part has no column name.
+        if let Some(col) = text(&row, 2) {
+            indexed_cols.insert((schema, table, col));
+        }
     }
 
     let mut mariadb_json_cols: HashSet<(String, String, String)> = HashSet::new();
@@ -169,9 +171,9 @@ async fn discover_inside_tx(
             .unwrap_or_default()
         };
         for row in checks {
-            let schema: String = row.get(0).unwrap_or_default();
-            let table: String = row.get(1).unwrap_or_default();
-            let clause: String = row.get(2).unwrap_or_default();
+            let schema = text(&row, 0).unwrap_or_default();
+            let table = text(&row, 1).unwrap_or_default();
+            let clause = text(&row, 2).unwrap_or_default();
             if let Some(col_name) = parse_mariadb_json_check(&clause) {
                 mariadb_json_cols.insert((schema, table, col_name));
             }
@@ -181,14 +183,14 @@ async fn discover_inside_tx(
     let mut pk_positions: HashMap<(String, String, String), i16> = HashMap::new();
     let mut fks_by_table: HashMap<(String, String), BTreeMap<String, FkAccum>> = HashMap::new();
     for row in kcu_rows {
-        let schema: String = row.get(0).unwrap_or_default();
-        let table: String = row.get(1).unwrap_or_default();
-        let constraint: String = row.get(2).unwrap_or_default();
-        let col: String = row.get(3).unwrap_or_default();
+        let schema = text(&row, 0).unwrap_or_default();
+        let table = text(&row, 1).unwrap_or_default();
+        let constraint = text(&row, 2).unwrap_or_default();
+        let col = text(&row, 3).unwrap_or_default();
         let ordinal: u64 = row.get(4).unwrap_or(1);
-        let ref_schema: Option<String> = row.get(5).flatten();
-        let ref_table: Option<String> = row.get(6).flatten();
-        let ref_col: Option<String> = row.get(7).flatten();
+        let ref_schema = text(&row, 5);
+        let ref_table = text(&row, 6);
+        let ref_col = text(&row, 7);
 
         if constraint == "PRIMARY" {
             let pos = i16::try_from(ordinal).unwrap_or(i16::MAX);
@@ -212,16 +214,16 @@ async fn discover_inside_tx(
 
     let mut cols_by_table: HashMap<(String, String), Vec<DiscoveredColumn>> = HashMap::new();
     for row in cols_rows {
-        let schema: String = row.get(0).unwrap_or_default();
-        let table: String = row.get(1).unwrap_or_default();
-        let name: String = row.get(2).unwrap_or_default();
+        let schema = text(&row, 0).unwrap_or_default();
+        let table = text(&row, 1).unwrap_or_default();
+        let name = text(&row, 2).unwrap_or_default();
         let ordinal_raw: u64 = row.get(3).unwrap_or(1);
-        let column_type: String = row.get(4).unwrap_or_default();
-        let data_type: String = row.get(5).unwrap_or_default();
-        let charset_name: Option<String> = row.get(6).flatten();
-        let is_nullable: String = row.get(7).unwrap_or_default();
-        let column_key: String = row.get(8).unwrap_or_default();
-        let raw_comment: Option<String> = row.get(9).flatten();
+        let column_type = text(&row, 4).unwrap_or_default();
+        let data_type = text(&row, 5).unwrap_or_default();
+        let charset_name = text(&row, 6);
+        let is_nullable = text(&row, 7).unwrap_or_default();
+        let column_key = text(&row, 8).unwrap_or_default();
+        let raw_comment = text(&row, 9);
 
         let pk_pos = pk_positions
             .get(&(schema.clone(), table.clone(), name.clone()))
@@ -270,11 +272,11 @@ async fn discover_inside_tx(
             return Err(ConnectorError::cancelled());
         }
 
-        let db_name: String = row.get(0).unwrap_or_default();
-        let table_name: String = row.get(1).unwrap_or_default();
-        let table_type: String = row.get(2).unwrap_or_default();
+        let db_name = text(&row, 0).unwrap_or_default();
+        let table_name = text(&row, 1).unwrap_or_default();
+        let table_type = text(&row, 2).unwrap_or_default();
         let row_est_raw: Option<u64> = row.get(3).flatten();
-        let raw_comment: Option<String> = row.get(4).flatten();
+        let raw_comment = text(&row, 4);
 
         let kind_enum = if table_type.eq_ignore_ascii_case("VIEW") {
             TableKind::View
@@ -330,6 +332,11 @@ async fn discover_inside_tx(
         column_count,
         warnings,
     })
+}
+
+/// Reads a text column that may be NULL. `Row::get::<String>` panics on NULL.
+fn text(row: &Row, index: usize) -> Option<String> {
+    row.get::<Option<String>, _>(index).flatten()
 }
 
 fn parse_mariadb_json_check(clause: &str) -> Option<String> {
