@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "DELETE FROM projects WHERE id = $1 AND name = $2 RETURNING id",
+  "query": "SELECT id FROM projects WHERE id = $1 AND name = $2 FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -25,5 +25,5 @@
       false
     ]
   },
-  "hash": "1ffb658ef7c1ac245337f1d7deec0623ca476fe604f800802c919e4d2f05e57b"
+  "hash": "42ef85f5e7acd02bb00f612cd5e44dd9cde342787c3757e97d9049cfdc93204d"
 }

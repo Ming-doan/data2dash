@@ -1,6 +1,6 @@
 //! Proves to the server who this runner is, and pairs it before its first login.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use data2dash_protocol::{
     handshake::{AuthChannel, HandshakeError},
@@ -49,7 +49,7 @@ pub struct StoredCredentials {
     /// What the runner signs as the platform, so that no other server can use the proof.
     platform: String,
     files: IdentityFiles,
-    identity: Identity,
+    identity: Arc<Identity>,
     runner_id: OnceLock<Uuid>,
     code: Option<PairingCode>,
     instance_id: Uuid,
@@ -73,7 +73,7 @@ impl StoredCredentials {
         Ok(Self {
             platform: server.to_string(),
             files,
-            identity,
+            identity: Arc::new(identity),
             runner_id: runner_id.map(OnceLock::from).unwrap_or_default(),
             code,
             instance_id: Uuid::now_v7(),
@@ -82,6 +82,10 @@ impl StoredCredentials {
 
     pub fn identity(&self) -> &Identity {
         &self.identity
+    }
+
+    pub fn identity_arc(&self) -> Arc<Identity> {
+        self.identity.clone()
     }
 
     /// Nothing before the pairing.

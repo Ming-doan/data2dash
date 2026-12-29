@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sources\n         SET discovery_status = 'failed',\n             discovery_error_code = 'discovery_interrupted',\n             updated_at = now()\n         WHERE discovery_status = 'running'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "ca0a4d65ffdf73884abd8439425db075ecb5b6cd22aa1521ea334c61c1ee7fe4"
+}

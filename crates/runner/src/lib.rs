@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod client;
 pub mod connect;
+pub mod connectors;
 pub mod credentials;
 pub mod features;
 pub mod health;

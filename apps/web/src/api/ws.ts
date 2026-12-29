@@ -1,8 +1,17 @@
 import { type Accessor, createSignal } from 'solid-js'
 
-export type ServerWsMessage = {
-  type: 'heartbeat'
-}
+export type ServerWsMessage =
+  | {
+      type: 'heartbeat'
+    }
+  | {
+      type: 'source_discovery'
+      project_id: string
+      source_id: string
+      status: 'running' | 'succeeded' | 'failed'
+      tables_discovered: number
+      error_code?: string
+    }
 
 export type ClientWsMessage = {
   type: 'ping'
@@ -83,6 +92,28 @@ export function parseServerMessage(raw: unknown): ServerWsMessage | null {
     const candidate = parsed as Record<string, unknown>
     if (candidate.type === 'heartbeat') {
       return { type: 'heartbeat' }
+    }
+    if (
+      candidate.type === 'source_discovery' &&
+      typeof candidate.project_id === 'string' &&
+      typeof candidate.source_id === 'string' &&
+      (candidate.status === 'running' ||
+        candidate.status === 'succeeded' ||
+        candidate.status === 'failed') &&
+      typeof candidate.tables_discovered === 'number' &&
+      Number.isFinite(candidate.tables_discovered)
+    ) {
+      const msg: Extract<ServerWsMessage, { type: 'source_discovery' }> = {
+        type: 'source_discovery',
+        project_id: candidate.project_id,
+        source_id: candidate.source_id,
+        status: candidate.status,
+        tables_discovered: candidate.tables_discovered,
+      }
+      if (typeof candidate.error_code === 'string') {
+        msg.error_code = candidate.error_code
+      }
+      return msg
     }
     return null
   } catch {

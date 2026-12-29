@@ -21,6 +21,7 @@ flate2 = "1"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"
 governor = "0.10"
+hpke = { version = "0.15", default-features = false, features = ["alloc", "x25519", "aes", "getrandom"] }
 icu_normalizer = "2"
 idna = "1"
 ipnet = "2"

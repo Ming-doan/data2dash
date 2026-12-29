@@ -55,6 +55,64 @@ const ROUTES: &[(&str, &str, Access)] = &[
     ("GET", "/api/v1/projects/{id}", LoggedIn),
     ("PATCH", "/api/v1/projects/{id}", LoggedIn),
     ("DELETE", "/api/v1/projects/{id}", LoggedIn),
+    ("GET", "/api/v1/projects/{project_id}/connectors", LoggedIn),
+    (
+        "POST",
+        "/api/v1/projects/{project_id}/sources/test",
+        LoggedIn,
+    ),
+    ("GET", "/api/v1/projects/{project_id}/sources", LoggedIn),
+    ("POST", "/api/v1/projects/{project_id}/sources", LoggedIn),
+    (
+        "GET",
+        "/api/v1/projects/{project_id}/sources/{source_id}",
+        LoggedIn,
+    ),
+    (
+        "PATCH",
+        "/api/v1/projects/{project_id}/sources/{source_id}",
+        LoggedIn,
+    ),
+    (
+        "DELETE",
+        "/api/v1/projects/{project_id}/sources/{source_id}",
+        LoggedIn,
+    ),
+    (
+        "POST",
+        "/api/v1/projects/{project_id}/sources/{source_id}/test",
+        LoggedIn,
+    ),
+    (
+        "POST",
+        "/api/v1/projects/{project_id}/sources/{source_id}/refresh",
+        LoggedIn,
+    ),
+    (
+        "GET",
+        "/api/v1/projects/{project_id}/sources/{source_id}/schemas",
+        LoggedIn,
+    ),
+    (
+        "GET",
+        "/api/v1/projects/{project_id}/sources/{source_id}/tables",
+        LoggedIn,
+    ),
+    (
+        "GET",
+        "/api/v1/projects/{project_id}/sources/{source_id}/tables/{table_id}/columns",
+        LoggedIn,
+    ),
+    (
+        "PATCH",
+        "/api/v1/projects/{project_id}/sources/{source_id}/tables/{table_id}",
+        LoggedIn,
+    ),
+    (
+        "PATCH",
+        "/api/v1/projects/{project_id}/sources/{source_id}/columns/{column_id}",
+        LoggedIn,
+    ),
     ("GET", "/ws/app", LoggedIn),
     ("GET", "/ws/runner", Public),
     ("GET", "/install.sh", Public),
@@ -91,8 +149,13 @@ async fn only_public_routes_answer_without_a_login(db: PgPool) {
     let app = app::router(support::state(db));
 
     for &(method, path, access) in ROUTES {
+        let nil = uuid::Uuid::nil().to_string();
         let path = path
-            .replace("{id}", &uuid::Uuid::nil().to_string())
+            .replace("{id}", &nil)
+            .replace("{project_id}", &nil)
+            .replace("{source_id}", &nil)
+            .replace("{table_id}", &nil)
+            .replace("{column_id}", &nil)
             .replace("{provider}", "google");
         let request = Request::builder()
             .method(method)

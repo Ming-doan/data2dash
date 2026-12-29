@@ -48,12 +48,14 @@ utoipa-axum.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 bytes.workspace = true
-data2dash-runner = { path = "../runner" }
+data2dash-runner = { path = "../runner", features = ["test-support"] }
 # This crate itself, so that only test builds have the feature.
 data2dash-server = { path = ".", features = ["fake-providers"] }
 flate2.workspace = true
 ed25519-dalek.workspace = true
+hpke.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "test-util"] }
