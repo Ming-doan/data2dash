@@ -131,6 +131,11 @@ ask_questions() {
     remove_questions
 }
 
+clean_up() {
+    remove_questions || true
+    undo_new_data
+}
+
 remove_questions() {
     ! exists "$questions" || docker rm --force --volumes "$questions" >/dev/null
 }
@@ -269,7 +274,7 @@ main() {
         load_settings
         finish_interrupted_change
         require_ours "$name"
-        require_marked_data
+        require_our_data
     fi
     get_image "$IMAGE"
     if [ "$repair" = 1 ]; then
@@ -285,8 +290,10 @@ main() {
     old_name=$name
     old_place=${data_source:-}
 
-    questions=data2dash-setup-$(random)
-    trap remove_questions EXIT
+    run=$(random)
+    questions=data2dash-setup-$run
+    new_data=0
+    trap clean_up EXIT
     trap 'exit 1' HUP INT TERM
     ask_questions "$@"
     use_plan
@@ -301,11 +308,15 @@ main() {
     require_ours "$name-previous"
     check_data
 
+    # A signal must not come between making the place and knowing that it is new.
+    trap '' HUP INT TERM
     prepare_data
+    trap 'exit 1' HUP INT TERM
     [ "$data_kind" = volume ] || resolve_folder
     if [ "$repair" = 0 ]; then
         # From here on, the installer can go on where it stopped, and `stop --prune` works.
         save_settings
+        new_data=0
         install_command
     fi
 

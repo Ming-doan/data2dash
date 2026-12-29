@@ -109,11 +109,12 @@ Run the installer again to repair the runner, to change its size or its place, o
 
 ## What it changes, and what not
 
-- The installer marks what it makes: containers and volumes with the label `data2dash.runner`, folders with the file `.data2dash-runner`. It refuses a container or a volume without the label, and a folder that has files but no such file.
+- The installer marks what it makes: containers and volumes with the label `data2dash.runner`, folders with the file `.data2dash-runner`. Each mark holds the ID of the installation. The installer refuses a container or a volume without its own mark, also one of another installation, and a folder that has files but not its own mark.
 - The runner takes over the folder that you give it. `stop --prune` deletes only what the runner wrote. It gives the folder back to its owner and keeps other files.
 - A new sign-in replaces the old one only after it was checked. A key that is refused changes nothing.
 - A stored key is never sent to another address. After a change of the address, enter the key again.
 - In a repair or an update, the old container is set aside. It comes back when the new one does not get online within 30 seconds, and also after a crash, at the next `start`, `stop` or `update`.
+- When a move to another volume or folder fails, the installer revokes the new pairing and removes what it made in the new place. If that fails too, it says what is left and how to remove it.
 - When the server cannot be reached, `stop --prune` still deletes the data and says that you have to revoke the runner in the app.
 
 ## Which version

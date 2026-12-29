@@ -8,7 +8,12 @@ mod runner_support;
 mod support;
 mod terminal;
 
-use std::{fs, os::unix::fs::MetadataExt, process::Command};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::Path,
+    process::Command,
+};
 
 use lab::{BAD_KEY, CODE, GOOD_KEY, Lab, docker, exists, run, text};
 use terminal::Terminal;
@@ -18,6 +23,12 @@ const POWERSHELL: &str = "mcr.microsoft.com/powershell@sha256:810c4f1e0c9d23022c
 
 /// Like `curl .. | sh`: the script comes through a pipe, so the answers come from the terminal.
 const PIPED: &str = "cat install.sh | sh";
+
+/// The owner and the mode of a file or a folder.
+fn owner(path: &Path) -> (u32, u32, u32) {
+    let file = fs::metadata(path).unwrap();
+    (file.uid(), file.gid(), file.mode())
+}
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Docker daemon"]
@@ -85,7 +96,7 @@ async fn a_person_installs_repairs_stops_and_deletes_a_runner() {
     assert!(lab.container_id().ends_with("running"));
     let pruned = lab.data2dash(&["stop", "--prune"], &format!("{}\n", lab.name));
     assert!(pruned.status.success(), "{}", text(&pruned));
-    assert!(lab.platform.is_revoked());
+    assert!(lab.platform.is_revoked(0));
     assert!(!exists("container", &lab.name));
     assert!(!exists("volume", &lab.name));
     assert!(!lab.is_configured());
@@ -152,18 +163,121 @@ async fn a_change_that_fails_leaves_the_runner_as_it_was() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Docker daemon"]
+async fn a_move_that_fails_gives_the_new_place_back() {
+    let lab = Lab::new().await;
+    let installed = lab.install(
+        "code",
+        "good",
+        &["--name", &lab.name, "--volume", &lab.name],
+    );
+    assert!(installed.status.success(), "{}", text(&installed));
+    let settings = fs::read_to_string(lab.path("config/runner.env")).unwrap();
+    let container = lab.container_id();
+    let still_works = || {
+        assert_eq!(lab.container_id(), container);
+        assert_eq!(
+            fs::read_to_string(lab.path("config/runner.env")).unwrap(),
+            settings
+        );
+        assert!(!lab.platform.is_revoked(0));
+        lab.wait_until_online();
+        let check = lab.data2dash(&["config", "--agent", "codex", "--non-interactive"], "");
+        assert!(check.status.success(), "{}", text(&check));
+    };
+
+    // The folder of a person, and one whose parent does not exist yet.
+    let empty = lab.folder.join("empty");
+    fs::create_dir(&empty).unwrap();
+    fs::set_permissions(&empty, fs::Permissions::from_mode(0o750)).unwrap();
+    let before = owner(&empty);
+    let failed = lab.install("wrong-code", "good", &["--data-dir", &lab.path("new/deep")]);
+    assert!(!failed.status.success());
+    assert!(!lab.folder.join("new").exists(), "{}", text(&failed));
+    // The folder hides the fake Codex of the image. Without this proxy, the runner would load the
+    // real one and send the key to its vendor.
+    let mut installer = lab.installer();
+    installer
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("NO_PROXY", "localhost")
+        .arg("install.sh")
+        .args(lab.options("new-code", "good"));
+    let failed = run(installer.args(["--data-dir", &lab.path("empty")]), "");
+    assert!(!failed.status.success());
+    assert!(text(&failed).contains("The runner from before was not changed."));
+    assert_eq!(owner(&empty), before, "{}", text(&failed));
+    assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
+    assert!(lab.platform.is_paired(1) && lab.platform.is_revoked(1));
+    still_works();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Docker daemon"]
+async fn a_move_that_fails_late_says_what_is_left() {
+    let lab = Lab::new().await;
+    let installed = lab.install(
+        "code",
+        "good",
+        &["--name", &lab.name, "--volume", &lab.name],
+    );
+    assert!(installed.status.success(), "{}", text(&installed));
+    let container = lab.container_id();
+    // The new runner signs in, but it does not get online.
+    lab.platform.refuse_login(1);
+    let volume = format!("{}-new", lab.name);
+    let place = ["--volume", volume.as_str()];
+
+    let failed = lab.install("new-code", "good", &place);
+    let shown = text(&failed);
+    assert!(!failed.status.success());
+    assert!(shown.contains("The runner from before is back."), "{shown}");
+    assert!(shown.contains("could not be revoked"), "{shown}");
+    assert!(!exists("volume", &volume), "{shown}");
+    assert_eq!(lab.container_id(), container);
+    lab.wait_until_online();
+
+    // A Docker that deletes no volume.
+    let programs = lab.folder.join("programs");
+    fs::create_dir(&programs).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let script = format!(
+        "#!/bin/sh\n[ \"$1 $2\" != 'volume rm' ] || exit 1\nPATH='{path}' exec docker \"$@\"\n"
+    );
+    fs::write(programs.join("docker"), script).unwrap();
+    fs::set_permissions(programs.join("docker"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut installer = lab.installer();
+    installer.env("PATH", format!("{}:{path}", programs.display()));
+    installer
+        .arg("install.sh")
+        .args(lab.options("new-code", "bad"));
+    let failed = run(installer.args(place), "");
+    let shown = text(&failed);
+    assert!(shown.contains("The clean-up failed."), "{shown}");
+    let command = format!("docker volume rm {volume}");
+    assert!(shown.contains(&command), "{shown}");
+    assert!(exists("volume", &volume));
+    assert_eq!(lab.container_id(), container);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Docker daemon"]
 async fn what_others_made_is_not_touched() {
     let lab = Lab::new().await;
     let others = format!("{}-others", lab.name);
     docker(&["volume", "create", &others]);
+    let marked = format!("{}-marked", lab.name);
+    let label = "--label=data2dash.runner=another-installation";
+    docker(&["volume", "create", label, &marked]);
     docker(&["create", "--name", &others, &lab.image]);
+    // The folder of another installation.
+    let theirs = lab.folder.join("theirs");
+    fs::create_dir_all(theirs.join("projects")).unwrap();
+    fs::write(theirs.join("projects/thesis.txt"), "a thesis").unwrap();
+    let marker = "installation=another-installation\ncreated\n";
+    fs::write(theirs.join(".data2dash-runner"), marker).unwrap();
+    let theirs_path = theirs.to_str().unwrap();
     let photos = lab.folder.join("photos");
     fs::create_dir(&photos).unwrap();
     fs::write(photos.join("cat.jpg"), "a cat").unwrap();
-    let owner = |path: &std::path::Path| {
-        let file = fs::metadata(path).unwrap();
-        (file.uid(), file.gid(), file.mode())
-    };
     let before = (owner(&photos), owner(&photos.join("cat.jpg")));
     let container = docker(&["container", "inspect", &others]);
 
@@ -171,7 +285,9 @@ async fn what_others_made_is_not_touched() {
     for place in [
         ["--name", &others, "--volume", name],
         ["--name", name, "--volume", &others],
+        ["--name", name, "--volume", &marked],
         ["--name", name, "--data-dir", photos_path],
+        ["--name", name, "--data-dir", theirs_path],
     ] {
         let refused = lab.install("code", "good", &place);
         assert!(!refused.status.success(), "{place:?}");
@@ -209,6 +325,14 @@ async fn what_others_made_is_not_touched() {
     let as_root = ["run", "--rm", "--user", "0:0", "--mount", &mount];
     docker(&[&as_root[..], &write].concat());
 
+    let settings = lab.path("config/runner.env");
+    let saved = fs::read_to_string(&settings).unwrap();
+    fs::write(&settings, saved.replace(empty_path, theirs_path)).unwrap();
+    let refused = lab.data2dash(&["stop", "--prune", "--yes"], "");
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(theirs.join("projects/thesis.txt").exists());
+    fs::write(&settings, saved).unwrap();
+
     let pruned = lab.data2dash(&["stop", "--prune", "--yes"], "");
     assert!(pruned.status.success(), "{}", text(&pruned));
     assert_eq!(owner(&empty), before);
@@ -237,7 +361,7 @@ async fn deleting_a_runner_without_its_server_says_what_is_left_to_do() {
 
     assert!(pruned.status.success());
     assert!(text(&pruned).contains("Revoke it there, in the app."));
-    assert!(!lab.platform.is_revoked());
+    assert!(!lab.platform.is_revoked(0));
     assert!(!exists("volume", &lab.name));
 }
 
@@ -259,7 +383,7 @@ async fn the_powershell_installer_does_the_same() {
         "--network=host",
         "--volume=/var/run/docker.sock:/var/run/docker.sock",
         &format!("--volume={}:/usr/bin/docker:ro", docker_program.display()),
-        &format!("--volume={folder}:{folder}:ro"),
+        &format!("--volume={folder}:{folder}"),
         &format!("--workdir={folder}"),
         "--env=D2D_CONFIG_DIR=/tmp/config",
         "--env=D2D_BIN_DIR=/tmp/bin",
@@ -275,18 +399,20 @@ async fn the_powershell_installer_does_the_same() {
         command.args(["exec", &shell, "pwsh", "-NoProfile", "-File"]);
         run(command.args(arguments), "")
     };
-    let install = |key: &str, more: &[&str]| {
-        let options = lab.options("code", key);
+    let install_with = |code: &str, key: &str, more: &[&str]| {
+        let options = lab.options(code, key);
         let options: Vec<&str> = options.iter().map(String::as_str).collect();
         pwsh(&[&["install.ps1"], &options[..], more].concat())
     };
+    let install = |key: &str, more: &[&str]| install_with("code", key, more);
     let command = "/tmp/bin/data2dash.ps1";
 
     let others = format!("{}-others", lab.name);
-    docker(&["volume", "create", &others]);
+    let label = "--label=data2dash.runner=another-installation";
+    docker(&["volume", "create", label, &others]);
     let refused = install("good", &["--name", &lab.name, "--volume", &others]);
     assert!(!refused.status.success());
-    assert!(text(&refused).contains("was not made for a runner"));
+    assert!(text(&refused).contains("was not made by this installation"));
 
     let installed = install("good", &["--name", &lab.name, "--volume", &lab.name]);
     assert!(installed.status.success(), "{}", text(&installed));
@@ -305,12 +431,24 @@ async fn the_powershell_installer_does_the_same() {
     assert!(!pwsh(&login).status.success());
     let broken = pwsh(&[command, "update", "--image", POWERSHELL]);
     assert!(text(&broken).contains("The runner from before is back."));
+    let volume = format!("{}-new", lab.name);
+    let deep = lab.path("new/deep");
+    for (code, place) in [
+        ("wrong-code", ["--data-dir", &deep]),
+        ("new-code", ["--volume", &volume]),
+    ] {
+        let failed = install_with(code, "bad", &place);
+        assert!(!failed.status.success());
+        assert!(!exists("volume", &volume), "{}", text(&failed));
+        assert!(!lab.folder.join("new").exists(), "{}", text(&failed));
+    }
+    assert!(lab.platform.is_paired(1) && lab.platform.is_revoked(1));
     assert_eq!(lab.container_id(), before);
     let status = text(&pwsh(&[command, "status"]));
     assert!(status.contains("Connection: online"), "{status}");
 
     let pruned = pwsh(&[command, "stop", "--prune", "--yes"]);
     assert!(pruned.status.success(), "{}", text(&pruned));
-    assert!(lab.platform.is_revoked());
+    assert!(lab.platform.is_revoked(0));
     assert!(!exists("container", &lab.name) && !exists("volume", &lab.name));
 }

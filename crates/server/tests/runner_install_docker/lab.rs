@@ -10,7 +10,6 @@ use std::{
 };
 
 use axum::Router;
-use data2dash_protocol::identity::PairingCode;
 use data2dash_server::{app, features::runners::Runners, state::AppState};
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -22,6 +21,8 @@ use crate::{
 };
 
 pub const CODE: &str = "7Q2M-0XKD-93TB";
+/// For a second runner.
+pub const NEW_CODE: &str = "4H8N-1PWC-62RF";
 pub const GOOD_KEY: &str = "fake-good-key";
 pub const BAD_KEY: &str = "fake-bad-key";
 
@@ -100,8 +101,7 @@ impl Lab {
 
         let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("https://localhost:{}", front.local_addr().unwrap().port());
-        let code = PairingCode::parse(CODE).unwrap().to_string();
-        let platform = MemoryRunnerAuth::new(url.clone(), &code, Uuid::now_v7(), Uuid::now_v7());
+        let platform = MemoryRunnerAuth::new(url.clone(), &[CODE, NEW_CODE]);
         let config = support::config(&[("D2D_PUBLIC_URL", &url), ("D2D_RUNNER_IMAGE", &image)]);
         let mut state = AppState::new(no_database(), config);
         state.runners = Runners::new(platform.clone());
@@ -117,6 +117,7 @@ impl Lab {
         }
         fs::write(folder.join("ca.pem"), authority.pem()).unwrap();
         fs::write(folder.join("code"), CODE).unwrap();
+        fs::write(folder.join("new-code"), NEW_CODE).unwrap();
         fs::write(folder.join("wrong-code"), "0000-0000-0000\n").unwrap();
         fs::write(folder.join("good"), format!("{GOOD_KEY}\n")).unwrap();
         fs::write(folder.join("bad"), BAD_KEY).unwrap();
@@ -190,7 +191,7 @@ impl Lab {
     }
 
     pub fn wait_until_online(&self) {
-        let runner = self.platform.runner_id();
+        let runner = self.platform.runner_id(0);
         let deadline = Instant::now() + Duration::from_secs(10);
         while self.server.state.runners.get(runner).is_none() {
             assert!(Instant::now() < deadline, "the runner is not online");

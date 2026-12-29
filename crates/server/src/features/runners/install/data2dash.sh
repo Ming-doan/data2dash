@@ -2,14 +2,17 @@
 # data2dash: controls the Data2Dash runner of this machine.
 #
 # It changes only what it made: containers and volumes with the label data2dash.runner, and
-# folders with the file .data2dash-runner. The installer uses the same functions.
+# folders with the file .data2dash-runner. Each names the installation. The installer uses the
+# same functions.
 set -eu
 
 CONFIG_DIR=${D2D_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/data2dash}
 CONFIG_FILE=$CONFIG_DIR/runner.env
 MARKER=.data2dash-runner
-# On a container, the value is the ID of the installation that made it.
+# The value is the ID of the installation that made the container or the volume.
 LABEL=data2dash.runner
+# The installer sets this, to find the containers of its run again.
+run=
 
 say() {
     printf '%s\n' "$*"
@@ -105,6 +108,7 @@ run_container() {
     if [ "$(uname -s)" = Linux ] && [ "$network" != host ]; then
         set -- --add-host host.docker.internal:host-gateway "$@"
     fi
+    [ -z "$run" ] || set -- --label "data2dash.run=$run" "$@"
     [ -z "$network" ] || set -- --network "$network" "$@"
     [ -z "$proxy" ] || set -- --env "HTTPS_PROXY=$proxy" "$@"
     [ -z "$no_proxy_for" ] || set -- --env "NO_PROXY=$no_proxy_for" "$@"
@@ -117,7 +121,7 @@ run_container() {
 
 start_new_container() {
     run_container --detach --name "$name" --restart unless-stopped \
-        --label "$LABEL=$id" --label "data2dash.data=$data_kind:$data_source" "$image" >/dev/null
+        --label "$LABEL=$id" "$image" >/dev/null
 }
 
 # Runs a command of the runner program, in its container when that runs.
@@ -164,8 +168,9 @@ replace_container() {
     set_aside=$1
     before=$(state "$set_aside")
     if [ "$before" = missing ]; then
-        start_new_container && wait_until_online
-        return
+        start_new_container && wait_until_online || return 1
+        new_data=0
+        return 0
     fi
     require_ours "$set_aside"
     require_ours "$set_aside-previous"
@@ -173,6 +178,8 @@ replace_container() {
     if docker stop "$set_aside" >/dev/null &&
         docker rename "$set_aside" "$set_aside-previous" &&
         start_new_container && wait_until_online; then
+        # From here on, the runner lives in the new place.
+        new_data=0
         trap - HUP INT TERM
         docker rm --force --volumes "$set_aside-previous" >/dev/null
         return 0
@@ -206,59 +213,115 @@ finish_interrupted_change() {
 
 # --- Data
 
-volume_label() {
-    docker volume inspect --format "{{index .Labels \"$LABEL\"}}" "$1" 2>/dev/null
+volume_exists() {
+    docker volume inspect "$data_source" >/dev/null 2>&1
+}
+
+# Whether this installation made the volume or the folder.
+is_our_data() {
+    if [ "$data_kind" = volume ]; then
+        owner=$(docker volume inspect --format "{{index .Labels \"$LABEL\"}}" "$data_source" 2>/dev/null)
+    else
+        owner=$(sed -n 's/^installation=//p' "$data_source/$MARKER" 2>/dev/null)
+    fi
+    [ "$owner" = "$id" ]
 }
 
 # Refuses a volume or a folder that could hold something else, before anything is changed.
 check_data() {
+    ! is_our_data || return 0
     if [ "$data_kind" = volume ]; then
-        if docker volume inspect "$data_source" >/dev/null 2>&1 && [ -z "$(volume_label "$data_source")" ]; then
-            die "The Docker volume $data_source exists and was not made for a runner. Choose another name. Nothing was changed."
-        fi
-    elif [ -e "$data_source" ] && [ ! -f "$data_source/$MARKER" ]; then
+        ! volume_exists ||
+            die "The Docker volume $data_source exists and was not made by this installation. Choose another name. Nothing was changed."
+    elif [ -e "$data_source" ]; then
         [ -d "$data_source" ] || die "$data_source is not a folder."
         files=$(ls -A "$data_source") || die "$data_source cannot be read."
         [ -z "$files" ] ||
-            die "The folder $data_source is not empty and does not belong to a runner. Choose a new or empty folder. Nothing was changed."
+            die "The folder $data_source is not empty and does not belong to this installation. Choose a new or empty folder. Nothing was changed."
     fi
-    for container in $(docker ps --all --quiet --filter "label=data2dash.data=$data_kind:$data_source"); do
-        is_ours "$container" ||
-            die "Another runner uses $data_source. Choose another place. Nothing was changed."
-    done
 }
 
+# Makes the place for the data. `new_data` says that this run made it, and `origin` what was
+# there before.
 prepare_data() {
+    ! is_our_data || return 0
+    origin=created
+    new_parents=0
     if [ "$data_kind" = volume ]; then
         docker volume create --label "$LABEL=$id" "$data_source" >/dev/null
-    elif [ ! -f "$data_source/$MARKER" ]; then
-        if [ -d "$data_source" ]; then
-            origin="before=$(stat -c '%u:%g %a' "$data_source" 2>/dev/null || stat -f '%u:%g %Lp' "$data_source")"
-        else
-            mkdir -p "$data_source"
-            origin=created
-        fi
-        printf 'This folder belongs to a Data2Dash runner. Do not delete this file.\n%s\n' "$origin" \
-            >"$data_source/$MARKER"
-        # The runner has its own user. It has to read the folder before it takes it over.
-        chmod 0644 "$data_source/$MARKER"
-        chmod 0755 "$data_source"
+        new_data=1
+        return
+    fi
+    if [ -d "$data_source" ]; then
+        origin="before=$(stat -c '%u:%g %a' "$data_source" 2>/dev/null || stat -f '%u:%g %Lp' "$data_source")"
+    else
+        parent=$(dirname "$data_source")
+        while [ ! -e "$parent" ]; do
+            new_parents=$((new_parents + 1))
+            parent=$(dirname "$parent")
+        done
+        mkdir -p "$data_source"
+    fi
+    if ! printf '%s\n' 'This folder belongs to a Data2Dash runner. Do not delete this file.' \
+        "installation=$id" "$origin" >"$data_source/$MARKER"; then
+        rm -f "$data_source/$MARKER"
+        [ "$origin" != created ] || rmdir "$data_source"
+        die "$data_source cannot be written."
+    fi
+    new_data=1
+    # The runner has its own user. It has to read the folder before it takes it over.
+    chmod 0644 "$data_source/$MARKER"
+    chmod 0755 "$data_source"
+}
+
+# Gives a place back when this run made it. Everything in it is from this run, also the pairing.
+undo_new_data() {
+    [ "$new_data" = 1 ] || return 0
+    new_data=0
+    # A second Ctrl+C must not stop this half way.
+    trap '' HUP INT TERM
+    warn "Removing what this run made in $data_source..."
+    for container in $(docker ps --all --quiet --filter "label=data2dash.run=$run"); do
+        docker rm --force --volumes "$container" >/dev/null ||
+            warn "A container is left. Remove it with: docker rm --force $container"
+    done
+    run_container --rm "$image" revoke </dev/null ||
+        warn "The new runner could not be revoked at $server. If the app lists it, revoke it there."
+    if delete_data; then
+        folder=$data_source
+        while [ "$new_parents" -gt 0 ]; do
+            folder=$(dirname "$folder")
+            rmdir "$folder" 2>/dev/null || break
+            new_parents=$((new_parents - 1))
+        done
+        warn "What this run made in $data_source is removed."
+        return
+    fi
+    warn "The clean-up failed. $data_source ($data_kind) is left and can hold keys. Remove them with:"
+    quoted="'$(printf '%s' "$data_source" | sed "s/'/'\\\\''/g")'"
+    if [ "$data_kind" = volume ]; then
+        warn "  docker volume rm $data_source"
+    elif [ "$origin" = created ]; then
+        warn "  sudo rm -rf $quoted"
+    else
+        before=${origin#before=}
+        warn "  sudo find $quoted -mindepth 1 -delete && sudo chown ${before% *} $quoted && sudo chmod ${before#* } $quoted"
     fi
 }
 
-require_marked_data() {
+require_our_data() {
+    ! is_our_data || return 0
     if [ "$data_kind" = volume ]; then
-        ! docker volume inspect "$data_source" >/dev/null 2>&1 || [ -n "$(volume_label "$data_source")" ] ||
-            die "The volume $data_source was not made by the installer. Nothing was deleted."
-    elif [ -e "$data_source" ] && [ ! -f "$data_source/$MARKER" ]; then
-        die "The folder $data_source has no file $MARKER. Nothing was deleted."
+        ! volume_exists ||
+            die "The volume $data_source was not made by this installation. Nothing was changed."
+    elif [ -e "$data_source" ]; then
+        die "The folder $data_source has no file $MARKER of this installation. Nothing was changed."
     fi
 }
 
 delete_data() {
     if [ "$data_kind" = volume ]; then
-        ! docker volume inspect "$data_source" >/dev/null 2>&1 ||
-            docker volume rm "$data_source" >/dev/null
+        ! volume_exists || docker volume rm "$data_source" >/dev/null
         return
     fi
     [ -d "$data_source" ] || return 0
@@ -276,7 +339,7 @@ delete_data() {
         chown "$1" .
         chmod "$2" .
         rm .data2dash-runner
-    ' sh "${restored% *}" "${restored#* }"
+    ' sh "${restored% *}" "${restored#* }" || return 1
     if [ -n "$(ls -A "$data_source")" ]; then
         say "Other files in $data_source were kept."
     elif [ -z "$before" ]; then
@@ -330,7 +393,7 @@ cmd_stop() {
         return
     fi
 
-    require_marked_data
+    require_our_data
     say "This deletes for ever:"
     say "  - the container $name"
     say "  - the data of the runner in $data_source ($data_kind): keys, passwords, sign-ins, projects"

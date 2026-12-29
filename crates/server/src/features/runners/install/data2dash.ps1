@@ -1,7 +1,8 @@
 # data2dash: controls the Data2Dash runner of this machine.
 #
 # It changes only what it made: containers and volumes with the label data2dash.runner, and
-# folders with the file .data2dash-runner. The installer uses the same functions.
+# folders with the file .data2dash-runner. Each names the installation. The installer uses the
+# same functions.
 $ErrorActionPreference = 'Stop'
 
 $ConfigDir = if ($env:D2D_CONFIG_DIR) { $env:D2D_CONFIG_DIR } else { Join-Path $env:APPDATA 'data2dash' }
@@ -9,11 +10,14 @@ $ConfigFile = Join-Path $ConfigDir 'runner.env'
 $Marker = '.data2dash-runner'
 $DataPath = '/var/lib/data2dash'
 $Program = '/usr/local/bin/data2dash-runner'
-# On a container, the value is the ID of the installation that made it.
+# The value is the ID of the installation that made the container or the volume.
 $Label = 'data2dash.runner'
 $SettingNames = 'ID', 'NAME', 'SERVER_URL', 'IMAGE', 'CPUS', 'MEMORY_GB', 'DATA_KIND', 'DATA_SOURCE',
     'NETWORK', 'HTTPS_PROXY', 'NO_PROXY', 'CA_FILE'
 $Runner = @{}
+# The installer sets this, to find the containers of its run again.
+$RunId = ''
+$NewData = @{}
 
 # --- Docker
 
@@ -91,6 +95,7 @@ function Get-Mount { "type=$($Runner.DATA_KIND),src=$($Runner.DATA_SOURCE),dst=$
 function Get-RunOptions {
     '--cpus', $Runner.CPUS, '--memory', "$($Runner.MEMORY_GB)g", '--mount', (Get-Mount)
     '--env', "D2D_SERVER_URL=$($Runner.SERVER_URL)"
+    if ($RunId) { '--label', "data2dash.run=$RunId" }
     if ($Runner.NETWORK) { '--network', $Runner.NETWORK }
     if ($Runner.HTTPS_PROXY) { '--env', "HTTPS_PROXY=$($Runner.HTTPS_PROXY)" }
     if ($Runner.NO_PROXY) { '--env', "NO_PROXY=$($Runner.NO_PROXY)" }
@@ -103,7 +108,6 @@ function Get-RunOptions {
 function Start-NewContainer {
     $options = @('run', '--detach', '--name', $Runner.NAME, '--restart', 'unless-stopped') +
         @('--label', "$Label=$($Runner.ID)") +
-        @('--label', "data2dash.data=$($Runner.DATA_KIND):$($Runner.DATA_SOURCE)") +
         @(Get-RunOptions) + $Runner.IMAGE
     [void](Invoke-Docker $options)
     Assert-Docker 'The container did not start.'
@@ -138,6 +142,7 @@ function Switch-Container([string]$Old) {
     if ($before -eq 'missing') {
         Start-NewContainer
         Wait-Online
+        $NewData.Clear()
         return
     }
     Assert-Ours $Old
@@ -151,6 +156,8 @@ function Switch-Container([string]$Old) {
         Start-NewContainer
         Wait-Online
         $online = $true
+        # From here on, the runner lives in the new place.
+        $NewData.Clear()
     } finally {
         # Ctrl+C comes here too.
         if (-not $online) { Restore-Container $Old $before }
@@ -186,53 +193,103 @@ function Test-Volume {
     $LASTEXITCODE -eq 0
 }
 
-function Test-MarkedVolume {
-    $labels = Get-DockerText 'volume', 'inspect', '--format', '{{json .Labels}}', $Runner.DATA_SOURCE
-    [bool]$labels -and [bool]($labels | ConvertFrom-Json).$Label
+# Whether this installation made the volume or the folder.
+function Test-OurData {
+    if ($Runner.DATA_KIND -eq 'volume') {
+        $labels = Get-DockerText 'volume', 'inspect', '--format', '{{json .Labels}}', $Runner.DATA_SOURCE
+        return [bool]$labels -and ($labels | ConvertFrom-Json).$Label -eq $Runner.ID
+    }
+    $file = Join-Path $Runner.DATA_SOURCE $Marker
+    (Test-Path -LiteralPath $file -PathType Leaf) -and
+        [IO.File]::ReadAllLines($file) -contains "installation=$($Runner.ID)"
 }
-
-function Test-MarkedFolder { Test-Path -LiteralPath (Join-Path $Runner.DATA_SOURCE $Marker) -PathType Leaf }
 
 # Refuses a volume or a folder that could hold something else, before anything is changed.
 function Assert-FreeData {
+    if (Test-OurData) { return }
     $source = $Runner.DATA_SOURCE
     if ($Runner.DATA_KIND -eq 'volume') {
-        if ((Test-Volume) -and -not (Test-MarkedVolume)) {
-            throw "The Docker volume $source exists and was not made for a runner. Choose another name. Nothing was changed."
+        if (Test-Volume) {
+            throw "The Docker volume $source exists and was not made by this installation. Choose another name. Nothing was changed."
         }
-    } elseif ((Test-Path -LiteralPath $source) -and -not (Test-MarkedFolder)) {
+    } elseif (Test-Path -LiteralPath $source) {
         if (-not (Test-Path -LiteralPath $source -PathType Container)) { throw "$source is not a folder." }
         if (@(Get-ChildItem -LiteralPath $source -Force).Count -gt 0) {
-            throw "The folder $source is not empty and does not belong to a runner. Choose a new or empty folder. Nothing was changed."
-        }
-    }
-    $users = Get-DockerText 'ps', '--all', '--filter', "label=data2dash.data=$($Runner.DATA_KIND):$source", '--format', '{{.Names}}'
-    foreach ($container in ($users -split "`n" | Where-Object { $_ })) {
-        if (-not (Test-Ours $container)) {
-            throw "Another runner uses $source. Choose another place. Nothing was changed."
+            throw "The folder $source is not empty and does not belong to this installation. Choose a new or empty folder. Nothing was changed."
         }
     }
 }
 
+# Makes the place for the data, and keeps in $NewData that this run made it.
 function Initialize-Data {
+    if (Test-OurData) { return }
+    $source = $Runner.DATA_SOURCE
     if ($Runner.DATA_KIND -eq 'volume') {
-        [void](Invoke-Docker 'volume', 'create', '--label', "$Label=$($Runner.ID)", $Runner.DATA_SOURCE)
+        $NewData.Origin = 'created'
+        [void](Invoke-Docker 'volume', 'create', '--label', "$Label=$($Runner.ID)", $source)
         Assert-Docker 'The volume could not be created.'
-    } elseif (-not (Test-MarkedFolder)) {
-        $origin = if (Test-Path -LiteralPath $Runner.DATA_SOURCE) { 'before=' } else { 'created' }
-        [void](New-Item -ItemType Directory -Path $Runner.DATA_SOURCE -Force)
-        [IO.File]::WriteAllText((Join-Path $Runner.DATA_SOURCE $Marker),
-            "This folder belongs to a Data2Dash runner. Do not delete this file.`n$origin`n")
+        return
+    }
+    $origin = 'before='
+    $parents = @()
+    if (-not (Test-Path -LiteralPath $source)) {
+        $origin = 'created'
+        $parent = Split-Path -Parent $source
+        while ($parent -and -not (Test-Path -LiteralPath $parent)) {
+            $parents += $parent
+            $parent = Split-Path -Parent $parent
+        }
+        [void](New-Item -ItemType Directory -Path $source -Force)
+    }
+    [IO.File]::WriteAllText((Join-Path $source $Marker),
+        "This folder belongs to a Data2Dash runner. Do not delete this file.`ninstallation=$($Runner.ID)`n$origin`n")
+    $NewData.Parents = $parents
+    $NewData.Origin = $origin
+}
+
+# Gives a place back when this run made it. Everything in it is from this run, also the pairing.
+# Ctrl+C comes here too, and then a command that writes output would end this.
+function Undo-NewData {
+    $origin = $NewData.Origin
+    $parents = $NewData.Parents
+    $NewData.Clear()
+    if (-not $origin) { return }
+    $source = $Runner.DATA_SOURCE
+    Write-Host "Removing what this run made in $source..."
+    $containers = (Get-DockerText 'ps', '--all', '--quiet', '--filter', "label=data2dash.run=$RunId") -split "`n"
+    foreach ($container in ($containers | Where-Object { $_ })) {
+        [void](Invoke-Docker 'rm', '--force', '--volumes', $container)
+        if ($LASTEXITCODE -ne 0) { Write-Host "A container is left. Remove it with: docker rm --force $container" }
+    }
+    [void](Invoke-Docker (@('run', '--rm') + @(Get-RunOptions) + $Runner.IMAGE + 'revoke'))
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "The new runner could not be revoked at $($Runner.SERVER_URL). If the app lists it, revoke it there."
+    }
+    try {
+        Remove-Data
+        foreach ($parent in $parents) {
+            if (@(Get-ChildItem -LiteralPath $parent -Force).Count -gt 0) { break }
+            Remove-Item -LiteralPath $parent
+        }
+        Write-Host "What this run made in $source is removed."
+    } catch {
+        Write-Host $_
+        Write-Host "The clean-up failed. $source ($($Runner.DATA_KIND)) is left and can hold keys. Remove them with:"
+        $quoted = "'$($source -replace "'", "''")'"
+        if ($Runner.DATA_KIND -eq 'volume') { Write-Host "  docker volume rm $source" }
+        elseif ($origin -eq 'created') { Write-Host "  Remove-Item -Recurse -Force -LiteralPath $quoted" }
+        else { Write-Host "  Get-ChildItem -Force -LiteralPath $quoted | Remove-Item -Recurse -Force" }
     }
 }
 
-function Assert-MarkedData {
+function Assert-OurData {
+    if (Test-OurData) { return }
     if ($Runner.DATA_KIND -eq 'volume') {
-        if ((Test-Volume) -and -not (Test-MarkedVolume)) {
-            throw "The volume $($Runner.DATA_SOURCE) was not made by the installer. Nothing was changed."
+        if (Test-Volume) {
+            throw "The volume $($Runner.DATA_SOURCE) was not made by this installation. Nothing was changed."
         }
-    } elseif ((Test-Path -LiteralPath $Runner.DATA_SOURCE) -and -not (Test-MarkedFolder)) {
-        throw "The folder $($Runner.DATA_SOURCE) has no file $Marker. Nothing was changed."
+    } elseif (Test-Path -LiteralPath $Runner.DATA_SOURCE) {
+        throw "The folder $($Runner.DATA_SOURCE) has no file $Marker of this installation. Nothing was changed."
     }
 }
 
@@ -323,7 +380,7 @@ function Stop-Runner([string[]]$Options) {
         return
     }
 
-    Assert-MarkedData
+    Assert-OurData
     Write-Host 'This deletes for ever:'
     Write-Host "  - the container $name"
     Write-Host "  - the data of the runner in ${place}: keys, passwords, sign-ins, projects"

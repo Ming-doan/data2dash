@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use data2dash_protocol::{
     handshake::AuthChannel,
-    identity::{Base64, Challenge, Context, Paired, Proof, PublicKeys},
+    identity::{Base64, Challenge, Context, Paired, PairingCode, Proof, PublicKeys},
     message::{Hello, refusal},
 };
 use data2dash_server::{
@@ -14,13 +14,18 @@ use data2dash_server::{
 use futures_util::future::BoxFuture;
 use uuid::Uuid;
 
-#[derive(Default)]
-struct MemoryAuthState {
-    expected_code: String,
+/// A pairing code and the runner that it makes.
+struct MemoryRunner {
+    code: String,
     runner_id: Uuid,
-    account_id: Uuid,
     keys: Option<PublicKeys>,
     revoked: bool,
+    login_refused: bool,
+}
+
+struct MemoryAuthState {
+    runners: Vec<MemoryRunner>,
+    account_id: Uuid,
     login_count: usize,
 }
 
@@ -31,24 +36,43 @@ pub struct MemoryRunnerAuth {
 }
 
 impl MemoryRunnerAuth {
-    pub fn new(platform: String, expected_code: &str, runner_id: Uuid, account_id: Uuid) -> Self {
+    pub fn new(platform: String, codes: &[&str]) -> Self {
+        let runners = codes.iter().map(|code| MemoryRunner {
+            code: PairingCode::parse(code).unwrap().to_string(),
+            runner_id: Uuid::now_v7(),
+            keys: None,
+            revoked: false,
+            login_refused: false,
+        });
         Self {
             platform,
             inner: Arc::new(Mutex::new(MemoryAuthState {
-                expected_code: expected_code.to_owned(),
-                runner_id,
-                account_id,
-                ..Default::default()
+                runners: runners.collect(),
+                account_id: Uuid::now_v7(),
+                login_count: 0,
             })),
         }
     }
 
-    pub fn is_revoked(&self) -> bool {
-        self.inner.lock().unwrap().revoked
+    /// Reads or changes the runner of the code with this number.
+    fn runner<T>(&self, number: usize, read: impl FnOnce(&mut MemoryRunner) -> T) -> T {
+        read(&mut self.inner.lock().unwrap().runners[number])
     }
 
-    pub fn runner_id(&self) -> Uuid {
-        self.inner.lock().unwrap().runner_id
+    pub fn is_paired(&self, number: usize) -> bool {
+        self.runner(number, |runner| runner.keys.is_some())
+    }
+
+    pub fn is_revoked(&self, number: usize) -> bool {
+        self.runner(number, |runner| runner.revoked)
+    }
+
+    pub fn runner_id(&self, number: usize) -> Uuid {
+        self.runner(number, |runner| runner.runner_id)
+    }
+
+    pub fn refuse_login(&self, number: usize) {
+        self.runner(number, |runner| runner.login_refused = true);
     }
 
     pub fn login_count(&self) -> usize {
@@ -84,11 +108,15 @@ impl RunnerAuth for MemoryRunnerAuth {
                         .map_err(|_| AuthError::Refused(refusal::UNAUTHORIZED))?;
                     let (runner_id, account_id) = {
                         let mut st = self.inner.lock().unwrap();
-                        if st.revoked || pairing.code.to_string() != st.expected_code {
-                            return Err(AuthError::Refused(refusal::PAIRING_CODE_INVALID));
-                        }
-                        st.keys = Some(pairing.keys);
-                        (st.runner_id, st.account_id)
+                        let code = pairing.code.to_string();
+                        let account_id = st.account_id;
+                        let runner = st
+                            .runners
+                            .iter_mut()
+                            .find(|runner| runner.code == code && !runner.revoked)
+                            .ok_or(AuthError::Refused(refusal::PAIRING_CODE_INVALID))?;
+                        runner.keys = Some(pairing.keys);
+                        (runner.runner_id, account_id)
                     };
                     channel.send(&Paired { runner_id }).await?;
                     Ok(Authenticated {
@@ -100,15 +128,19 @@ impl RunnerAuth for MemoryRunnerAuth {
                     })
                 }
                 Proof::Login(login) => {
-                    let (runner_id, account_id, signing_key, revoked) = {
+                    let runner_id = login.runner_id;
+                    let (account_id, signing_key, revoked) = {
                         let mut st = self.inner.lock().unwrap();
-                        let keys = st.keys.ok_or(AuthError::Refused(refusal::UNAUTHORIZED))?;
                         st.login_count += 1;
-                        (st.runner_id, st.account_id, keys.signing_key, st.revoked)
+                        let runner = st
+                            .runners
+                            .iter()
+                            .find(|runner| runner.runner_id == runner_id && !runner.login_refused);
+                        let (keys, revoked) = runner
+                            .and_then(|runner| Some((runner.keys?, runner.revoked)))
+                            .ok_or(AuthError::Refused(refusal::UNAUTHORIZED))?;
+                        (st.account_id, keys.signing_key, revoked)
                     };
-                    if login.runner_id != runner_id {
-                        return Err(AuthError::Refused(refusal::UNAUTHORIZED));
-                    }
                     login
                         .verify(&signing_key, context)
                         .map_err(|_| AuthError::Refused(refusal::UNAUTHORIZED))?;
@@ -129,15 +161,20 @@ impl RunnerAuth for MemoryRunnerAuth {
 
     fn seen<'a>(
         &'a self,
-        _identity: RunnerIdentity,
+        identity: RunnerIdentity,
         _sighting: Sighting<'a>,
     ) -> BoxFuture<'a, Result<bool, AuthError>> {
-        let revoked = self.is_revoked();
-        Box::pin(async move { Ok(!revoked) })
+        let st = self.inner.lock().unwrap();
+        let mut runners = st.runners.iter();
+        let active =
+            runners.any(|runner| runner.runner_id == identity.runner_id && !runner.revoked);
+        Box::pin(async move { Ok(active) })
     }
 
-    fn revoke(&self, _identity: RunnerIdentity) -> BoxFuture<'_, Result<bool, AuthError>> {
-        self.inner.lock().unwrap().revoked = true;
+    fn revoke(&self, identity: RunnerIdentity) -> BoxFuture<'_, Result<bool, AuthError>> {
+        for runner in &mut self.inner.lock().unwrap().runners {
+            runner.revoked |= runner.runner_id == identity.runner_id;
+        }
         Box::pin(async { Ok(true) })
     }
 }

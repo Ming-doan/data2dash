@@ -187,7 +187,7 @@ Options:
         Read-Settings
         Complete-InterruptedChange
         Assert-Ours $Runner.NAME
-        Assert-MarkedData
+        Assert-OurData
     }
     Get-Image $Image
     $oldName = $Runner.NAME
@@ -196,7 +196,8 @@ Options:
 
     # --- Steps 1 to 5: the questions
 
-    $questions = "data2dash-setup-$([guid]::NewGuid().ToString('N'))"
+    $RunId = [guid]::NewGuid().ToString('N')
+    $questions = "data2dash-setup-$RunId"
     try {
         if ($interactive) {
             Invoke-InTerminal 'The setup was stopped.' (@(Get-QuestionOptions) + $options)
@@ -227,18 +228,23 @@ Options:
 
     # --- Step 6: the changes
 
-    Initialize-Data
-    if (-not $repair) {
-        # From here on, the installer can go on where it stopped, and `stop --prune` works.
-        Save-Settings
-        Install-Command
+    try {
+        Initialize-Data
+        if (-not $repair) {
+            # From here on, the installer can go on where it stopped, and `stop --prune` works.
+            Save-Settings
+            $NewData.Clear()
+            Install-Command
+        }
+        Write-Host ''
+        Write-Host 'Step 6 of 6: Pairing and sign-in'
+        Connect-Runner $code
+        Invoke-SetupSignIn $plan $key
+        Write-Host 'Starting the runner...'
+        Switch-Container $(if ($oldName) { $oldName } else { $Runner.NAME })
+    } finally {
+        Undo-NewData
     }
-    Write-Host ''
-    Write-Host 'Step 6 of 6: Pairing and sign-in'
-    Connect-Runner $code
-    Invoke-SetupSignIn $plan $key
-    Write-Host 'Starting the runner...'
-    Switch-Container $(if ($oldName) { $oldName } else { $Runner.NAME })
     Save-Settings
     Install-Command
 
