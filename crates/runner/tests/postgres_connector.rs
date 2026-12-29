@@ -1785,3 +1785,168 @@ async fn errors_hide_row_values_and_preview_pages_are_stable_on_postgres_14() {
 async fn errors_hide_row_values_and_preview_pages_are_stable_on_postgres_19() {
     verify_errors_and_sorting_on_image("postgres:19-alpine").await;
 }
+
+/// Reads all pages by their markers and returns the values of the column `key` in their order.
+async fn keys_of_all_pages(
+    connector: &PostgresConnector,
+    ctx: &ConnectorContext<'_>,
+    table: &str,
+    sort: Option<(&str, SortDirection)>,
+) -> Vec<String> {
+    let mut request = PreviewRequest {
+        table: TableRef {
+            database_name: "analytics".to_owned(),
+            schema_name: "public".to_owned(),
+            name: table.to_owned(),
+        },
+        page_size: 7,
+        cursor: None,
+        sort: sort
+            .map(|(column, direction)| SortSpec {
+                column: column.to_owned(),
+                direction,
+            })
+            .into_iter()
+            .collect(),
+    };
+    let mut keys = Vec::new();
+    loop {
+        let page = connector.preview_page(ctx, &request).await.unwrap();
+        keys.extend(page.rows.iter().map(|row| {
+            let value = row[0].to_wire_json();
+            value.as_str().unwrap().to_owned()
+        }));
+        assert!(keys.len() <= 1_000, "the pages of {table} do not end");
+        match page.next_cursor {
+            None => return keys,
+            Some(cursor @ PageCursor::Keyset(_)) => request.cursor = Some(cursor),
+            Some(cursor) => panic!("{table} is not paged by its key: {cursor:?}"),
+        }
+    }
+}
+
+async fn verify_keyset_pages_on_image(image: &str) {
+    let pg = PgContainer::start(image, None).await;
+    let admin = pg.admin_client().await;
+    admin
+        .batch_execute(
+            "
+            CREATE TABLE pairs (
+                id TEXT NOT NULL, a TEXT NOT NULL, b INT NOT NULL, note TEXT,
+                PRIMARY KEY (a, b)
+            );
+            INSERT INTO pairs SELECT n::text, 'k''; -- ' || n % 7, n,
+                CASE WHEN n % 3 = 0 THEN NULL ELSE 'v' || n % 11 END
+                FROM generate_series(1, 200) n;
+            CREATE INDEX ON pairs (note);
+
+            CREATE TABLE \"Odd \"\"Name\" (
+                \"Key;\" TEXT PRIMARY KEY, at TIMESTAMPTZ NOT NULL, amount NUMERIC(38,10) NOT NULL,
+                big BIGINT NOT NULL, ratio FLOAT8 NOT NULL, raw BYTEA NOT NULL, body TEXT NOT NULL
+            );
+            INSERT INTO \"Odd \"\"Name\" SELECT md5(n::text),
+                TIMESTAMPTZ '2026-01-01' + n % 9 * INTERVAL '1 microsecond',
+                (n % 5)::numeric / 3, 9223372036854775000 + n % 4, (n % 6)::float8 / 7,
+                decode(repeat('ab', 50000), 'hex'), repeat('é', 100000)
+                FROM generate_series(1, 100) n;
+            ",
+        )
+        .await
+        .unwrap();
+
+    let connector = PostgresConnector::new();
+    let cfg = json!({
+        "host": "127.0.0.1",
+        "port": pg.port,
+        "database": "analytics",
+        "username": "postgres",
+        "tls_mode": "disable",
+    });
+    let secrets = SecretMap::from_pairs([("password", pg.admin_password.as_str())]);
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &cfg,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let ordered = async |sql: String| -> Vec<String> {
+        let rows = admin.query(&sql, &[]).await.unwrap();
+        rows.iter().map(|row| row.get(0)).collect()
+    };
+
+    assert_eq!(
+        keys_of_all_pages(&connector, &ctx, "pairs", None).await,
+        ordered("SELECT id FROM pairs ORDER BY a, b".to_owned()).await
+    );
+    for direction in [SortDirection::Asc, SortDirection::Desc] {
+        let way = if direction == SortDirection::Asc {
+            "ASC"
+        } else {
+            "DESC"
+        };
+        // An indexed column that may be NULL, with many equal values.
+        assert_eq!(
+            keys_of_all_pages(&connector, &ctx, "pairs", Some(("note", direction))).await,
+            ordered(format!("SELECT id FROM pairs ORDER BY note {way}, a, b")).await
+        );
+        for column in ["at", "amount", "big", "ratio"] {
+            let sort = Some((column, direction));
+            assert_eq!(
+                keys_of_all_pages(&connector, &ctx, "Odd \"Name", sort).await,
+                ordered(format!(
+                    "SELECT \"Key;\" FROM \"Odd \"\"Name\" ORDER BY {column} {way}, \"Key;\""
+                ))
+                .await,
+                "{column} {way}"
+            );
+        }
+    }
+
+    // A long value is cut by the database, before it travels.
+    let mut request = PreviewRequest {
+        table: TableRef {
+            database_name: "analytics".to_owned(),
+            schema_name: "public".to_owned(),
+            name: "Odd \"Name".to_owned(),
+        },
+        page_size: 1,
+        cursor: None,
+        sort: Vec::new(),
+    };
+    let page = connector.preview_page(&ctx, &request).await.unwrap();
+    for cell in &page.rows[0][5..] {
+        let sent = cell.to_wire_json().to_string().len();
+        assert!((4_096..50_000).contains(&sent), "{sent}");
+    }
+
+    // A forged marker is refused, or its values stay values.
+    request.table.name = "pairs".to_owned();
+    for forged in [
+        "1 OR 1=1",
+        r#"{"order":[["a",false]],"values":[{"text":"x"}]}"#,
+        r#"{"order":[["a",false],["b",false]],"values":[{"text":"x"},{"text":"not a number"}]}"#,
+    ] {
+        request.cursor = Some(PageCursor::Keyset(forged.to_owned()));
+        let error = connector.preview_page(&ctx, &request).await.unwrap_err();
+        assert_eq!(error.code, ConnectorErrorCode::InvalidConfig, "{forged}");
+    }
+    let injected = r#"{"order":[["a",false],["b",false]],"values":[{"text":"z'); DROP TABLE pairs; --"},{"text":"1"}]}"#;
+    request.cursor = Some(PageCursor::Keyset(injected.to_owned()));
+    let page = connector.preview_page(&ctx, &request).await.unwrap();
+    assert!(page.rows.is_empty());
+    assert_eq!(ordered("SELECT id FROM pairs".to_owned()).await.len(), 200);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn preview_pages_go_on_by_key_on_postgres_14() {
+    verify_keyset_pages_on_image("postgres:14-alpine").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn preview_pages_go_on_by_key_on_postgres_19() {
+    verify_keyset_pages_on_image("postgres:19-alpine").await;
+}

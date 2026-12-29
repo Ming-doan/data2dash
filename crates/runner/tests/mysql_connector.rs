@@ -24,7 +24,7 @@ use data2dash_runner::{
     agents::{Agents, Chats, TurnLimits},
     connectors::{
         CellValue, Connector, ConnectorContext, ConnectorError, ConnectorRegistry, DiscoverSink,
-        PreviewRequest, QueryChunk, QueryLimits, QueryParam, QueryRequest, SecretMap,
+        PageCursor, PreviewRequest, QueryChunk, QueryLimits, QueryParam, QueryRequest, SecretMap,
         SortDirection, SortSpec, TableRef,
         conformance::{BadCredentials, ConformanceFixture, run_conformance_suite},
         mysql::{
@@ -907,6 +907,7 @@ async fn verify_image(image: &str) {
 
     verify_functional_index(&c, &sink.0);
     verify_sorted_preview_has_no_repeats(&connector, &ctx_ro).await;
+    verify_keyset_pages(&connector, &ctx_ro, &c).await;
     verify_errors_hide_row_values(&connector, &ctx_ro, c.is_mariadb).await;
     verify_timeout_setting_limits_queries(&connector, &ctx_ro, &fixture.slow_query_sql).await;
     verify_global_select_has_no_warning(&connector, &c).await;
@@ -1008,6 +1009,97 @@ async fn run_query(
     };
     let (result, rows) = tokio::join!(connector.query(ctx, &request, tx), collect);
     result.map(|_| rows)
+}
+
+/// Pages by key give the rows of one ordered query, without a gap or a repeat.
+async fn verify_keyset_pages(
+    connector: &MysqlConnector,
+    ctx: &ConnectorContext<'_>,
+    c: &MysqlContainer,
+) {
+    let mut admin = c.root_conn().await;
+    for statement in [
+        "CREATE TABLE analytics.paged (
+            id VARCHAR(8) NOT NULL, a VARCHAR(32) COLLATE utf8mb4_bin NOT NULL, b INT NOT NULL,
+            note VARCHAR(16), at DATETIME(6) NOT NULL, amount DECIMAL(38,10) NOT NULL,
+            big BIGINT UNSIGNED NOT NULL, body LONGTEXT NOT NULL,
+            PRIMARY KEY (a, b), INDEX (note), INDEX (at), INDEX (amount), INDEX (big)
+        )",
+        "INSERT INTO analytics.paged
+         WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 200)
+         SELECT n, CONCAT('k''; -- ', n % 7), n, IF(n % 3 = 0, NULL, CONCAT('v', n % 11)),
+                TIMESTAMPADD(MICROSECOND, n % 9, '2026-01-01'), (n % 5) / 3,
+                18446744073709551000 + n % 4, REPEAT('é', 100000)
+         FROM r",
+    ] {
+        admin.query_drop(statement).await.unwrap();
+    }
+
+    let mut orders = vec![(None, "a, b".to_owned())];
+    for column in ["note", "at", "amount", "big"] {
+        for (direction, way) in [(SortDirection::Asc, "ASC"), (SortDirection::Desc, "DESC")] {
+            orders.push((
+                Some(SortSpec {
+                    column: column.to_owned(),
+                    direction,
+                }),
+                format!("{column} {way}, a, b"),
+            ));
+        }
+    }
+    let mut request = PreviewRequest {
+        table: TableRef {
+            database_name: "analytics".to_owned(),
+            schema_name: String::new(),
+            name: "paged".to_owned(),
+        },
+        page_size: 7,
+        cursor: None,
+        sort: Vec::new(),
+    };
+    for (sort, order) in orders {
+        request.sort = sort.into_iter().collect();
+        request.cursor = None;
+        let mut ids = Vec::new();
+        loop {
+            let page = connector.preview_page(ctx, &request).await.unwrap();
+            for row in &page.rows {
+                ids.push(row[0].to_wire_json().as_str().unwrap().to_owned());
+                let sent = row[7].to_wire_json().to_string().len();
+                assert!((4_096..50_000).contains(&sent), "{sent}");
+            }
+            assert!(ids.len() <= 1_000, "the pages do not end");
+            match page.next_cursor {
+                None => break,
+                Some(cursor @ PageCursor::Keyset(_)) => request.cursor = Some(cursor),
+                Some(cursor) => panic!("not paged by the key: {cursor:?}"),
+            }
+        }
+        let expected: Vec<String> = admin
+            .query(format!("SELECT id FROM analytics.paged ORDER BY {order}"))
+            .await
+            .unwrap();
+        assert_eq!(ids, expected, "{order}");
+    }
+
+    request.sort = Vec::new();
+    for forged in [
+        "1 OR 1=1",
+        r#"{"order":[["a",false]],"values":[{"text":"x"}]}"#,
+    ] {
+        request.cursor = Some(PageCursor::Keyset(forged.to_owned()));
+        let error = connector.preview_page(ctx, &request).await.unwrap_err();
+        assert_eq!(error.code, ConnectorErrorCode::InvalidConfig, "{forged}");
+    }
+    let injected = r#"{"order":[["a",false],["b",false]],"values":[{"text":"z'); DROP TABLE analytics.paged; --"},{"int":1}]}"#;
+    request.cursor = Some(PageCursor::Keyset(injected.to_owned()));
+    let page = connector.preview_page(ctx, &request).await.unwrap();
+    assert!(page.rows.is_empty());
+    admin
+        .query_drop("DROP TABLE analytics.paged")
+        .await
+        .unwrap();
+    let _ = admin.disconnect().await;
 }
 
 async fn verify_errors_hide_row_values(
