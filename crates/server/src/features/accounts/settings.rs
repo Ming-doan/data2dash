@@ -6,8 +6,9 @@ use utoipa::ToSchema;
 
 use super::{
     CurrentUser, address,
+    confirm::confirm_person,
     login::Account,
-    password, queries,
+    queries,
     session::{self, SetCookie},
 };
 use crate::{
@@ -33,10 +34,11 @@ impl LanguagePreference {
         }
     }
 
-    pub fn from_db(value: &str) -> Self {
+    pub fn from_db(value: &str) -> Option<Self> {
         match value {
-            "vi" => Self::Vi,
-            _ => Self::En,
+            "en" => Some(Self::En),
+            "vi" => Some(Self::Vi),
+            _ => None,
         }
     }
 }
@@ -58,11 +60,12 @@ impl ThemePreference {
         }
     }
 
-    pub fn from_db(value: &str) -> Self {
+    pub fn from_db(value: &str) -> Option<Self> {
         match value {
-            "light" => Self::Light,
-            "dark" => Self::Dark,
-            _ => Self::System,
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
         }
     }
 }
@@ -89,7 +92,8 @@ pub struct UpdateAccount {
 pub struct DeleteAccount {
     /// Must match the account's email address.
     confirm_email: String,
-    /// Required when the account has a password.
+    /// Required when the account has a password. One without has to have logged in within the
+    /// last 10 minutes.
     password: Option<String>,
 }
 
@@ -165,27 +169,7 @@ pub(super) async fn delete_account(
         ));
     }
 
-    let stored_hash = queries::password_of(&state.db, user.id).await?;
-    if let Some(hash) = stored_hash.as_deref() {
-        let given = body
-            .password
-            .as_deref()
-            .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "reauthentication_required"))?;
-        let wrong = || ApiError::new(StatusCode::BAD_REQUEST, "wrong_password");
-        let normalized = password::normalize(given);
-        if normalized.chars().count() > password::MAX_CHARACTERS {
-            return Err(wrong());
-        }
-        state.accounts.limits.login(&user.email, visitor)?;
-        let matches = state
-            .accounts
-            .passwords
-            .matches(normalized, Some(hash.to_owned()))
-            .await?;
-        if !matches {
-            return Err(wrong());
-        }
-    }
+    let stored_hash = confirm_person(&state, &user, visitor, body.password).await?;
 
     // Complete deletion, session termination, and runner disconnection even if the client drops.
     let connections = state.connections.clone();

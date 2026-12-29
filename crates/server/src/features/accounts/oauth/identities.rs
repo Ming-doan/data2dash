@@ -1,9 +1,5 @@
-//! The login methods of an account: see them, add a provider and remove one.
-//!
-//! A change needs more than a session cookie. An account with a password gives the password. An
-//! account without one has to have logged in within the last minutes.
-
-use std::time::Duration;
+//! The login methods of an account: see them, add a provider and remove one. A change needs the
+//! person to be confirmed, see [`confirm_person`].
 
 use axum::{Extension, Json, extract::State, http::StatusCode};
 use serde::{Deserialize, Serialize};
@@ -17,13 +13,12 @@ use super::{
 };
 use crate::{
     error::{ApiError, ErrorBody},
-    features::accounts::{CurrentUser, password, queries as account_queries, session::SetCookie},
+    features::accounts::{
+        CurrentUser, confirm::confirm_person, queries as account_queries, session::SetCookie,
+    },
     http::client_ip::ClientIp,
     state::AppState,
 };
-
-/// How long after a login an account without a password may change its login methods.
-const FRESH: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Serialize, ToSchema)]
 pub struct Identity {
@@ -139,27 +134,4 @@ pub(in crate::features::accounts) async fn unlink_provider(
 
     state.accounts.session_ends.announce(ended);
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// Makes sure that the person at the browser is the owner, not only somebody with the session.
-async fn confirm_person(
-    state: &AppState,
-    user: &CurrentUser,
-    visitor: ClientIp,
-    given: Option<String>,
-) -> Result<(), ApiError> {
-    let again = || ApiError::new(StatusCode::FORBIDDEN, "reauthentication_required");
-    let Some(hash) = account_queries::password_of(&state.db, user.id).await? else {
-        let fresh =
-            queries::session_is_younger(&state.db, user.session_id, FRESH.as_secs_f64()).await?;
-        return fresh.then_some(()).ok_or_else(again);
-    };
-    let wrong = || ApiError::new(StatusCode::BAD_REQUEST, "wrong_password");
-    let given = password::normalize(&given.ok_or_else(again)?);
-    if given.chars().count() > password::MAX_CHARACTERS {
-        return Err(wrong());
-    }
-    state.accounts.limits.login(&user.email, visitor)?;
-    let matches = state.accounts.passwords.matches(given, Some(hash)).await?;
-    matches.then_some(()).ok_or_else(wrong)
 }

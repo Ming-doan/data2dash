@@ -33,8 +33,12 @@ pub struct Account {
     pub(super) email: String,
     #[schema(required)]
     pub(super) display_name: Option<String>,
-    pub(super) language: LanguagePreference,
-    pub(super) theme: ThemePreference,
+    /// `null` until the account has a choice.
+    #[schema(required)]
+    pub(super) language: Option<LanguagePreference>,
+    /// `null` until the account has a choice.
+    #[schema(required)]
+    pub(super) theme: Option<ThemePreference>,
 }
 
 impl From<CurrentUser> for Account {
@@ -55,8 +59,11 @@ impl From<queries::AccountSettingsRow> for Account {
             id: row.id,
             email: row.email,
             display_name: row.display_name,
-            language: LanguagePreference::from_db(&row.language),
-            theme: ThemePreference::from_db(&row.theme),
+            language: row
+                .language
+                .as_deref()
+                .and_then(LanguagePreference::from_db),
+            theme: row.theme.as_deref().and_then(ThemePreference::from_db),
         }
     }
 }
@@ -110,8 +117,11 @@ pub(super) async fn login(
             id: account.id,
             email,
             display_name: account.display_name,
-            language: LanguagePreference::from_db(&account.language),
-            theme: ThemePreference::from_db(&account.theme),
+            language: account
+                .language
+                .as_deref()
+                .and_then(LanguagePreference::from_db),
+            theme: account.theme.as_deref().and_then(ThemePreference::from_db),
         }),
     ))
 }

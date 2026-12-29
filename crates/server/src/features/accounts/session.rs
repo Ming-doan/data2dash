@@ -40,8 +40,8 @@ pub struct CurrentUser {
     pub id: Uuid,
     pub email: String,
     pub display_name: Option<String>,
-    pub language: LanguagePreference,
-    pub theme: ThemePreference,
+    pub language: Option<LanguagePreference>,
+    pub theme: Option<ThemePreference>,
     pub session_id: Uuid,
 }
 
@@ -71,8 +71,11 @@ impl FromRequestParts<AppState> for CurrentUser {
             id: session.user_id,
             email: session.email,
             display_name: session.display_name,
-            language: LanguagePreference::from_db(&session.language),
-            theme: ThemePreference::from_db(&session.theme),
+            language: session
+                .language
+                .as_deref()
+                .and_then(LanguagePreference::from_db),
+            theme: session.theme.as_deref().and_then(ThemePreference::from_db),
             session_id: session.id,
         };
         parts.extensions.insert(user.clone());

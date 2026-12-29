@@ -1035,10 +1035,26 @@
             "format": "uuid"
           },
           "language": {
-            "$ref": "#/components/schemas/LanguagePreference"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LanguagePreference",
+                "description": "`null` until the account has a choice."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "theme": {
-            "$ref": "#/components/schemas/ThemePreference"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ThemePreference",
+                "description": "`null` until the account has a choice."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -1103,7 +1119,7 @@
               "string",
               "null"
             ],
-            "description": "Required when the account has a password."
+            "description": "Required when the account has a password. One without has to have logged in within the\nlast 10 minutes."
           }
         }
       },

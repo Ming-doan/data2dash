@@ -435,8 +435,8 @@ export interface components {
             email: string;
             /** Format: uuid */
             id: string;
-            language: components["schemas"]["LanguagePreference"];
-            theme: components["schemas"]["ThemePreference"];
+            language: components["schemas"]["LanguagePreference"] | null;
+            theme: components["schemas"]["ThemePreference"] | null;
         };
         /** @description Where the browser has to go next. */
         Authorize: {
@@ -455,7 +455,10 @@ export interface components {
         DeleteAccount: {
             /** @description Must match the account's email address. */
             confirm_email: string;
-            /** @description Required when the account has a password. */
+            /**
+             * @description Required when the account has a password. One without has to have logged in within the
+             *     last 10 minutes.
+             */
             password?: string | null;
         };
         DeleteProject: {

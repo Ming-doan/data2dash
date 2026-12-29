@@ -93,8 +93,9 @@ async fn personal_settings_persist_and_follow_new_sessions(db: PgPool) {
 
     let initial = support::json(api.get("/api/v1/auth/me", &first_session).await).await;
     assert_eq!(initial["display_name"], json!(null));
-    assert_eq!(initial["language"], "en");
-    assert_eq!(initial["theme"], "system");
+    // Nothing chosen yet, so that the web app can keep the choice of the browser.
+    assert_eq!(initial["language"], json!(null));
+    assert_eq!(initial["theme"], json!(null));
 
     // Empty PATCH is a no-op returning current settings.
     let noop = api
@@ -407,36 +408,44 @@ async fn deleting_account_requires_confirmation_and_removes_all_data_and_connect
 }
 
 #[sqlx::test]
-async fn deleting_passwordless_oauth_account_works_with_email_confirmation(db: PgPool) {
+async fn deleting_an_account_without_a_password_needs_a_recent_login(db: PgPool) {
     let (api, fake) = oauth::setup(db.clone()).await;
     let email = new_address();
-    let arrival = oauth::login(&api, &fake, "google", &Person::new(&email)).await;
-    let session = arrival.session().to_owned();
-
-    // Even if the OAuth session is older than 10 minutes, typed email confirmation succeeds.
-    sqlx::query("UPDATE sessions SET created_at = created_at - interval '2 hours'")
+    let person = Person::new(&email);
+    let old = oauth::login(&api, &fake, "google", &person).await;
+    let old = old.session().to_owned();
+    sqlx::query("UPDATE sessions SET created_at = created_at - interval '11 minutes'")
         .execute(&db)
         .await
         .unwrap();
 
-    let bad = api
-        .request(
-            Method::DELETE,
-            "/api/v1/auth/account",
-            Some(&session),
-            Some(json!({ "confirm_email": "wrong@example.com" })),
-        )
-        .await;
+    let delete = |session: String, confirm: String| {
+        let api = &api;
+        async move {
+            api.request(
+                Method::DELETE,
+                "/api/v1/auth/account",
+                Some(&session),
+                Some(json!({ "confirm_email": confirm })),
+            )
+            .await
+        }
+    };
+
+    let refused = delete(old, email.clone()).await;
+    assert_eq!(
+        error(refused).await,
+        (403, "reauthentication_required".into())
+    );
+    assert_eq!(count(&db, "users").await, 1);
+
+    // Logging in again is enough to continue.
+    let again = oauth::login(&api, &fake, "google", &person).await;
+    let session = again.session().to_owned();
+    let bad = delete(session.clone(), "wrong@example.com".into()).await;
     assert_eq!(error(bad).await, (400, "account_email_mismatch".into()));
 
-    let ok = api
-        .request(
-            Method::DELETE,
-            "/api/v1/auth/account",
-            Some(&session),
-            Some(json!({ "confirm_email": email })),
-        )
-        .await;
+    let ok = delete(session, email).await;
     assert_eq!(ok.status(), StatusCode::NO_CONTENT);
     assert_eq!(count(&db, "users").await, 0);
     assert_eq!(count(&db, "identities").await, 0);

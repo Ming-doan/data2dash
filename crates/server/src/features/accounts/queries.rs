@@ -24,16 +24,16 @@ pub struct Account {
     pub password_hash: Option<String>,
     pub confirmed: bool,
     pub display_name: Option<String>,
-    pub language: String,
-    pub theme: String,
+    pub language: Option<String>,
+    pub theme: Option<String>,
 }
 
 pub struct AccountSettingsRow {
     pub id: Uuid,
     pub email: String,
     pub display_name: Option<String>,
-    pub language: String,
-    pub theme: String,
+    pub language: Option<String>,
+    pub theme: Option<String>,
 }
 
 pub async fn find_account(db: &PgPool, email: &str) -> Result<Option<Account>, sqlx::Error> {
@@ -223,6 +223,21 @@ pub async fn replace_password(
     Ok(done.rows_affected() == 1)
 }
 
+pub async fn session_is_younger(
+    db: &PgPool,
+    session_id: Uuid,
+    seconds: f64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM sessions
+           WHERE id = $1 AND created_at > now() - make_interval(secs => $2)) AS "young!""#,
+        session_id,
+        seconds
+    )
+    .fetch_one(db)
+    .await
+}
+
 pub struct NewSession<'a> {
     pub user_id: Uuid,
     pub token_hash: &'a [u8],
@@ -287,8 +302,8 @@ pub struct LiveSession {
     pub user_id: Uuid,
     pub email: String,
     pub display_name: Option<String>,
-    pub language: String,
-    pub theme: String,
+    pub language: Option<String>,
+    pub theme: Option<String>,
     /// Not renewed for a while.
     pub stale: bool,
 }

@@ -4,6 +4,7 @@
 mod address;
 mod capped_store;
 mod config;
+mod confirm;
 mod limits;
 mod login;
 mod messages;
