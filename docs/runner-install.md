@@ -117,6 +117,16 @@ Run the installer again to repair the runner, to change its size or its place, o
 - When a move to another volume or folder fails, the installer revokes the new pairing and removes what it made in the new place. If that fails too, it says what is left and how to remove it.
 - When the server cannot be reached, `stop --prune` still deletes the data and says that you have to revoke the runner in the app.
 
+## Local SQLite files (`/data/import`)
+
+To read local SQLite files without uploading them, mount a folder read-only into the runner container at `/data/import`:
+
+```sh
+docker run ... --mount type=bind,src=/path/to/sqlite,dst=/data/import,readonly ...
+```
+
+Make sure the folder and files inside are readable (`chmod a+rx` on folders and `a+r` on files). The runner lists only regular files with a SQLite header and never writes to `/data/import`. Note that the owner of any project assigned to this runner can list and read every SQLite file inside `/data/import`, and a hard link inside `/data/import` pointing to another file on the same filesystem is read like a normal regular file.
+
 ## Which version
 
 Each release builds the runner image first and writes its digest into the server image. So a server always offers the runner from its own commit. After a merge into `main`, a running server keeps offering its old runner until the new images exist and the server is updated. Then `data2dash update` brings the new runner.

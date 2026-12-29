@@ -1067,3 +1067,175 @@ fn a_folder_with_other_files_keeps_its_owner() {
         "{message}"
     );
 }
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn sqlite_runner_container_enforces_readonly_import_mount_and_sandbox_user() {
+    struct TempMount(PathBuf);
+    impl Drop for TempMount {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let import_host =
+        TempMount(std::env::temp_dir().join(format!("d2d-22-ro-{}", Uuid::now_v7().simple())));
+    std::fs::create_dir_all(&import_host.0).unwrap();
+    let app_db_host = import_host.0.join("app.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&app_db_host).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+             INSERT INTO items VALUES (1, 'sandbox-ok');",
+        )
+        .unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        std::fs::set_permissions(&import_host.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&app_db_host, std::fs::Permissions::from_mode(0o644)).unwrap();
+        symlink("/etc/passwd", import_host.0.join("escape.sqlite")).unwrap();
+    }
+
+    let before_entries = {
+        let mut names: Vec<_> = std::fs::read_dir(&import_host.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let vol = VolumeGuard::new("sqlite22");
+    let name = format!("d2d-22-sqlite-{}", Uuid::now_v7().simple());
+    let ro_mount = format!(
+        "type=bind,src={},dst=/data/import,readonly",
+        import_host.0.display()
+    );
+    let _guard = start_runner_container(
+        &name,
+        &vol,
+        &[
+            "--mount",
+            &ro_mount,
+            "-e",
+            "D2D_SERVER_URL=http://127.0.0.1:9",
+            "-e",
+            "D2D_PAIRING_CODE=7Q2M-0XKD-93TB",
+        ],
+    );
+    wait_for_runner_init(&name);
+
+    let (proj_a, proj_b) = (Uuid::now_v7(), Uuid::now_v7());
+    let root = "/var/lib/data2dash/projects";
+    let work = format!("{root}/{proj_a}/work/job");
+    let setup = docker_exec(
+        &name,
+        &format!(
+            "set -eu
+             /usr/local/libexec/data2dash-exec prepare-project /var/lib/data2dash {proj_a} 20000
+             /usr/local/libexec/data2dash-exec prepare-project /var/lib/data2dash {proj_b} 20001
+             mkdir -m 0750 {root}/{proj_b}/data/files
+             cp /data/import/app.sqlite {root}/{proj_b}/data/files/secret.sqlite
+             chmod 0640 {root}/{proj_b}/data/files/secret.sqlite
+             chown d2d:20001 {root}/{proj_b}/data/files/secret.sqlite
+             mkdir -m 0750 {work}
+             mkdir {work}/out {work}/tmp
+             chmod 0770 {work}/out {work}/tmp"
+        ),
+    );
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+
+    // Verify sandbox user cannot write into /data/import and sees UID 10003 / GID 20000
+    let write_probe = run_as_role(
+        &name,
+        10003,
+        20000,
+        0o027,
+        &work,
+        "id -u | grep -qx 10003 && ! touch /data/import/pwned && ! cat /etc/shadow 2>/dev/null",
+    );
+    assert!(
+        write_probe.status.success(),
+        "{}",
+        String::from_utf8_lossy(&write_probe.stderr)
+    );
+
+    // Worker discovers & queries /data/import/app.sqlite cleanly as sandbox user (10003)
+    let disc = run_worker(
+        &name,
+        20000,
+        &work,
+        Job::SqliteDiscover {
+            path: "/data/import/app.sqlite".into(),
+            sidecars: Vec::new(),
+            expected_id: None,
+            timeout_ms: 10_000,
+        },
+    );
+    let Reply::SqliteDiscovered(disc) = disc else {
+        panic!("expected SqliteDiscovered in container: {disc:?}");
+    };
+    assert!(disc.wal_without_sidecars);
+    assert_eq!(disc.tables.len(), 1);
+    assert_eq!(disc.tables[0].name, "items");
+
+    let q = run_worker(
+        &name,
+        20000,
+        &work,
+        Job::SqliteQuery {
+            path: "/data/import/app.sqlite".into(),
+            sidecars: Vec::new(),
+            expected_id: None,
+            sql: "SELECT label FROM items".to_owned(),
+            params: Vec::new(),
+            max_rows: 10,
+            max_bytes: 65_536,
+            timeout_ms: 10_000,
+        },
+    );
+    assert!(
+        matches!(q, Reply::SqliteRows(ref r) if r.rows.len() == 1),
+        "{q:?}"
+    );
+
+    // Symlink escaping /data/import and another project's SQLite file are both refused by sandbox
+    for forbidden in [
+        "/data/import/escape.sqlite".to_owned(),
+        format!("{root}/{proj_b}/data/files/secret.sqlite"),
+    ] {
+        let r = run_worker(
+            &name,
+            20000,
+            &work,
+            Job::SqliteTest {
+                path: forbidden.clone().into(),
+                sidecars: Vec::new(),
+                expected_id: None,
+                timeout_ms: 5_000,
+            },
+        );
+        assert!(
+            matches!(r, Reply::SqliteError(_)),
+            "expected refusal for {forbidden}, got {r:?}"
+        );
+    }
+
+    // Nothing written beside the user's file on the host mount
+    let after_entries = {
+        let mut names: Vec<_> = std::fs::read_dir(&import_host.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(before_entries, after_entries);
+}

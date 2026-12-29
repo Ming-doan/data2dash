@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     files::{FileError, FileFormat, Preview, ReadOptions, TableChoice},
-    sources::CanonicalType,
+    sources::{CanonicalType, DiscoveredTable, SourceWarning},
 };
 
 /// A converted table of a file.
@@ -64,6 +64,50 @@ pub enum Job {
         max_rows: usize,
         max_bytes: usize,
     },
+    /// Verifies that a SQLite file can be opened and read safely.
+    SqliteTest {
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sidecars: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_id: Option<(u64, u64)>,
+        timeout_ms: u64,
+    },
+    /// Reads tables, views, columns, indexes, and foreign keys from a SQLite file.
+    SqliteDiscover {
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sidecars: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_id: Option<(u64, u64)>,
+        timeout_ms: u64,
+    },
+    /// Reads one sorted/paginated preview page from a SQLite table or view.
+    SqlitePage {
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sidecars: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_id: Option<(u64, u64)>,
+        table: String,
+        offset: u64,
+        limit: u32,
+        sort: Vec<(String, bool)>,
+        timeout_ms: u64,
+    },
+    /// Runs a checked read-only SQL query against a SQLite file.
+    SqliteQuery {
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sidecars: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_id: Option<(u64, u64)>,
+        sql: String,
+        params: Vec<Param>,
+        max_rows: usize,
+        max_bytes: usize,
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -111,7 +155,79 @@ pub enum Cut {
     Bytes,
 }
 
+/// A dynamically-typed cell returned by SQLite.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SqliteCell {
+    Null,
+    Int64(i64),
+    Float64(f64),
+    Text(String),
+    Bytes(#[serde(with = "base64_vec")] Vec<u8>),
+}
+
+mod base64_vec {
+    use base64::{Engine as _, prelude::BASE64_STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&BASE64_STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        BASE64_STANDARD.decode(encoded).map_err(de::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SqliteRows {
+    pub columns: Vec<ColumnInfo>,
+    pub rows: Vec<Vec<SqliteCell>>,
+    pub bytes: u64,
+    pub cut: Option<Cut>,
+    pub has_more: bool,
+    pub row_estimate: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqliteTestInfo {
+    pub sqlite_version: String,
+    pub wal_without_sidecars: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqliteDiscovery {
+    pub tables: Vec<DiscoveredTable>,
+    pub warnings: Vec<SourceWarning>,
+    pub wal_without_sidecars: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SqliteErrorKind {
+    NotSqlite,
+    Encrypted,
+    Truncated,
+    Damaged,
+    WalMissingSidecar,
+    Busy,
+    TableNotFound,
+    InvalidConfig,
+    SyntaxError,
+    ReadOnlyViolation,
+    Timeout,
+    OutOfMemory,
+    TooLarge,
+    PathNotAllowed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqliteError {
+    pub kind: SqliteErrorKind,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reply {
     Preview(Preview),
@@ -121,4 +237,8 @@ pub enum Reply {
     File(FileError),
     /// DuckDB refused a query. The message holds no value of a row.
     Query(String),
+    SqliteTest(SqliteTestInfo),
+    SqliteDiscovered(SqliteDiscovery),
+    SqliteRows(SqliteRows),
+    SqliteError(SqliteError),
 }

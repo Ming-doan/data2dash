@@ -57,6 +57,7 @@ flate2.workspace = true
 ed25519-dalek.workspace = true
 hpke.workspace = true
 rcgen.workspace = true
+rusqlite.workspace = true
 rustls.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "test-util"] }
 tokio-rustls.workspace = true

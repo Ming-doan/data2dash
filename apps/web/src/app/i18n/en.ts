@@ -140,7 +140,8 @@ export const shellEn = {
     discovery_interrupted: 'Reading the tables was interrupted. Refresh the source.',
     description_too_long: 'Enter a description with at most 2,000 characters.',
     file_name_invalid: 'This file name is not valid. Rename the file.',
-    unsupported_format: 'Only .csv, .tsv, .xlsx and .parquet files can be added.',
+    unsupported_format:
+      'Only .csv, .tsv, .xlsx, .parquet, .sqlite, .sqlite3 and .db files can be added.',
     file_empty: 'The file is empty.',
     file_too_large: 'The file is larger than 200 MB.',
     piece_invalid: 'A part of the upload was not complete. Try again.',

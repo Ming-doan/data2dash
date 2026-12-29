@@ -41,6 +41,7 @@ pub enum FileFormat {
     Tsv,
     Excel,
     Parquet,
+    Sqlite,
 }
 
 impl FileFormat {
@@ -53,6 +54,7 @@ impl FileFormat {
             "tsv" => Some(Self::Tsv),
             "xlsx" => Some(Self::Excel),
             "parquet" => Some(Self::Parquet),
+            "sqlite" | "sqlite3" | "db" => Some(Self::Sqlite),
             _ => None,
         }
     }
@@ -65,6 +67,7 @@ impl FileFormat {
             Self::Tsv => "original.tsv",
             Self::Excel => "original.xlsx",
             Self::Parquet => "original.parquet",
+            Self::Sqlite => "original.sqlite",
         }
     }
 }
@@ -460,9 +463,18 @@ mod tests {
     }
 
     #[test]
-    fn only_the_four_formats_are_read() {
+    fn only_supported_formats_are_read() {
         assert_eq!(FileFormat::from_name("Sales.CSV"), Some(FileFormat::Csv));
         assert_eq!(FileFormat::from_name("a.b.xlsx"), Some(FileFormat::Excel));
+        assert_eq!(
+            FileFormat::from_name("warehouse.sqlite"),
+            Some(FileFormat::Sqlite)
+        );
+        assert_eq!(
+            FileFormat::from_name("app.SQLITE3"),
+            Some(FileFormat::Sqlite)
+        );
+        assert_eq!(FileFormat::from_name("local.db"), Some(FileFormat::Sqlite));
         for name in ["old.xls", "macro.xlsm", "noextension", "data.json"] {
             assert_eq!(FileFormat::from_name(name), None, "{name}");
         }
