@@ -1,6 +1,7 @@
 //! The setup in the terminal. The installer on the host starts these commands in containers:
 //! `wizard` asks and writes a plan, `pair` pairs, `setup` signs the AI program in.
 
+mod agent_check;
 pub mod args;
 pub mod azure;
 pub mod config_store;
@@ -19,7 +20,8 @@ use std::path::{Path, PathBuf};
 
 use self::{
     args::{Command, HELP, WizardOptions, parse_command, read_secret_source, wants_help},
-    config_store::AiConfig,
+    config_store::{AgentKind, AiConfig},
+    install_ai::Installer,
     ops::LauncherAiOps,
     pair::{LivePlatformClient, PairOutcomeError, PlatformClient},
     plan::{ask_pairing_code, collect_plan, write_plan},
@@ -58,7 +60,8 @@ impl From<String> for Failure {
     }
 }
 
-/// Runs `wizard`, `pair`, `setup`, `login`, `config` or `revoke`.
+/// Runs `wizard`, `pair`, `setup`, `login`, `config`, `revoke`, `update-agent` or
+/// `agent-check`.
 pub async fn run_cli(subcommand: &str, raw_args: &[String]) -> Result<(), Failure> {
     if wants_help(raw_args) {
         println!("{HELP}");
@@ -107,15 +110,39 @@ pub async fn run_cli(subcommand: &str, raw_args: &[String]) -> Result<(), Failur
             let (layout, _) = open_layout()?;
             LivePlatformClient.revoke_self(server, layout).await?;
         }
+        Command::UpdateAgent => {
+            let (layout, launcher) = open_launcher()?;
+            io.print(&update_agent(&layout, &launcher).await?);
+        }
+        Command::AgentCheck { marker } => {
+            let (layout, launcher) = open_launcher()?;
+            agent_check::run(&layout, &launcher, marker, &mut io).await?;
+        }
     }
     Ok(())
 }
 
+async fn update_agent(layout: &DataLayout, launcher: &Launcher) -> Result<String, String> {
+    Ok(match AiConfig::load(layout)?.map(|config| config.agent) {
+        None => "No AI program is set up.".to_owned(),
+        Some(AgentKind::Codex) => "Codex is not updated here yet.".to_owned(),
+        Some(AgentKind::Claude) => match Installer::new(layout, launcher)?.update_claude().await? {
+            Some(version) => format!("Claude Code {version} is installed now."),
+            None => "Claude Code is up to date.".to_owned(),
+        },
+    })
+}
+
 fn open_ops() -> Result<(DataLayout, LauncherAiOps), String> {
+    let (layout, launcher) = open_launcher()?;
+    Ok((layout.clone(), LauncherAiOps::new(layout, launcher)))
+}
+
+fn open_launcher() -> Result<(DataLayout, Launcher), String> {
     let (layout, helper) = open_layout()?;
     let switch = helper.map_or(UserSwitch::CurrentUser, UserSwitch::Helper);
     let launcher = Launcher::new(layout.clone(), switch);
-    Ok((layout.clone(), LauncherAiOps::new(layout, launcher)))
+    Ok((layout, launcher))
 }
 
 fn open_layout() -> Result<(DataLayout, Option<PathBuf>), String> {

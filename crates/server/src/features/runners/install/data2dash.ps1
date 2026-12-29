@@ -432,6 +432,7 @@ function Update-Runner([string[]]$Options) {
     Complete-InterruptedChange
     if ($image -eq $Runner.IMAGE -and (Get-State $Runner.NAME) -eq 'running') {
         Write-Host "The runner $($Runner.NAME) has the newest version."
+        Update-Agent
         return
     }
     Get-Image $image
@@ -439,6 +440,15 @@ function Update-Runner([string[]]$Options) {
     Switch-Container $Runner.NAME
     Save-Settings
     Write-Host "The runner $($Runner.NAME) is updated and online."
+    Update-Agent
+}
+
+# The AI program is in the data folder, so a new image does not bring a new one.
+function Update-Agent {
+    Invoke-Docker 'exec', $Runner.NAME, $Program, 'update-agent'
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'The AI program was not updated. Run data2dash update again later.'
+    }
 }
 
 function Read-FirstLine([string]$Path) {

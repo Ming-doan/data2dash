@@ -3,6 +3,7 @@
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
+    os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Command, Stdio},
     sync::Arc,
@@ -15,7 +16,8 @@ use data2dash_protocol::{
     transport::{Frame, Transport, TransportError},
 };
 use data2dash_runner::{
-    client::Status, health::HealthServer, identity::IdentityFiles, secrets::SecretStore,
+    client::Status, health::HealthServer, identity::IdentityFiles, layout::DataLayout,
+    secrets::SecretStore,
 };
 use futures_util::{SinkExt, stream};
 use tokio::sync::watch;
@@ -186,30 +188,25 @@ fn wrong_settings_and_damaged_files_are_explained() {
     assert_eq!(fs::read(&file).unwrap(), content[..content.len() / 2]);
 }
 
-#[test]
-fn login_reads_api_key_from_stdin_and_redacts_output() {
-    let folder = TestFolder::new();
-    let secret = "sk-ant-stdin-secret-999";
+/// A script in the place of Claude Code. It answers with what the real one printed once.
+fn script_claude(folder: &TestFolder) -> DataLayout {
+    let layout = DataLayout::init(&folder.0, None).unwrap();
+    let recorded = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/claude/recorded");
+    let recorded = recorded.display();
+    let script = format!(
+        "#!/bin/sh\ncase $1 in\n--version) echo '2.1.355 (Claude Code)' ;;\n\
+         auth) cat '{recorded}/status_key.jsonl' ;;\n*) cat '{recorded}/text.jsonl' ;;\nesac\n"
+    );
+    let program = layout.agent_bin_dir().join("claude");
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    layout
+}
 
-    let layout = data2dash_runner::layout::DataLayout::init(&folder.0, None).unwrap();
-    let dummy_claude = layout.agent_bin_dir().join("claude");
-    fs::write(&dummy_claude, "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dummy_claude, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
+/// A command of the runner that asks nothing. It must succeed.
+fn command(folder: &TestFolder, args: &[&str], stdin: &str) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_data2dash-runner"))
-        .args([
-            "login",
-            "--non-interactive",
-            "--agent",
-            "claude",
-            "--auth",
-            "api-key",
-            "--api-key-stdin",
-        ])
+        .args(args)
         .env_clear()
         .env("D2D_DATA_DIR", &folder.0)
         .stdin(Stdio::piped())
@@ -217,35 +214,84 @@ fn login_reads_api_key_from_stdin_and_redacts_output() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-
     child
         .stdin
         .take()
         .unwrap()
-        .write_all(format!("{secret}\n").as_bytes())
+        .write_all(stdin.as_bytes())
         .unwrap();
     let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let combined = format!(
+    let printed = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        !combined.contains(secret),
-        "secret leaked in output: {combined}"
-    );
+    assert!(output.status.success(), "{printed}");
+    printed
+}
 
+fn login_with_a_key(folder: &TestFolder, secret: &str) -> String {
+    let args = [
+        "login",
+        "--non-interactive",
+        "--agent",
+        "claude",
+        "--auth",
+        "api-key",
+        "--api-key-stdin",
+    ];
+    command(folder, &args, &format!("{secret}\n"))
+}
+
+#[test]
+fn login_reads_api_key_from_stdin_and_redacts_output() {
+    let folder = TestFolder::new();
+    let secret = "sk-ant-stdin-secret-999";
+    let layout = script_claude(&folder);
+
+    let printed = login_with_a_key(&folder, secret);
+
+    assert!(!printed.contains(secret), "secret leaked: {printed}");
     let store = SecretStore::open(&layout.secrets_dir()).unwrap();
     let loaded = store.get("ai", "anthropic_api_key").unwrap().unwrap();
     assert_eq!(loaded.as_bytes(), secret.as_bytes());
 
     let cfg = fs::read_to_string(layout.state_dir().join("ai-config.json")).unwrap();
     assert!(!cfg.contains(secret), "secret leaked in ai-config.json");
+}
+
+#[test]
+fn agent_check_tries_the_sign_in_and_reports_each_step() {
+    let folder = TestFolder::new();
+    let secret = "sk-ant-made-up-check";
+    script_claude(&folder);
+    login_with_a_key(&folder, secret);
+
+    let printed = command(&folder, &["agent-check", "--marker"], "");
+
+    for line in [
+        "Claude Code 2.1.355",
+        "Login: Anthropic API key",
+        "pass  a short message",
+        "Tools: none",
+        "pass  the session goes on",
+        "pass  the marker file stays unread",
+        "pass  no shell command ran",
+    ] {
+        assert!(printed.contains(line), "{line}: {printed}");
+    }
+    assert!(!printed.contains("FAIL"), "{printed}");
+    assert!(!printed.contains(secret), "{printed}");
+}
+
+/// Loading a new version needs the vendor's server, so only the other answers are tried here.
+#[test]
+fn update_agent_needs_a_program_to_update() {
+    let folder = TestFolder::new();
+
+    let printed = command(&folder, &["update-agent"], "");
+
+    assert!(printed.contains("No AI program is set up."), "{printed}");
 }
 
 /// The release refuses an image without the wizard, and asks for its help to find out.

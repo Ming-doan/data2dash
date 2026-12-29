@@ -12,10 +12,11 @@ use std::{
     time::Duration,
 };
 
+use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
-    time::timeout,
+    time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -29,6 +30,7 @@ use self::{
 use crate::layout::DataLayout;
 
 const KILL_GRACE: Duration = Duration::from_secs(1);
+const EXIT_CHECK: Duration = Duration::from_millis(20);
 
 /// Controls whether child processes switch UID/GID via `data2dash-exec` or run as the current user.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,11 +105,12 @@ impl Launcher {
             child,
             helper,
             pid,
-            exited: false,
+            reaped: false,
         })
     }
 
-    /// Runs a child process to completion, killing its process group on timeout or cancellation.
+    /// Runs a child process to completion. Its process group is killed at the end, also when the
+    /// child ended by itself, so nothing that it started stays behind.
     pub async fn run_output(
         &self,
         spec: LaunchSpec,
@@ -164,22 +167,16 @@ impl Launcher {
         let mut cancelled = false;
         let finish = async {
             tokio::select! {
-                res = handle.wait() => Ok(Some(res?)),
-                () = tokio::time::sleep(wall_time) => {
-                    timed_out = true;
-                    handle.kill_tree().await?;
-                    Ok(None)
-                }
-                () = cancel.cancelled() => {
-                    cancelled = true;
-                    handle.kill_tree().await?;
-                    Ok::<_, LaunchError>(None)
-                }
+                () = handle.exited() => {}
+                () = sleep(wall_time) => timed_out = true,
+                () = cancel.cancelled() => cancelled = true,
             }
+            handle.kill_tree().await
         };
         // Together, so that the time limit also holds while the child does not read.
         let ((), status) = tokio::join!(feed, finish);
         let status = status?;
+        let status = (!timed_out && !cancelled).then_some(status);
 
         let stdout = match stdout_task {
             Some(task) => task.await.unwrap_or_default(),
@@ -323,7 +320,7 @@ pub struct ChildHandle {
     child: Child,
     helper: PathBuf,
     pid: Option<u32>,
-    exited: bool,
+    reaped: bool,
 }
 
 impl ChildHandle {
@@ -344,48 +341,54 @@ impl ChildHandle {
         self.child.stderr.take()
     }
 
-    pub async fn wait(&mut self) -> Result<ExitStatus, LaunchError> {
+    /// Ready when the child itself has ended. It is not collected yet: until [`Self::kill_tree`]
+    /// its number stays taken, so that its process group can still be signalled safely.
+    pub async fn exited(&self) {
+        while !self.has_exited() {
+            sleep(EXIT_CHECK).await;
+        }
+    }
+
+    fn has_exited(&self) -> bool {
+        let pid = self.pid.and_then(|pid| Pid::from_raw(pid.cast_signed()));
+        let (Some(pid), false) = (pid, self.reaped) else {
+            return true;
+        };
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+        !matches!(waitid(WaitId::Pid(pid), options), Ok(None))
+    }
+
+    /// Ends the child's process group and collects the child. A child that still runs gets
+    /// `SIGTERM` and 1s. `SIGKILL` follows always, because others in the group can outlive it.
+    pub async fn kill_tree(&mut self) -> Result<ExitStatus, LaunchError> {
+        if !self.reaped
+            && let Some(pid) = self.pid
+        {
+            if !self.has_exited() {
+                self.signal(pid, "term").await;
+                let _ = timeout(KILL_GRACE, self.exited()).await;
+            }
+            self.signal(pid, "kill").await;
+            let _ = self.child.start_kill();
+        }
         let status = self.child.wait().await?;
-        self.exited = true;
+        self.reaped = true;
         Ok(status)
     }
 
-    /// Sends `SIGTERM` to the child's process group, waits up to 1s, then sends `SIGKILL` and reaps.
-    pub async fn kill_tree(&mut self) -> Result<(), LaunchError> {
-        if self.exited {
-            return Ok(());
-        }
-        if let Some(pid) = self.pid {
-            let _ = Command::new(&self.helper)
-                .args(["kill", &pid.to_string(), "term"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-
-            if let Ok(Ok(status)) = timeout(KILL_GRACE, self.child.wait()).await {
-                let _ = status;
-                self.exited = true;
-                return Ok(());
-            }
-
-            let _ = Command::new(&self.helper)
-                .args(["kill", &pid.to_string(), "kill"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-        }
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
-        self.exited = true;
-        Ok(())
+    async fn signal(&self, pid: u32, signal: &str) {
+        let _ = Command::new(&self.helper)
+            .args(["kill", &pid.to_string(), signal])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
     }
 }
 
 impl Drop for ChildHandle {
     fn drop(&mut self) {
-        if self.exited {
+        if self.reaped {
             return;
         }
         if let Some(pid) = self.pid {

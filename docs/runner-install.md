@@ -97,7 +97,7 @@ These variables change where things go:
 | -------------------- | ------------------------------------------------------------------------------------------------- |
 | `status`             | Shows the runner, its connection and its sign-in                                                  |
 | `stop`, `start`      | Stops and starts the container. All data stays                                                    |
-| `update`             | Changes to the runner version of the platform server                                              |
+| `update`             | Changes to the runner version of the platform server, and to the newest Claude Code               |
 | `logs`               | Shows the log, with the options of `docker logs`                                                  |
 | `login`              | Signs in again or in another way                                                                  |
 | `login -- <options>` | Gives options to the login command of the vendor, such as `--sso` for Claude Code                 |

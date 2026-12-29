@@ -153,6 +153,11 @@ async fn a_change_that_fails_leaves_the_runner_as_it_was() {
     assert!(text(&broken).contains("The runner from before is back."));
     still_works("an update that does not get online");
 
+    // With the newest image there can still be a newer AI program.
+    let same = lab.data2dash(&["update", "--image", &lab.image], "");
+    assert!(same.status.success(), "{}", text(&same));
+    assert!(text(&same).contains("Codex is not updated here yet."));
+
     // What a crash in the middle of an update leaves.
     let set_aside = format!("{}-previous", lab.name);
     docker(&["stop", &lab.name]);
@@ -512,6 +517,9 @@ async fn the_powershell_installer_does_the_same() {
     assert!(!pwsh(&login).status.success());
     let broken = pwsh(&[command, "update", "--image", POWERSHELL]);
     assert!(text(&broken).contains("The runner from before is back."));
+    let same = pwsh(&[command, "update", "--image", &lab.image]);
+    assert!(same.status.success(), "{}", text(&same));
+    assert!(text(&same).contains("Codex is not updated here yet."));
     let volume = format!("{}-new", lab.name);
     let deep = lab.path("new/deep");
     for (code, place) in [
