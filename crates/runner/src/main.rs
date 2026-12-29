@@ -25,7 +25,9 @@ use data2dash_runner::{
     launcher::{Launcher, UserSwitch},
     layout::DataLayout,
     logging,
+    net::SafeFetcher,
     projects::ProjectRegistry,
+    scripts::{ScriptRunner, UnavailableQueryExecutor, config_from_env},
     secrets::SecretStore,
     wizard::{self, Failure, config_store::AgentKind},
     worker::Worker,
@@ -133,6 +135,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .clone()
         .map_or(UserSwitch::CurrentUser, UserSwitch::Helper);
     let agents = Arc::new(open_agents(&layout, user_switch.clone())?);
+    let scripts = Arc::new(ScriptRunner::new(
+        Launcher::new(layout.clone(), user_switch.clone()),
+        config_from_env(),
+        Arc::new(SafeFetcher::system()?),
+        Arc::new(UnavailableQueryExecutor),
+    ));
     let projects = Arc::new(ProjectRegistry::open(&layout, helper)?);
     let worker = Arc::new(Worker::new(Launcher::new(layout.clone(), user_switch)));
     let files = Arc::new(Files::new(layout, Arc::clone(&projects), worker));
@@ -159,6 +167,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         connectors,
         files,
         agents,
+        scripts,
     });
     let client = Client::new(server, network, credentials, handlers);
 

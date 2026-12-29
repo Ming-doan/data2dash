@@ -119,6 +119,10 @@ async fn run_runner(server: &TestServer, folder: &TestFolder, code: &PairingCode
         connectors: Arc::new(connectors),
         files,
         agents: Arc::new(agents),
+        scripts: data2dash_runner::scripts::unavailable_for_context(
+            &layout,
+            data2dash_runner::launcher::UserSwitch::CurrentUser,
+        ),
     });
     let network = Network {
         proxy: ProxySettings::default(),
