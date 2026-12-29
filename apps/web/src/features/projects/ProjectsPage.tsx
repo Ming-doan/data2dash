@@ -9,6 +9,7 @@ import { listProjects, type Project } from './api'
 import { CreateProjectDialog } from './CreateProjectDialog'
 import { DeleteProjectDialog } from './DeleteProjectDialog'
 import { ProjectCard } from './ProjectCard'
+import { notifyProjectsChanged } from './projectEvents'
 
 export default function ProjectsPage() {
   const { t } = useI18n()
@@ -170,7 +171,10 @@ export default function ProjectsPage() {
       <CreateProjectDialog
         open={createOpen()}
         onOpenChange={setCreateOpen}
-        onCreated={(created) => setAdded((prev) => [created, ...prev])}
+        onCreated={(created) => {
+          setAdded((prev) => [created, ...prev])
+          notifyProjectsChanged()
+        }}
       />
 
       <DeleteProjectDialog
@@ -181,6 +185,7 @@ export default function ProjectsPage() {
         onDeleted={(projectId) => {
           setAdded((prev) => prev.filter((item) => item.id !== projectId))
           setRemovedIds((prev) => new Set(prev).add(projectId))
+          notifyProjectsChanged()
         }}
       />
     </section>

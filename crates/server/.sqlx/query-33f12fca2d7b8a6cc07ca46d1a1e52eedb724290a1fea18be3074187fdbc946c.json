@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT held.runner_id AS \"runner_id!\", held.source_id AS \"source_id!\"\n           FROM (\n               SELECT runner_id, id AS source_id FROM sources\n               UNION\n               SELECT runner_id, source_id FROM pending_secret_deletions\n           ) AS held\n           JOIN runners ON runners.id = held.runner_id\n           WHERE runners.account_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "runner_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "source_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "33f12fca2d7b8a6cc07ca46d1a1e52eedb724290a1fea18be3074187fdbc946c"
+}

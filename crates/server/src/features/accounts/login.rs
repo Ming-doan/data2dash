@@ -12,6 +12,7 @@ use uuid::Uuid;
 use super::{
     CurrentUser, address, password, queries,
     session::{self, Proof, SetCookie},
+    settings::{LanguagePreference, ThemePreference},
     token,
 };
 use crate::{
@@ -30,6 +31,41 @@ pub struct Credentials {
 pub struct Account {
     pub(super) id: Uuid,
     pub(super) email: String,
+    #[schema(required)]
+    pub(super) display_name: Option<String>,
+    /// `null` until the account has a choice.
+    #[schema(required)]
+    pub(super) language: Option<LanguagePreference>,
+    /// `null` until the account has a choice.
+    #[schema(required)]
+    pub(super) theme: Option<ThemePreference>,
+}
+
+impl From<CurrentUser> for Account {
+    fn from(user: CurrentUser) -> Self {
+        Self {
+            id: user.id,
+            email: user.email,
+            display_name: user.display_name,
+            language: user.language,
+            theme: user.theme,
+        }
+    }
+}
+
+impl From<queries::AccountSettingsRow> for Account {
+    fn from(row: queries::AccountSettingsRow) -> Self {
+        Self {
+            id: row.id,
+            email: row.email,
+            display_name: row.display_name,
+            language: row
+                .language
+                .as_deref()
+                .and_then(LanguagePreference::from_db),
+            theme: row.theme.as_deref().and_then(ThemePreference::from_db),
+        }
+    }
 }
 
 /// One answer for a wrong password, an unknown address and an unconfirmed account.
@@ -58,21 +94,36 @@ pub(super) async fn login(
     state.accounts.limits.login(&email, visitor)?;
 
     let account = queries::find_account(&state.db, &email).await?;
-    let (id, password_hash) = account.map_or((None, None), |a| (Some(a.id), a.password_hash));
+    let Some(account) = account else {
+        let _ = state.accounts.passwords.matches(password, None).await?;
+        return Err(invalid_credentials());
+    };
     let matches = state
         .accounts
         .passwords
-        .matches(password, password_hash.clone())
+        .matches(password, account.password_hash.clone())
         .await?;
-    let (true, Some(id), Some(password_hash)) = (matches, id, password_hash) else {
+    let (true, Some(password_hash)) = (matches, account.password_hash) else {
         return Err(invalid_credentials());
     };
 
     let proof = Proof::Password(&password_hash);
-    let cookie = session::start(&state.db, &state.config, &headers, id, proof)
+    let cookie = session::start(&state.db, &state.config, &headers, account.id, proof)
         .await?
         .ok_or_else(invalid_credentials)?;
-    Ok((cookie, Json(Account { id, email })))
+    Ok((
+        cookie,
+        Json(Account {
+            id: account.id,
+            email,
+            display_name: account.display_name,
+            language: account
+                .language
+                .as_deref()
+                .and_then(LanguagePreference::from_db),
+            theme: account.theme.as_deref().and_then(ThemePreference::from_db),
+        }),
+    ))
 }
 
 /// Ends the session of the cookie. Without one there is nothing to do.
@@ -100,8 +151,5 @@ pub(super) async fn logout(
     responses((status = OK, body = Account), (status = "4XX", body = ErrorBody)),
 )]
 pub(super) async fn me(user: CurrentUser) -> Json<Account> {
-    Json(Account {
-        id: user.id,
-        email: user.email,
-    })
+    Json(Account::from(user))
 }

@@ -1,4 +1,5 @@
-import { expect, type Locator, type Page, test } from '@playwright/test'
+import { expect, type Page, test } from '@playwright/test'
+import { tabTo } from './keyboard'
 import { type RunningServer, startViteDevServer } from './server'
 import { openDevUi, screenshot } from './uiPage'
 
@@ -15,14 +16,6 @@ test.afterAll(async () => {
 test.beforeEach(async ({ page }) => {
   await openDevUi(page, server.url)
 })
-
-/** Moves the focus to the element the way a keyboard user does, so `:focus-visible` applies. */
-async function tabTo(page: Page, target: Locator) {
-  await target.focus()
-  await page.keyboard.press('Shift+Tab')
-  await page.keyboard.press('Tab')
-  await expect(target).toBeFocused()
-}
 
 test('icon buttons and tooltips open their tooltip on keyboard focus', async ({ page }) => {
   await tabTo(page, page.getByRole('button', { name: 'Add query' }).first())

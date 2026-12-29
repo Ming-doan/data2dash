@@ -39,7 +39,7 @@ pub struct Authorize {
 
 /// A page of our own web app. It is put behind our origin, so it cannot lead elsewhere.
 fn next_path(next: Option<String>) -> Result<String, ApiError> {
-    let next = next.unwrap_or_else(|| "/".into());
+    let next = next.unwrap_or_else(|| "/app".into());
     let is_path = next.starts_with('/')
         && next.len() <= MAX_PATH_BYTES
         && next.bytes().all(|byte| byte.is_ascii_graphic());
@@ -117,7 +117,7 @@ mod tests {
 
     #[test]
     fn only_a_path_of_our_own_app_is_a_next_page() {
-        assert_eq!(next_path(None).unwrap(), "/");
+        assert_eq!(next_path(None).unwrap(), "/app");
         let kept = "/settings?tab=personal#logins";
         assert_eq!(next_path(Some(kept.into())).unwrap(), kept);
 

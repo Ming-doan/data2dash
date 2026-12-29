@@ -2,9 +2,24 @@ export const shellEn = {
   shell: {
     brand: 'Data2Dash',
     back: 'Back',
+    preferenceNotSaved: 'Not saved to your account. The saved choice returns after a reload.',
     nav: {
       label: 'Main navigation',
       home: 'Home',
+    },
+    sidebar: {
+      label: 'Workspace navigation',
+      navLabel: 'Sidebar navigation',
+      collapse: 'Collapse sidebar',
+      expand: 'Expand sidebar',
+      projectSwitcher: 'Switch project',
+      allProjects: 'All projects',
+      dashboards: 'Dashboards',
+      sources: 'Sources',
+      sourcesDisabled: 'Select a project to view sources',
+      accountMenu: 'Account menu',
+      settings: 'Settings',
+      logout: 'Log out',
     },
     theme: {
       label: 'Theme',
@@ -77,6 +92,8 @@ export const shellEn = {
     project_name_mismatch: 'The typed name does not match the project name.',
     runner_not_found: 'That runner was not found.',
     too_many_projects: 'You have reached the project limit. Delete one first.',
+    display_name_invalid: 'Enter a display name with 1 to 80 characters.',
+    account_email_mismatch: 'The typed email address does not match your account.',
     project_no_runner: 'Attach a runner to this project before adding a source.',
     source_name_invalid: 'Enter a source name with 1 to 80 characters.',
     source_name_taken: 'Another source in this project already uses that name.',
