@@ -112,16 +112,55 @@ All other checks are the same for every connector: the form, the catalog, pages 
 
 A connector runs one read-only query and pushes columns and rows into a `ResultSink`:
 
-- `columns` is called once before any row, also when a query returns zero rows.
+- `columns` is called once before any row, also when a query returns zero rows. Every query column keeps its real name verbatim, including duplicate names, names with quotes, and empty names.
 - Columns are limited to 1,000 and 256 KiB of column metadata. Worker control lines (headers and end markers) are capped at 512 KiB and decoded without buffering unknown fields.
-- `row` encodes each row as a JSON array and checks `RowBudget` on the exact line bytes, stopping escaped strings at the 32 MiB row limit before expanding buffers and rejecting oversized database arrays before allocating cells.
-- Runner peak memory growth per active query or preview is bounded to 128 MiB above baseline.
+- Every connector and preview shares one `RowBudget` (default 10,000 rows and 10 MiB of compact JSON row lines). No connector builds an in-memory tree of cell values: values decode straight into one row JSON buffer, counting every byte (brackets, commas, quotes, and escapes) and stopping at the remaining budget while writing.
+- On the runner side of the worker stream, each row line is read up to the remaining budget (capped at 32 MiB), validated for JSON syntax, exact column count, and nesting depth (max 32) without building a value tree (`serde_json::value::RawValue` and a zero-allocation visitor), and passed straight through as raw JSON bytes.
 - When `row` returns `Flow::Stop` or an error, the connector cancels the query in the database and closes the connection without reading the rest.
 - Connections run in UTC (`TimeZone = 'UTC'`, `time_zone = '+00:00'`).
+- Discovery in PostgreSQL, MySQL/MariaDB, and SQLite uses its own 120 s overall timeout while each individual SQL statement keeps its per-statement timeout (`query_timeout_secs`, capped at 30 s).
+
+### Wire message limits and measured runner memory
+
+Where a driver holds a whole wire message or packet in memory before handing a row to the connector, the runner's peak memory for one active query or preview depends on that message cap plus the row buffer (and, when using `CollectSink`, the accepted rows up to `max_bytes`):
+
+| Connector             | Driver / wire message limit                 | Notes                                                                                                                                                                                                                                                                                                         |
+| --------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| PostgreSQL            | 32 MiB (`FrameGuard` on the TCP/TLS stream) | Refuses larger messages before `tokio-postgres` buffers them. Decodes binary cells and up to 6-D arrays straight into the row buffer.                                                                                                                                                                         |
+| MySQL / MariaDB       | 32 MiB (`max_allowed_packet` on the client) | `mysql_async` buffers incoming packet bytes up to the 32 MiB limit before rejecting oversized rows as `row_too_large`; internal buffer growth can briefly approach ~2× the limit. Preview uses the same `RowBudget` and drops/kills the connection immediately on early stop instead of draining unread rows. |
+| File sources (DuckDB) | 32 MiB row line, 512 KiB control line       | DuckDB executes inside the sandboxed worker (capped by `memory_limit` and `RLIMIT_AS`) and streams lists, structs, and maps straight into one bounded JSON line.                                                                                                                                              |
+| SQLite                | 32 MiB row line, 512 KiB control line       | Runs inside the sandboxed worker and streams exact JSON rows directly into one bounded line.                                                                                                                                                                                                                  |
+
+Measured runner `VmHWM` growth (delta above process baseline unless noted) under the automated test suite:
+
+| Connector     | Measured case                                                        | Result              | Runner `VmHWM` delta     |
+| ------------- | -------------------------------------------------------------------- | ------------------- | ------------------------ |
+| PostgreSQL    | 100 × 4 MiB text rows (query, 10 MiB budget)                         | Stops at 2 rows     | 30.5 MiB                 |
+| PostgreSQL    | 100 × 4 MiB text rows (preview, 10 MiB budget)                       | Stops at 2 rows     | 24.2 MiB                 |
+| PostgreSQL    | 300 MiB text row (`FrameGuard` 32 MiB stop)                          | `row_too_large`     | 10.4 MiB                 |
+| PostgreSQL    | 8,000,000 `NULL` items in `int4[]`                                   | `row_too_large`     | 50.7 MiB                 |
+| PostgreSQL    | 5,500,000 `\u0001` control chars in text                             | `row_too_large`     | 38.9 MiB                 |
+| PostgreSQL    | 3,000,000 `int4` items in a 6-D array (~31 MiB wire)                 | `row_too_large`     | 43.2 MiB                 |
+| PostgreSQL    | 2,000,000 `int4` items in a 2-D array                                | `row_too_large`     | 35.6 MiB                 |
+| PostgreSQL    | 2,700,000 `date` items in `date[]`                                   | `row_too_large`     | 40.9 MiB                 |
+| PostgreSQL    | 5,000,000 empty strings `""` in `text[]`                             | `row_too_large`     | 35.3 MiB                 |
+| MySQL         | 100 × 4 MiB text rows (preview, 10 MiB budget)                       | Stops at 2 rows     | 48.6 MiB                 |
+| MySQL         | 60 MiB text row (`max_allowed_packet` 32 MiB stop)                   | `row_too_large`     | 80.6 MiB                 |
+| File (DuckDB) | `SELECT list([1]) FROM range(5000000)`                               | `row_too_large`     | 13.7 MiB                 |
+| File (DuckDB) | `SELECT list('a') FROM range(7000000)`                               | `row_too_large`     | 13.7 MiB                 |
+| File (DuckDB) | `SELECT list('') FROM range(5000000)` (empty texts)                  | `row_too_large`     | 13.8 MiB                 |
+| File (DuckDB) | `SELECT list(NULL::INT) FROM range(5000000)` (NULLs)                 | `row_too_large`     | 13.7 MiB                 |
+| File (DuckDB) | `SELECT list({'<4 KiB key>': 1}) FROM range(3000)`                   | `row_too_large`     | 14.0 MiB                 |
+| File (DuckDB) | `SELECT map(list(range), list(repeat('a', 10))) FROM range(1500000)` | `row_too_large`     | 4.3 MiB                  |
+| Worker stream | Hostile 31 MiB row of `[[1],[1],...]` (32 MiB `CollectSink`)         | Bounded (2× line)   | 67.2 MiB                 |
+| Worker stream | Hostile 31 MiB row of `["","",...]` (32 MiB `CollectSink`)           | Bounded (2× line)   | 63.3 MiB                 |
+| Worker stream | Hostile 31 MiB header/end control lines                              | Rejected at 512 KiB | 3.9–5.3 MiB              |
+| SQLite        | 1 dense 1,000-col × 2,000-row query                                  | Complete            | 24.4 MiB (total `VmHWM`) |
+| SQLite        | 4 concurrent dense 1,000-col × 2,000-row queries                     | Complete            | 62.0 MiB (total `VmHWM`) |
 
 ### Exact JSON types
 
-Every row is a JSON array so duplicate column names stay intact. Each `CellValue` encodes as:
+Every row is a JSON array so duplicate column names stay intact. File queries and file previews share one exact type path in the worker (covering lists, arrays, structs in exact query field order, maps, unions, enums, `HUGEINT`/`UHUGEINT`, `TIMETZ`, `BIT`, `INTERVAL`, `UUID`, and extended dates/times); a type without an exact form or nesting deeper than 32 returns `unsupported`, never `null`, a lossy number, or `row_too_large`. Each cell encodes as:
 
 | Type                         | JSON                            | Example                                     |
 | ---------------------------- | ------------------------------- | ------------------------------------------- |

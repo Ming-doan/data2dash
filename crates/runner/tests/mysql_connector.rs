@@ -166,6 +166,8 @@ impl MysqlContainer {
             "run",
             "-d",
             "--rm",
+            "--memory",
+            "1g",
             "--name",
             &name,
             "-p",

@@ -432,6 +432,8 @@ impl PgContainer {
         cmd.args([
             "run",
             "-d",
+            "--memory",
+            "1g",
             "--name",
             &name,
             "-p",

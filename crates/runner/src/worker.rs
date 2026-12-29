@@ -1160,6 +1160,10 @@ mod tests {
             "{name}: unexpected outcome {err:?}"
         );
         let delta_kib = read_vm_hwm_kib().saturating_sub(start_kib);
+        println!(
+            "hostile_worker[{name}]: delta={:.1}MiB",
+            delta_kib as f64 / 1024.0
+        );
         assert!(
             delta_kib < 8 * 1024,
             "{name}: peak delta too high: {delta_kib} KiB"
@@ -1263,6 +1267,10 @@ mod tests {
         drop(reader);
         let _ = feed.await;
         let delta_kib = read_vm_hwm_kib().saturating_sub(start_kib);
+        println!(
+            "hostile_worker[nested_singletons_31mib]: delta={:.1}MiB",
+            delta_kib as f64 / 1024.0
+        );
         assert!(
             delta_kib < 100 * 1024,
             "nested singleton array cell exceeded 100 MiB delta: {delta_kib} KiB"
@@ -1324,6 +1332,10 @@ mod tests {
             drop(reader);
             let _ = feed.await;
             let delta_kib = read_vm_hwm_kib().saturating_sub(start_kib);
+            println!(
+                "hostile_worker[{label}]: delta={:.1}MiB",
+                delta_kib as f64 / 1024.0
+            );
             assert!(
                 delta_kib < 100 * 1024,
                 "{label}: delta too high: {delta_kib} KiB"

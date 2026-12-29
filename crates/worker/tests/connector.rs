@@ -744,62 +744,84 @@ fn read_vm_hwm_kib() -> u64 {
 
 #[tokio::test]
 async fn duckdb_large_lists_structs_maps_nulls_and_empty_texts_stay_bounded() {
-    let runner = Runner::new();
-    let project_id = Uuid::now_v7();
-    let file = runner.imported(project_id, "orders.csv", ORDERS).await;
-    let project = runner.dir(project_id);
-    let config = json!({ "file_id": file });
-    let secrets = SecretMap::empty();
-    let csv = runner.connector("csv");
-    let ctx = context(&config, &secrets, &project);
+    if let Ok(mode) = std::env::var("D2D_DUCKDB_MEM_SUBPROCESS") {
+        let runner = Runner::new();
+        let project_id = Uuid::now_v7();
+        let file = runner.imported(project_id, "orders.csv", ORDERS).await;
+        let project = runner.dir(project_id);
+        let config = json!({ "file_id": file });
+        let secrets = SecretMap::empty();
+        let csv = runner.connector("csv");
+        let ctx = context(&config, &secrets, &project);
 
-    // Long keys of structs: a 4 KiB key repeated across 3,000 struct items (~12.3 MiB of keys)
-    // while keeping the SQL query itself well below sqlguard's 64 KiB cap.
-    let long_key = "k".repeat(4096);
-    let long_struct_sql = format!("SELECT list({{'{long_key}': 1}}) FROM range(3000)");
+        let long_key = "k".repeat(4096);
+        let sql = match mode.as_str() {
+            "list_singleton_5m" => "SELECT list([1]) FROM range(5000000)".to_owned(),
+            "list_char_7m" => "SELECT list('a') FROM range(7000000)".to_owned(),
+            "many_empty_texts" => "SELECT list('') FROM range(5000000)".to_owned(),
+            "many_nulls" => "SELECT list(NULL::INT) FROM range(5000000)".to_owned(),
+            "long_struct_keys" => format!("SELECT list({{'{long_key}': 1}}) FROM range(3000)"),
+            "huge_map" => {
+                "SELECT map(list(range), list(repeat('a', 10))) FROM range(1500000)".to_owned()
+            }
+            other => panic!("unknown DuckDB memory mode: {other}"),
+        };
 
-    // Review 2 Cases 2 & 4 plus own cases: many empty texts, many NULLs, long struct keys, huge map.
-    let cases: &[(&str, &str)] = &[
-        ("list_singleton_5m", "SELECT list([1]) FROM range(5000000)"),
-        ("list_char_7m", "SELECT list('a') FROM range(7000000)"),
-        ("many_empty_texts", "SELECT list('') FROM range(5000000)"),
-        ("many_nulls", "SELECT list(NULL::INT) FROM range(5000000)"),
-        ("long_struct_keys", &long_struct_sql),
-        (
-            "huge_map",
-            "SELECT map(list(range), list(repeat('a', 10))) FROM range(1500000)",
-        ),
-    ];
-
-    for (label, sql) in cases {
         let start_kib = read_vm_hwm_kib();
         let mut sink = CollectSink::new(ResultLimits::default());
         let err = csv
             .query(
                 &ctx,
                 &QueryRequest {
-                    sql: (*sql).to_owned(),
+                    sql,
                     params: Vec::new(),
                     timeout: DEFAULT_QUERY_TIMEOUT,
                 },
                 &mut sink,
             )
             .await
-            .expect_err(&format!("{label} must fail with RowTooLarge"));
-        let delta_kib = read_vm_hwm_kib().saturating_sub(start_kib);
-        eprintln!(
-            "duckdb_mem[{label}]: delta={:.1}MiB err={:?}",
+            .expect_err(&format!("{mode} must fail with RowTooLarge"));
+        let peak_kib = read_vm_hwm_kib();
+        let delta_kib = peak_kib.saturating_sub(start_kib);
+        println!(
+            "duckdb_mem[{mode}]: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB err={:?}",
+            start_kib as f64 / 1024.0,
+            peak_kib as f64 / 1024.0,
             delta_kib as f64 / 1024.0,
             err.code
         );
-        assert_eq!(
-            err.code,
-            ConnectorErrorCode::RowTooLarge,
-            "{label}: {err:?}"
-        );
+        assert_eq!(err.code, ConnectorErrorCode::RowTooLarge, "{mode}: {err:?}");
         assert!(
             delta_kib < 100 * 1024,
-            "{label}: runner delta exceeded 100 MiB: {delta_kib} KiB"
+            "{mode}: runner delta exceeded 100 MiB: {delta_kib} KiB"
+        );
+        return;
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    for mode in [
+        "list_singleton_5m",
+        "list_char_7m",
+        "many_empty_texts",
+        "many_nulls",
+        "long_struct_keys",
+        "huge_map",
+    ] {
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "duckdb_large_lists_structs_maps_nulls_and_empty_texts_stay_bounded",
+                "--nocapture",
+            ])
+            .env("D2D_DUCKDB_MEM_SUBPROCESS", mode)
+            .output()
+            .expect("spawn DuckDB memory subprocess");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        print!("{stdout}");
+        assert!(
+            out.status.success(),
+            "DuckDB subprocess {mode} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
 }
