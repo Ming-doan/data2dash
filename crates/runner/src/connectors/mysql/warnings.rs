@@ -37,8 +37,6 @@ pub async fn collect_warnings(
         ServerKind::MariaDb => collect_mariadb_role_grants(conn, target_db, &mut findings).await?,
     }
 
-    collect_info_schema_grants(conn, target_db, &mut findings).await;
-
     if !findings.superuser_privileges.is_empty() {
         let privs: Vec<String> = findings.superuser_privileges.iter().cloned().collect();
         let roles: Vec<String> = findings.role_names.iter().cloned().collect();
@@ -137,60 +135,6 @@ async fn collect_mariadb_role_grants(
         }
     }
     Ok(())
-}
-
-async fn collect_info_schema_grants(
-    conn: &mut Conn,
-    target_db: Option<&str>,
-    findings: &mut PrivilegeFindings,
-) {
-    if let Ok(privs) = conn
-        .query::<String, _>("SELECT PRIVILEGE_TYPE FROM information_schema.USER_PRIVILEGES")
-        .await
-    {
-        for priv_name in privs {
-            classify_privilege(&priv_name, "*", true, None, findings);
-        }
-    }
-
-    if let Ok(rows) = conn
-        .query::<(String, String), _>(
-            "SELECT TABLE_SCHEMA, PRIVILEGE_TYPE FROM information_schema.SCHEMA_PRIVILEGES",
-        )
-        .await
-    {
-        for (schema_pat, priv_name) in rows {
-            if target_matches_schema(&schema_pat, target_db) {
-                classify_privilege(&priv_name, &schema_pat, false, None, findings);
-            }
-        }
-    }
-
-    if let Ok(rows) = conn
-        .query::<(String, String), _>(
-            "SELECT TABLE_SCHEMA, PRIVILEGE_TYPE FROM information_schema.TABLE_PRIVILEGES",
-        )
-        .await
-    {
-        for (schema_name, priv_name) in rows {
-            if target_matches_schema(&schema_name, target_db) {
-                classify_privilege(&priv_name, &schema_name, false, None, findings);
-            }
-        }
-    }
-
-    if let Ok(rows) = conn
-        .query::<(String, String), _>(
-            "SELECT TABLE_SCHEMA, PRIVILEGE_TYPE FROM information_schema.COLUMN_PRIVILEGES",
-        )
-        .await
-    {
-        for (schema_name, priv_name) in rows {
-            if target_matches_schema(&schema_name, target_db) {
-                classify_privilege(&priv_name, &schema_name, false, None, findings);
-            }
-        }
-    }
 }
 
 pub fn inspect_grant_line(
