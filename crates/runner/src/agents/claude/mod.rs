@@ -84,6 +84,9 @@ impl Default for ClaudeOptions {
             limits: ResourceLimits {
                 // The program reserves far more address space than it uses.
                 memory_bytes: None,
+                // It counts the threads of all turns and checks together, and each program
+                // starts about one for each CPU.
+                max_processes: 1024,
                 ..ResourceLimits::agent_default()
             },
         }
