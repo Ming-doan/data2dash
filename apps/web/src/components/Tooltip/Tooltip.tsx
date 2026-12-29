@@ -23,7 +23,7 @@ export function Tooltip(props: TooltipProps) {
       onOpenChange={tooltip.setOpen}
       placement={props.placement ?? 'top'}
       openDelay={props.openDelay ?? 150}
-      closeDelay={0}
+      closeDelay={tooltip.closeDelay()}
     >
       <KobalteTooltip.Trigger
         onFocusIn={tooltip.onFocusIn}
