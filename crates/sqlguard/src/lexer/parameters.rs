@@ -161,6 +161,9 @@ impl Scanner<'_> {
             return Colon::Parameter;
         }
         let before = self.out.trim_end();
+        if self.dialect == Dialect::DuckDb && ends_with_lambda_names(before) {
+            return Colon::Separator;
+        }
         match before.chars().next_back() {
             // A parameter cannot follow a string, a quoted name or a closed
             // bracket, as in `JSON_OBJECT('k':v)`.
@@ -267,6 +270,27 @@ impl Scanner<'_> {
 
 const fn is_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Whether `text` ends like `f(lambda x, y`, after which a colon starts the
+/// body of a DuckDB lambda. `lambda` is a reserved word there.
+fn ends_with_lambda_names(text: &str) -> bool {
+    let mut rest = text;
+    loop {
+        let head = rest.trim_end_matches(is_name_char);
+        if head.len() == rest.len() {
+            return false;
+        }
+        let head = head.trim_end();
+        if let Some(names) = head.strip_suffix(',') {
+            rest = names.trim_end();
+            continue;
+        }
+        let earlier = head.trim_end_matches(is_name_char);
+        // Only where an argument starts, so `AS lambda LIMIT:n` is not one.
+        return head[earlier.len()..].eq_ignore_ascii_case("lambda")
+            && earlier.trim_end().ends_with(['(', ',', '=', '>']);
+    }
 }
 
 fn positional(loc: Location) -> GuardError {

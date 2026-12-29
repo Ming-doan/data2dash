@@ -1,3 +1,5 @@
+mod support;
+
 use data2dash_sqlguard::{
     CheckedQuery, Dialect, ErrorCode, MAX_PARAMETER_NAME_BYTES, MAX_PARAMETERS, check,
     check_with_params,
@@ -312,6 +314,9 @@ fn refuses_ambiguous_and_positional() {
                 "SELECT $1",
                 "SELECT $name",
                 "SELECT a ?& b FROM t",
+                // DuckDB reads `@` and then a placeholder.
+                "SELECT a @? b FROM t",
+                "SELECT :a, b @?1 FROM t",
                 "SELECT :1",
             ],
         ),
@@ -328,6 +333,56 @@ fn refuses_ambiguous_and_positional() {
     // `@name` is a variable there, and stays refused as one.
     refuse("SELECT @a", Dialect::MySql, ErrorCode::VariableAssignment);
     refuse("SELECT @a", Dialect::DuckDb, ErrorCode::VariableAssignment);
+}
+
+#[test]
+fn no_placeholder_hides_in_an_operator() {
+    let signs = support::signs();
+    for dialect in [Dialect::MySql, Dialect::Sqlite, Dialect::DuckDb] {
+        for sign in &signs {
+            for sql in [
+                format!("SELECT a {sign} b FROM t"),
+                format!("SELECT a {sign}1 FROM t"),
+                format!("SELECT :p, a {sign} b FROM t"),
+            ] {
+                if let Ok(query) = check_with_params(&sql, dialect) {
+                    let text = query.checked().sql();
+                    let markers = text.matches(['?', '$']).count();
+                    assert_eq!(markers, query.placeholders().len(), "{dialect:?} {sql}");
+                }
+            }
+        }
+    }
+    // The operators with `?` are PostgreSQL's alone.
+    for sql in ["SELECT a @? b", "SELECT a ? b", "SELECT a ?| b"] {
+        check(sql, Dialect::PostgreSql).unwrap();
+        for dialect in [Dialect::MySql, Dialect::Sqlite, Dialect::DuckDb] {
+            assert!(check(sql, dialect).is_err(), "{dialect:?} {sql}");
+        }
+    }
+}
+
+#[test]
+fn the_colon_of_a_duckdb_lambda_separates() {
+    assert_rewrite(
+        "SELECT list_transform(l, lambda x:x + :n) FROM t",
+        Dialect::DuckDb,
+        "SELECT list_transform(l, lambda x: x + $1) FROM t",
+        &["n"],
+    );
+    assert_rewrite(
+        "SELECT list_reduce(l, LAMBDA x, y :x + y, :n) FROM t",
+        Dialect::DuckDb,
+        "SELECT list_reduce(l, LAMBDA x, y : x + y, $1) FROM t",
+        &["n"],
+    );
+    // After `AS`, `lambda` is a name, and the colon starts a parameter.
+    assert_rewrite(
+        "SELECT a AS lambda LIMIT:n",
+        Dialect::DuckDb,
+        "SELECT a AS lambda LIMIT $1",
+        &["n"],
+    );
 }
 
 #[test]

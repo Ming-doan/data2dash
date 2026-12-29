@@ -2359,7 +2359,15 @@ fn check_binary_operator(
         | BinaryOperator::Question
         | BinaryOperator::QuestionAnd
         | BinaryOperator::QuestionPipe => {
-            if matches!(dialect, Dialect::PostgreSql | Dialect::DuckDb) {
+            // DuckDB reads a placeholder where an operator has `?`.
+            let has_question = matches!(
+                op,
+                BinaryOperator::AtQuestion
+                    | BinaryOperator::Question
+                    | BinaryOperator::QuestionAnd
+                    | BinaryOperator::QuestionPipe
+            );
+            if dialect == Dialect::PostgreSql || (dialect == Dialect::DuckDb && !has_question) {
                 Ok(())
             } else {
                 Err(GuardError::at_location(

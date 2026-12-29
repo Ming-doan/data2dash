@@ -5,6 +5,8 @@
 //! `SQLGUARD_TEST_PG_ADMIN_URL`, `SQLGUARD_TEST_MYSQL_ADMIN_URL` and
 //! `SQLGUARD_TEST_MARIADB_ADMIN_URL`, as `readonly_db.rs` does.
 
+mod support;
+
 use data2dash_sqlguard::{CheckedQuery, Dialect, check_with_params};
 use rusqlite::{Connection, params_from_iter};
 use sqlx::{AssertSqlSafe, MySqlPool, PgPool, Row};
@@ -86,6 +88,28 @@ fn sqlite_binds_each_value_where_its_name_stood() {
     }
     for &(sql, values, rows) in SQLITE_CASES {
         assert_eq!(sqlite_rows(&connection, sql, values), rows, "{sql}");
+    }
+}
+
+/// SQLite itself counts the parameters of every sign that passes the guard.
+#[test]
+fn sqlite_finds_no_parameter_in_an_operator() {
+    let connection = Connection::open_in_memory().unwrap();
+    connection.execute_batch("CREATE TABLE t(a, b)").unwrap();
+    for sign in &support::signs() {
+        for sql in [
+            format!("SELECT a {sign} b FROM t"),
+            format!("SELECT a{sign}b FROM t"),
+            format!("SELECT :p, a {sign}1 FROM t"),
+        ] {
+            let Ok(query) = check_with_params(&sql, Dialect::Sqlite) else {
+                continue;
+            };
+            if let Ok(statement) = connection.prepare(query.checked().sql()) {
+                let expected = query.placeholders().len();
+                assert_eq!(statement.parameter_count(), expected, "{sql}");
+            }
+        }
     }
 }
 

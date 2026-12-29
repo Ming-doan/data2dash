@@ -1366,13 +1366,15 @@ impl<'a> Scanner<'a> {
             1
         };
         // A comment starts wherever `--` or `/*` does, even inside `#-` or `//`.
-        // SQLite has no operator with `@`, which starts a parameter there.
+        // SQLite has no operator with `@`, which starts a parameter there, and
+        // only PostgreSQL has `?` in an operator: DuckDB reads `@?` as `@ ?`.
         let len = (1..multi_len)
             .find(|&i| {
                 let tail = &rest[i..];
                 tail.starts_with("--")
                     || tail.starts_with("/*")
                     || (self.dialect == Dialect::Sqlite && tail.starts_with('@'))
+                    || (self.dialect != Dialect::PostgreSql && tail.starts_with('?'))
             })
             .unwrap_or(multi_len);
         for _ in 0..len {
