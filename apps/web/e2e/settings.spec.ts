@@ -255,7 +255,7 @@ test('collapsed sidebar shows a tooltip on every icon and navigates project rout
   await expect(page.getByRole('tab', { name: 'Runner' })).toBeVisible()
   await expect(page.getByRole('tab', { name: 'Personal' })).toBeVisible()
 
-  // Rename project and confirm disabled runner select.
+  // Rename project. Without a runner there is nothing to choose.
   await expect(page.getByTestId('settings-project-runner')).toBeDisabled()
   await page.getByTestId('settings-project-name').fill('Renamed Workspace')
   await page.getByTestId('settings-project-save').click()
@@ -263,9 +263,8 @@ test('collapsed sidebar shows a tooltip on every icon and navigates project rout
   await page.reload()
   await expect(page.getByTestId('settings-project-name')).toHaveValue('Renamed Workspace')
 
-  // Check Runner placeholder tab.
   await page.getByRole('tab', { name: 'Runner' }).click()
-  await expect(page.getByTestId('settings-runner-tab')).toContainText('Runner settings coming soon')
+  await expect(page.getByTestId('runners-empty')).toBeVisible()
 })
 
 test('revokes another session and deletes the account cleanly', async ({ page, browser }) => {

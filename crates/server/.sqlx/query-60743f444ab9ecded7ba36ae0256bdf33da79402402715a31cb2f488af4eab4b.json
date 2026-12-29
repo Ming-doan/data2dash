@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE projects\n         SET name = COALESCE($2, name),\n             runner_id = CASE WHEN $3 THEN $4 ELSE runner_id END,\n             updated_at = now()\n         WHERE id = $1\n         RETURNING id",
+  "query": "SELECT id FROM runners\n         WHERE id = $1 AND account_id = $2 AND paired_at IS NOT NULL AND revoked_at IS NULL\n         FOR SHARE",
   "describe": {
     "columns": [
       {
@@ -9,7 +9,7 @@
         "type_info": "Uuid",
         "origin": {
           "Table": {
-            "table": "projects",
+            "table": "runners",
             "name": "id"
           }
         }
@@ -18,8 +18,6 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Text",
-        "Bool",
         "Uuid"
       ]
     },
@@ -27,5 +25,5 @@
       false
     ]
   },
-  "hash": "cb98a0bb1f022ad23efa7d52b0ddf2abbbb13f08351e8980be2986fd6e21040d"
+  "hash": "60743f444ab9ecded7ba36ae0256bdf33da79402402715a31cb2f488af4eab4b"
 }

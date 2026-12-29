@@ -1,4 +1,4 @@
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -108,15 +108,46 @@ pub async fn find_for_user(
     .await
 }
 
+/// Whether the account has this paired runner. The lock holds off a revoke until the project
+/// that names the runner is written, so that the revoke sees it.
+async fn lock_runner(
+    tx: &mut PgConnection,
+    owner_id: Uuid,
+    runner_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let found = sqlx::query_scalar!(
+        "SELECT id FROM runners
+         WHERE id = $1 AND account_id = $2 AND paired_at IS NOT NULL AND revoked_at IS NULL
+         FOR SHARE",
+        runner_id,
+        owner_id
+    )
+    .fetch_optional(tx)
+    .await?;
+    Ok(found.is_some())
+}
+
+pub enum CreateOutcome {
+    Created(Box<ProjectRow>),
+    LimitReached,
+    RunnerNotFound,
+}
+
 /// Inserts a new project and its owner membership unless `owner_id` already has `max` projects.
 pub async fn create(
     db: &PgPool,
     owner_id: Uuid,
     name: &str,
     gradient_seed: &str,
+    runner_id: Option<Uuid>,
     max: i64,
-) -> Result<Option<ProjectRow>, sqlx::Error> {
+) -> Result<CreateOutcome, sqlx::Error> {
     let mut tx = db.begin().await?;
+    if let Some(runner_id) = runner_id
+        && !lock_runner(&mut tx, owner_id, runner_id).await?
+    {
+        return Ok(CreateOutcome::RunnerNotFound);
+    }
     // Serialize project creation per owner so the project cap holds under concurrency.
     sqlx::query!("SELECT id FROM users WHERE id = $1 FOR UPDATE", owner_id)
         .fetch_one(&mut *tx)
@@ -124,21 +155,22 @@ pub async fn create(
 
     let project_id = Uuid::now_v7();
     let created = sqlx::query!(
-        "INSERT INTO projects (id, owner_id, name, gradient_seed)
-         SELECT $1, $2, $3, $4
+        "INSERT INTO projects (id, owner_id, name, gradient_seed, runner_id)
+         SELECT $1, $2, $3, $4, $6
          WHERE (SELECT count(*) FROM projects WHERE owner_id = $2) < $5
          RETURNING id, name, gradient_seed, runner_id, created_at, updated_at",
         project_id,
         owner_id,
         name,
         gradient_seed,
-        max
+        max,
+        runner_id
     )
     .fetch_optional(&mut *tx)
     .await?;
 
     let Some(project) = created else {
-        return Ok(None);
+        return Ok(CreateOutcome::LimitReached);
     };
 
     sqlx::query!(
@@ -158,7 +190,7 @@ pub async fn create(
 
     tx.commit().await?;
 
-    Ok(Some(ProjectRow {
+    Ok(CreateOutcome::Created(Box::new(ProjectRow {
         id: project.id,
         name: project.name,
         gradient_seed: project.gradient_seed,
@@ -168,36 +200,77 @@ pub async fn create(
         member_count: 1,
         created_at: project.created_at,
         updated_at: project.updated_at,
-    }))
+    })))
+}
+
+pub enum UpdateOutcome {
+    Updated(Box<ProjectRow>),
+    NotFound,
+    RunnerNotFound,
+    /// The project has sources whose passwords are on the runner it uses now.
+    RunnerInUse,
 }
 
 pub async fn update(
     db: &PgPool,
     project_id: Uuid,
-    user_id: Uuid,
+    owner_id: Uuid,
     name: Option<&str>,
     runner_id: Option<Option<Uuid>>,
-) -> Result<Option<ProjectRow>, sqlx::Error> {
+) -> Result<UpdateOutcome, sqlx::Error> {
     let set_runner = runner_id.is_some();
     let runner_value = runner_id.flatten();
-    let updated = sqlx::query_scalar!(
+    let mut tx = db.begin().await?;
+    // The runner before the project, in the order of a revoke.
+    if let Some(runner_id) = runner_value
+        && !lock_runner(&mut tx, owner_id, runner_id).await?
+    {
+        return Ok(UpdateOutcome::RunnerNotFound);
+    }
+    let current = sqlx::query_scalar!(
+        "SELECT runner_id FROM projects WHERE id = $1 FOR UPDATE",
+        project_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(current) = current else {
+        return Ok(UpdateOutcome::NotFound);
+    };
+    // Sources of a revoked runner are lost, so they hold nothing back.
+    if set_runner && current != runner_value {
+        let held = sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                 SELECT FROM sources s JOIN runners r ON r.id = s.runner_id
+                 WHERE s.project_id = $1 AND r.revoked_at IS NULL
+                     AND s.runner_id IS DISTINCT FROM $2
+               ) AS "exists!""#,
+            project_id,
+            runner_value
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if held {
+            return Ok(UpdateOutcome::RunnerInUse);
+        }
+    }
+    sqlx::query!(
         "UPDATE projects
          SET name = COALESCE($2, name),
              runner_id = CASE WHEN $3 THEN $4 ELSE runner_id END,
              updated_at = now()
-         WHERE id = $1
-         RETURNING id",
+         WHERE id = $1",
         project_id,
         name,
         set_runner,
         runner_value
     )
-    .fetch_optional(db)
+    .execute(&mut *tx)
     .await?;
-    if updated.is_none() {
-        return Ok(None);
-    }
-    find_for_user(db, project_id, user_id).await
+    tx.commit().await?;
+    let row = find_for_user(db, project_id, owner_id).await?;
+    Ok(row.map_or(UpdateOutcome::NotFound, |row| {
+        UpdateOutcome::Updated(Box::new(row))
+    }))
 }
 
 pub struct PendingSecretDeletion {
