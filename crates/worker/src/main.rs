@@ -14,7 +14,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         // Only our own words: an error of a library can hold values of the file.
         Err(message) => {
-            eprintln!("data2dash-worker failed: {message}");
+            eprintln!("data2dash-worker: {message}");
             ExitCode::FAILURE
         }
     }

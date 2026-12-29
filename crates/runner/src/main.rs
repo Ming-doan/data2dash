@@ -173,7 +173,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         stopping.cancel();
     });
     client.run(status_tx, stop).await?;
-    tracing::info!("runner stopped");
+    tracing::info!("stopped");
     Ok(())
 }
 
