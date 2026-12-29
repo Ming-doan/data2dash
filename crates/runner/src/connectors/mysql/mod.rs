@@ -16,24 +16,26 @@ use data2dash_protocol::sources::{
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
 use self::{
     config::{MysqlConfig, descriptor_fields},
     discover::discover_catalog,
     query::{execute_preview, execute_query},
-    session::{open_readonly_session, run_with_cancel},
+    session::{disconnect_clean, open_readonly_session_until, run_with_cancel},
     warnings::collect_warnings,
 };
 use super::{
     Connector, ConnectorContext, ConnectorError, DEFAULT_QUERY_TIMEOUT, DiscoverSink, PreviewPage,
-    PreviewRequest, QueryChunk, QueryRequest, QuerySummary,
+    PreviewRequest, QueryRequest, ResultSink,
 };
 
 /// Ready-to-run SQL text shown to users for creating a read-only MySQL/MariaDB login.
 pub const READ_ONLY_USER_SQL: &str = "\
 CREATE USER 'data2dash_ro'@'%' IDENTIFIED BY 'change-this-strong-password';\n\
 GRANT SELECT ON your_database.* TO 'data2dash_ro'@'%';";
+
+/// Overall wall-clock budget for catalog discovery, matching PostgreSQL and SQLite.
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub struct MysqlConnector;
@@ -42,6 +44,35 @@ impl MysqlConnector {
     #[must_use]
     pub fn new() -> Self {
         Self
+    }
+
+    async fn discover_with_timeout(
+        &self,
+        ctx: &ConnectorContext<'_>,
+        sink: &mut dyn DiscoverSink,
+        discover_timeout: Duration,
+    ) -> Result<DiscoverSummary, ConnectorError> {
+        let cfg = MysqlConfig::parse(ctx.config)?;
+        let password = load_password(ctx)?;
+        let opts = cfg.build_opts(&password)?;
+        let kill_opts = opts.clone();
+        let stmt_timeout = Duration::from_secs(cfg.query_timeout_secs).min(DEFAULT_QUERY_TIMEOUT);
+
+        let deadline = tokio::time::Instant::now() + discover_timeout;
+        let (mut conn, info) =
+            open_readonly_session_until(opts, stmt_timeout, deadline, &ctx.cancel).await?;
+        let summary = run_with_cancel(
+            kill_opts,
+            info.connection_id,
+            deadline,
+            &ctx.cancel,
+            "MySQL discovery exceeded timeout",
+            async { discover_catalog(&mut conn, &cfg, info.kind, ctx, sink).await },
+        )
+        .await?;
+
+        disconnect_clean(conn).await;
+        Ok(summary)
     }
 }
 
@@ -103,20 +134,29 @@ impl Connector for MysqlConnector {
             let timeout = Duration::from_secs(cfg.query_timeout_secs).min(DEFAULT_QUERY_TIMEOUT);
 
             let started = Instant::now();
-            let (mut conn, info) = open_readonly_session(opts, timeout, &ctx.cancel).await?;
+            let deadline = tokio::time::Instant::now() + timeout;
+            let (mut conn, info) =
+                open_readonly_session_until(opts, timeout, deadline, &ctx.cancel).await?;
 
-            let warnings = run_with_cancel(kill_opts, info.connection_id, &ctx.cancel, async {
-                collect_warnings(
-                    &mut conn,
-                    info.kind,
-                    cfg.database.as_deref(),
-                    cfg.static_warnings(),
-                )
-                .await
-            })
+            let warnings = run_with_cancel(
+                kill_opts,
+                info.connection_id,
+                deadline,
+                &ctx.cancel,
+                "MySQL connection check exceeded timeout",
+                async {
+                    collect_warnings(
+                        &mut conn,
+                        info.kind,
+                        cfg.database.as_deref(),
+                        cfg.static_warnings(),
+                    )
+                    .await
+                },
+            )
             .await?;
 
-            let _ = conn.disconnect().await;
+            disconnect_clean(conn).await;
 
             Ok(TestSourceAnswer {
                 ok: true,
@@ -134,20 +174,8 @@ impl Connector for MysqlConnector {
         sink: &'a mut dyn DiscoverSink,
     ) -> BoxFuture<'a, Result<DiscoverSummary, ConnectorError>> {
         Box::pin(async move {
-            let cfg = MysqlConfig::parse(ctx.config)?;
-            let password = load_password(ctx)?;
-            let opts = cfg.build_opts(&password)?;
-            let kill_opts = opts.clone();
-            let timeout = Duration::from_secs(cfg.query_timeout_secs).min(DEFAULT_QUERY_TIMEOUT);
-
-            let (mut conn, info) = open_readonly_session(opts, timeout, &ctx.cancel).await?;
-            let summary = run_with_cancel(kill_opts, info.connection_id, &ctx.cancel, async {
-                discover_catalog(&mut conn, &cfg, info.kind, ctx, sink).await
-            })
-            .await?;
-
-            let _ = conn.disconnect().await;
-            Ok(summary)
+            self.discover_with_timeout(ctx, sink, DISCOVER_TIMEOUT)
+                .await
         })
     }
 
@@ -163,10 +191,10 @@ impl Connector for MysqlConnector {
             let kill_opts = opts.clone();
             let timeout = Duration::from_secs(cfg.query_timeout_secs).min(DEFAULT_QUERY_TIMEOUT);
 
-            let (mut conn, info) = open_readonly_session(opts, timeout, &ctx.cancel).await?;
-            let page = execute_preview(&mut conn, &cfg, req, &info, &ctx.cancel, kill_opts).await?;
-            let _ = conn.disconnect().await;
-            Ok(page)
+            let deadline = tokio::time::Instant::now() + timeout;
+            let (conn, info) =
+                open_readonly_session_until(opts, timeout, deadline, &ctx.cancel).await?;
+            execute_preview(conn, &cfg, req, &info, &ctx.cancel, kill_opts, deadline).await
         })
     }
 
@@ -174,22 +202,21 @@ impl Connector for MysqlConnector {
         &'a self,
         ctx: &'a ConnectorContext<'a>,
         req: &'a QueryRequest,
-        tx: mpsc::Sender<QueryChunk>,
-    ) -> BoxFuture<'a, Result<QuerySummary, ConnectorError>> {
+        sink: &'a mut dyn ResultSink,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>> {
         Box::pin(async move {
             let cfg = MysqlConfig::parse(ctx.config)?;
             let password = load_password(ctx)?;
             let opts = cfg.build_opts(&password)?;
             let kill_opts = opts.clone();
             let timeout = req
-                .limits
                 .clamped_timeout()
                 .min(Duration::from_secs(cfg.query_timeout_secs));
+            let deadline = tokio::time::Instant::now() + timeout;
 
-            let (mut conn, info) = open_readonly_session(opts, timeout, &ctx.cancel).await?;
-            let summary = execute_query(&mut conn, req, &info, tx, &ctx.cancel, kill_opts).await?;
-            let _ = conn.disconnect().await;
-            Ok(summary)
+            let (conn, info) =
+                open_readonly_session_until(opts, timeout, deadline, &ctx.cancel).await?;
+            execute_query(conn, req, &info, sink, &ctx.cancel, kill_opts, deadline).await
         })
     }
 }

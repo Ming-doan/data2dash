@@ -23,10 +23,12 @@ use data2dash_protocol::{
 };
 use data2dash_runner::{
     connectors::{
-        CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, PreviewRequest,
-        QueryLimits, QueryParam, QueryRequest, SecretMap, SortDirection, SortSpec, TableRef,
-        TruncationReason,
-        conformance::{ConformanceFixture, run_conformance_suite},
+        CollectSink as QueryCollectSink, Connector, ConnectorContext, ConnectorError, CutReason,
+        DEFAULT_QUERY_TIMEOUT, DiscoverSink, PreviewRequest, QueryParam, QueryRequest,
+        ResultLimits, SecretMap, SortDirection, SortSpec, TableRef,
+        conformance::{
+            ConformanceFixture, assert_query_error_never_leaks_row_value, run_conformance_suite,
+        },
         sqlite::{SqliteConnector, import_dir::list_import_files},
     },
     files::Files,
@@ -489,41 +491,26 @@ async fn handles_loose_types_64bit_ints_dates_blobs_vietnamese_emoji_and_quoting
         .unwrap();
 
     assert_eq!(page.rows.len(), 3);
+    let rows = page.all_json_rows();
     // Mixed types in one column
-    assert_eq!(page.rows[0][1], CellValue::Int64(42));
-    assert_eq!(
-        page.rows[1][1],
-        CellValue::Text("text in int/any col".to_owned())
-    );
-    assert_eq!(page.rows[2][1], CellValue::Float64(12.75));
+    assert_eq!(rows[0][1], json!("42"));
+    assert_eq!(rows[1][1], json!("text in int/any col"));
+    assert_eq!(rows[2][1], json!(12.75));
 
     // 64-bit integers preserved verbatim in wire JSON
-    assert_eq!(page.rows[0][2].to_wire_json(), json!("9223372036854775807"));
-    assert_eq!(
-        page.rows[1][2].to_wire_json(),
-        json!("-9223372036854775808")
-    );
+    assert_eq!(rows[0][2], json!("9223372036854775807"));
+    assert_eq!(rows[1][2], json!("-9223372036854775808"));
 
     // Dates as text and numbers
-    assert_eq!(page.rows[0][3], CellValue::Text("2026-12-29".to_owned()));
-    assert_eq!(page.rows[0][4], CellValue::Int64(1_766_998_591));
+    assert_eq!(rows[0][3], json!("2026-12-29"));
+    assert_eq!(rows[0][4], json!("1766998591"));
 
     // Blobs
-    assert_eq!(
-        page.rows[0][5],
-        CellValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF])
-    );
-    assert_eq!(page.rows[0][5].to_wire_json(), json!("3q2+7w=="));
+    assert_eq!(rows[0][5], json!("3q2+7w=="));
 
     // Vietnamese & emoji
-    assert_eq!(
-        page.rows[0][6],
-        CellValue::Text("Xin chào Việt Nam 🇻🇳".to_owned())
-    );
-    assert_eq!(
-        page.rows[1][6],
-        CellValue::Text("Phở bò Hà Nội 📊".to_owned())
-    );
+    assert_eq!(rows[0][6], json!("Xin chào Việt Nam 🇻🇳"));
+    assert_eq!(rows[1][6], json!("Phở bò Hà Nội 📊"));
 }
 
 #[tokio::test]
@@ -673,8 +660,7 @@ async fn sorted_preview_on_view_and_without_rowid_uses_unique_tiebreaker() {
                 )
                 .await
                 .unwrap();
-            for row in page.rows {
-                let wire: Vec<Value> = row.iter().map(CellValue::to_wire_json).collect();
+            for wire in page.all_json_rows() {
                 assert!(!seen.contains(&wire), "duplicate row in {tbl}: {wire:?}");
                 seen.push(wire);
             }
@@ -712,7 +698,7 @@ async fn query_timeout_is_respected_and_damaged_files_keep_runner_running() {
     let good_ctx = ctx(project_id, None, &good_cfg, &secrets);
     assert!(h.connector.test_connection(&good_ctx).await.unwrap().ok);
 
-    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let mut sink = QueryCollectSink::new(ResultLimits::default());
     let err = h
         .connector
         .query(
@@ -720,13 +706,9 @@ async fn query_timeout_is_respected_and_damaged_files_keep_runner_running() {
             &QueryRequest {
                 sql: "WITH RECURSIVE spin(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM spin) SELECT count(*) FROM spin".to_owned(),
                 params: Vec::new(),
-                limits: QueryLimits {
-                    timeout: Duration::from_millis(200),
-                    max_rows: 100,
-                    max_bytes: 1024 * 1024,
-                },
+                timeout: Duration::from_millis(200),
             },
-            tx,
+            &mut sink,
         )
         .await
         .unwrap_err();
@@ -820,22 +802,20 @@ async fn executes_all_sqlguard_reference_queries_including_json_arrows() {
             continue;
         }
         count += 1;
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        let summary = h
-            .connector
+        let mut sink = QueryCollectSink::new(ResultLimits::default());
+        h.connector
             .query(
                 &c,
                 &QueryRequest {
                     sql: sql.clone(),
                     params: Vec::new(),
-                    limits: QueryLimits::default(),
+                    timeout: DEFAULT_QUERY_TIMEOUT,
                 },
-                tx,
+                &mut sink,
             )
             .await
             .unwrap_or_else(|err| panic!("sqlguard query #{count} failed (`{sql}`): {err:?}"));
-        while rx.recv().await.is_some() {}
-        assert!(summary.bytes_sent < 64 * 1024 * 1024);
+        assert!(sink.bytes_sent() < 64 * 1024 * 1024);
     }
     assert!(count >= 100, "expected >= 100 queries, ran {count}");
 }
@@ -919,23 +899,21 @@ async fn discovers_healthy_tables_and_fts5_while_skipping_broken_objects_and_rtr
         assert_eq!(page.rows.len(), 1);
     }
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    let q = h
-        .connector
+    let mut q_sink = QueryCollectSink::new(ResultLimits::default());
+    h.connector
         .query(
             &c,
             &QueryRequest {
                 sql: "SELECT title, body FROM docs".to_owned(),
                 params: Vec::new(),
-                limits: QueryLimits::default(),
+                timeout: DEFAULT_QUERY_TIMEOUT,
             },
-            tx,
+            &mut q_sink,
         )
         .await
         .unwrap();
-    assert_eq!(q.row_count, 1);
-    let chunk = rx.recv().await.unwrap();
-    assert_eq!(chunk.rows[0][0], CellValue::Text("Manual".to_owned()));
+    assert_eq!(q_sink.row_count(), 1);
+    assert_eq!(q_sink.row_json_values(0)[0], json!("Manual"));
 }
 
 #[tokio::test]
@@ -1036,7 +1014,7 @@ async fn previews_empty_col_view_wide_1200_col_view_and_nocase_mixed_ties() {
         )
         .await
         .unwrap();
-    assert_eq!(p1.rows, vec![vec![CellValue::Int64(1)]]);
+    assert_eq!(p1.all_json_rows(), vec![vec![json!("1")]]);
 
     let p2 = h
         .connector
@@ -1076,13 +1054,21 @@ async fn previews_empty_col_view_wide_1200_col_view_and_nocase_mixed_ties() {
             )
             .await
             .unwrap();
-        for row in page.rows {
-            assert!(!seen.contains(&row), "duplicate tie row: {row:?}");
-            seen.push(row);
-        }
+        seen.extend(page.all_json_rows());
         cursor = page.next_cursor;
     }
+    assert_eq!(cursor, None);
     assert_eq!(seen.len(), 5);
+    assert_eq!(
+        seen,
+        vec![
+            vec![json!("a"), json!("1")],
+            vec![json!("A"), json!(1.0)],
+            vec![json!("a"), json!("1")],
+            vec![json!("A"), json!("1.5")],
+            vec![json!("a"), json!(null)],
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1187,38 +1173,53 @@ async fn queries_2000_dense_empty_columns_stay_bounded_for_one_and_four_jobs() {
             .join(", ");
         conn.execute_batch(&format!(
             "CREATE TABLE wide ({col_defs});
-             WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 1000)
+             WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 4000)
              INSERT INTO wide(c0) SELECT '' FROM r;"
         ))
         .unwrap();
     }
-    let wide_sql = "SELECT * FROM wide".to_owned();
+    let thousand_cols = (0..1000)
+        .map(|i| format!("c{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let wide_sql = format!("SELECT {thousand_cols} FROM wide");
 
     let cfg = json!({ "path": "dense.sqlite" });
     let secrets = SecretMap::empty();
     let c = ctx(project_id, None, &cfg, &secrets);
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-    let summary = h
+    let mut too_many = QueryCollectSink::new(ResultLimits::default());
+    let err = h
         .connector
+        .query(
+            &c,
+            &QueryRequest {
+                sql: "SELECT * FROM wide".to_owned(),
+                params: Vec::new(),
+                timeout: DEFAULT_QUERY_TIMEOUT,
+            },
+            &mut too_many,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ConnectorErrorCode::TooManyColumns);
+
+    let mut sink = QueryCollectSink::new(ResultLimits::default());
+    h.connector
         .query(
             &c,
             &QueryRequest {
                 sql: wide_sql.clone(),
                 params: Vec::new(),
-                limits: QueryLimits::default(),
+                timeout: DEFAULT_QUERY_TIMEOUT,
             },
-            tx,
+            &mut sink,
         )
         .await
         .unwrap();
-    while rx.recv().await.is_some() {}
-    assert_eq!(
-        summary.truncated,
-        Some(data2dash_runner::connectors::TruncationReason::ByteLimit)
-    );
+    assert_eq!(sink.cut(), Some(CutReason::Bytes));
     let hwm_one = read_vm_hwm_kib();
-    eprintln!("runner VmHWM after 1 dense 2000-col query: {hwm_one} KiB");
+    eprintln!("runner VmHWM after 1 dense 1000-col query: {hwm_one} KiB");
 
     let mut handles = Vec::new();
     for _ in 0..4 {
@@ -1228,32 +1229,28 @@ async fn queries_2000_dense_empty_columns_stay_bounded_for_one_and_four_jobs() {
             let cfg = json!({ "path": "dense.sqlite" });
             let secrets = SecretMap::empty();
             let c = ctx(project_id, None, &cfg, &secrets);
-            let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-            let summary = h_clone
+            let mut sink = QueryCollectSink::new(ResultLimits::default());
+            h_clone
                 .connector
                 .query(
                     &c,
                     &QueryRequest {
                         sql: sql_clone,
                         params: Vec::new(),
-                        limits: QueryLimits::default(),
+                        timeout: DEFAULT_QUERY_TIMEOUT,
                     },
-                    tx,
+                    &mut sink,
                 )
                 .await
                 .unwrap();
-            while rx.recv().await.is_some() {}
-            assert_eq!(
-                summary.truncated,
-                Some(data2dash_runner::connectors::TruncationReason::ByteLimit)
-            );
+            assert_eq!(sink.cut(), Some(CutReason::Bytes));
         }));
     }
     for jh in handles {
         jh.await.unwrap();
     }
     let hwm_four = read_vm_hwm_kib();
-    eprintln!("runner VmHWM after 4 concurrent dense 2000-col queries: {hwm_four} KiB");
+    eprintln!("runner VmHWM after 4 concurrent dense 1000-col queries: {hwm_four} KiB");
 }
 
 fn read_vm_hwm_kib() -> u64 {
@@ -1276,8 +1273,8 @@ async fn a_view_that_makes_huge_texts_ends_with_a_clear_error() {
     let many: Vec<String> = (0..40)
         .map(|i| format!("printf('%.*c', 15000000, 'a') AS c{i}"))
         .collect();
-    // One 16 MB text in 2,000 columns, which SQLite holds once. A copy of each is 32 GB.
-    let shared: Vec<String> = (0..2000).map(|i| format!("m AS c{i}")).collect();
+    // One 16 MB text in 1,000 columns, which SQLite holds once. A copy of each is 16 GB.
+    let shared: Vec<String> = (0..1000).map(|i| format!("m AS c{i}")).collect();
     Connection::open(harness.import_dir.join("bombs.sqlite"))
         .unwrap()
         .execute_batch(&format!(
@@ -1296,21 +1293,114 @@ async fn a_view_that_makes_huge_texts_ends_with_a_clear_error() {
         let request = QueryRequest {
             sql: sql.to_owned(),
             params: Vec::new(),
-            limits: QueryLimits::default(),
+            timeout: DEFAULT_QUERY_TIMEOUT,
         };
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let context = &context;
         let connector = &harness.connector;
         async move {
-            let drain = async { while rx.recv().await.is_some() {} };
-            tokio::join!(connector.query(context, &request, tx), drain).0
+            let mut sink = QueryCollectSink::new(ResultLimits::default());
+            connector
+                .query(context, &request, &mut sink)
+                .await
+                .map(|()| sink)
         }
     };
 
     let error = query("SELECT * FROM many").await.unwrap_err();
     assert_eq!(error.message, "the query exceeded the memory limit");
 
-    let summary = query("SELECT * FROM shared").await.unwrap();
-    assert_eq!(summary.row_count, 0);
-    assert_eq!(summary.truncated, Some(TruncationReason::ByteLimit));
+    let error = query("SELECT * FROM shared").await.unwrap_err();
+    assert_eq!(error.code, ConnectorErrorCode::RowTooLarge, "{error:?}");
+
+    Connection::open(harness.import_dir.join("secrets.sqlite"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE secret_rows(v TEXT);
+             INSERT INTO secret_rows VALUES ('SECRET-VALUE-123');",
+        )
+        .unwrap();
+    let secret_cfg = json!({ "path": "secrets.sqlite" });
+    let secret_ctx = ctx(project_id, None, &secret_cfg, &secrets);
+    assert_query_error_never_leaks_row_value(
+        &harness.connector,
+        &secret_ctx,
+        "SELECT json(v) FROM secret_rows",
+        ConnectorErrorCode::ValueError,
+        "SECRET-VALUE-123",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn real_values_round_trip_bit_exact_through_stream() {
+    let harness = Harness::new();
+    let project_id = Uuid::now_v7();
+    let mut expected: Vec<f64> = vec![
+        42.666502702759324,
+        0.1,
+        -0.1,
+        1e-308,
+        1.7976931348623157e308,
+        5e-324,
+        std::f64::consts::PI,
+    ];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    for _ in 0..2000 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let value = f64::from_bits(state);
+        if value.is_finite() {
+            expected.push(value);
+        }
+    }
+
+    {
+        let conn = Connection::open(harness.import_dir.join("floats.sqlite")).unwrap();
+        conn.execute_batch("CREATE TABLE floats(i INTEGER PRIMARY KEY, v REAL NOT NULL);")
+            .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        let mut stmt = tx
+            .prepare("INSERT INTO floats(i, v) VALUES (?1, ?2)")
+            .unwrap();
+        for (idx, val) in expected.iter().enumerate() {
+            stmt.execute(rusqlite::params![idx as i64, *val]).unwrap();
+        }
+        drop(stmt);
+        tx.commit().unwrap();
+    }
+
+    let config = json!({ "path": "floats.sqlite" });
+    let secrets = SecretMap::default();
+    let context = ctx(project_id, None, &config, &secrets);
+    let mut sink = QueryCollectSink::new(ResultLimits {
+        max_rows: 5_000,
+        ..ResultLimits::default()
+    });
+    harness
+        .connector
+        .query(
+            &context,
+            &QueryRequest {
+                sql: "SELECT v FROM floats ORDER BY i".to_owned(),
+                params: Vec::new(),
+                timeout: DEFAULT_QUERY_TIMEOUT,
+            },
+            &mut sink,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(sink.rows.len(), expected.len());
+    for (idx, orig) in expected.iter().enumerate() {
+        let row = sink.row_json_values(idx);
+        let got = row[0]
+            .as_f64()
+            .unwrap_or_else(|| panic!("row {idx}: expected float JSON number, got {:?}", row[0]));
+        assert_eq!(
+            got.to_bits(),
+            orig.to_bits(),
+            "row {idx}: {orig:?} != {got:?}"
+        );
+    }
 }

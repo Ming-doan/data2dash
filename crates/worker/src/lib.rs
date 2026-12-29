@@ -10,6 +10,7 @@ mod limits;
 mod read;
 pub mod sandbox;
 pub mod sqlite;
+mod stream;
 
-pub use jobs::run;
+pub use jobs::{run, run_stream};
 pub use limits::MAX_UNPACKED_BYTES;

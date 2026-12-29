@@ -23,10 +23,13 @@ use data2dash_protocol::{
 use data2dash_runner::{
     agents::{Agents, Chats, TurnLimits},
     connectors::{
-        CellValue, Connector, ConnectorContext, ConnectorError, ConnectorRegistry, DiscoverSink,
-        PreviewRequest, QueryChunk, QueryLimits, QueryParam, QueryRequest, SecretMap,
-        SortDirection, SortSpec, TableRef,
-        conformance::{BadCredentials, ConformanceFixture, run_conformance_suite},
+        CollectSink, Connector, ConnectorContext, ConnectorError, ConnectorRegistry,
+        DEFAULT_QUERY_TIMEOUT, DiscoverSink, PreviewRequest, QueryParam, QueryRequest,
+        ResultLimits, SecretMap, SortDirection, SortSpec, TableRef,
+        conformance::{
+            BadCredentials, ConformanceFixture, assert_query_error_never_leaks_row_value,
+            run_conformance_suite,
+        },
         mysql::{
             MysqlConnector,
             config::MysqlConfig,
@@ -147,6 +150,10 @@ impl Drop for MysqlContainer {
 
 impl MysqlContainer {
     async fn start(image: &str) -> Self {
+        Self::start_with_args(image, &[]).await
+    }
+
+    async fn start_with_args(image: &str, extra_args: &[&str]) -> Self {
         let tag = image.replace([':', '/', '.'], "-");
         let name = format!("d2d-mysql-{tag}-{}", Uuid::now_v7().simple());
         let port = pick_test_port();
@@ -159,6 +166,8 @@ impl MysqlContainer {
             "run",
             "-d",
             "--rm",
+            "--memory",
+            "1g",
             "--name",
             &name,
             "-p",
@@ -182,6 +191,7 @@ impl MysqlContainer {
         if is_mariadb {
             cmd.arg("--ssl=ON");
         }
+        cmd.args(extra_args);
 
         let out = cmd.output().expect("docker run must execute");
         assert!(
@@ -288,6 +298,8 @@ impl MysqlContainer {
                 dec_val DECIMAL(38, 10) NOT NULL,
                 zero_date DATE NOT NULL,
                 zero_dt DATETIME NOT NULL,
+                ts_utc TIMESTAMP(3) NOT NULL,
+                flt4 FLOAT NOT NULL,
                 bit_val BIT(8) NOT NULL,
                 bit64_val BIT(64) NOT NULL,
                 json_val JSON NOT NULL,
@@ -327,7 +339,13 @@ impl MysqlContainer {
                 .unwrap_or_else(|e| panic!("seed failed on `{sql}`: {e}"));
         }
 
-        // Allow zero dates during test seeding (many servers enable NO_ZERO_DATE in strict mode).
+        // Allow zero dates during test seeding and set non-UTC global zone to prove sessions force UTC.
+        conn.query_drop("SET GLOBAL time_zone = '+07:00'")
+            .await
+            .unwrap();
+        conn.query_drop("SET SESSION time_zone = '+00:00'")
+            .await
+            .unwrap();
         conn.query_drop("SET SESSION sql_mode = ''").await.unwrap();
         conn.query_drop(
             "INSERT INTO analytics.special_types VALUES (
@@ -336,6 +354,8 @@ impl MysqlContainer {
                 1234567890123456789012345678.1234567890,
                 '0000-00-00',
                 '0000-00-00 00:00:00',
+                '2026-01-31 06:05:00.500',
+                0.1,
                 b'10101010',
                 b'1111111111111111111111111111111111111111111111111111111111111111',
                 '{\"city\":\"Hà Nội\",\"tags\":[\"vip\",\"🚀\"]}',
@@ -603,75 +623,72 @@ async fn verify_image(image: &str) {
         project_dir: None,
         cancel: CancellationToken::new(),
     };
-    let (tx, mut rx) = mpsc::channel(8);
-    let q_summary = connector
+    let mut q_sink = CollectSink::new(ResultLimits::default());
+    connector
         .query(
             &ctx_ro,
             &QueryRequest {
-                sql: "SELECT u64_val, dec_val, zero_date, zero_dt, bit_val, bit64_val, json_val, enum_val, set_val, year_val, time_over_24, neg_time, utf8_text, utf8_bin_text, bin_val, blob_val FROM analytics.special_types".to_owned(),
+                sql: "SELECT u64_val, dec_val, zero_date, zero_dt, ts_utc, flt4, bit_val, bit64_val, json_val, enum_val, set_val, year_val, time_over_24, neg_time, utf8_text, utf8_bin_text, bin_val, blob_val FROM analytics.special_types".to_owned(),
                 params: Vec::new(),
-                limits: QueryLimits::default(),
+                timeout: DEFAULT_QUERY_TIMEOUT,
             },
-            tx,
+            &mut q_sink,
         )
         .await
         .unwrap();
-    assert_eq!(q_summary.row_count, 1);
-    let chunk = rx.recv().await.unwrap();
-    let cols = chunk.columns.unwrap();
-    let row = &chunk.rows[0];
+    assert_eq!(q_sink.row_count(), 1);
+    let cols = &q_sink.columns;
+    let row = q_sink.row_json_values(0);
     assert_eq!(cols[0].canonical_type, CanonicalType::Uint64);
-    assert_eq!(row[0], CellValue::Uint64(u64::MAX));
-    assert_eq!(row[0].to_wire_json(), json!("18446744073709551615"));
+    assert_eq!(row[0], json!("18446744073709551615"));
 
     assert_eq!(cols[1].canonical_type, CanonicalType::Decimal);
-    assert_eq!(
-        row[1],
-        CellValue::Decimal("1234567890123456789012345678.1234567890".to_owned())
-    );
+    assert_eq!(cols[1].precision, Some(38));
+    assert_eq!(cols[1].scale, Some(10));
+    assert_eq!(row[1], json!("1234567890123456789012345678.1234567890"));
 
     assert_eq!(cols[2].canonical_type, CanonicalType::Date);
-    assert_eq!(row[2], CellValue::Date("0000-00-00".to_owned()));
+    assert_eq!(row[2], json!("0000-00-00"));
 
     assert_eq!(cols[3].canonical_type, CanonicalType::Timestamp);
-    assert_eq!(
-        row[3],
-        CellValue::Timestamp("0000-00-00 00:00:00".to_owned())
-    );
+    assert_eq!(row[3], json!("0000-00-00T00:00:00"));
 
-    assert_eq!(cols[4].canonical_type, CanonicalType::Uint64);
-    assert_eq!(row[4], CellValue::Uint64(170));
-    assert_eq!(row[5], CellValue::Uint64(u64::MAX));
+    assert_eq!(cols[4].canonical_type, CanonicalType::TimestampTz);
+    assert_eq!(row[4], json!("2026-01-31T06:05:00.5Z"));
+
+    assert_eq!(cols[5].canonical_type, CanonicalType::Float64);
+    assert_eq!(row[5], json!(0.1));
+
+    assert_eq!(cols[6].canonical_type, CanonicalType::Uint64);
+    assert_eq!(row[6], json!("170"));
+    assert_eq!(row[7], json!("18446744073709551615"));
 
     let is_mariadb = image.contains("mariadb");
-    // MariaDB stores JSON as text and reports it so in results.
-    let raw_json = match &row[6] {
-        CellValue::Text(s) if is_mariadb => s,
-        CellValue::JsonRaw(s) if !is_mariadb => s,
-        other => panic!("unexpected json cell: {other:?}"),
-    };
+    assert_eq!(
+        cols[8].canonical_type,
+        if is_mariadb {
+            CanonicalType::Text
+        } else {
+            CanonicalType::Json
+        }
+    );
+    let raw_json = row[8].as_str().expect("json cell must be a JSON string");
     assert_eq!(
         serde_json::from_str::<Value>(raw_json).unwrap(),
         json!({ "city": "Hà Nội", "tags": ["vip", "🚀"] })
     );
-    assert_eq!(row[7], CellValue::Text("paid".to_owned()));
-    assert_eq!(row[8], CellValue::Text("read,export".to_owned()));
-    assert_eq!(row[9], CellValue::Int64(2026));
-    assert_eq!(row[10], CellValue::Time("123:45:06.789000".to_owned()));
-    assert_eq!(row[11], CellValue::Time("-48:15:30".to_owned()));
-    assert_eq!(row[12], CellValue::Text("Phở bò Hà Nội 🍜🚀🎉".to_owned()));
-    assert_eq!(cols[13].canonical_type, CanonicalType::Text);
-    assert_eq!(row[13], CellValue::Text("Tiếng Việt 🇻🇳".to_owned()));
-    assert_eq!(cols[14].canonical_type, CanonicalType::Binary);
-    assert_eq!(
-        row[14],
-        CellValue::Bytes(vec![0x00, 0xFF, 0x80, 0xFE, 0x01, 0x02])
-    );
-    assert_eq!(cols[15].canonical_type, CanonicalType::Binary);
-    assert_eq!(
-        row[15],
-        CellValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE])
-    );
+    assert_eq!(row[9], json!("paid"));
+    assert_eq!(row[10], json!("read,export"));
+    assert_eq!(row[11], json!("2026"));
+    assert_eq!(row[12], json!("123:45:06.789"));
+    assert_eq!(row[13], json!("-48:15:30"));
+    assert_eq!(row[14], json!("Phở bò Hà Nội 🍜🚀🎉"));
+    assert_eq!(cols[15].canonical_type, CanonicalType::Text);
+    assert_eq!(row[15], json!("Tiếng Việt 🇻🇳"));
+    assert_eq!(cols[16].canonical_type, CanonicalType::Binary);
+    assert_eq!(row[16], json!("AP+A/gEC"));
+    assert_eq!(cols[17].canonical_type, CanonicalType::Binary);
+    assert_eq!(row[17], json!("3q2+78r+"));
 
     let preview = connector
         .preview_page(
@@ -690,7 +707,12 @@ async fn verify_image(image: &str) {
         .await
         .unwrap();
     assert_eq!(preview.rows.len(), 1);
-    assert_eq!(preview.rows[0][1], CellValue::Uint64(u64::MAX));
+    let preview_row = preview.row_json_values(0);
+    assert_eq!(preview_row[1], json!("18446744073709551615"));
+    assert_eq!(preview_row[4], json!("0000-00-00T00:00:00"));
+    assert_eq!(preview_row[5], json!("2026-01-31T06:05:00.5Z"));
+    assert_eq!(preview_row[6], json!(0.1));
+    assert_eq!(preview_row[13], json!("123:45:06.789"));
 
     // 4. Verify TLS verification fails on wrong CA and wrong hostname (no silent fallback)
     let mut wrong_ca_cfg = ro_config.clone();
@@ -836,19 +858,16 @@ async fn verify_image(image: &str) {
     let _ = ro_session.disconnect().await;
 
     // 7. Verify execution time limit (max_execution_time on MySQL, max_statement_time on MariaDB)
-    let (tx_to, _rx_to) = mpsc::channel(4);
+    let mut to_sink = CollectSink::new(ResultLimits::default());
     let timeout_err = connector
         .query(
             &ctx_ro,
             &QueryRequest {
                 sql: fixture.slow_query_sql.clone(),
                 params: Vec::new(),
-                limits: QueryLimits {
-                    timeout: Duration::from_millis(200),
-                    ..QueryLimits::default()
-                },
+                timeout: Duration::from_millis(200),
             },
-            tx_to,
+            &mut to_sink,
         )
         .await
         .expect_err("slow query must hit timeout");
@@ -870,28 +889,28 @@ async fn verify_image(image: &str) {
         project_dir: None,
         cancel: cancel_one,
     };
-    let (tx_c, _rx_c) = mpsc::channel(4);
-    let (tx_ok, mut rx_ok) = mpsc::channel(4);
+    let mut c_sink = CollectSink::new(ResultLimits::default());
+    let mut ok_sink = CollectSink::new(ResultLimits::default());
 
     let req_cancel = QueryRequest {
         sql: fixture.slow_query_sql.clone(),
         params: Vec::new(),
-        limits: QueryLimits::default(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
     let req_ok = QueryRequest {
         sql: "SELECT COUNT(*) FROM analytics.orders".to_owned(),
         params: Vec::new(),
-        limits: QueryLimits::default(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
 
     let (res_cancel, res_ok) = tokio::join!(
-        connector.query(&ctx_cancelled, &req_cancel, tx_c),
-        connector.query(&ctx_ro, &req_ok, tx_ok)
+        connector.query(&ctx_cancelled, &req_cancel, &mut c_sink),
+        connector.query(&ctx_ro, &req_ok, &mut ok_sink)
     );
     assert_eq!(res_cancel.unwrap_err().code, ConnectorErrorCode::Cancelled);
-    assert_eq!(res_ok.unwrap().row_count, 1);
-    let ok_chunk = rx_ok.recv().await.unwrap();
-    assert_eq!(ok_chunk.rows[0][0], CellValue::Int64(5));
+    res_ok.unwrap();
+    assert_eq!(ok_sink.row_count(), 1);
+    assert_eq!(ok_sink.row_json_values(0)[0], json!("5"));
 
     // Confirm no stray long query remains running on the server
     let mut admin = c.root_conn().await;
@@ -992,22 +1011,15 @@ async fn run_query(
     connector: &MysqlConnector,
     ctx: &ConnectorContext<'_>,
     sql: &str,
-) -> Result<Vec<Vec<CellValue>>, ConnectorError> {
-    let (tx, mut rx) = mpsc::channel::<QueryChunk>(8);
+) -> Result<Vec<Vec<Value>>, ConnectorError> {
+    let mut sink = CollectSink::new(ResultLimits::default());
     let request = QueryRequest {
         sql: sql.to_owned(),
         params: Vec::new(),
-        limits: QueryLimits::default(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
-    let collect = async {
-        let mut rows = Vec::new();
-        while let Some(chunk) = rx.recv().await {
-            rows.extend(chunk.rows);
-        }
-        rows
-    };
-    let (result, rows) = tokio::join!(connector.query(ctx, &request, tx), collect);
-    result.map(|_| rows)
+    connector.query(ctx, &request, &mut sink).await?;
+    Ok(sink.all_json_rows())
 }
 
 async fn verify_errors_hide_row_values(
@@ -1045,6 +1057,21 @@ async fn verify_errors_hide_row_values(
         assert!(err.message.contains(number), "{err:?}");
         assert!(!err.message.contains("item-"), "{err:?}");
     }
+
+    // Value/conversion errors return ValueError without quoting row values in errors or logs.
+    let val_sql = if is_mariadb {
+        "SELECT 9223372036854775807 + id, 'SECRET-VALUE-123' FROM analytics.large_items"
+    } else {
+        "SELECT CAST(CONCAT(payload, 'SECRET-VALUE-123') AS JSON) FROM analytics.large_items"
+    };
+    assert_query_error_never_leaks_row_value(
+        connector,
+        ctx,
+        val_sql,
+        ConnectorErrorCode::ValueError,
+        "SECRET-VALUE-123",
+    )
+    .await;
 }
 
 async fn verify_timeout_setting_limits_queries(
@@ -1133,13 +1160,7 @@ async fn verify_server_sql_mode_does_not_change_the_syntax(
     )
     .await
     .unwrap();
-    assert_eq!(
-        rows,
-        [[
-            CellValue::Text("name".to_owned()),
-            CellValue::Text("a\nb".to_owned())
-        ]]
-    );
+    assert_eq!(rows, [[json!("name"), json!("a\nb")]]);
     root.exec_drop("SET GLOBAL sql_mode = ?", (original,))
         .await
         .unwrap();
@@ -1338,5 +1359,430 @@ async fn mysql_and_mariadb_connector_suite_across_versions() {
 
     for image in images {
         verify_image(image).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon (MySQL 9.7)"]
+async fn a_60_mb_row_is_refused() {
+    let start_kb: u64 = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(0);
+    let c = MysqlContainer::start_with_args("mysql:9.7", &["--max-allowed-packet=134217728"]).await;
+    c.seed().await;
+    let config = tls_config(&c, "d2d_ro", Some("analytics"));
+    let secrets = SecretMap::from_pairs([("password", "testpass1")]);
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &config,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let connector = MysqlConnector::new();
+    let mut sink = CollectSink::new(ResultLimits::default());
+    let err = connector
+        .query(
+            &ctx,
+            &QueryRequest {
+                sql: "SELECT REPEAT('x', 60000000)".to_owned(),
+                params: Vec::new(),
+                timeout: DEFAULT_QUERY_TIMEOUT,
+            },
+            &mut sink,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ConnectorErrorCode::RowTooLarge, "{err:?}");
+    let peak_kb: u64 = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(0);
+    let delta_kib = peak_kb.saturating_sub(start_kb);
+    println!(
+        "mysql_60mb: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB",
+        start_kb as f64 / 1024.0,
+        peak_kb as f64 / 1024.0,
+        delta_kib as f64 / 1024.0
+    );
+    assert!(delta_kib < 100 * 1024, "delta too high: {delta_kib} KiB");
+}
+
+async fn wait_mysql_process(root: &mut Conn, pat: &str) -> bool {
+    for _ in 0..100 {
+        let ids: Vec<u64> = root
+            .exec(
+                "SELECT ID FROM information_schema.PROCESSLIST WHERE ID != CONNECTION_ID() AND INFO LIKE ?",
+                (pat,),
+            )
+            .await
+            .unwrap();
+        if !ids.is_empty() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+async fn wait_mysql_gone(
+    root: &mut Conn,
+    pat: &str,
+    started: Instant,
+    limit: Duration,
+) -> Option<Duration> {
+    while started.elapsed() < limit {
+        let ids: Vec<u64> = root
+            .exec(
+                "SELECT ID FROM information_schema.PROCESSLIST WHERE ID != CONNECTION_ID() AND INFO LIKE ?",
+                (pat,),
+            )
+            .await
+            .unwrap();
+        if ids.is_empty() {
+            let elapsed = started.elapsed();
+            return (elapsed < limit).then_some(elapsed);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    None
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon (MySQL 9.7 and MariaDB 12.3)"]
+async fn cancel_leaves_no_process() {
+    let images_env = std::env::var("D2D_MYSQL_TEST_IMAGES").ok();
+    let images: Vec<&str> = match images_env.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => raw.split(',').map(str::trim).collect(),
+        _ => vec!["mysql:9.7", "mariadb:12.3"],
+    };
+
+    for image in images {
+        let c = MysqlContainer::start(image).await;
+        c.seed().await;
+        let config = tls_config(&c, "d2d_ro", Some("analytics"));
+        let secrets = SecretMap::from_pairs([("password", "testpass1")]);
+        let connector = MysqlConnector::new();
+        let mut root = c.root_conn().await;
+
+        // 1. Explicit cancel leaves no process in information_schema.processlist.
+        let marker_cancel = "d2d_mysql_cancel_proc";
+        let pat_cancel = format!("%{marker_cancel}%");
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let ctx_cancel = ConnectorContext {
+            project_id: Uuid::now_v7(),
+            source_id: None,
+            config: &config,
+            secrets: &secrets,
+            project_dir: None,
+            cancel,
+        };
+        let req_cancel = QueryRequest {
+            sql: format!(
+                "WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM d WHERE n < 10) SELECT COUNT(*), '{marker_cancel}' FROM d a, d b, d c, d d1, d e, d f, d g, d h, d i"
+            ),
+            params: Vec::new(),
+            timeout: DEFAULT_QUERY_TIMEOUT,
+        };
+        let mut sink_cancel = CollectSink::new(ResultLimits::default());
+        let q_fut = connector.query(&ctx_cancel, &req_cancel, &mut sink_cancel);
+        let mon_fut = async {
+            assert!(
+                wait_mysql_process(&mut root, &pat_cancel).await,
+                "{image}: cancel query never appeared in PROCESSLIST"
+            );
+            let t0 = Instant::now();
+            cancel_trigger.cancel();
+            t0
+        };
+        let (res, t0) = tokio::join!(q_fut, mon_fut);
+        let answer_elapsed = t0.elapsed();
+        assert_eq!(res.unwrap_err().code, ConnectorErrorCode::Cancelled);
+        let db_elapsed = wait_mysql_gone(&mut root, &pat_cancel, t0, Duration::from_secs(2))
+            .await
+            .unwrap_or_else(|| panic!("{image}: cancelled query still in PROCESSLIST after 2s"));
+        println!(
+            "mysql_cancel_stop[{image}]: answer={answer_elapsed:?} db_inactive={db_elapsed:?}"
+        );
+
+        // 2. Dropping the query future leaves no process in information_schema.processlist.
+        let marker_drop = "d2d_mysql_drop_proc";
+        let pat_drop = format!("%{marker_drop}%");
+        let ctx_drop = ConnectorContext {
+            project_id: Uuid::now_v7(),
+            source_id: None,
+            config: &config,
+            secrets: &secrets,
+            project_dir: None,
+            cancel: CancellationToken::new(),
+        };
+        let req_drop = QueryRequest {
+            sql: format!(
+                "WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM d WHERE n < 10) SELECT COUNT(*), '{marker_drop}' FROM d a, d b, d c, d d1, d e, d f, d g, d h, d i"
+            ),
+            params: Vec::new(),
+            timeout: DEFAULT_QUERY_TIMEOUT,
+        };
+        let mut sink_drop = CollectSink::new(ResultLimits::default());
+        {
+            let fut = connector.query(&ctx_drop, &req_drop, &mut sink_drop);
+            tokio::pin!(fut);
+            tokio::select! {
+                res = &mut fut => panic!("{image}: drop target query ended early: {res:?}"),
+                () = async {
+                    assert!(
+                        wait_mysql_process(&mut root, &pat_drop).await,
+                        "{image}: drop query never appeared in PROCESSLIST"
+                    );
+                } => {}
+            }
+        }
+        let t_drop = Instant::now();
+        let drop_elapsed = wait_mysql_gone(&mut root, &pat_drop, t_drop, Duration::from_secs(2))
+            .await
+            .unwrap_or_else(|| {
+                panic!("{image}: dropped future query still in PROCESSLIST after 2s")
+            });
+        println!("mysql_drop_stop[{image}]: db_inactive={drop_elapsed:?}");
+
+        // 3. Cutting a query by row limit leaves no process in information_schema.processlist.
+        let marker_cut = "d2d_mysql_cut_proc";
+        let pat_cut = format!("%{marker_cut}%");
+        let ctx_cut = ConnectorContext {
+            project_id: Uuid::now_v7(),
+            source_id: None,
+            config: &config,
+            secrets: &secrets,
+            project_dir: None,
+            cancel: CancellationToken::new(),
+        };
+        // MySQL builds the hash table of one side before the first row. With nine tables that
+        // takes longer than the query timeout, seven still give far more rows than it can send.
+        let req_cut = QueryRequest {
+            sql: format!(
+                "WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM d WHERE n < 10) SELECT a.n, '{marker_cut}' FROM d a, d b, d c, d d1, d e, d f, d g"
+            ),
+            params: Vec::new(),
+            timeout: DEFAULT_QUERY_TIMEOUT,
+        };
+        let mut sink_cut = CollectSink::new(ResultLimits {
+            max_rows: 5,
+            ..ResultLimits::default()
+        });
+        connector
+            .query(&ctx_cut, &req_cut, &mut sink_cut)
+            .await
+            .unwrap();
+        assert_eq!(sink_cut.row_count(), 5);
+        let t_cut = Instant::now();
+        let cut_elapsed = wait_mysql_gone(&mut root, &pat_cut, t_cut, Duration::from_secs(2))
+            .await
+            .unwrap_or_else(|| panic!("{image}: cut query still in PROCESSLIST after 2s"));
+        println!("mysql_cut_stop[{image}]: db_inactive={cut_elapsed:?}");
+
+        let _ = root.disconnect().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon (MySQL 9.7)"]
+async fn preview_100_4mb_rows_stays_bounded() {
+    let read_hwm = || -> u64 {
+        fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmHWM:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse().ok())
+            })
+            .unwrap_or(0)
+    };
+
+    if let (Ok(port_str), Ok(mode)) = (
+        std::env::var("D2D_MYSQL_PREVIEW_MEM_PORT"),
+        std::env::var("D2D_MYSQL_PREVIEW_MEM_MODE"),
+    ) {
+        let port: u16 = port_str.parse().unwrap();
+        let ca_pem = std::env::var("D2D_MYSQL_PREVIEW_MEM_CA").unwrap();
+        let start_hwm = read_hwm();
+        let config = json!({
+            "host": "127.0.0.1",
+            "port": port,
+            "database": "analytics",
+            "username": "d2d_ro",
+            "tls_mode": "require",
+            "ca_cert": ca_pem,
+            "tls_server_name": "localhost",
+            "query_timeout_secs": 30,
+        });
+        let secrets = SecretMap::from_pairs([("password", "testpass1")]);
+        let ctx = ConnectorContext {
+            project_id: Uuid::now_v7(),
+            source_id: None,
+            config: &config,
+            secrets: &secrets,
+            project_dir: None,
+            cancel: CancellationToken::new(),
+        };
+        let connector = MysqlConnector::new();
+        match mode.as_str() {
+            "preview_4mb" => {
+                let page = connector
+                    .preview_page(
+                        &ctx,
+                        &PreviewRequest {
+                            table: TableRef {
+                                database_name: "analytics".to_owned(),
+                                schema_name: String::new(),
+                                name: "big_preview".to_owned(),
+                            },
+                            page_size: 100,
+                            cursor: None,
+                            sort: Vec::new(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let peak_hwm = read_hwm();
+                let delta_kib = peak_hwm.saturating_sub(start_hwm);
+                println!(
+                    "mysql_mem[preview_4mb]: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB rows={}",
+                    start_hwm as f64 / 1024.0,
+                    peak_hwm as f64 / 1024.0,
+                    delta_kib as f64 / 1024.0,
+                    page.rows.len(),
+                );
+                assert_eq!(page.rows.len(), 2);
+                assert_eq!(
+                    page.next_cursor,
+                    Some(data2dash_runner::connectors::PageCursor::Offset(2))
+                );
+                assert!(
+                    delta_kib < 100 * 1024,
+                    "MySQL 100x4MB preview exceeded 100 MiB delta: {delta_kib} KiB"
+                );
+            }
+            "preview_31mb" => {
+                let err = connector
+                    .preview_page(
+                        &ctx,
+                        &PreviewRequest {
+                            table: TableRef {
+                                database_name: "analytics".to_owned(),
+                                schema_name: String::new(),
+                                name: "row_31mb".to_owned(),
+                            },
+                            page_size: 10,
+                            cursor: None,
+                            sort: Vec::new(),
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                let peak_hwm = read_hwm();
+                let delta_kib = peak_hwm.saturating_sub(start_hwm);
+                println!(
+                    "mysql_mem[preview_31mb]: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB err={:?}",
+                    start_hwm as f64 / 1024.0,
+                    peak_hwm as f64 / 1024.0,
+                    delta_kib as f64 / 1024.0,
+                    err.code,
+                );
+                assert_eq!(err.code, ConnectorErrorCode::RowTooLarge, "{err:?}");
+                assert!(
+                    delta_kib < 128 * 1024,
+                    "MySQL 31MB preview exceeded 128 MiB delta: {delta_kib} KiB"
+                );
+            }
+            "query_31mb" => {
+                let mut sink = CollectSink::new(ResultLimits::default());
+                let err = connector
+                    .query(
+                        &ctx,
+                        &QueryRequest {
+                            sql: "SELECT id, body FROM analytics.row_31mb".to_owned(),
+                            params: Vec::new(),
+                            timeout: DEFAULT_QUERY_TIMEOUT,
+                        },
+                        &mut sink,
+                    )
+                    .await
+                    .unwrap_err();
+                let peak_hwm = read_hwm();
+                let delta_kib = peak_hwm.saturating_sub(start_hwm);
+                println!(
+                    "mysql_mem[query_31mb]: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB err={:?}",
+                    start_hwm as f64 / 1024.0,
+                    peak_hwm as f64 / 1024.0,
+                    delta_kib as f64 / 1024.0,
+                    err.code,
+                );
+                assert_eq!(err.code, ConnectorErrorCode::RowTooLarge, "{err:?}");
+                assert!(
+                    delta_kib < 128 * 1024,
+                    "MySQL 31MB query exceeded 128 MiB delta: {delta_kib} KiB"
+                );
+            }
+            other => panic!("unknown MySQL memory mode: {other}"),
+        }
+        return;
+    }
+
+    let c = MysqlContainer::start_with_args("mysql:9.7", &["--max-allowed-packet=67108864"]).await;
+    c.seed().await;
+    let mut root = c.root_conn().await;
+    root.query_drop("CREATE TABLE analytics.big_preview (id INT PRIMARY KEY, body LONGTEXT)")
+        .await
+        .unwrap();
+    root.query_drop(
+        "INSERT INTO analytics.big_preview (id, body) \
+         WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 105) \
+         SELECT n, REPEAT('x', 4194304) FROM r",
+    )
+    .await
+    .unwrap();
+    root.query_drop("CREATE TABLE analytics.row_31mb (id INT PRIMARY KEY, body LONGTEXT)")
+        .await
+        .unwrap();
+    root.query_drop("INSERT INTO analytics.row_31mb VALUES (1, REPEAT('x', 32505856))")
+        .await
+        .unwrap();
+    let _ = root.disconnect().await;
+
+    let exe = std::env::current_exe().unwrap();
+    for mode in ["preview_4mb", "preview_31mb", "query_31mb"] {
+        let out = Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "preview_100_4mb_rows_stays_bounded",
+                "--nocapture",
+            ])
+            .env("D2D_MYSQL_PREVIEW_MEM_PORT", c.port.to_string())
+            .env("D2D_MYSQL_PREVIEW_MEM_CA", &c.tls.ca_pem)
+            .env("D2D_MYSQL_PREVIEW_MEM_MODE", mode)
+            .output()
+            .expect("spawn mysql preview memory subprocess");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        print!("{stdout}");
+        assert!(
+            out.status.success(),
+            "preview_100_4mb_rows_stays_bounded[{mode}] failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
     }
 }

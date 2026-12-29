@@ -1,33 +1,53 @@
 //! Read-only preview pagination and SQL-guarded streaming query execution for PostgreSQL.
 
-use std::time::{Duration, Instant};
+use std::{sync::Arc, time::Duration};
 
-use data2dash_protocol::sources::{ConnectorErrorCode, ErrorPosition};
-use data2dash_sqlguard::{Dialect, ErrorCode as GuardErrorCode, GuardError};
-use tokio::sync::mpsc;
-use tokio_postgres::{Statement, Transaction, types::ToSql};
+use data2dash_protocol::sources::ConnectorErrorCode;
+use data2dash_sqlguard::Dialect;
+use futures_util::TryStreamExt;
+use tokio_postgres::{
+    Statement, Transaction,
+    types::{Kind, ToSql, Type},
+};
 
 use super::{
     PostgresConfig, require_password,
-    tls::{self, DEFAULT_CONNECT_TIMEOUT, map_driver_error, map_execute_error, map_prepare_error},
+    tls::{
+        self, DEFAULT_CONNECT_TIMEOUT, SqlWrapperShift, map_driver_error,
+        map_execute_error_with_guard, map_execute_error_with_guard_shifted, map_prepare_error,
+        map_prepare_error_shifted,
+    },
     types::{
-        BoundParam, canonical_type_for, decode_row_cells, estimate_cell_bytes,
-        is_directly_decodable,
+        BoundParam, canonical_type_for, decode_row_to_json, is_directly_decodable,
+        numeric_precision_scale,
     },
 };
 use crate::connectors::{
-    CellValue, ConnectorContext, ConnectorError, DEFAULT_QUERY_MAX_BYTES, MAX_PREVIEW_OFFSET,
-    PageCursor, PreviewPage, PreviewRequest, QueryChunk, QueryRequest, QuerySummary, ResultColumn,
-    SortDirection, TruncationReason,
+    ConnectorContext, ConnectorError, DEFAULT_QUERY_MAX_BYTES, Flow, MAX_PREVIEW_OFFSET, OverLimit,
+    PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryRequest, ResultColumn, ResultLimits,
+    ResultSink, RowBudget, SortDirection, map_guard_error,
 };
 
-const PORTAL_BATCH_SIZE: usize = 256;
-const CHUNK_ROWS: usize = 256;
-const CHUNK_BYTES: usize = 64 * 1024;
+const PORTAL_BATCH_SIZE: usize = 64;
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn projection_expr(ty: &Type, expr: &str) -> String {
+    if is_directly_decodable(ty) {
+        return expr.to_owned();
+    }
+    let mut base = ty;
+    while let Kind::Domain(inner) = base.kind() {
+        base = inner;
+    }
+    if matches!(base.kind(), Kind::Array(_)) {
+        format!("{expr}::text[]")
+    } else {
+        format!("{expr}::text")
+    }
 }
 
 /// The columns of the primary key, or else of the smallest unique index without NULL. Empty when
@@ -114,9 +134,19 @@ pub async fn preview_page(
     let connect_budget = DEFAULT_CONNECT_TIMEOUT.min(PREVIEW_TIMEOUT);
     let mut conn = tls::connect(&cfg, password, &ctx.cancel, connect_budget).await?;
     let cancel_handle = conn.cancel_handle.clone();
+    let mut drop_guard = CancelOnDrop {
+        handle: Some(cancel_handle),
+    };
+    let rejected = Arc::clone(&conn.rejected);
 
     let run = async {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ConnectorError::new(
+                ConnectorErrorCode::QueryTimeout,
+                "PostgreSQL preview exceeded timeout",
+            ));
+        }
         let tx = tls::begin_read_only_tx(&mut conn.client, remaining).await?;
         // Each page is a scan of its own. Scans of a large table start where another one is, so
         // pages would repeat and skip rows.
@@ -273,14 +303,7 @@ pub async fn preview_page(
         let select_exprs: Vec<String> = probe_stmt
             .columns()
             .iter()
-            .map(|c| {
-                let quoted = quote_ident(c.name());
-                if is_directly_decodable(c.type_()) {
-                    quoted
-                } else {
-                    format!("{quoted}::text")
-                }
-            })
+            .map(|c| projection_expr(c.type_(), &quote_ident(c.name())))
             .collect();
 
         let fetch_limit = i64::from(page_size) + 1;
@@ -298,38 +321,71 @@ pub async fn preview_page(
             .prepare(&page_sql)
             .await
             .map_err(|err| map_prepare_error(&err, &page_sql))?;
-        let raw_rows = tx
-            .query(&page_stmt, &[&fetch_limit, &offset_i64])
+        let portal = tx
+            .bind(&page_stmt, &[&fetch_limit, &offset_i64])
             .await
-            .map_err(|err| map_execute_error(&err, &page_sql))?;
+            .map_err(|err| map_execute_error_with_guard(&err, &page_sql, &rejected))?;
 
-        let has_more_rows = raw_rows.len() > page_size as usize;
-        let mut rows = Vec::with_capacity(raw_rows.len().min(page_size as usize));
-        let mut total_bytes = 0usize;
-        let mut stopped_by_bytes = false;
+        let mut budget = RowBudget::new(ResultLimits {
+            max_rows: u64::from(page_size),
+            max_bytes: DEFAULT_QUERY_MAX_BYTES,
+            over: OverLimit::Cut,
+        });
+        let mut rows = Vec::with_capacity(page_size as usize);
+        let mut row_line_buf = Vec::new();
+        // Start with 1 row to probe width, then batch up to 16 for normal narrow rows so 100-row
+        // giant previews never pull 100 x 4 MB rows into memory before stopping on bytes.
+        let mut batch_size: i32 = 1;
 
-        for row in raw_rows.into_iter().take(page_size as usize) {
-            let cells = decode_row_cells(&row)?;
-            let row_bytes: usize = cells.iter().map(estimate_cell_bytes).sum();
-            if total_bytes.saturating_add(row_bytes) > DEFAULT_QUERY_MAX_BYTES {
-                if rows.is_empty() {
-                    return Err(ConnectorError::invalid_config(
-                        "preview row exceeds maximum allowed byte size",
-                    ));
+        'preview: loop {
+            let current_batch = batch_size;
+            let stream = tx
+                .query_portal_raw(&portal, current_batch)
+                .await
+                .map_err(|err| map_execute_error_with_guard(&err, &page_sql, &rejected))?;
+            tokio::pin!(stream);
+
+            let mut fetched = 0usize;
+            while let Some(row) = stream
+                .try_next()
+                .await
+                .map_err(|err| map_execute_error_with_guard(&err, &page_sql, &rejected))?
+            {
+                fetched += 1;
+                let cap = budget.row_byte_cap();
+                if cap == 0 {
+                    let _ = budget.on_row_exceeded_cap()?;
+                    break 'preview;
                 }
-                stopped_by_bytes = true;
+                match decode_row_to_json(&row, &mut row_line_buf, cap)? {
+                    Err(_) => {
+                        if budget.on_row_exceeded_cap()? == Flow::Stop {
+                            break 'preview;
+                        }
+                    }
+                    Ok(()) => {
+                        if budget.admit(row_line_buf.len() as u64)? == Flow::Stop {
+                            break 'preview;
+                        }
+                        rows.push(row_line_buf.clone());
+                        if batch_size == 1 && row_line_buf.len() < 64 * 1024 {
+                            batch_size = 16;
+                        }
+                    }
+                }
+            }
+
+            if fetched < current_batch as usize {
                 break;
             }
-            total_bytes = total_bytes.saturating_add(row_bytes);
-            rows.push(cells);
         }
+        drop(portal);
 
         let next_offset = offset + rows.len() as u64;
-        let next_cursor = ((has_more_rows || stopped_by_bytes)
-            && next_offset <= MAX_PREVIEW_OFFSET)
+        let next_cursor = (budget.cut().is_some() && next_offset <= MAX_PREVIEW_OFFSET)
             .then_some(PageCursor::Offset(next_offset));
 
-        let _ = tx.rollback().await;
+        tx.rollback().await.map_err(|err| map_driver_error(&err))?;
 
         Ok(PreviewPage {
             columns: original_cols,
@@ -339,18 +395,27 @@ pub async fn preview_page(
         })
     };
 
-    tokio::select! {
+    let outcome = tokio::select! {
         res = run => res,
-        () = ctx.cancel.cancelled() => {
-            cancel_handle.cancel().await;
-            Err(ConnectorError::cancelled())
+        () = ctx.cancel.cancelled() => Err(ConnectorError::cancelled()),
+        () = tokio::time::sleep_until(deadline) => Err(ConnectorError::new(
+            ConnectorErrorCode::QueryTimeout,
+            "PostgreSQL preview exceeded timeout",
+        )),
+    };
+
+    match outcome {
+        Ok(page) => {
+            drop_guard.disarm();
+            Ok(page)
         }
-        () = tokio::time::sleep_until(deadline) => {
-            cancel_handle.cancel().await;
-            Err(ConnectorError::new(
-                ConnectorErrorCode::QueryTimeout,
-                "PostgreSQL preview exceeded timeout",
-            ))
+        Err(err) => {
+            let cancel_task = drop_guard.trigger();
+            drop(conn);
+            if let Some(handle) = cancel_task {
+                let _ = handle.await;
+            }
+            Err(err)
         }
     }
 }
@@ -358,8 +423,8 @@ pub async fn preview_page(
 pub async fn run_query(
     ctx: &ConnectorContext<'_>,
     req: &QueryRequest,
-    tx_out: mpsc::Sender<QueryChunk>,
-) -> Result<QuerySummary, ConnectorError> {
+    sink: &mut dyn ResultSink,
+) -> Result<(), ConnectorError> {
     let checked =
         data2dash_sqlguard::check(&req.sql, Dialect::PostgreSql).map_err(map_guard_error)?;
     let checked_sql = checked.sql().to_owned();
@@ -367,13 +432,15 @@ pub async fn run_query(
     let cfg = PostgresConfig::parse(ctx.config)?;
     let password = require_password(ctx)?;
 
-    let timeout = req.limits.clamped_timeout();
-    let started = Instant::now();
-    let deadline = tokio::time::Instant::from_std(started) + timeout;
+    let timeout = req.clamped_timeout();
+    let deadline = tokio::time::Instant::now() + timeout;
     let connect_budget = DEFAULT_CONNECT_TIMEOUT.min(timeout);
 
     let mut conn = tls::connect(&cfg, password, &ctx.cancel, connect_budget).await?;
-    let cancel_handle = conn.cancel_handle.clone();
+    let rejected = Arc::clone(&conn.rejected);
+    let mut drop_guard = CancelOnDrop {
+        handle: Some(conn.cancel_handle.clone()),
+    };
 
     let run = async {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -385,7 +452,7 @@ pub async fn run_query(
         }
         let db_tx = tls::begin_read_only_tx(&mut conn.client, remaining).await?;
 
-        let (stmt, result_columns) = prepare_checked_query(&db_tx, &checked_sql).await?;
+        let (stmt, result_columns, shift) = prepare_checked_query(&db_tx, &checked_sql).await?;
 
         if stmt.params().len() != req.params.len() {
             return Err(ConnectorError::invalid_config(format!(
@@ -401,128 +468,111 @@ pub async fn run_query(
             .map(|p| p as &(dyn ToSql + Sync))
             .collect();
 
-        let portal = db_tx
-            .bind(&stmt, &bound_refs)
-            .await
-            .map_err(|err| map_execute_error(&err, &checked_sql))?;
+        let portal = db_tx.bind(&stmt, &bound_refs).await.map_err(|err| {
+            map_execute_error_with_guard_shifted(&err, &checked_sql, shift, &rejected)
+        })?;
 
-        let mut row_count = 0u64;
-        let mut bytes_sent = 0u64;
-        let mut truncated = None;
-        let mut sent_columns = false;
-        let mut pending_rows: Vec<Vec<CellValue>> = Vec::with_capacity(CHUNK_ROWS);
-        let mut pending_bytes = 0usize;
+        sink.columns(result_columns).await?;
 
+        let mut stopped = false;
+        let mut row_buf = Vec::new();
         'stream: loop {
-            let remaining_rows = req.limits.max_rows.saturating_sub(row_count as usize);
-            let ask = if remaining_rows == 0 {
-                1
-            } else {
-                remaining_rows.min(PORTAL_BATCH_SIZE)
-            };
-            let ask_i32 = i32::try_from(ask).unwrap_or(PORTAL_BATCH_SIZE as i32);
-
-            let batch = db_tx
-                .query_portal(&portal, ask_i32)
+            let stream = db_tx
+                .query_portal_raw(&portal, PORTAL_BATCH_SIZE as i32)
                 .await
-                .map_err(|err| map_execute_error(&err, &checked_sql))?;
+                .map_err(|err| {
+                    map_execute_error_with_guard_shifted(&err, &checked_sql, shift, &rejected)
+                })?;
+            tokio::pin!(stream);
 
-            if batch.is_empty() {
-                break;
-            }
-
-            if remaining_rows == 0 {
-                truncated = Some(TruncationReason::RowLimit);
-                break;
-            }
-
-            let fetched = batch.len();
-            for row in batch {
-                let cells = decode_row_cells(&row)?;
-                let row_bytes = cells.iter().map(estimate_cell_bytes).sum::<usize>();
-                if bytes_sent.saturating_add(row_bytes as u64) > req.limits.max_bytes as u64 {
-                    truncated = Some(TruncationReason::ByteLimit);
-                    break 'stream;
-                }
-
-                bytes_sent = bytes_sent.saturating_add(row_bytes as u64);
-                row_count += 1;
-                pending_bytes = pending_bytes.saturating_add(row_bytes);
-                pending_rows.push(cells);
-
-                if pending_rows.len() >= CHUNK_ROWS || pending_bytes >= CHUNK_BYTES {
-                    let chunk_cols = if sent_columns {
-                        None
-                    } else {
-                        sent_columns = true;
-                        Some(result_columns.clone())
-                    };
-                    let chunk = QueryChunk {
-                        columns: chunk_cols,
-                        rows: std::mem::take(&mut pending_rows),
-                    };
-                    pending_bytes = 0;
-                    if tx_out.send(chunk).await.is_err() {
-                        return Err(ConnectorError::cancelled());
+            let mut fetched = 0usize;
+            while let Some(row) = stream.try_next().await.map_err(|err| {
+                map_execute_error_with_guard_shifted(&err, &checked_sql, shift, &rejected)
+            })? {
+                fetched += 1;
+                let cap = sink.row_byte_cap();
+                let flow = if cap == 0 {
+                    sink.row_exceeded_cap().await?
+                } else {
+                    match decode_row_to_json(&row, &mut row_buf, cap)? {
+                        Ok(()) => sink.row_json(&row_buf).await?,
+                        Err(_) => sink.row_exceeded_cap().await?,
                     }
-                }
-
-                if row_count >= req.limits.max_rows as u64 {
-                    let probe = db_tx
-                        .query_portal(&portal, 1)
-                        .await
-                        .map_err(|err| map_execute_error(&err, &checked_sql))?;
-                    if !probe.is_empty() {
-                        truncated = Some(TruncationReason::RowLimit);
-                    }
+                };
+                if flow == Flow::Stop {
+                    stopped = true;
                     break 'stream;
                 }
             }
 
-            if fetched < ask {
+            if fetched < PORTAL_BATCH_SIZE {
                 break;
             }
         }
 
-        if !pending_rows.is_empty() || !sent_columns {
-            let chunk_cols = if sent_columns {
-                None
-            } else {
-                Some(result_columns)
-            };
-            let chunk = QueryChunk {
-                columns: chunk_cols,
-                rows: pending_rows,
-            };
-            if tx_out.send(chunk).await.is_err() {
-                return Err(ConnectorError::cancelled());
-            }
+        if !stopped {
+            drop(portal);
+            db_tx
+                .rollback()
+                .await
+                .map_err(|err| map_driver_error(&err))?;
         }
-
-        drop(portal);
-        let _ = db_tx.rollback().await;
-
-        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        Ok(QuerySummary {
-            row_count,
-            bytes_sent,
-            elapsed_ms,
-            truncated,
-        })
+        Ok::<bool, ConnectorError>(stopped)
     };
 
-    tokio::select! {
+    let outcome = tokio::select! {
         res = run => res,
-        () = ctx.cancel.cancelled() => {
-            cancel_handle.cancel().await;
-            Err(ConnectorError::cancelled())
+        () = ctx.cancel.cancelled() => Err(ConnectorError::cancelled()),
+        () = tokio::time::sleep_until(deadline) => Err(ConnectorError::new(
+            ConnectorErrorCode::QueryTimeout,
+            "PostgreSQL query exceeded timeout",
+        )),
+    };
+
+    match outcome {
+        Ok(false) => {
+            drop_guard.disarm();
+            Ok(())
         }
-        () = tokio::time::sleep_until(deadline) => {
-            cancel_handle.cancel().await;
-            Err(ConnectorError::new(
-                ConnectorErrorCode::QueryTimeout,
-                "PostgreSQL query exceeded timeout",
-            ))
+        Ok(true) => {
+            let cancel_task = drop_guard.trigger();
+            drop(conn);
+            if let Some(handle) = cancel_task {
+                let _ = handle.await;
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let cancel_task = drop_guard.trigger();
+            drop(conn);
+            if let Some(handle) = cancel_task {
+                let _ = handle.await;
+            }
+            Err(err)
+        }
+    }
+}
+
+struct CancelOnDrop {
+    handle: Option<tls::PgCancelHandle>,
+}
+
+impl CancelOnDrop {
+    fn disarm(&mut self) {
+        self.handle = None;
+    }
+
+    fn trigger(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.handle.take().map(tls::PgCancelHandle::spawn_cancel)
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(handle.cancel());
         }
     }
 }
@@ -530,19 +580,24 @@ pub async fn run_query(
 async fn prepare_checked_query(
     db_tx: &Transaction<'_>,
     checked_sql: &str,
-) -> Result<(Statement, Vec<ResultColumn>), ConnectorError> {
+) -> Result<(Statement, Vec<QueryColumn>, Option<SqlWrapperShift>), ConnectorError> {
     let stmt = db_tx
         .prepare(checked_sql)
         .await
         .map_err(|err| map_prepare_error(&err, checked_sql))?;
 
-    let cols: Vec<ResultColumn> = stmt
+    let cols: Vec<QueryColumn> = stmt
         .columns()
         .iter()
-        .map(|c| ResultColumn {
-            name: c.name().to_owned(),
-            data_type: c.type_().name().to_owned(),
-            canonical_type: canonical_type_for(c.type_()),
+        .map(|c| {
+            let (precision, scale) = numeric_precision_scale(c.type_(), c.type_modifier());
+            QueryColumn {
+                name: c.name().to_owned(),
+                data_type: c.type_().name().to_owned(),
+                canonical_type: canonical_type_for(c.type_()),
+                precision,
+                scale,
+            }
         })
         .collect();
 
@@ -552,7 +607,7 @@ async fn prepare_checked_query(
         .any(|c| !is_directly_decodable(c.type_()));
 
     if !needs_text_cast || cols.is_empty() {
-        return Ok((stmt, cols));
+        return Ok((stmt, cols, None));
     }
 
     let aliases: Vec<String> = (0..cols.len()).map(|i| format!("c{i}")).collect();
@@ -560,40 +615,23 @@ async fn prepare_checked_query(
         .columns()
         .iter()
         .enumerate()
-        .map(|(i, c)| {
-            let alias = &aliases[i];
-            if is_directly_decodable(c.type_()) {
-                alias.clone()
-            } else {
-                format!("{alias}::text")
-            }
-        })
+        .map(|(i, c)| projection_expr(c.type_(), &aliases[i]))
         .collect();
 
-    let wrapped_sql = format!(
-        "SELECT {} FROM ({}) AS _d2d_q({})",
-        projections.join(", "),
-        checked_sql.trim().trim_end_matches(';'),
-        aliases.join(", ")
-    );
+    let leading_trimmed = checked_sql.len() - checked_sql.trim_start().len();
+    let leading_trimmed_chars = checked_sql[..leading_trimmed].chars().count();
+    let inner = checked_sql.trim().trim_end_matches(';');
+    let prefix = format!("SELECT {} FROM (", projections.join(", "));
+    let shift = SqlWrapperShift {
+        prefix_chars: prefix.chars().count(),
+        inner_chars: inner.chars().count(),
+        leading_trimmed_chars,
+    };
+    let wrapped_sql = format!("{prefix}{inner}) AS _d2d_q({})", aliases.join(", "));
     let wrapped_stmt = db_tx
         .prepare(&wrapped_sql)
         .await
-        .map_err(|err| map_prepare_error(&err, checked_sql))?;
+        .map_err(|err| map_prepare_error_shifted(&err, checked_sql, Some(shift)))?;
 
-    Ok((wrapped_stmt, cols))
-}
-
-fn map_guard_error(err: GuardError) -> ConnectorError {
-    let code = match err.code {
-        GuardErrorCode::EmptyQuery | GuardErrorCode::TokenizeError | GuardErrorCode::ParseError => {
-            ConnectorErrorCode::SyntaxError
-        }
-        _ => ConnectorErrorCode::ReadOnlyViolation,
-    };
-    let line = u32::try_from(err.line).unwrap_or(u32::MAX);
-    let column = u32::try_from(err.column).unwrap_or(u32::MAX);
-    ConnectorError::new(code, err.detail)
-        .with_position(ErrorPosition { line, column })
-        .with_hint(err.message_key)
+    Ok((wrapped_stmt, cols, Some(shift)))
 }

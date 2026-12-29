@@ -10,12 +10,12 @@ use data2dash_protocol::sources::{
 };
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use tokio::sync::mpsc;
 
 use super::{
-    CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, MAX_PREVIEW_OFFSET,
-    PageCursor, PreviewPage, PreviewRequest, QueryChunk, QueryParam, QueryRequest, QuerySummary,
-    ResultColumn, TruncationReason,
+    CellValue, Connector, ConnectorContext, ConnectorError, DEFAULT_QUERY_MAX_BYTES, DiscoverSink,
+    Flow, JsonRowWriter, MAX_PREVIEW_OFFSET, OverLimit, PageCursor, PreviewPage, PreviewRequest,
+    QueryColumn, QueryParam, QueryRequest, ResultColumn, ResultLimits, ResultSink, RowBudget,
+    write_row,
 };
 
 /// In-memory connector used exclusively for tests and the shared conformance suite.
@@ -509,15 +509,27 @@ impl Connector for MemoryConnector {
             let total = 25u64;
             let limit = u64::from(req.clamped_page_size());
             let end = (offset + limit).min(total);
-            let rows = (offset..end)
-                .map(|idx| {
-                    vec![
-                        CellValue::Int64((idx + 1) as i64),
-                        CellValue::Text(format!("row-{idx}")),
-                    ]
-                })
-                .collect();
-            let next_cursor = (end < total).then_some(PageCursor::Offset(end));
+            let mut budget = RowBudget::new(ResultLimits {
+                max_rows: limit,
+                max_bytes: DEFAULT_QUERY_MAX_BYTES,
+                over: OverLimit::Cut,
+            });
+            let mut rows = Vec::with_capacity((end - offset) as usize);
+            let mut line = Vec::new();
+            for idx in offset..end {
+                let cells = [
+                    CellValue::Int64((idx + 1) as i64),
+                    CellValue::Text(format!("row-{idx}")),
+                ];
+                let cap = budget.row_byte_cap();
+                write_row(&cells, &mut line, cap)?;
+                if budget.admit(line.len() as u64)? == Flow::Stop {
+                    break;
+                }
+                rows.push(line.clone());
+            }
+            let next = offset + rows.len() as u64;
+            let next_cursor = (next < total).then_some(PageCursor::Offset(next));
             Ok(PreviewPage {
                 columns: vec![
                     ResultColumn {
@@ -542,8 +554,8 @@ impl Connector for MemoryConnector {
         &'a self,
         ctx: &'a ConnectorContext<'a>,
         req: &'a QueryRequest,
-        tx: mpsc::Sender<QueryChunk>,
-    ) -> BoxFuture<'a, Result<QuerySummary, ConnectorError>> {
+        sink: &'a mut dyn ResultSink,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>> {
         Box::pin(async move {
             self.validate_config(ctx.config)?;
             self.check_credentials(ctx)?;
@@ -569,45 +581,64 @@ impl Connector for MemoryConnector {
             }
 
             let columns = vec![
-                ResultColumn {
+                QueryColumn {
                     name: "id".to_owned(),
                     data_type: "bigint".to_owned(),
                     canonical_type: CanonicalType::Int64,
+                    precision: None,
+                    scale: None,
                 },
-                ResultColumn {
+                QueryColumn {
                     name: "param".to_owned(),
                     data_type: "text".to_owned(),
                     canonical_type: CanonicalType::Text,
+                    precision: None,
+                    scale: None,
                 },
             ];
+            sink.columns(columns).await?;
+
+            if normalized.contains("WHERE 1 = 0") {
+                return Ok(());
+            }
+
             let param_text = match req.params.first() {
-                Some(QueryParam::Text(text)) => text.clone(),
+                Some(
+                    QueryParam::Text(text)
+                    | QueryParam::Decimal(text)
+                    | QueryParam::Timestamp(text),
+                ) => text.clone(),
                 Some(QueryParam::Int64(n)) => n.to_string(),
+                Some(QueryParam::Date(d)) => d.to_string(),
                 _ => "default".to_owned(),
             };
-            let max_rows = req.limits.max_rows.min(10);
-            let rows: Vec<Vec<CellValue>> = (0..max_rows)
-                .map(|i| {
-                    vec![
-                        CellValue::Int64((i + 1) as i64),
-                        CellValue::Text(param_text.clone()),
-                    ]
-                })
-                .collect();
-            let truncated = (max_rows < 10).then_some(TruncationReason::RowLimit);
-            let row_count = rows.len() as u64;
-            let _ = tx
-                .send(QueryChunk {
-                    columns: Some(columns),
-                    rows,
-                })
-                .await;
-            Ok(QuerySummary {
-                row_count,
-                bytes_sent: row_count * 16,
-                elapsed_ms: 1,
-                truncated,
-            })
+            let mut row_buf = Vec::new();
+            for i in 0..10 {
+                let cap = sink.row_byte_cap();
+                if cap == 0 {
+                    if sink.row_exceeded_cap().await? == Flow::Stop {
+                        break;
+                    }
+                    continue;
+                }
+                let encoded = (|| {
+                    let mut w = JsonRowWriter::begin(&mut row_buf, cap)?;
+                    w.begin_cell()?;
+                    w.write_i64((i + 1) as i64)?;
+                    w.begin_cell()?;
+                    w.write_str(&param_text)?;
+                    w.finish()?;
+                    Ok::<(), super::RowBudgetExceeded>(())
+                })();
+                let flow = match encoded {
+                    Ok(()) => sink.row_json(&row_buf).await?,
+                    Err(_) => sink.row_exceeded_cap().await?,
+                };
+                if flow == Flow::Stop {
+                    break;
+                }
+            }
+            Ok(())
         })
     }
 }

@@ -1,11 +1,19 @@
-use data2dash_protocol::files::{FileError, FileErrorCode};
+use data2dash_protocol::{
+    files::{FileError, FileErrorCode},
+    sources::ErrorPosition,
+    worker::QueryErrorKind,
+};
 
 /// Why a job failed.
 #[derive(Debug)]
 pub enum JobError {
     File(FileError),
     /// DuckDB refused a query of a user.
-    Query(String),
+    Query {
+        kind: QueryErrorKind,
+        message: String,
+        position: Option<ErrorPosition>,
+    },
 }
 
 impl From<FileErrorCode> for JobError {

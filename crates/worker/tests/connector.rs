@@ -7,13 +7,19 @@ mod support;
 
 use std::{sync::Arc, time::Duration};
 
-use data2dash_protocol::files::{
-    ColumnChoice, ColumnType, FileErrorCode, FileState, FileStatus, ReadOptions, TableChoice,
+use data2dash_protocol::{
+    files::{
+        ColumnChoice, ColumnType, FileErrorCode, FileState, FileStatus, ReadOptions, TableChoice,
+    },
+    sources::ConnectorErrorCode,
 };
 use data2dash_runner::{
     connectors::{
-        Connector, ConnectorContext, PreviewRequest, QueryParam, SecretMap, TableRef,
-        conformance::{ConformanceFixture, run_conformance_suite},
+        CollectSink, Connector, ConnectorContext, DEFAULT_QUERY_TIMEOUT, PageCursor,
+        PreviewRequest, QueryParam, QueryRequest, ResultLimits, SecretMap, TableRef,
+        conformance::{
+            ConformanceFixture, assert_query_error_never_leaks_row_value, run_conformance_suite,
+        },
         file,
     },
     files::{Files, Kind},
@@ -177,6 +183,20 @@ async fn file_connectors_pass_the_shared_suite() {
         };
         run_conformance_suite(runner.connector(kind).as_ref(), &fixture).await;
     }
+
+    let bad_csv = b"note\nSECRET-VALUE-123\n";
+    let secret_file = runner.imported(project_id, "secret.csv", bad_csv).await;
+    let secret_cfg = json!({ "file_id": secret_file });
+    let secret_secrets = SecretMap::empty();
+    let project = runner.dir(project_id);
+    assert_query_error_never_leaks_row_value(
+        runner.connector("csv").as_ref(),
+        &context(&secret_cfg, &secret_secrets, &project),
+        "SELECT CAST(note AS BIGINT) FROM secret",
+        ConnectorErrorCode::ValueError,
+        "SECRET-VALUE-123",
+    )
+    .await;
 }
 
 fn context<'a>(
@@ -208,7 +228,10 @@ async fn first_column(runner: &Runner, project_id: Uuid, file: Uuid) -> Vec<Valu
         .preview_page(&context(&config, &secrets, &project), &request)
         .await
         .unwrap();
-    page.rows.iter().map(|row| row[0].to_wire_json()).collect()
+    page.all_json_rows()
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect()
 }
 
 /// The choice of the first column of the orders.
@@ -329,4 +352,745 @@ async fn only_a_ready_file_of_the_project_and_of_the_right_kind_makes_a_source()
         .unwrap();
     runner.files.clean_up(u64::MAX);
     csv.check_project(&config, Some(&project), None).unwrap();
+}
+
+#[tokio::test]
+async fn duckdb_types_follow_exact_json_table() {
+    let runner = Runner::new();
+    let project_id = Uuid::now_v7();
+    let file = runner.imported(project_id, "orders.csv", ORDERS).await;
+    let project = runner.dir(project_id);
+    let config = json!({ "file_id": file });
+    let secrets = SecretMap::empty();
+    let csv = runner.connector("csv");
+    let ctx = context(&config, &secrets, &project);
+
+    let mut sink = CollectSink::new(ResultLimits::default());
+    csv.query(
+        &ctx,
+        &QueryRequest {
+            sql: "SELECT
+                TIMESTAMPTZ '2026-01-31 13:05:00+07' AS tz,
+                'infinity'::DATE AS inf_d,
+                '-infinity'::DATE AS ninf_d,
+                '290000-01-01'::DATE AS far_d,
+                '24:00:00'::TIME AS t24,
+                '\\xDE\\xAD'::BLOB AS raw_b,
+                [1, 2, NULL] AS arr_int,
+                ['a, b', 'c'] AS arr_txt,
+                {'a': 1, 'b': 'x\"y'} AS st,
+                TIMESTAMP '2026-01-31 13:05:00.5' AS ts_half,
+                '12:00:00+05:30'::TIMETZ AS ttz,
+                '10101'::BIT AS bits,
+                CAST('NaN' AS DOUBLE) AS nan_v,
+                0.1::FLOAT AS flt4
+            FROM orders LIMIT 1"
+                .to_owned(),
+            params: Vec::new(),
+            timeout: DEFAULT_QUERY_TIMEOUT,
+        },
+        &mut sink,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(sink.rows.len(), 1);
+    let col_names: Vec<&str> = sink.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        col_names,
+        vec![
+            "tz", "inf_d", "ninf_d", "far_d", "t24", "raw_b", "arr_int", "arr_txt", "st",
+            "ts_half", "ttz", "bits", "nan_v", "flt4",
+        ],
+        "every column must keep its real name when another column is cast"
+    );
+    let json_cells = sink.row_json_values(0);
+    assert_eq!(json_cells[0], json!("2026-01-31T06:05:00Z"), "TIMESTAMPTZ");
+    assert_eq!(json_cells[1], json!("infinity"), "infinity DATE");
+    assert_eq!(json_cells[2], json!("-infinity"), "-infinity DATE");
+    assert_eq!(json_cells[3], json!("290000-01-01"), "year 290000 DATE");
+    assert_eq!(json_cells[4], json!("24:00:00"), "24:00:00 TIME");
+    assert_eq!(json_cells[5], json!("3q0="), "BLOB base64");
+    assert_eq!(json_cells[6], json!(["1", "2", null]), "list int with null");
+    assert_eq!(json_cells[7], json!(["a, b", "c"]), "list text with comma");
+    let parsed_struct: Value = serde_json::from_str(json_cells[8].as_str().unwrap()).unwrap();
+    assert_eq!(parsed_struct, json!({ "a": 1, "b": "x\"y" }), "STRUCT json");
+    assert_eq!(
+        json_cells[9],
+        json!("2026-01-31T13:05:00.5"),
+        "TIMESTAMP no trailing zeros"
+    );
+    assert_eq!(
+        json_cells[10],
+        json!("12:00:00+05:30"),
+        "TIMETZ preserves zone"
+    );
+    assert_eq!(json_cells[11], json!("10101"), "BIT as text");
+    assert_eq!(json_cells[12], json!("NaN"), "NaN float");
+    assert_eq!(json_cells[13], json!(0.1), "FLOAT4 0.1");
+}
+
+#[tokio::test]
+async fn duckdb_query_preserves_duplicate_quoted_and_empty_column_names() {
+    let runner = Runner::new();
+    let project_id = Uuid::now_v7();
+    let shifts = b"name,start,stop\nAn,2026-01-31 08:00:00,2026-01-31 16:30:00\n";
+    let file = runner.imported(project_id, "shifts.csv", shifts).await;
+    let project = runner.dir(project_id);
+    let config = json!({ "file_id": file });
+    let secrets = SecretMap::empty();
+    let csv = runner.connector("csv");
+    let ctx = context(&config, &secrets, &project);
+
+    let cases: &[(&str, Vec<QueryParam>, Vec<&str>)] = &[
+        (
+            "SELECT name, stop - start AS duration FROM shifts",
+            Vec::new(),
+            vec!["name", "duration"],
+        ),
+        (
+            "SELECT name AS dup, name AS dup, stop - start AS duration FROM shifts",
+            Vec::new(),
+            vec!["dup", "dup", "duration"],
+        ),
+        (
+            "SELECT name AS dup, name AS dup, stop - start AS duration FROM shifts WHERE name = ?",
+            vec![QueryParam::Text("An".to_owned())],
+            vec!["dup", "dup", "duration"],
+        ),
+        (
+            "SELECT name AS \"a\"\"b\", stop - start AS \"c\"\"d\" FROM shifts",
+            Vec::new(),
+            vec!["a\"b", "c\"d"],
+        ),
+        (
+            "SELECT name AS \"a'b\", stop - start AS \" \" FROM shifts",
+            Vec::new(),
+            vec!["a'b", " "],
+        ),
+        (
+            "WITH s AS (SELECT name, stop - start AS duration FROM shifts) SELECT name, name, duration FROM s",
+            Vec::new(),
+            vec!["name", "name", "duration"],
+        ),
+    ];
+
+    for (sql, params, expected_names) in cases {
+        let mut sink = CollectSink::new(ResultLimits::default());
+        csv.query(
+            &ctx,
+            &QueryRequest {
+                sql: (*sql).to_owned(),
+                params: params.clone(),
+                timeout: DEFAULT_QUERY_TIMEOUT,
+            },
+            &mut sink,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("query failed for `{sql}`: {err:?}"));
+        let got: Vec<&str> = sink.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(got, *expected_names, "column names mismatch for `{sql}`");
+        assert_eq!(sink.rows.len(), 1, "row count mismatch for `{sql}`");
+    }
+}
+
+#[tokio::test]
+async fn parquet_preview_and_query_use_one_exact_type_path() {
+    let runner = Runner::new();
+    let project_id = Uuid::now_v7();
+    let folder = Folder::new();
+    let pq_path = folder.path().join("types.parquet");
+    duckdb::Connection::open_in_memory()
+        .unwrap()
+        .execute_batch(&format!(
+            "SET TimeZone = 'UTC';
+             COPY (
+                 SELECT
+                     'infinity'::DATE AS inf_d,
+                     '-infinity'::DATE AS ninf_d,
+                     '290000-01-01'::DATE AS far_d,
+                     'infinity'::TIMESTAMP AS inf_ts,
+                     '290000-01-01 13:05:00.5'::TIMESTAMP AS far_ts,
+                     '24:00:00'::TIME AS t24,
+                     '\\xDE\\xAD'::BLOB AS raw_b,
+                     ['a, b', 'c'] AS arr_txt,
+                     [1, 2, NULL] AS arr_int,
+                     {{'z': 1, 'a': 'x\"y'}} AS st_ord,
+                     TIMESTAMPTZ '2026-01-31 13:05:00+07' AS tz,
+                     INTERVAL '1 day' AS iv,
+                     [INTERVAL '1 day', NULL] AS arr_iv,
+                     {{'a': INTERVAL '1 day'}} AS st_iv,
+                     1234567890123456789012345678.1234567890::DECIMAL(38, 10) AS dec38,
+                     MAP {{'k1': INTERVAL '1 day', 'k2': NULL}} AS mp_iv,
+                     UUID '01900000-0000-7000-8000-000000000042' AS uid
+             ) TO '{}' (FORMAT parquet)",
+            pq_path.display()
+        ))
+        .unwrap();
+    let bytes = std::fs::read(&pq_path).unwrap();
+    let file = runner.imported(project_id, "types.parquet", &bytes).await;
+    let project = runner.dir(project_id);
+    let config = json!({ "file_id": file });
+    let secrets = SecretMap::empty();
+    let pq = runner.connector("parquet");
+    let ctx = context(&config, &secrets, &project);
+
+    let mut sink = CollectSink::new(ResultLimits::default());
+    pq.query(
+        &ctx,
+        &QueryRequest {
+            sql: "SELECT * FROM types".to_owned(),
+            params: Vec::new(),
+            timeout: DEFAULT_QUERY_TIMEOUT,
+        },
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sink.rows.len(), 1);
+    let query_json = sink.row_json_values(0);
+
+    let page = pq
+        .preview_page(
+            &ctx,
+            &PreviewRequest {
+                table: table("types"),
+                page_size: 10,
+                cursor: None,
+                sort: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.rows.len(), 1);
+    let preview_json = page.row_json_values(0);
+
+    let expected = vec![
+        json!("infinity"),
+        json!("-infinity"),
+        json!("290000-01-01"),
+        json!("infinity"),
+        json!("290000-01-01T13:05:00.5"),
+        json!("24:00:00"),
+        json!("3q0="),
+        json!(["a, b", "c"]),
+        json!(["1", "2", null]),
+        json!(r#"{"z":1,"a":"x\"y"}"#),
+        json!("2026-01-31T06:05:00Z"),
+        json!("1 day"),
+        json!(["1 day", null]),
+        json!(r#"{"a":"1 day"}"#),
+        json!("1234567890123456789012345678.1234567890"),
+        json!(r#"{"k1":"1 day","k2":null}"#),
+        json!("01900000-0000-7000-8000-000000000042"),
+    ];
+    assert_eq!(query_json, expected, "query output mismatch");
+    assert_eq!(preview_json, expected, "preview output mismatch");
+    assert_eq!(
+        sink.columns[12].canonical_type,
+        data2dash_protocol::sources::CanonicalType::Array
+    );
+    assert_eq!(
+        page.columns[12].canonical_type,
+        data2dash_protocol::sources::CanonicalType::Array
+    );
+}
+
+#[tokio::test]
+async fn duckdb_nested_rare_types_structs_maps_lists_unions_and_enums() {
+    let runner = Runner::new();
+    let project_id = Uuid::now_v7();
+    let file = runner.imported(project_id, "orders.csv", ORDERS).await;
+    let project = runner.dir(project_id);
+    let config = json!({ "file_id": file });
+    let secrets = SecretMap::empty();
+    let csv = runner.connector("csv");
+    let ctx = context(&config, &secrets, &project);
+
+    let mut sink = CollectSink::new(ResultLimits::default());
+    csv.query(
+        &ctx,
+        &QueryRequest {
+            sql: "SELECT
+                [INTERVAL '1 day', NULL] AS arr_iv,
+                {'z': 1, 'a': 2} AS st_ord,
+                {'a': INTERVAL '1 day'} AS st_iv,
+                {'a': '12:00:00+05:30'::TIMETZ} AS st_ttz,
+                {'a': '10101'::BIT} AS st_bit,
+                340282366920938463463374607431768211455::UHUGEINT AS max_u128,
+                {'u': 340282366920938463463374607431768211455::UHUGEINT} AS st_u128,
+                '-170141183460469231731687303715884105728'::HUGEINT AS min_i128,
+                MAP {'k1': INTERVAL '1 day', 'k2': NULL} AS mp_iv,
+                MAP {1: '12:00:00+05:30'::TIMETZ} AS mp_ttz,
+                CAST(INTERVAL '1 day' AS UNION(iv INTERVAL, s VARCHAR)) AS u_iv,
+                [CAST(1 AS UNION(a INT, b VARCHAR)), CAST('hi' AS UNION(a INT, b VARCHAR)), NULL] AS arr_u,
+                {'u': CAST(42 AS UNION(a INT, b VARCHAR))} AS st_u,
+                CAST('active' AS ENUM('active', 'paused')) AS en,
+                [CAST('active' AS ENUM('active', 'paused')), NULL] AS arr_en,
+                {'e': CAST('paused' AS ENUM('active', 'paused'))} AS st_en,
+                [INTERVAL '1 day', INTERVAL '2 days']::INTERVAL[2] AS fixed_iv,
+                NULL::INTERVAL[] AS null_arr,
+                NULL::STRUCT(a INTERVAL) AS null_st,
+                NULL::MAP(VARCHAR, INTERVAL) AS null_mp
+            FROM orders LIMIT 1"
+                .to_owned(),
+            params: Vec::new(),
+            timeout: DEFAULT_QUERY_TIMEOUT,
+        },
+        &mut sink,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(sink.rows.len(), 1);
+    let cells = sink.row_json_values(0);
+    assert_eq!(cells[0], json!(["1 day", null]));
+    assert_eq!(
+        sink.columns[0].canonical_type,
+        data2dash_protocol::sources::CanonicalType::Array
+    );
+    assert_eq!(cells[1], json!(r#"{"z":1,"a":2}"#));
+    assert_eq!(cells[2], json!(r#"{"a":"1 day"}"#));
+    assert_eq!(cells[3], json!(r#"{"a":"12:00:00+05:30"}"#));
+    assert_eq!(cells[4], json!(r#"{"a":"10101"}"#));
+    assert_eq!(cells[5], json!("340282366920938463463374607431768211455"));
+    assert_eq!(
+        cells[6],
+        json!(r#"{"u":"340282366920938463463374607431768211455"}"#)
+    );
+    assert_eq!(cells[7], json!("-170141183460469231731687303715884105728"));
+    assert_eq!(cells[8], json!(r#"{"k1":"1 day","k2":null}"#));
+    assert_eq!(cells[9], json!(r#"{"1":"12:00:00+05:30"}"#));
+    assert_eq!(cells[10], json!("1 day"));
+    assert_eq!(cells[11], json!(["1", "hi", null]));
+    assert_eq!(cells[12], json!(r#"{"u":"42"}"#));
+    assert_eq!(cells[13], json!("active"));
+    assert_eq!(
+        sink.columns[13].canonical_type,
+        data2dash_protocol::sources::CanonicalType::Text
+    );
+    assert_eq!(cells[14], json!(["active", null]));
+    assert_eq!(cells[15], json!(r#"{"e":"paused"}"#));
+    assert_eq!(cells[16], json!(["1 day", "2 days"]));
+    assert_eq!(cells[17], json!(null));
+    assert_eq!(cells[18], json!(null));
+    assert_eq!(cells[19], json!(null));
+
+    // Deeply nested structures past the nesting cap return Unsupported (never RowTooLarge or null)
+    // in both query and preview_page.
+    let folder = Folder::new();
+    let deep_pq_path = folder.path().join("deep.parquet");
+    let mut deep_expr = "1".to_owned();
+    for _ in 0..35 {
+        deep_expr = format!("[{deep_expr}]");
+    }
+    duckdb::Connection::open_in_memory()
+        .unwrap()
+        .execute_batch(&format!(
+            "COPY (SELECT {deep_expr} AS deep) TO '{}' (FORMAT parquet)",
+            deep_pq_path.display()
+        ))
+        .unwrap();
+    let deep_bytes = std::fs::read(&deep_pq_path).unwrap();
+    let deep_file = runner
+        .imported(project_id, "deep.parquet", &deep_bytes)
+        .await;
+    let deep_cfg = json!({ "file_id": deep_file });
+    let deep_ctx = context(&deep_cfg, &secrets, &project);
+    let pq = runner.connector("parquet");
+
+    let mut deep_sink = CollectSink::new(ResultLimits::default());
+    let err = pq
+        .query(
+            &deep_ctx,
+            &QueryRequest {
+                sql: "SELECT deep FROM deep".to_owned(),
+                params: Vec::new(),
+                timeout: DEFAULT_QUERY_TIMEOUT,
+            },
+            &mut deep_sink,
+        )
+        .await
+        .expect_err("over-nested type must fail cleanly in query");
+    assert_eq!(err.code, ConnectorErrorCode::Unsupported, "{err:?}");
+
+    let preview_err = pq
+        .preview_page(
+            &deep_ctx,
+            &PreviewRequest {
+                table: table("deep"),
+                page_size: 10,
+                cursor: None,
+                sort: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("over-nested type must fail cleanly in preview");
+    assert_eq!(
+        preview_err.code,
+        ConnectorErrorCode::Unsupported,
+        "{preview_err:?}"
+    );
+
+    // TIMESTAMPTZ before Christ ends with `Z BC`, matching PostgreSQL.
+    let mut bc_sink = CollectSink::new(ResultLimits::default());
+    csv.query(
+        &ctx,
+        &QueryRequest {
+            sql: "SELECT '0044-03-15 (BC) 12:00:00+00'::TIMESTAMPTZ AS bc_tz, '0044-03-15 (BC) 12:00:00'::TIMESTAMP AS bc_ts FROM orders LIMIT 1".to_owned(),
+            params: Vec::new(),
+            timeout: DEFAULT_QUERY_TIMEOUT,
+        },
+        &mut bc_sink,
+    )
+    .await
+    .unwrap();
+    let bc_cells = bc_sink.row_json_values(0);
+    assert_eq!(bc_cells[0], json!("0044-03-15T12:00:00Z BC"));
+    assert_eq!(bc_cells[1], json!("0044-03-15T12:00:00 BC"));
+
+    // VARIANT returns Unsupported (never SyntaxError "the query failed").
+    let mut var_sink = CollectSink::new(ResultLimits::default());
+    let var_err = csv
+        .query(
+            &ctx,
+            &QueryRequest {
+                sql: "SELECT CAST(1 AS VARIANT) AS v FROM orders LIMIT 1".to_owned(),
+                params: Vec::new(),
+                timeout: DEFAULT_QUERY_TIMEOUT,
+            },
+            &mut var_sink,
+        )
+        .await
+        .expect_err("VARIANT column must return Unsupported");
+    assert_eq!(var_err.code, ConnectorErrorCode::Unsupported, "{var_err:?}");
+}
+
+fn read_vm_hwm_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn duckdb_large_lists_structs_maps_nulls_and_empty_texts_stay_bounded() {
+    if let Ok(mode) = std::env::var("D2D_DUCKDB_MEM_SUBPROCESS") {
+        let runner = Runner::new();
+        let project_id = Uuid::now_v7();
+        let file = runner.imported(project_id, "orders.csv", ORDERS).await;
+        let project = runner.dir(project_id);
+        let config = json!({ "file_id": file });
+        let secrets = SecretMap::empty();
+        let csv = runner.connector("csv");
+        let ctx = context(&config, &secrets, &project);
+
+        let long_key = "k".repeat(4096);
+        let sql = match mode.as_str() {
+            "list_singleton_5m" => "SELECT list([1]) FROM range(5000000)".to_owned(),
+            "list_char_7m" => "SELECT list('a') FROM range(7000000)".to_owned(),
+            "many_empty_texts" => "SELECT list('') FROM range(5000000)".to_owned(),
+            "many_nulls" => "SELECT list(NULL::INT) FROM range(5000000)".to_owned(),
+            "long_struct_keys" => format!("SELECT list({{'{long_key}': 1}}) FROM range(3000)"),
+            "huge_map" => {
+                "SELECT map(list(range), list(repeat('a', 10))) FROM range(1500000)".to_owned()
+            }
+            other => panic!("unknown DuckDB memory mode: {other}"),
+        };
+
+        let start_kib = read_vm_hwm_kib();
+        let mut sink = CollectSink::new(ResultLimits::default());
+        let err = csv
+            .query(
+                &ctx,
+                &QueryRequest {
+                    sql,
+                    params: Vec::new(),
+                    timeout: DEFAULT_QUERY_TIMEOUT,
+                },
+                &mut sink,
+            )
+            .await
+            .expect_err(&format!("{mode} must fail with RowTooLarge"));
+        let peak_kib = read_vm_hwm_kib();
+        let delta_kib = peak_kib.saturating_sub(start_kib);
+        println!(
+            "duckdb_mem[{mode}]: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB err={:?}",
+            start_kib as f64 / 1024.0,
+            peak_kib as f64 / 1024.0,
+            delta_kib as f64 / 1024.0,
+            err.code
+        );
+        assert_eq!(err.code, ConnectorErrorCode::RowTooLarge, "{mode}: {err:?}");
+        assert!(
+            delta_kib < 100 * 1024,
+            "{mode}: runner delta exceeded 100 MiB: {delta_kib} KiB"
+        );
+        return;
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    for mode in [
+        "list_singleton_5m",
+        "list_char_7m",
+        "many_empty_texts",
+        "many_nulls",
+        "long_struct_keys",
+        "huge_map",
+    ] {
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "duckdb_large_lists_structs_maps_nulls_and_empty_texts_stay_bounded",
+                "--nocapture",
+            ])
+            .env("D2D_DUCKDB_MEM_SUBPROCESS", mode)
+            .output()
+            .expect("spawn DuckDB memory subprocess");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        print!("{stdout}");
+        assert!(
+            out.status.success(),
+            "DuckDB subprocess {mode} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn parquet_preview_oversized_row_reports_row_too_large_never_empty_or_eof() {
+    let runner = Runner::new();
+    let project_id = Uuid::now_v7();
+    let folder = Folder::new();
+    let pq = runner.connector("parquet");
+    let secrets = SecretMap::empty();
+
+    // Case 1: 3 rows where row 2 is 9 MiB (fits in the shared 10 MiB RowBudget, unlike the old 8 MiB PAGE_BYTES).
+    let path_9m = folder.path().join("nine_mb.parquet");
+    duckdb::Connection::open_in_memory()
+        .unwrap()
+        .execute_batch(&format!(
+            "COPY (
+                SELECT 1 AS id, 'a' AS body
+                UNION ALL SELECT 2 AS id, repeat('x', 9437184) AS body
+                UNION ALL SELECT 3 AS id, 'c' AS body
+             ) TO '{}' (FORMAT parquet)",
+            path_9m.display()
+        ))
+        .unwrap();
+    let file_9m = runner
+        .imported(
+            project_id,
+            "nine_mb.parquet",
+            &std::fs::read(&path_9m).unwrap(),
+        )
+        .await;
+    let project = runner.dir(project_id);
+    let cfg_9m = json!({ "file_id": file_9m });
+    let ctx_9m = context(&cfg_9m, &secrets, &project);
+    let page_9m = pq
+        .preview_page(
+            &ctx_9m,
+            &PreviewRequest {
+                table: table("nine_mb"),
+                page_size: 10,
+                cursor: None,
+                sort: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        page_9m.rows.len(),
+        3,
+        "9 MiB row must fit in 10 MiB RowBudget"
+    );
+    assert_eq!(page_9m.next_cursor, None);
+
+    // Case 2: 3 rows where row 2 is 11 MiB (exceeds 10 MiB RowBudget).
+    let path_11m = folder.path().join("eleven_mb.parquet");
+    duckdb::Connection::open_in_memory()
+        .unwrap()
+        .execute_batch(&format!(
+            "COPY (
+                SELECT 1 AS id, 'a' AS body
+                UNION ALL SELECT 2 AS id, repeat('x', 11534336) AS body
+                UNION ALL SELECT 3 AS id, 'c' AS body
+             ) TO '{}' (FORMAT parquet)",
+            path_11m.display()
+        ))
+        .unwrap();
+    let file_11m = runner
+        .imported(
+            project_id,
+            "eleven_mb.parquet",
+            &std::fs::read(&path_11m).unwrap(),
+        )
+        .await;
+    let cfg_11m = json!({ "file_id": file_11m });
+    let ctx_11m = context(&cfg_11m, &secrets, &project);
+
+    let page1 = pq
+        .preview_page(
+            &ctx_11m,
+            &PreviewRequest {
+                table: table("eleven_mb"),
+                page_size: 10,
+                cursor: None,
+                sort: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page1.rows.len(), 1);
+    assert_eq!(page1.next_cursor, Some(PageCursor::Offset(1)));
+
+    let err_page2 = pq
+        .preview_page(
+            &ctx_11m,
+            &PreviewRequest {
+                table: table("eleven_mb"),
+                page_size: 10,
+                cursor: page1.next_cursor,
+                sort: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("page starting on an 11 MiB row must fail with RowTooLarge, never look empty");
+    assert_eq!(
+        err_page2.code,
+        ConnectorErrorCode::RowTooLarge,
+        "{err_page2:?}"
+    );
+
+    // Case 3: first row is 11 MiB -> must return RowTooLarge, never look like an empty file.
+    let path_first = folder.path().join("first_11m.parquet");
+    duckdb::Connection::open_in_memory()
+        .unwrap()
+        .execute_batch(&format!(
+            "COPY (SELECT 1 AS id, repeat('x', 11534336) AS body) TO '{}' (FORMAT parquet)",
+            path_first.display()
+        ))
+        .unwrap();
+    let file_first = runner
+        .imported(
+            project_id,
+            "first_11m.parquet",
+            &std::fs::read(&path_first).unwrap(),
+        )
+        .await;
+    let cfg_first = json!({ "file_id": file_first });
+    let ctx_first = context(&cfg_first, &secrets, &project);
+    let err_first = pq
+        .preview_page(
+            &ctx_first,
+            &PreviewRequest {
+                table: table("first_11m"),
+                page_size: 10,
+                cursor: None,
+                sort: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("first row > 10 MiB must return RowTooLarge");
+    assert_eq!(
+        err_first.code,
+        ConnectorErrorCode::RowTooLarge,
+        "{err_first:?}"
+    );
+}
+
+#[tokio::test]
+async fn parquet_preview_nested_lists_stay_bounded_without_cell_trees() {
+    if let (Ok(mode), Ok(pq_path)) = (
+        std::env::var("D2D_PARQUET_PREVIEW_MEM_SUBPROCESS"),
+        std::env::var("D2D_PARQUET_PREVIEW_MEM_PATH"),
+    ) {
+        let runner = Runner::new();
+        let project_id = Uuid::now_v7();
+        let bytes = std::fs::read(&pq_path).unwrap();
+        let file = runner.imported(project_id, "nested.parquet", &bytes).await;
+        let project = runner.dir(project_id);
+        let config = json!({ "file_id": file });
+        let secrets = SecretMap::empty();
+        let pq = runner.connector("parquet");
+        let ctx = context(&config, &secrets, &project);
+
+        let start_kib = read_vm_hwm_kib();
+        let page = pq
+            .preview_page(
+                &ctx,
+                &PreviewRequest {
+                    table: table("nested"),
+                    page_size: 10,
+                    cursor: None,
+                    sort: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let peak_kib = read_vm_hwm_kib();
+        let delta_kib = peak_kib.saturating_sub(start_kib);
+        println!(
+            "parquet_preview_mem[{mode}]: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB rows={}",
+            start_kib as f64 / 1024.0,
+            peak_kib as f64 / 1024.0,
+            delta_kib as f64 / 1024.0,
+            page.rows.len(),
+        );
+        assert_eq!(page.rows.len(), 1);
+        assert!(
+            delta_kib < 60 * 1024,
+            "{mode}: runner delta exceeded 60 MiB: {delta_kib} KiB"
+        );
+        return;
+    }
+
+    let folder = Folder::new();
+    let exe = std::env::current_exe().unwrap();
+    for (mode, sql) in [
+        (
+            "nested_7d_400k",
+            "SELECT list([[[[[[[1]]]]]]]) AS v FROM range(400000)",
+        ),
+        (
+            "singleton_1_3m",
+            "SELECT list([1]) AS v FROM range(1300000)",
+        ),
+        (
+            "triple_450k",
+            "SELECT list([[1,2,3]]) AS v FROM range(450000)",
+        ),
+    ] {
+        let pq_path = folder.path().join(format!("{mode}.parquet"));
+        duckdb::Connection::open_in_memory()
+            .unwrap()
+            .execute_batch(&format!(
+                "COPY ({sql}) TO '{}' (FORMAT parquet)",
+                pq_path.display()
+            ))
+            .unwrap();
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "parquet_preview_nested_lists_stay_bounded_without_cell_trees",
+                "--nocapture",
+            ])
+            .env("D2D_PARQUET_PREVIEW_MEM_SUBPROCESS", mode)
+            .env("D2D_PARQUET_PREVIEW_MEM_PATH", &pq_path)
+            .output()
+            .expect("spawn parquet preview memory subprocess");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        print!("{stdout}");
+        assert!(
+            out.status.success(),
+            "parquet preview subprocess {mode} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
 }

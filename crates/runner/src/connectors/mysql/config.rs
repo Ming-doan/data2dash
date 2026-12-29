@@ -15,6 +15,7 @@ use crate::connectors::ConnectorError;
 pub const DEFAULT_PORT: u16 = 3306;
 pub const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 30;
 pub const MAX_QUERY_TIMEOUT_SECS: u64 = 300;
+pub const MAX_MYSQL_PACKET_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TlsMode {
@@ -556,7 +557,8 @@ impl MysqlConfig {
             .db_name(self.database.clone())
             .prefer_socket(false)
             .tcp_nodelay(true)
-            .stmt_cache_size(Some(0));
+            .stmt_cache_size(Some(0))
+            .max_allowed_packet(Some(MAX_MYSQL_PACKET_BYTES));
 
         match self.tls_mode {
             TlsMode::Disable => {
