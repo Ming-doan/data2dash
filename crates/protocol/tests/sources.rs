@@ -2,13 +2,14 @@ use data2dash_protocol::{
     Request,
     identity::{Base64, PublicKeys},
     sources::{
-        CanonicalType, CatalogHierarchy, ConnectorCategory, ConnectorDescriptor,
-        ConnectorErrorCode, ConnectorErrorDetail, ConnectorPreset, DeleteSourceSecret,
-        DeleteSourceSecretAnswer, DiscoverProgress, DiscoverSource, DiscoverSummary,
-        DiscoveredColumn, DiscoveredForeignKey, DiscoveredTable, ErrorPosition, FieldGroup,
-        FieldKind, FieldSpec, FieldValidation, ListConnectors, PutSourceSecret,
-        PutSourceSecretAnswer, SealedSecret, SelectOption, SourceWarning, SqlDialect, TableKind,
-        TestSource, TestSourceAnswer, WarningCode, WarningSeverity, secret_aad,
+        CanonicalType, CatalogHierarchy, CheckSourceConfig, CheckSourceConfigAnswer,
+        ConnectorCategory, ConnectorDescriptor, ConnectorErrorCode, ConnectorErrorDetail,
+        ConnectorPreset, DeleteSourceSecret, DeleteSourceSecretAnswer, DiscoverProgress,
+        DiscoverSource, DiscoverSummary, DiscoveredColumn, DiscoveredForeignKey, DiscoveredTable,
+        ErrorPosition, FieldGroup, FieldKind, FieldSpec, FieldValidation, ListConnectors,
+        PutSourceSecret, PutSourceSecretAnswer, SealedSecret, SelectOption, SourceWarning,
+        SqlDialect, TableKind, TestSource, TestSourceAnswer, WarningCode, WarningSeverity,
+        secret_aad,
     },
 };
 use ed25519_dalek::SigningKey;
@@ -36,6 +37,7 @@ fn sealed_secret_debug_never_leaks_enc_or_ciphertext() {
         project_id: Uuid::nil(),
         source_id: Uuid::nil(),
         kind: "postgres".to_owned(),
+        config: json!({ "host": "db.example.com" }),
         sealed_secret: sealed.clone(),
     };
     let req_debug = format!("{req:?}");
@@ -107,6 +109,7 @@ fn all_protocol_messages_round_trip_json() {
                 group: FieldGroup::Authentication,
                 required: false,
                 secret: true,
+                destination: false,
                 default_value: None,
                 validation: Some(FieldValidation {
                     min: None,
@@ -125,6 +128,7 @@ fn all_protocol_messages_round_trip_json() {
                 group: FieldGroup::Tls,
                 required: true,
                 secret: false,
+                destination: true,
                 default_value: Some(json!("require")),
                 validation: None,
                 options: vec![SelectOption {
@@ -146,6 +150,17 @@ fn all_protocol_messages_round_trip_json() {
         enc: Base64([7; 32]),
         ciphertext: "AQID".to_owned(),
     };
+    let check_req = CheckSourceConfig {
+        project_id: Uuid::now_v7(),
+        source_id: Some(Uuid::now_v7()),
+        kind: "postgres".to_owned(),
+        config: json!({ "host": "db.example.com" }),
+    };
+    assert_eq!(CheckSourceConfig::KIND, "sources.check_config");
+    assert_eq!(check_req.idempotency_key(), None);
+    round_trip(&check_req);
+    round_trip(&CheckSourceConfigAnswer {});
+
     let test_req = TestSource {
         project_id: Uuid::now_v7(),
         source_id: Some(Uuid::now_v7()),
@@ -182,6 +197,7 @@ fn all_protocol_messages_round_trip_json() {
         project_id: Uuid::now_v7(),
         source_id: Uuid::now_v7(),
         kind: "postgres".to_owned(),
+        config: json!({ "host": "db.example.com" }),
         sealed_secret: sealed,
     };
     assert_eq!(PutSourceSecret::KIND, "sources.put_secret");

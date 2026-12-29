@@ -170,6 +170,9 @@ pub struct FieldSpec {
     pub group: FieldGroup,
     pub required: bool,
     pub secret: bool,
+    /// Whether the value decides where the secrets go, such as host, port and TLS settings. The
+    /// runner uses a secret only with the values that were sealed together with it.
+    pub destination: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_value: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -246,6 +249,8 @@ pub enum ConnectorErrorCode {
     Cancelled,
     CorruptedFile,
     PathNotAllowed,
+    InvalidCatalog,
+    CatalogTooLarge,
     Unsupported,
     Internal,
 }
@@ -269,6 +274,8 @@ impl ConnectorErrorCode {
             Self::Cancelled => "cancelled",
             Self::CorruptedFile => "corrupted_file",
             Self::PathNotAllowed => "path_not_allowed",
+            Self::InvalidCatalog => "invalid_catalog",
+            Self::CatalogTooLarge => "catalog_too_large",
             Self::Unsupported => "unsupported",
             Self::Internal => "internal",
         }
@@ -411,6 +418,31 @@ impl Request for ListConnectors {
     }
 }
 
+/// Asks whether a source may have these settings, before the server stores them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckSourceConfig {
+    pub project_id: Uuid,
+    /// A source that keeps its stored secret. The answer is an error when the secret may not be
+    /// used with these settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<Uuid>,
+    pub kind: String,
+    pub config: Value,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckSourceConfigAnswer {}
+
+impl Request for CheckSourceConfig {
+    const KIND: &'static str = "sources.check_config";
+    type Event = Never;
+    type Answer = CheckSourceConfigAnswer;
+
+    fn idempotency_key(&self) -> Option<Uuid> {
+        None
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestSource {
     pub project_id: Uuid,
@@ -451,6 +483,8 @@ pub struct PutSourceSecret {
     pub project_id: Uuid,
     pub source_id: Uuid,
     pub kind: String,
+    /// The settings that the secret is for.
+    pub config: Value,
     pub sealed_secret: SealedSecret,
 }
 

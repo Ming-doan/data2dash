@@ -81,6 +81,15 @@ async function makeTestRunner(): Promise<{
   }
 }
 
+const FIELDS = [
+  { key: 'host', destination: true },
+  { key: 'port', destination: true },
+  { key: 'tls_mode', destination: true },
+  { key: 'user', destination: false },
+  { key: 'password', destination: false },
+]
+const CONFIG = { host: 'db.example.com', port: 5432, tls_mode: undefined, user: 'reader' }
+
 describe('sources crypto (Ed25519 verification, fingerprint, HPKE)', () => {
   it('matches the exact fixed vector from crates/protocol/tests/identity.rs', async () => {
     const ed = await ed25519FromSeed(new Uint8Array(32).fill(1))
@@ -103,6 +112,8 @@ describe('sources crypto (Ed25519 verification, fingerprint, HPKE)', () => {
         keys: { ...publicBundle, sealing_key: encodeBase64(new Uint8Array(32).fill(9)) },
         projectId: '01900000-0000-7000-8000-000000000001',
         kind: 'postgres',
+        fields: FIELDS,
+        config: CONFIG,
         secrets: { password: 'secret' },
       }),
     ).rejects.toMatchObject({ code: 'invalid_signature' })
@@ -141,6 +152,8 @@ describe('sources crypto (Ed25519 verification, fingerprint, HPKE)', () => {
         },
         projectId: '01900000-0000-7000-8000-000000000001',
         kind: 'postgres',
+        fields: FIELDS,
+        config: CONFIG,
         secrets: { password: 'secret' },
       }),
     ).rejects.toMatchObject({ code: 'weak_key' })
@@ -155,6 +168,8 @@ describe('sources crypto (Ed25519 verification, fingerprint, HPKE)', () => {
       keys: runner.publicBundle,
       projectId,
       kind,
+      fields: FIELDS,
+      config: CONFIG,
       secrets: { password: 'correct-horse-battery-staple' },
     })
     expect(envelope.version).toBe(1)
@@ -191,7 +206,8 @@ describe('sources crypto (Ed25519 verification, fingerprint, HPKE)', () => {
       aad.buffer as ArrayBuffer,
     )
     expect(JSON.parse(new TextDecoder().decode(pt))).toEqual({
-      password: 'correct-horse-battery-staple',
+      secrets: { password: 'correct-horse-battery-staple' },
+      destination: { host: 'db.example.com', port: 5432 },
     })
 
     // Wrong projectId in AAD fails decryption
@@ -241,6 +257,8 @@ describe('sources crypto (Ed25519 verification, fingerprint, HPKE)', () => {
       keys,
       projectId: '01900000-0000-7000-8000-000000000001',
       kind: 'memory',
+      fields: FIELDS,
+      config: CONFIG,
       secrets: { password: 'interop-password-18' },
     })
 
@@ -270,6 +288,9 @@ describe('sources crypto (Ed25519 verification, fingerprint, HPKE)', () => {
       ct.buffer as ArrayBuffer,
       aad.buffer as ArrayBuffer,
     )
-    expect(JSON.parse(new TextDecoder().decode(pt))).toEqual({ password: 'interop-password-18' })
+    expect(JSON.parse(new TextDecoder().decode(pt))).toEqual({
+      secrets: { password: 'interop-password-18' },
+      destination: { host: 'db.example.com', port: 5432 },
+    })
   })
 })

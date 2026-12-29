@@ -218,6 +218,9 @@ pub struct FieldSpecDto {
     pub group: FieldGroupDto,
     pub required: bool,
     pub secret: bool,
+    /// Whether the value decides where the secrets go. The browser seals these fields together
+    /// with the secrets, and a change needs the secrets again.
+    pub destination: bool,
     pub default_value: Option<Value>,
     pub validation: Option<FieldValidationDto>,
     pub options: Vec<SelectOptionDto>,
@@ -234,6 +237,7 @@ impl From<FieldSpec> for FieldSpecDto {
             group: value.group.into(),
             required: value.required,
             secret: value.secret,
+            destination: value.destination,
             default_value: value.default_value,
             validation: value.validation.map(Into::into),
             options: value.options.into_iter().map(Into::into).collect(),
@@ -367,6 +371,8 @@ pub enum ConnectorErrorCodeDto {
     Cancelled,
     CorruptedFile,
     PathNotAllowed,
+    InvalidCatalog,
+    CatalogTooLarge,
     Unsupported,
     Internal,
 }
@@ -389,6 +395,8 @@ impl From<ConnectorErrorCode> for ConnectorErrorCodeDto {
             ConnectorErrorCode::Cancelled => Self::Cancelled,
             ConnectorErrorCode::CorruptedFile => Self::CorruptedFile,
             ConnectorErrorCode::PathNotAllowed => Self::PathNotAllowed,
+            ConnectorErrorCode::InvalidCatalog => Self::InvalidCatalog,
+            ConnectorErrorCode::CatalogTooLarge => Self::CatalogTooLarge,
             ConnectorErrorCode::Unsupported => Self::Unsupported,
             ConnectorErrorCode::Internal => Self::Internal,
         }

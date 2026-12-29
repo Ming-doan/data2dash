@@ -213,21 +213,6 @@ pub async fn create_source(
     }
 }
 
-pub async fn delete_source_row_only(
-    db: &PgPool,
-    project_id: Uuid,
-    source_id: Uuid,
-) -> Result<(), sqlx::Error> {
-    sqlx::query!(
-        "DELETE FROM sources WHERE id = $1 AND project_id = $2",
-        source_id,
-        project_id
-    )
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
 pub async fn update_source(
     db: &PgPool,
     project_id: Uuid,
@@ -348,6 +333,20 @@ pub async fn mark_discovery_failed(
          WHERE id = $1",
         source_id,
         error_code
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// A discovery lives in the memory of the server, so at a start none can be running.
+pub async fn fail_interrupted_discoveries(db: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query!(
+        "UPDATE sources
+         SET discovery_status = 'failed',
+             discovery_error_code = 'discovery_interrupted',
+             updated_at = now()
+         WHERE discovery_status = 'running'"
     )
     .execute(db)
     .await?;

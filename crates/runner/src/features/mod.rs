@@ -7,14 +7,15 @@ use std::sync::Arc;
 use data2dash_protocol::Handlers;
 
 use crate::{
-    connectors::ConnectorRegistry, identity::Identity, projects::ProjectRegistry,
-    secrets::SecretStore,
+    connectors::{ConnectorRegistry, source_secrets::SourceSecrets},
+    identity::Identity,
+    projects::ProjectRegistry,
 };
 
 #[derive(Clone)]
 pub struct FeatureContext {
     pub identity: Arc<Identity>,
-    pub secrets: Arc<SecretStore>,
+    pub source_secrets: Arc<SourceSecrets>,
     pub projects: Arc<ProjectRegistry>,
     pub connectors: Arc<ConnectorRegistry>,
 }

@@ -85,6 +85,10 @@ export const shellEn = {
     source_config_invalid: 'The source settings are not valid.',
     secret_decryption_failed:
       'The runner could not decrypt the password. Check the runner fingerprint and try again.',
+    source_secret_required: 'Enter the password again. It was saved for other connection settings.',
+    invalid_catalog: 'The runner sent a list of tables that is not valid.',
+    catalog_too_large: 'This source has too many tables or columns.',
+    discovery_interrupted: 'Reading the tables was interrupted. Refresh the source.',
     description_too_long: 'Enter a description with at most 2,000 characters.',
     network_error: 'Could not reach the server.',
     unknown: 'An unexpected error occurred.',

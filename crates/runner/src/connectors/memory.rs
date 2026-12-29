@@ -331,6 +331,23 @@ impl MemoryConnector {
     }
 }
 
+fn field(key: &str, kind: FieldKind, group: FieldGroup) -> FieldSpec {
+    FieldSpec {
+        key: key.to_owned(),
+        label_key: format!("connectors.fields.{key}"),
+        help_key: None,
+        placeholder: None,
+        kind,
+        group,
+        required: false,
+        secret: false,
+        destination: false,
+        default_value: None,
+        validation: None,
+        options: Vec::new(),
+    }
+}
+
 impl Connector for MemoryConnector {
     fn descriptor(&self) -> ConnectorDescriptor {
         ConnectorDescriptor {
@@ -344,31 +361,33 @@ impl Connector for MemoryConnector {
             supports_query: true,
             fields: vec![
                 FieldSpec {
-                    key: "host".to_owned(),
-                    label_key: "connectors.fields.host".to_owned(),
-                    help_key: None,
-                    placeholder: Some("db.example.com".to_owned()),
-                    kind: FieldKind::Text,
-                    group: FieldGroup::Connection,
-                    required: false,
-                    secret: false,
-                    default_value: None,
-                    validation: None,
-                    options: Vec::new(),
+                    destination: true,
+                    ..field("host", FieldKind::Text, FieldGroup::Connection)
                 },
                 FieldSpec {
-                    key: "password".to_owned(),
-                    label_key: "connectors.fields.password".to_owned(),
-                    help_key: None,
-                    placeholder: None,
-                    kind: FieldKind::Password,
-                    group: FieldGroup::Authentication,
-                    required: false,
-                    secret: true,
-                    default_value: None,
-                    validation: None,
-                    options: Vec::new(),
+                    destination: true,
+                    ..field("port", FieldKind::Number, FieldGroup::Connection)
                 },
+                FieldSpec {
+                    destination: true,
+                    ..field("tls_mode", FieldKind::Text, FieldGroup::Tls)
+                },
+                FieldSpec {
+                    secret: true,
+                    ..field("password", FieldKind::Password, FieldGroup::Authentication)
+                },
+                field("expected_password", FieldKind::Text, FieldGroup::Advanced),
+                field(
+                    "emit_write_warning",
+                    FieldKind::Boolean,
+                    FieldGroup::Advanced,
+                ),
+                field("invalid", FieldKind::Boolean, FieldGroup::Advanced),
+                field("schema_version", FieldKind::Number, FieldGroup::Advanced),
+                field("table_count", FieldKind::Number, FieldGroup::Advanced),
+                field("schema_count", FieldKind::Number, FieldGroup::Advanced),
+                field("columns_per_table", FieldKind::Number, FieldGroup::Advanced),
+                field("batch_delay_ms", FieldKind::Number, FieldGroup::Advanced),
             ],
             presets: Vec::new(),
         }

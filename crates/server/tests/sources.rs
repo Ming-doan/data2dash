@@ -13,13 +13,21 @@ use axum::{
 };
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use data2dash_protocol::{
-    identity::{Base64, PublicKeys},
-    sources::secret_aad,
+    Failure, Handlers,
+    identity::{Base64, PairingCode, PublicKeys},
+    sources::{
+        CheckSourceConfig, CheckSourceConfigAnswer, DeleteSourceSecret, DeleteSourceSecretAnswer,
+        DiscoverSource, DiscoverSummary, PutSourceSecret, PutSourceSecretAnswer, secret_aad,
+    },
 };
 use data2dash_runner::{
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
-    connectors::{ConnectorRegistry, memory::MemoryConnector},
+    connectors::{
+        Connector, ConnectorRegistry, SecretMap,
+        memory::MemoryConnector,
+        source_secrets::{SecretBinding, SourceSecrets},
+    },
     credentials::StoredCredentials,
     features::{self, FeatureContext},
     identity::IdentityFiles,
@@ -38,9 +46,12 @@ use runner_support::{
     pairing::{Owner, start},
 };
 use rustls::RootCertStore;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sqlx::PgPool;
-use tokio::{sync::watch, time::timeout};
+use tokio::{
+    sync::{Notify, watch},
+    time::timeout,
+};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use uuid::Uuid;
 
@@ -111,7 +122,17 @@ struct RunningConnectorRunner {
 async fn start_connector_runner(
     server: &TestServer,
     folder: &TestFolder,
-    pairing_code: Option<&data2dash_protocol::identity::PairingCode>,
+    pairing_code: Option<&PairingCode>,
+) -> RunningConnectorRunner {
+    start_runner_with(server, folder, pairing_code, features::handlers).await
+}
+
+/// A runner that answers in its own way.
+async fn start_runner_with(
+    server: &TestServer,
+    folder: &TestFolder,
+    pairing_code: Option<&PairingCode>,
+    handlers: impl FnOnce(FeatureContext) -> Handlers,
 ) -> RunningConnectorRunner {
     let address = ServerAddress::parse(&format!("http://{}", server.address)).unwrap();
     let layout = DataLayout::init(folder, None).unwrap();
@@ -126,9 +147,9 @@ async fn start_connector_runner(
     let mut registry = ConnectorRegistry::new();
     registry.register(memory.clone());
 
-    let handlers = features::handlers(FeatureContext {
+    let handlers = handlers(FeatureContext {
         identity,
-        secrets: secrets.clone(),
+        source_secrets: Arc::new(SourceSecrets::new(secrets.clone())),
         projects,
         connectors: Arc::new(registry),
     });
@@ -157,10 +178,15 @@ async fn start_connector_runner(
     }
 }
 
-fn seal_secret(keys: &PublicKeys, project_id: Uuid, kind: &str, secrets: &Value) -> Value {
+fn seal_secret(keys: &PublicKeys, project_id: Uuid, config: &Value, password: &str) -> Value {
     let pk = <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(&keys.sealing_key.0).unwrap();
-    let aad = secret_aad(keys, project_id, kind);
-    let plaintext = serde_json::to_vec(secrets).unwrap();
+    let aad = secret_aad(keys, project_id, "memory");
+    let destination: Map<String, Value> = ["host", "port", "tls_mode"]
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), config.get(key)?.clone())))
+        .collect();
+    let content = json!({ "secrets": { "password": password }, "destination": destination });
+    let plaintext = serde_json::to_vec(&content).unwrap();
     let (enc, ct) = single_shot_seal::<AesGcm256, HkdfSha256, X25519HkdfSha256>(
         &OpModeS::Base,
         &pk,
@@ -254,12 +280,7 @@ async fn source_crud_edit_test_and_owner_only_isolation(db: PgPool) {
     assert_eq!(connectors[0]["kind"], "memory");
 
     // Transient test: bad password fails without echoing password.
-    let bad_sealed = seal_secret(
-        &runner.keys,
-        project_id,
-        "memory",
-        &json!({ "password": "wrong-secret-needle" }),
-    );
+    let bad_sealed = seal_secret(&runner.keys, project_id, &json!({}), "wrong-secret-needle");
     let (status, test_bad) = user
         .req(
             Method::POST,
@@ -277,12 +298,7 @@ async fn source_crud_edit_test_and_owner_only_isolation(db: PgPool) {
     assert!(!test_bad.to_string().contains("wrong-secret-needle"));
 
     // Transient test: right password + write warning succeeds.
-    let good_sealed = seal_secret(
-        &runner.keys,
-        project_id,
-        "memory",
-        &json!({ "password": "real-password-1" }),
-    );
+    let good_sealed = seal_secret(&runner.keys, project_id, &json!({}), "real-password-1");
     let (status, test_ok) = user
         .req(
             Method::POST,
@@ -324,7 +340,7 @@ async fn source_crud_edit_test_and_owner_only_isolation(db: PgPool) {
                 "name": "  Primary Warehouse  ",
                 "kind": "memory",
                 "config": { "expected_password": "real-password-1", "host": "db.example.com" },
-                "sealed_secret": seal_secret(&runner.keys, project_id, "memory", &json!({ "password": "real-password-1" })),
+                "sealed_secret": seal_secret(&runner.keys, project_id, &json!({ "host": "db.example.com" }), "real-password-1"),
             })),
         )
         .await;
@@ -350,14 +366,49 @@ async fn source_crud_edit_test_and_owner_only_isolation(db: PgPool) {
         (409, Some("source_name_taken"))
     );
 
-    // Edit name and config WITHOUT re-entering password -> existing secret still works on re-test!
+    // Another host needs the password again, also for a test. Nothing changes.
+    let other_host = json!({ "expected_password": "real-password-1", "host": "db2.example.com" });
+    let path = format!("/api/v1/projects/{project_id}/sources/{source_id}");
+    for (method, path) in [
+        (Method::PATCH, path.clone()),
+        (Method::POST, format!("{path}/test")),
+    ] {
+        let (status, refused) = user
+            .req(method, &path, Some(json!({ "config": other_host })))
+            .await;
+        assert_eq!(
+            (status.as_u16(), refused["code"].as_str()),
+            (400, Some("source_secret_required"))
+        );
+    }
+    let (_, unchanged) = user.req(Method::GET, &path, None).await;
+    assert_eq!(unchanged["config"]["host"], "db.example.com");
+
+    // An unknown field could hold a password, so it is not stored.
+    let (status, refused) = user
+        .req(
+            Method::PATCH,
+            &path,
+            Some(json!({ "config": { "host": "db.example.com", "pwd": "x" } })),
+        )
+        .await;
+    assert_eq!(
+        (status.as_u16(), refused["code"].as_str()),
+        (400, Some("source_config_invalid"))
+    );
+
+    // Edit the name and other settings without the password.
     let (status, patched) = user
         .req(
             Method::PATCH,
             &format!("/api/v1/projects/{project_id}/sources/{source_id}"),
             Some(json!({
                 "name": "Renamed Warehouse",
-                "config": { "expected_password": "real-password-1", "host": "db2.example.com" },
+                "config": {
+                    "expected_password": "real-password-1",
+                    "host": "db.example.com",
+                    "emit_write_warning": true,
+                },
             })),
         )
         .await;
@@ -374,14 +425,14 @@ async fn source_crud_edit_test_and_owner_only_isolation(db: PgPool) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(retest["ok"], true);
 
-    // Edit password (new secret replaces old).
+    // Move to another host with a new password.
     let (status, _) = user
         .req(
             Method::PATCH,
             &format!("/api/v1/projects/{project_id}/sources/{source_id}"),
             Some(json!({
-                "config": { "expected_password": "new-password-2", "host": "db2.example.com" },
-                "sealed_secret": seal_secret(&runner.keys, project_id, "memory", &json!({ "password": "new-password-2" })),
+                "config": { "expected_password": "new-password-2", "host": "db3.example.com" },
+                "sealed_secret": seal_secret(&runner.keys, project_id, &json!({ "host": "db3.example.com" }), "new-password-2"),
             })),
         )
         .await;
@@ -697,7 +748,7 @@ async fn delete_source_online_removes_secret_immediately_and_offline_flushes_on_
                 "name": "Online Source",
                 "kind": "memory",
                 "config": {},
-                "sealed_secret": seal_secret(&runner.keys, project_id, "memory", &json!({ "password": "pw-a" })),
+                "sealed_secret": seal_secret(&runner.keys, project_id, &json!({}), "pw-a"),
             })),
         )
         .await;
@@ -741,7 +792,7 @@ async fn delete_source_online_removes_secret_immediately_and_offline_flushes_on_
                 "name": "Offline Source",
                 "kind": "memory",
                 "config": {},
-                "sealed_secret": seal_secret(&runner.keys, project_id, "memory", &json!({ "password": "pw-b" })),
+                "sealed_secret": seal_secret(&runner.keys, project_id, &json!({}), "pw-b"),
             })),
         )
         .await;
@@ -757,7 +808,7 @@ async fn delete_source_online_removes_secret_immediately_and_offline_flushes_on_
                 "name": "Project Cascade Source",
                 "kind": "memory",
                 "config": {},
-                "sealed_secret": seal_secret(&runner.keys, project_id, "memory", &json!({ "password": "pw-c" })),
+                "sealed_secret": seal_secret(&runner.keys, project_id, &json!({}), "pw-c"),
             })),
         )
         .await;
@@ -969,4 +1020,268 @@ async fn discover_2000_tables_runs_in_background_without_blocking_app(db: PgPool
     .unwrap();
     assert_eq!(table_count, 2_000);
     assert_eq!(column_count, 10_000);
+}
+
+/// A server with a project whose runner answers in its own way.
+struct Setup {
+    server: TestServer,
+    folder: TestFolder,
+    runner: RunningConnectorRunner,
+    runner_id: Uuid,
+    user: Arc<UserClient>,
+    project_id: Uuid,
+}
+
+impl Setup {
+    async fn new(db: &PgPool, handlers: impl FnOnce(FeatureContext) -> Handlers) -> Self {
+        let server = start(db.clone()).await;
+        let owner = Owner::new(&server).await;
+        let (runner_id, code) = owner.create().await;
+        let folder = TestFolder::new();
+        let runner = start_runner_with(&server, &folder, Some(&code), handlers).await;
+        runner_support::known(&server.state, runner_id).await;
+        let user = Arc::new(UserClient {
+            token: owner.token.clone(),
+            app: app::router(server.state.clone()),
+            origin: server.state.config.public_origin.clone(),
+        });
+        let project_id = user.create_project("Project").await;
+        attach_runner(db, project_id, runner_id).await;
+        Self {
+            server,
+            folder,
+            runner,
+            runner_id,
+            user,
+            project_id,
+        }
+    }
+
+    /// Sends the request for a new source with a password.
+    fn create(&self) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+        let user = self.user.clone();
+        let path = format!("/api/v1/projects/{}/sources", self.project_id);
+        let body = json!({
+            "name": "Source",
+            "kind": "memory",
+            "config": {},
+            "sealed_secret": seal_secret(&self.runner.keys, self.project_id, &json!({}), "pw"),
+        });
+        tokio::spawn(async move { user.req(Method::POST, &path, Some(body)).await })
+    }
+}
+
+async fn count(db: &PgPool, table: &str) -> i64 {
+    let query = format!("SELECT count(*) FROM {table}");
+    sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+async fn until_queue_is_empty(db: &PgPool) {
+    let empty = async {
+        while count(db, "pending_secret_deletions").await > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(PATIENCE, empty)
+        .await
+        .expect("the queue is worked off");
+}
+
+/// Accepts all settings and finds no tables.
+fn quiet() -> Handlers {
+    Handlers::new()
+        .on(async |_: CheckSourceConfig, _| Ok::<_, Failure>(CheckSourceConfigAnswer {}))
+        .on(async |_: DiscoverSource, _| {
+            Ok::<_, Failure>(DiscoverSummary {
+                schema_count: 0,
+                table_count: 0,
+                column_count: 0,
+                warnings: Vec::new(),
+            })
+        })
+}
+
+/// The connection ends while the runner stores the secret of a new source.
+async fn lose_the_answer(db: PgPool, is_stored: bool) {
+    let reached = Arc::new(Notify::new());
+    let at_runner = reached.clone();
+    let setup = Setup::new(&db, |context| {
+        let secrets = context.source_secrets;
+        quiet().on(move |put: PutSourceSecret, _| {
+            let (secrets, reached) = (secrets.clone(), at_runner.clone());
+            async move {
+                if is_stored {
+                    store(&secrets, &put);
+                }
+                reached.notify_one();
+                std::future::pending::<Result<PutSourceSecretAnswer, Failure>>().await
+            }
+        })
+    })
+    .await;
+
+    let request = setup.create();
+    timeout(PATIENCE, reached.notified()).await.unwrap();
+    let source_id: Uuid = sqlx::query_scalar("SELECT id FROM sources")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let Setup {
+        server,
+        folder,
+        runner,
+        runner_id,
+        ..
+    } = setup;
+    let id = source_id.to_string();
+    let secrets = runner.secrets.clone();
+    assert_eq!(secrets.get("source", &id).unwrap().is_some(), is_stored);
+    drop(runner);
+
+    let (status, body) = timeout(PATIENCE, request).await.unwrap().unwrap();
+    assert_eq!(
+        (status.as_u16(), body["code"].as_str()),
+        (503, Some("runner_offline"))
+    );
+    assert_eq!(count(&db, "sources").await, 0);
+    let queued: Uuid =
+        sqlx::query_scalar("SELECT source_id FROM pending_secret_deletions WHERE runner_id = $1")
+            .bind(runner_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(queued, source_id);
+
+    let _runner = start_connector_runner(&server, &folder, None).await;
+    until_queue_is_empty(&db).await;
+    assert!(secrets.get("source", &id).unwrap().is_none());
+}
+
+fn store(secrets: &SourceSecrets, put: &PutSourceSecret) {
+    let binding = SecretBinding::new(
+        put.project_id,
+        &MemoryConnector::new().descriptor(),
+        &put.config,
+    );
+    let secret = SecretMap::from_pairs([("password", "pw")]);
+    secrets.put(put.source_id, &binding, &secret).unwrap();
+}
+
+#[sqlx::test]
+async fn a_cut_before_the_runner_stored_the_secret_queues_its_deletion(db: PgPool) {
+    lose_the_answer(db, false).await;
+}
+
+#[sqlx::test]
+async fn a_cut_after_the_runner_stored_the_secret_queues_its_deletion(db: PgPool) {
+    lose_the_answer(db, true).await;
+}
+
+#[sqlx::test]
+async fn a_failed_answer_deletes_the_secret_that_was_stored_anyway(db: PgPool) {
+    let setup = Setup::new(&db, |context| {
+        let (putting, deleting) = (context.source_secrets.clone(), context.source_secrets);
+        quiet()
+            .on(move |put: PutSourceSecret, _| {
+                store(&putting, &put);
+                async { Err::<PutSourceSecretAnswer, _>(Failure::new(Failure::INTERNAL, "late")) }
+            })
+            .on(move |delete: DeleteSourceSecret, _| {
+                let deleted = deleting.delete(delete.source_id).unwrap();
+                async move { Ok::<_, Failure>(DeleteSourceSecretAnswer { deleted }) }
+            })
+    })
+    .await;
+
+    let (status, _) = setup.create().await.unwrap();
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(count(&db, "sources").await, 0);
+    until_queue_is_empty(&db).await;
+    assert!(setup.runner.secrets.list_ids("source").unwrap().is_empty());
+    let deleted = setup.runner.secrets.list_ids("deleted_source").unwrap();
+    assert_eq!(deleted.len(), 1);
+}
+
+#[sqlx::test]
+async fn a_browser_that_leaves_does_not_stop_a_new_source_halfway(db: PgPool) {
+    let (reached, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let at_runner = (reached.clone(), go_on.clone());
+    let setup = Setup::new(&db, |context| {
+        let secrets = context.source_secrets;
+        quiet().on(move |put: PutSourceSecret, _| {
+            let (secrets, (reached, go_on)) = (secrets.clone(), at_runner.clone());
+            async move {
+                reached.notify_one();
+                go_on.notified().await;
+                store(&secrets, &put);
+                Ok::<_, Failure>(PutSourceSecretAnswer {})
+            }
+        })
+    })
+    .await;
+
+    let request = setup.create();
+    timeout(PATIENCE, reached.notified()).await.unwrap();
+    request.abort();
+    let _ = request.await;
+    go_on.notify_one();
+
+    let source_id = sqlx::query_scalar("SELECT id FROM sources")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    wait_discovery(&setup.user, setup.project_id, source_id, "succeeded").await;
+    let stored = setup.runner.secrets.list_ids("source").unwrap();
+    assert_eq!(stored, [source_id.to_string()]);
+}
+
+#[sqlx::test]
+async fn an_endless_catalog_line_ends_the_discovery(db: PgPool) {
+    let stopped = Arc::new(Notify::new());
+    let at_runner = stopped.clone();
+    let setup = Setup::new(&db, |_| {
+        Handlers::new()
+            .on(async |_: CheckSourceConfig, _| Ok::<_, Failure>(CheckSourceConfigAnswer {}))
+            .on(async |_: PutSourceSecret, _| Ok::<_, Failure>(PutSourceSecretAnswer {}))
+            .on(move |_: DiscoverSource, incoming| {
+                let stopped = at_runner.clone();
+                async move {
+                    let piece = data2dash_protocol::Bytes::from(vec![b' '; 256 * 1024]);
+                    while incoming.send(piece.clone()).await.is_ok() {}
+                    stopped.notify_one();
+                    Err::<DiscoverSummary, _>(Failure::new(Failure::CANCELLED, "stopped"))
+                }
+            })
+    })
+    .await;
+
+    let (status, created) = setup.create().await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let source_id = created["id"].as_str().unwrap().parse().unwrap();
+    let failed = wait_discovery(&setup.user, setup.project_id, source_id, "failed").await;
+    assert_eq!(failed["discovery_error_code"], "catalog_too_large");
+    timeout(PATIENCE, stopped.notified())
+        .await
+        .expect("the runner is told to stop");
+}
+
+#[sqlx::test]
+async fn a_new_start_of_the_server_ends_old_discoveries(db: PgPool) {
+    let setup = Setup::new(&db, features::handlers).await;
+    let (_, created) = setup.create().await.unwrap();
+    let source_id = created["id"].as_str().unwrap().parse().unwrap();
+    wait_discovery(&setup.user, setup.project_id, source_id, "succeeded").await;
+    sqlx::query("UPDATE sources SET discovery_status = 'running'")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    data2dash_server::features::sources::fail_interrupted_discoveries(&db)
+        .await
+        .unwrap();
+    let failed = wait_discovery(&setup.user, setup.project_id, source_id, "failed").await;
+    assert_eq!(failed["discovery_error_code"], "discovery_interrupted");
 }

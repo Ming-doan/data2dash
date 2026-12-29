@@ -5,27 +5,30 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::FeatureContext;
+use crate::connectors::{
+    Connector, ConnectorContext, ConnectorError, DiscoverSink, SecretMap, check_fields,
+    source_secrets::{SecretBinding, SourceSecretError, read_sealed},
+};
 use bytes::Bytes;
 use data2dash_protocol::{
     Failure, Handlers, Incoming,
+    catalog::{CatalogCheck, CatalogError, MAX_CATALOG_BYTES, MAX_CATALOG_RECORD_BYTES},
     sources::{
-        ConnectorDescriptor, DeleteSourceSecret, DeleteSourceSecretAnswer, DiscoverProgress,
-        DiscoverSource, DiscoverSummary, DiscoveredTable, ListConnectors, PutSourceSecret,
-        PutSourceSecretAnswer, SealedSecret, TestSource, TestSourceAnswer, secret_aad,
+        CheckSourceConfig, CheckSourceConfigAnswer, ConnectorDescriptor, DeleteSourceSecret,
+        DeleteSourceSecretAnswer, DiscoverProgress, DiscoverSource, DiscoverSummary,
+        DiscoveredTable, ListConnectors, PutSourceSecret, PutSourceSecretAnswer, SealedSecret,
+        TestSource, TestSourceAnswer, secret_aad,
     },
 };
 use futures_util::future::BoxFuture;
-use serde_json::Value;
-use uuid::Uuid;
-
-use super::FeatureContext;
-use crate::connectors::{Connector, ConnectorContext, ConnectorError, DiscoverSink, SecretMap};
 
 const NDJSON_BATCH_BYTES: usize = 64 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 pub fn handlers(context: &FeatureContext) -> Handlers {
     let list_ctx = context.clone();
+    let check_ctx = context.clone();
     let test_ctx = context.clone();
     let put_ctx = context.clone();
     let delete_ctx = context.clone();
@@ -35,6 +38,10 @@ pub fn handlers(context: &FeatureContext) -> Handlers {
         .on(move |_: ListConnectors, _| {
             let ctx = list_ctx.clone();
             async move { Ok::<Vec<ConnectorDescriptor>, Failure>(ctx.connectors.descriptors()) }
+        })
+        .on(move |req: CheckSourceConfig, _| {
+            let ctx = check_ctx.clone();
+            async move { handle_check_config(&ctx, req).await }
         })
         .on(move |req: TestSource, incoming: Incoming<TestSource>| {
             let ctx = test_ctx.clone();
@@ -63,53 +70,57 @@ fn find_connector(context: &FeatureContext, kind: &str) -> Result<Arc<dyn Connec
         .ok_or_else(|| Failure::new("connector_not_found", "unknown connector kind"))
 }
 
-fn ensure_no_secret_keys_in_config(
-    connector: &dyn Connector,
-    config: &Value,
-) -> Result<(), Failure> {
-    let Some(obj) = config.as_object() else {
-        return Err(Failure::new(
-            "source_config_invalid",
-            "source config must be a JSON object",
-        ));
+fn config_failure(error: ConnectorError) -> Failure {
+    Failure::new("source_config_invalid", error.message)
+}
+
+fn secret_failure(error: SourceSecretError) -> Failure {
+    let code = match &error {
+        SourceSecretError::OtherUse => "source_secret_required",
+        SourceSecretError::Deleted => "source_deleted",
+        SourceSecretError::Invalid => "secret_decryption_failed",
+        SourceSecretError::Store(_) => Failure::INTERNAL,
     };
-    let descriptor = connector.descriptor();
-    for field in descriptor.fields {
-        if field.secret && obj.contains_key(&field.key) {
-            return Err(Failure::new(
-                "source_config_invalid",
-                "secret fields must not be passed in source config",
-            ));
-        }
-    }
-    Ok(())
+    Failure::new(code, error.to_string())
 }
 
 fn open_sealed_secrets(
     context: &FeatureContext,
-    project_id: Uuid,
-    kind: &str,
+    binding: &SecretBinding,
     envelope: &SealedSecret,
-) -> Result<crate::secrets::SecretBytes, Failure> {
-    let aad = secret_aad(context.identity.public(), project_id, kind);
-    context.identity.open_sealed(envelope, &aad).map_err(|_| {
+) -> Result<SecretMap, Failure> {
+    let aad = secret_aad(
+        context.identity.public(),
+        binding.project_id(),
+        binding.kind(),
+    );
+    let bytes = context.identity.open_sealed(envelope, &aad).map_err(|_| {
         Failure::new(
             "secret_decryption_failed",
             "could not decrypt source secret",
         )
-    })
+    })?;
+    read_sealed(&bytes, binding).map_err(secret_failure)
 }
 
-fn load_saved_secrets(context: &FeatureContext, source_id: Uuid) -> Result<SecretMap, Failure> {
-    let stored = context
-        .secrets
-        .get("source", &source_id.to_string())
-        .map_err(|_| Failure::new(Failure::INTERNAL, "failed to read source secret"))?;
-    match stored {
-        Some(bytes) => SecretMap::from_secret_bytes(&bytes)
-            .map_err(|err| Failure::new("source_config_invalid", err.message)),
-        None => Ok(SecretMap::empty()),
+async fn handle_check_config(
+    context: &FeatureContext,
+    req: CheckSourceConfig,
+) -> Result<CheckSourceConfigAnswer, Failure> {
+    let connector = find_connector(context, &req.kind)?;
+    let descriptor = connector.descriptor();
+    check_fields(&descriptor, &req.config).map_err(config_failure)?;
+    connector
+        .validate_config(&req.config)
+        .map_err(config_failure)?;
+    if let Some(source_id) = req.source_id {
+        let binding = SecretBinding::new(req.project_id, &descriptor, &req.config);
+        context
+            .source_secrets
+            .load(source_id, &binding)
+            .map_err(secret_failure)?;
     }
+    Ok(CheckSourceConfigAnswer {})
 }
 
 async fn handle_test(
@@ -118,14 +129,17 @@ async fn handle_test(
     incoming: &Incoming<TestSource>,
 ) -> Result<TestSourceAnswer, Failure> {
     let connector = find_connector(context, &req.kind)?;
-    ensure_no_secret_keys_in_config(&*connector, &req.config)?;
+    let descriptor = connector.descriptor();
+    check_fields(&descriptor, &req.config).map_err(config_failure)?;
 
+    let binding = SecretBinding::new(req.project_id, &descriptor, &req.config);
     let secrets = if let Some(sealed) = &req.sealed_secret {
-        let bytes = open_sealed_secrets(context, req.project_id, &req.kind, sealed)?;
-        SecretMap::from_secret_bytes(&bytes)
-            .map_err(|err| Failure::new("source_config_invalid", err.message))?
+        open_sealed_secrets(context, &binding, sealed)?
     } else if let Some(source_id) = req.source_id {
-        load_saved_secrets(context, source_id)?
+        context
+            .source_secrets
+            .load(source_id, &binding)
+            .map_err(secret_failure)?
     } else {
         SecretMap::empty()
     };
@@ -165,14 +179,18 @@ async fn handle_put_secret(
     context: &FeatureContext,
     req: PutSourceSecret,
 ) -> Result<PutSourceSecretAnswer, Failure> {
-    let _connector = find_connector(context, &req.kind)?;
-    let bytes = open_sealed_secrets(context, req.project_id, &req.kind, &req.sealed_secret)?;
-    let _validated = SecretMap::from_secret_bytes(&bytes)
-        .map_err(|err| Failure::new("source_config_invalid", err.message))?;
+    let connector = find_connector(context, &req.kind)?;
+    let descriptor = connector.descriptor();
+    check_fields(&descriptor, &req.config).map_err(config_failure)?;
+    connector
+        .validate_config(&req.config)
+        .map_err(config_failure)?;
+    let binding = SecretBinding::new(req.project_id, &descriptor, &req.config);
+    let secrets = open_sealed_secrets(context, &binding, &req.sealed_secret)?;
     context
-        .secrets
-        .put("source", &req.source_id.to_string(), bytes.as_bytes())
-        .map_err(|_| Failure::new(Failure::INTERNAL, "failed to store source secret"))?;
+        .source_secrets
+        .put(req.source_id, &binding, &secrets)
+        .map_err(secret_failure)?;
     Ok(PutSourceSecretAnswer {})
 }
 
@@ -181,15 +199,17 @@ async fn handle_delete_secret(
     req: DeleteSourceSecret,
 ) -> Result<DeleteSourceSecretAnswer, Failure> {
     let deleted = context
-        .secrets
-        .delete("source", &req.source_id.to_string())
-        .map_err(|_| Failure::new(Failure::INTERNAL, "failed to delete source secret"))?;
+        .source_secrets
+        .delete(req.source_id)
+        .map_err(secret_failure)?;
     Ok(DeleteSourceSecretAnswer { deleted })
 }
 
 struct NdjsonDiscoverSink<'a> {
     incoming: &'a Incoming<DiscoverSource>,
     buffer: Vec<u8>,
+    check: CatalogCheck,
+    bytes: usize,
     tables_discovered: u64,
     last_emitted_at: Instant,
     last_emitted_count: u64,
@@ -200,6 +220,8 @@ impl<'a> NdjsonDiscoverSink<'a> {
         Self {
             incoming,
             buffer: Vec::with_capacity(NDJSON_BATCH_BYTES),
+            check: CatalogCheck::default(),
+            bytes: 0,
             tables_discovered: 0,
             last_emitted_at: Instant::now() - PROGRESS_INTERVAL,
             last_emitted_count: 0,
@@ -238,10 +260,15 @@ impl DiscoverSink for NdjsonDiscoverSink<'_> {
         table: DiscoveredTable,
     ) -> BoxFuture<'a, Result<(), ConnectorError>> {
         Box::pin(async move {
+            self.check.add(&table)?;
             let mut line = serde_json::to_vec(&table).map_err(|_| {
                 ConnectorError::invalid_config("failed to serialize discovered table")
             })?;
             line.push(b'\n');
+            self.bytes += line.len();
+            if line.len() > MAX_CATALOG_RECORD_BYTES || self.bytes > MAX_CATALOG_BYTES {
+                return Err(CatalogError::TooLarge.into());
+            }
 
             if !self.buffer.is_empty() && self.buffer.len() + line.len() > NDJSON_BATCH_BYTES {
                 self.flush_buffer().await?;
@@ -277,11 +304,16 @@ async fn handle_discover(
     incoming: &Incoming<DiscoverSource>,
 ) -> Result<DiscoverSummary, Failure> {
     let connector = find_connector(context, &req.kind)?;
-    ensure_no_secret_keys_in_config(&*connector, &req.config)?;
+    let descriptor = connector.descriptor();
+    check_fields(&descriptor, &req.config).map_err(config_failure)?;
     connector
         .validate_config(&req.config)
-        .map_err(ConnectorError::to_failure)?;
-    let secrets = load_saved_secrets(context, req.source_id)?;
+        .map_err(config_failure)?;
+    let binding = SecretBinding::new(req.project_id, &descriptor, &req.config);
+    let secrets = context
+        .source_secrets
+        .load(req.source_id, &binding)
+        .map_err(secret_failure)?;
     let project_dir = context.projects.get(req.project_id).ok().flatten();
     let conn_ctx = ConnectorContext {
         project_id: req.project_id,

@@ -242,10 +242,32 @@ export async function verifyRunnerKeys(keys: RunnerPublicKeys): Promise<string> 
   return fingerprint
 }
 
+export interface DestinationField {
+  key: string
+  destination: boolean
+}
+
+function destinationOf(
+  fields: readonly DestinationField[],
+  config: Record<string, unknown>,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    fields
+      .filter((field) => field.destination && config[field.key] !== undefined)
+      .map((field) => [field.key, config[field.key]]),
+  )
+}
+
+/**
+ * Seals the secrets together with the settings that decide where they go. `config` must be the same
+ * object that is sent to the server, because the runner refuses the secrets for any other settings.
+ */
 export async function sealSourceSecret(params: {
   keys: RunnerPublicKeys
   projectId: string
   kind: string
+  fields: readonly DestinationField[]
+  config: Record<string, unknown>
   secrets: Record<string, string>
 }): Promise<{ envelope: SealedSecretEnvelope; fingerprint: string }> {
   const { signingKey, sealingKey, fingerprint } = await verifyAndFingerprintRunnerKeys(params.keys)
@@ -257,7 +279,12 @@ export async function sealSourceSecret(params: {
     projectBytes,
     textEncoder.encode(params.kind),
   )
-  const plaintext = textEncoder.encode(JSON.stringify(params.secrets))
+  const plaintext = textEncoder.encode(
+    JSON.stringify({
+      secrets: params.secrets,
+      destination: destinationOf(params.fields, params.config),
+    }),
+  )
   if (plaintext.byteLength > MAX_SEALED_SECRET_BYTES - 16) {
     throw new RunnerKeyError('seal_failed', 'Secret payload exceeds maximum allowed size')
   }

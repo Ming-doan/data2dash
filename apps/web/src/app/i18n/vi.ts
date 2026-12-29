@@ -90,6 +90,10 @@ export const shellVi: MatchDictionary<typeof shellEn> = {
     source_config_invalid: 'Cấu hình nguồn dữ liệu không hợp lệ.',
     secret_decryption_failed:
       'Runner không thể giải mã mật khẩu. Hãy kiểm tra dấu vân tay của runner rồi thử lại.',
+    source_secret_required: 'Hãy nhập lại mật khẩu. Mật khẩu đã lưu dành cho cài đặt kết nối khác.',
+    invalid_catalog: 'Runner đã gửi danh sách bảng không hợp lệ.',
+    catalog_too_large: 'Nguồn này có quá nhiều bảng hoặc cột.',
+    discovery_interrupted: 'Việc đọc các bảng bị gián đoạn. Hãy làm mới nguồn.',
     description_too_long: 'Hãy nhập mô tả tối đa 2.000 ký tự.',
     network_error: 'Không thể kết nối tới máy chủ.',
     unknown: 'Đã xảy ra lỗi không mong muốn.',

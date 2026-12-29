@@ -1,6 +1,15 @@
+//! The checks that every connector has to pass, for databases with a login and for files without
+//! one. `docs/connectors.md` says how to use them.
+
 use std::{collections::HashSet, time::Duration};
 
-use data2dash_protocol::sources::{ConnectorErrorCode, DiscoveredTable};
+use data2dash_protocol::{
+    catalog::CatalogCheck,
+    sources::{
+        ConnectorDescriptor, ConnectorErrorCode, DiscoveredTable, FieldGroup, FieldKind, FieldSpec,
+        SqlDialect,
+    },
+};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -10,15 +19,25 @@ use uuid::Uuid;
 use super::{
     Connector, ConnectorContext, ConnectorError, DiscoverSink, MAX_PREVIEW_OFFSET,
     MAX_PREVIEW_PAGE_SIZE, PageCursor, PreviewRequest, QueryLimits, QueryParam, QueryRequest,
-    SecretMap, TableRef,
+    SecretMap, TableRef, check_fields,
 };
+use crate::projects::ProjectDir;
+
+/// Secrets that the source refuses.
+pub struct BadCredentials {
+    pub secrets: SecretMap,
+    /// A part of these secrets that must not be in any answer.
+    pub needle: String,
+}
 
 pub struct ConformanceFixture {
     pub project_id: Uuid,
+    /// The folder of the project, for a connector that reads files from it.
+    pub project_dir: Option<ProjectDir>,
     pub valid_config: Value,
     pub valid_secrets: SecretMap,
-    pub bad_credentials_secrets: SecretMap,
-    pub secret_needle: String,
+    /// Required when the connector has a secret field, and not allowed otherwise.
+    pub bad_credentials: Option<BadCredentials>,
     pub expected_schema: String,
     pub expected_table: TableRef,
     pub expected_columns: Vec<String>,
@@ -31,8 +50,30 @@ pub struct ConformanceFixture {
     pub slow_query_sql: String,
 }
 
+impl ConformanceFixture {
+    fn context<'a>(
+        &'a self,
+        secrets: &'a SecretMap,
+        cancel: CancellationToken,
+    ) -> ConnectorContext<'a> {
+        ConnectorContext {
+            project_id: self.project_id,
+            source_id: Some(Uuid::now_v7()),
+            config: &self.valid_config,
+            secrets,
+            project_dir: self.project_dir.as_ref(),
+            cancel,
+        }
+    }
+
+    fn valid_context(&self) -> ConnectorContext<'_> {
+        self.context(&self.valid_secrets, CancellationToken::new())
+    }
+}
+
 #[derive(Default)]
 struct VecSink {
+    check: CatalogCheck,
     tables: Vec<DiscoveredTable>,
 }
 
@@ -42,13 +83,14 @@ impl DiscoverSink for VecSink {
         table: DiscoveredTable,
     ) -> BoxFuture<'a, Result<(), ConnectorError>> {
         Box::pin(async move {
+            self.check.add(&table)?;
             self.tables.push(table);
             Ok(())
         })
     }
 }
 
-/// Runs the full 10-check connector conformance suite against any `Connector` implementation.
+/// Runs the full connector conformance suite against any `Connector` implementation.
 pub async fn run_conformance_suite(connector: &dyn Connector, fixture: &ConformanceFixture) {
     descriptor_is_valid(connector);
     test_connection_succeeds_and_reports_warnings(connector, fixture).await;
@@ -81,6 +123,48 @@ fn descriptor_is_valid(connector: &dyn Connector) {
             "duplicate field key: {}",
             field.key
         );
+        assert!(
+            field.secret || field.kind != FieldKind::Password,
+            "the password field {} must be secret",
+            field.key
+        );
+    }
+    secrets_are_bound_to_a_destination(&desc);
+}
+
+fn secrets_are_bound_to_a_destination(desc: &ConnectorDescriptor) {
+    if matches!(
+        desc.dialect,
+        Some(SqlDialect::PostgreSql | SqlDialect::MySql)
+    ) {
+        assert!(
+            desc.fields.iter().any(|field| field.secret),
+            "a database with a login needs a secret field"
+        );
+    }
+    if !desc.fields.iter().any(|field| field.secret) {
+        return;
+    }
+    let leads_to_the_server = |field: &&FieldSpec| {
+        !field.secret && matches!(field.group, FieldGroup::Connection | FieldGroup::Tls)
+    };
+    assert!(
+        desc.fields.iter().any(|field| field.destination),
+        "a connector with secrets must say which fields decide where they go"
+    );
+    for field in desc.fields.iter().filter(leads_to_the_server) {
+        assert!(
+            field.destination,
+            "the field {} must be a destination, because the connector has secrets",
+            field.key
+        );
+    }
+    for field in &desc.fields {
+        assert!(
+            !(field.secret && field.destination),
+            "the field {} cannot be a secret and a destination",
+            field.key
+        );
     }
 }
 
@@ -88,19 +172,14 @@ async fn test_connection_succeeds_and_reports_warnings(
     connector: &dyn Connector,
     fixture: &ConformanceFixture,
 ) {
+    check_fields(&connector.descriptor(), &fixture.valid_config)
+        .expect("the descriptor declares all fields of the valid config");
     connector
         .validate_config(&fixture.valid_config)
         .expect("valid config passes validation");
     let _static_warnings = connector.static_warnings(&fixture.valid_config);
 
-    let ctx = ConnectorContext {
-        project_id: fixture.project_id,
-        source_id: None,
-        config: &fixture.valid_config,
-        secrets: &fixture.valid_secrets,
-        project_dir: None,
-        cancel: CancellationToken::new(),
-    };
+    let ctx = fixture.valid_context();
     let answer = connector
         .test_connection(&ctx)
         .await
@@ -113,47 +192,35 @@ async fn test_connection_bad_credentials_never_leaks_secret(
     connector: &dyn Connector,
     fixture: &ConformanceFixture,
 ) {
-    let ctx = ConnectorContext {
-        project_id: fixture.project_id,
-        source_id: None,
-        config: &fixture.valid_config,
-        secrets: &fixture.bad_credentials_secrets,
-        project_dir: None,
-        cancel: CancellationToken::new(),
+    let has_secret = connector.descriptor().fields.iter().any(|f| f.secret);
+    assert_eq!(
+        has_secret,
+        fixture.bad_credentials.is_some(),
+        "a connector with a secret field needs `bad_credentials`, and only such a connector"
+    );
+    let Some(bad) = &fixture.bad_credentials else {
+        return;
     };
-    match connector.test_connection(&ctx).await {
+    let ctx = fixture.context(&bad.secrets, CancellationToken::new());
+    let answer = match connector.test_connection(&ctx).await {
         Ok(answer) => {
             assert!(!answer.ok, "bad credentials must not succeed");
-            if let Some(error) = answer.error {
-                assert!(
-                    !error.message.contains(&fixture.secret_needle),
-                    "error message leaked secret: {}",
-                    error.message
-                );
-            }
+            assert!(answer.error.is_some(), "a failed test must have an error");
+            serde_json::to_string(&answer).expect("the answer is JSON")
         }
-        Err(error) => {
-            assert!(
-                !error.message.contains(&fixture.secret_needle),
-                "error message leaked secret: {}",
-                error.message
-            );
-        }
-    }
+        Err(error) => serde_json::to_string(&error.into_detail()).expect("the error is JSON"),
+    };
+    assert!(
+        !answer.contains(&bad.needle),
+        "the answer leaked the secret: {answer}"
+    );
 }
 
 async fn discover_returns_expected_table_columns_and_keys(
     connector: &dyn Connector,
     fixture: &ConformanceFixture,
 ) {
-    let ctx = ConnectorContext {
-        project_id: fixture.project_id,
-        source_id: Some(Uuid::now_v7()),
-        config: &fixture.valid_config,
-        secrets: &fixture.valid_secrets,
-        project_dir: None,
-        cancel: CancellationToken::new(),
-    };
+    let ctx = fixture.valid_context();
     let mut sink = VecSink::default();
     let summary = connector
         .discover(&ctx, &mut sink)
@@ -185,14 +252,7 @@ async fn preview_page_paginates_without_duplicates_and_respects_page_size(
     connector: &dyn Connector,
     fixture: &ConformanceFixture,
 ) {
-    let ctx = ConnectorContext {
-        project_id: fixture.project_id,
-        source_id: Some(Uuid::now_v7()),
-        config: &fixture.valid_config,
-        secrets: &fixture.valid_secrets,
-        project_dir: None,
-        cancel: CancellationToken::new(),
-    };
+    let ctx = fixture.valid_context();
     let mut seen_rows = Vec::new();
     let mut cursor = None;
     for _ in 0..3 {
@@ -227,18 +287,11 @@ async fn preview_page_paginates_without_duplicates_and_respects_page_size(
     assert!(!seen_rows.is_empty(), "preview returned no rows");
 }
 
-async fn preview_page_caps_offset_at_10000(
+pub async fn preview_page_caps_offset_at_10000(
     connector: &dyn Connector,
     fixture: &ConformanceFixture,
 ) {
-    let ctx = ConnectorContext {
-        project_id: fixture.project_id,
-        source_id: Some(Uuid::now_v7()),
-        config: &fixture.valid_config,
-        secrets: &fixture.valid_secrets,
-        project_dir: None,
-        cancel: CancellationToken::new(),
-    };
+    let ctx = fixture.valid_context();
     let table = fixture
         .large_table
         .clone()
@@ -265,9 +318,10 @@ async fn preview_page_caps_offset_at_10000(
     match connector.preview_page(&ctx, &req_huge_offset).await {
         Err(err) => assert_eq!(err.code, ConnectorErrorCode::InvalidConfig),
         Ok(page) => {
-            if let Some(PageCursor::Offset(next)) = page.next_cursor {
-                assert!(next <= MAX_PREVIEW_OFFSET);
-            }
+            assert!(
+                page.rows.is_empty() && page.next_cursor.is_none(),
+                "preview returned rows after the last allowed offset"
+            );
         }
     }
 }
@@ -276,14 +330,7 @@ async fn query_executes_readonly_and_respects_row_limit(
     connector: &dyn Connector,
     fixture: &ConformanceFixture,
 ) {
-    let ctx = ConnectorContext {
-        project_id: fixture.project_id,
-        source_id: Some(Uuid::now_v7()),
-        config: &fixture.valid_config,
-        secrets: &fixture.valid_secrets,
-        project_dir: None,
-        cancel: CancellationToken::new(),
-    };
+    let ctx = fixture.valid_context();
     let req = QueryRequest {
         sql: fixture.readonly_select_sql.clone(),
         params: Vec::new(),
@@ -306,14 +353,7 @@ async fn query_executes_readonly_and_respects_row_limit(
 }
 
 async fn query_binds_parameters_safely(connector: &dyn Connector, fixture: &ConformanceFixture) {
-    let ctx = ConnectorContext {
-        project_id: fixture.project_id,
-        source_id: Some(Uuid::now_v7()),
-        config: &fixture.valid_config,
-        secrets: &fixture.valid_secrets,
-        project_dir: None,
-        cancel: CancellationToken::new(),
-    };
+    let ctx = fixture.valid_context();
     let req = QueryRequest {
         sql: fixture.parameterized_sql.clone(),
         params: fixture.parameterized_params.clone(),
@@ -333,14 +373,7 @@ async fn query_binds_parameters_safely(connector: &dyn Connector, fixture: &Conf
 }
 
 async fn query_rejects_write_attempt(connector: &dyn Connector, fixture: &ConformanceFixture) {
-    let ctx = ConnectorContext {
-        project_id: fixture.project_id,
-        source_id: Some(Uuid::now_v7()),
-        config: &fixture.valid_config,
-        secrets: &fixture.valid_secrets,
-        project_dir: None,
-        cancel: CancellationToken::new(),
-    };
+    let ctx = fixture.valid_context();
     let req = QueryRequest {
         sql: fixture.write_attempt_sql.clone(),
         params: Vec::new(),
@@ -365,14 +398,7 @@ async fn query_cancellation_stops_promptly(
         cancel_trigger.cancel();
     });
 
-    let ctx = ConnectorContext {
-        project_id: fixture.project_id,
-        source_id: Some(Uuid::now_v7()),
-        config: &fixture.valid_config,
-        secrets: &fixture.valid_secrets,
-        project_dir: None,
-        cancel,
-    };
+    let ctx = fixture.context(&fixture.valid_secrets, cancel);
     let req = QueryRequest {
         sql: fixture.slow_query_sql.clone(),
         params: Vec::new(),

@@ -1967,6 +1967,8 @@
           "cancelled",
           "corrupted_file",
           "path_not_allowed",
+          "invalid_catalog",
+          "catalog_too_large",
           "unsupported",
           "internal"
         ]
@@ -2198,10 +2200,15 @@
           "group",
           "required",
           "secret",
+          "destination",
           "options"
         ],
         "properties": {
           "default_value": {},
+          "destination": {
+            "type": "boolean",
+            "description": "Whether the value decides where the secrets go. The browser seals these fields together\nwith the secrets, and a change needs the secrets again."
+          },
           "group": {
             "$ref": "#/components/schemas/FieldGroupDto"
           },

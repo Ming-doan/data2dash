@@ -22,7 +22,7 @@ use data2dash_protocol::{
 use data2dash_runner::{
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
-    connectors::{ConnectorRegistry, memory::MemoryConnector},
+    connectors::{ConnectorRegistry, memory::MemoryConnector, source_secrets::SourceSecrets},
     credentials::StoredCredentials,
     features::{self, FeatureContext},
     identity::IdentityFiles,
@@ -67,11 +67,16 @@ fn seal_secret(
     keys: &PublicKeys,
     project_id: Uuid,
     kind: &str,
+    destination: Value,
     password: &str,
 ) -> (Value, String, String) {
     let pk = <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(&keys.sealing_key.0).unwrap();
     let aad = secret_aad(keys, project_id, kind);
-    let plaintext = serde_json::to_vec(&json!({ "password": password })).unwrap();
+    let plaintext = serde_json::to_vec(&json!({
+        "secrets": { "password": password },
+        "destination": destination,
+    }))
+    .unwrap();
     let (enc, ct) = single_shot_seal::<AesGcm256, HkdfSha256, X25519HkdfSha256>(
         &OpModeS::Base,
         &pk,
@@ -118,7 +123,7 @@ async fn source_secrets_never_appear_in_server_database_or_logs(db: PgPool) {
 
     let handlers = features::handlers(FeatureContext {
         identity,
-        secrets,
+        source_secrets: Arc::new(SourceSecrets::new(secrets)),
         projects,
         connectors: Arc::new(registry),
     });
@@ -192,11 +197,22 @@ async fn source_secrets_never_appear_in_server_database_or_logs(db: PgPool) {
     let pw_update = "s3ntinel-Update-Passw0rd-18!";
     let pw_malformed = "s3ntinel-Malformed-Passw0rd-18!";
 
-    let (sealed_test, enc_test, ct_test) = seal_secret(&keys, project_id, "memory", pw_test);
-    let (sealed_create, enc_create, ct_create) =
-        seal_secret(&keys, project_id, "memory", pw_create);
-    let (sealed_update, enc_update, ct_update) =
-        seal_secret(&keys, project_id, "memory", pw_update);
+    let (sealed_test, enc_test, ct_test) =
+        seal_secret(&keys, project_id, "memory", json!({}), pw_test);
+    let (sealed_create, enc_create, ct_create) = seal_secret(
+        &keys,
+        project_id,
+        "memory",
+        json!({ "host": "db.example.com" }),
+        pw_create,
+    );
+    let (sealed_update, enc_update, ct_update) = seal_secret(
+        &keys,
+        project_id,
+        "memory",
+        json!({ "host": "db.example.com" }),
+        pw_update,
+    );
 
     let (st, res_test) = send(
         Method::POST,
@@ -254,7 +270,10 @@ async fn source_secrets_never_appear_in_server_database_or_logs(db: PgPool) {
     let (st, res_saved_test) = send(
         Method::POST,
         format!("/api/v1/projects/{project_id}/sources/{source_id}/test"),
-        Some(json!({ "config": { "expected_password": pw_update } }).to_string()),
+        Some(
+            json!({ "config": { "host": "db.example.com", "expected_password": pw_update } })
+                .to_string(),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::OK);

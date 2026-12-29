@@ -6,6 +6,7 @@ use std::{
 
 use data2dash_protocol::{
     CallError, Item,
+    catalog::CatalogError,
     sources::{DiscoverProgress, DiscoverSource, DiscoveredTable},
 };
 use serde_json::Value;
@@ -13,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
+    catalog_stream::CatalogStream,
     queries,
     types::{DiscoveryStatus, SourceDiscoveryEvent},
 };
@@ -20,8 +22,6 @@ use crate::{error::ApiError, state::AppState};
 
 const DISCOVER_TIMEOUT: Duration = Duration::from_secs(600);
 const LIVE_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
-const MAX_DISCOVERED_TABLES: usize = 20_000;
-const MAX_DISCOVERED_COLUMNS: usize = 500_000;
 
 /// Tracks active background schema discovery jobs so deleting or refreshing a source cancels the
 /// previous run cleanly.
@@ -190,17 +190,15 @@ async fn execute_discovery(
         .await
         .map_err(|err| (call_error_code(&err), 0))?;
 
-    let mut ndjson_buf = Vec::new();
-    let mut tables = Vec::new();
-    let mut total_columns = 0usize;
+    let mut catalog = CatalogStream::default();
     let mut last_live_at = Instant::now() - LIVE_PROGRESS_INTERVAL;
 
     loop {
         match call.next().await {
             Ok(Some(Item::Data(chunk))) => {
-                ndjson_buf.extend_from_slice(&chunk);
-                drain_ndjson_lines(&mut ndjson_buf, &mut tables, &mut total_columns)
-                    .map_err(|code| (code, tables.len() as u64))?;
+                if let Err(error) = catalog.push(&chunk) {
+                    return Err((catalog_error_code(error), catalog.table_count()));
+                }
             }
             Ok(Some(Item::Event(DiscoverProgress { tables_discovered }))) => {
                 if last_live_at.elapsed() >= LIVE_PROGRESS_INTERVAL {
@@ -218,65 +216,34 @@ async fn execute_discovery(
                 }
             }
             Ok(None) => break,
-            Err(err) => return Err((call_error_code(&err), tables.len() as u64)),
+            Err(err) => return Err((call_error_code(&err), catalog.table_count())),
         }
     }
 
-    if !ndjson_buf.is_empty() {
-        parse_ndjson_line(&ndjson_buf, &mut tables, &mut total_columns)
-            .map_err(|code| (code, tables.len() as u64))?;
-    }
-
+    let count = catalog.table_count();
+    let tables = catalog
+        .finish()
+        .map_err(|error| (catalog_error_code(error), count))?;
     let summary = call
         .answer()
         .await
-        .map_err(|err| (call_error_code(&err), tables.len() as u64))?;
+        .map_err(|err| (call_error_code(&err), count))?;
 
     Ok((tables, summary.warnings))
 }
 
-fn drain_ndjson_lines(
-    buf: &mut Vec<u8>,
-    tables: &mut Vec<DiscoveredTable>,
-    total_columns: &mut usize,
-) -> Result<(), String> {
-    let mut start = 0usize;
-    while let Some(rel_nl) = buf[start..].iter().position(|b| *b == b'\n') {
-        let end = start + rel_nl;
-        let line = &buf[start..end];
-        if !line.is_empty() {
-            parse_ndjson_line(line, tables, total_columns)?;
-        }
-        start = end + 1;
-    }
-    if start > 0 {
-        buf.drain(..start);
-    }
-    Ok(())
-}
-
-fn parse_ndjson_line(
-    line: &[u8],
-    tables: &mut Vec<DiscoveredTable>,
-    total_columns: &mut usize,
-) -> Result<(), String> {
-    let table: DiscoveredTable =
-        serde_json::from_slice(line).map_err(|_| "invalid_catalog".to_owned())?;
-    if tables.len() >= MAX_DISCOVERED_TABLES {
-        return Err("too_many_tables".to_owned());
-    }
-    *total_columns = total_columns.saturating_add(table.columns.len());
-    if *total_columns > MAX_DISCOVERED_COLUMNS {
-        return Err("too_many_columns".to_owned());
-    }
-    tables.push(table);
-    Ok(())
+fn catalog_error_code(error: CatalogError) -> String {
+    error.code().as_str().to_owned()
 }
 
 fn call_error_code(error: &CallError) -> String {
     if let CallError::Failed(failure) = error {
         match failure.code.as_str() {
-            "connector_not_found" | "source_config_invalid" => return failure.code.clone(),
+            "connector_not_found"
+            | "source_config_invalid"
+            | "source_secret_required"
+            | "invalid_catalog"
+            | "catalog_too_large" => return failure.code.clone(),
             _ => {}
         }
     }

@@ -672,7 +672,7 @@ export interface components {
             supports_query: boolean;
         };
         /** @enum {string} */
-        ConnectorErrorCodeDto: "invalid_config" | "missing_secret" | "network_unreachable" | "dns_failed" | "tls_error" | "authentication_failed" | "permission_denied" | "database_not_found" | "table_not_found" | "syntax_error" | "read_only_violation" | "query_timeout" | "cancelled" | "corrupted_file" | "path_not_allowed" | "unsupported" | "internal";
+        ConnectorErrorCodeDto: "invalid_config" | "missing_secret" | "network_unreachable" | "dns_failed" | "tls_error" | "authentication_failed" | "permission_denied" | "database_not_found" | "table_not_found" | "syntax_error" | "read_only_violation" | "query_timeout" | "cancelled" | "corrupted_file" | "path_not_allowed" | "invalid_catalog" | "catalog_too_large" | "unsupported" | "internal";
         ConnectorErrorDetailDto: {
             code: components["schemas"]["ConnectorErrorCodeDto"];
             hint_key: string | null;
@@ -734,6 +734,11 @@ export interface components {
         FieldKindDto: "text" | "password" | "number" | "boolean" | "select" | "textarea" | "file_path";
         FieldSpecDto: {
             default_value?: unknown;
+            /**
+             * @description Whether the value decides where the secrets go. The browser seals these fields together
+             *     with the secrets, and a change needs the secrets again.
+             */
+            destination: boolean;
             group: components["schemas"]["FieldGroupDto"];
             help_key?: string | null;
             key: string;

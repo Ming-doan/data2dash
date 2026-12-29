@@ -5,12 +5,14 @@ pub mod conformance;
 #[cfg(any(test, feature = "test-support"))]
 pub mod memory;
 pub mod registry;
+pub mod source_secrets;
 
 use std::{collections::BTreeMap, fmt, time::Duration};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use data2dash_protocol::{
     Failure,
+    catalog::CatalogError,
     sources::{
         CanonicalType, ConnectorDescriptor, ConnectorErrorCode, ConnectorErrorDetail,
         DiscoverSummary, DiscoveredTable, ErrorPosition, SourceWarning, TestSourceAnswer,
@@ -25,7 +27,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub use self::registry::ConnectorRegistry;
-use crate::{projects::ProjectDir, secrets::SecretBytes};
+use crate::projects::ProjectDir;
 
 pub const MAX_PREVIEW_PAGE_SIZE: u32 = 100;
 pub const MAX_PREVIEW_OFFSET: u64 = 10_000;
@@ -35,7 +37,8 @@ pub const DEFAULT_QUERY_MAX_ROWS: usize = 10_000;
 pub const DEFAULT_QUERY_MAX_BYTES: usize = 10 * 1024 * 1024;
 
 /// Decrypted source secrets held in zeroized memory and always redacted from debug/display output.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Deserialize)]
+#[serde(transparent)]
 pub struct SecretMap {
     entries: BTreeMap<String, Zeroizing<String>>,
 }
@@ -44,29 +47,6 @@ impl SecretMap {
     #[must_use]
     pub fn empty() -> Self {
         Self::default()
-    }
-
-    pub fn from_secret_bytes(bytes: &SecretBytes) -> Result<Self, ConnectorError> {
-        if bytes.is_empty() {
-            return Ok(Self::empty());
-        }
-        let parsed: Value = serde_json::from_slice(bytes.as_bytes())
-            .map_err(|_| ConnectorError::invalid_config("secret payload must be valid JSON"))?;
-        let Value::Object(map) = parsed else {
-            return Err(ConnectorError::invalid_config(
-                "secret payload must be a JSON object",
-            ));
-        };
-        let mut entries = BTreeMap::new();
-        for (key, value) in map {
-            let Value::String(secret_val) = value else {
-                return Err(ConnectorError::invalid_config(
-                    "secret payload values must be strings",
-                ));
-            };
-            entries.insert(key, Zeroizing::new(secret_val));
-        }
-        Ok(Self { entries })
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -82,11 +62,6 @@ impl SecretMap {
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&str> {
         self.entries.get(key).map(|value| value.as_str())
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 }
 
@@ -358,16 +333,58 @@ impl ConnectorError {
     }
 }
 
+impl From<CatalogError> for ConnectorError {
+    fn from(error: CatalogError) -> Self {
+        Self::new(error.code(), error.to_string())
+    }
+}
+
+/// Refuses keys that the connector does not declare, and secrets. So no setting can change where a
+/// secret goes without being seen, and no password reaches the database of the server.
+pub fn check_fields(
+    descriptor: &ConnectorDescriptor,
+    config: &Value,
+) -> Result<(), ConnectorError> {
+    let Some(config) = config.as_object() else {
+        return Err(ConnectorError::invalid_config(
+            "source config must be a JSON object",
+        ));
+    };
+    for key in config.keys() {
+        let field = descriptor.fields.iter().find(|field| field.key == *key);
+        match field {
+            None => {
+                return Err(ConnectorError::invalid_config(
+                    "source config has an unknown field",
+                ));
+            }
+            Some(field) if field.secret => {
+                return Err(ConnectorError::invalid_config(
+                    "secret fields must not be passed in source config",
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
 pub trait DiscoverSink: Send {
+    /// Fails when the table breaks a rule of [`data2dash_protocol::catalog`]. The connector passes
+    /// the error on.
     fn push_table<'a>(
         &'a mut self,
         table: DiscoveredTable,
     ) -> BoxFuture<'a, Result<(), ConnectorError>>;
 }
 
+/// One kind of source. `docs/connectors.md` has the rules, and `conformance` checks them.
 pub trait Connector: Send + Sync + 'static {
+    /// The form, and which fields decide where a password goes.
     fn descriptor(&self) -> ConnectorDescriptor;
 
+    /// Checks the values. The runner has checked with [`check_fields`] before that all keys are
+    /// declared.
     fn validate_config(&self, config: &Value) -> Result<(), ConnectorError>;
 
     fn static_warnings(&self, config: &Value) -> Vec<SourceWarning>;
@@ -377,12 +394,16 @@ pub trait Connector: Send + Sync + 'static {
         ctx: &'a ConnectorContext<'a>,
     ) -> BoxFuture<'a, Result<TestSourceAnswer, ConnectorError>>;
 
+    /// Names of tables are unique in their schema, names of columns and foreign keys in their
+    /// table. A source without such names, or with the same name twice, gets made-up ones that
+    /// stay the same in the next discovery.
     fn discover<'a>(
         &'a self,
         ctx: &'a ConnectorContext<'a>,
         sink: &'a mut dyn DiscoverSink,
     ) -> BoxFuture<'a, Result<DiscoverSummary, ConnectorError>>;
 
+    /// Returns no row after [`MAX_PREVIEW_OFFSET`].
     fn preview_page<'a>(
         &'a self,
         ctx: &'a ConnectorContext<'a>,

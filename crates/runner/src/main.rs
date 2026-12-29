@@ -8,7 +8,7 @@ use std::{
 use data2dash_runner::{
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
-    connectors::ConnectorRegistry,
+    connectors::{ConnectorRegistry, source_secrets::SourceSecrets},
     credentials::StoredCredentials,
     features::{self, FeatureContext},
     health::{HealthServer, HealthState, check_health},
@@ -89,6 +89,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     let identity = credentials.identity_arc();
     let secrets = Arc::new(SecretStore::open(&layout.secrets_dir())?);
+    let source_secrets = Arc::new(SourceSecrets::new(secrets));
     let projects = Arc::new(ProjectRegistry::open(&layout, helper)?);
     let connectors = Arc::new(ConnectorRegistry::new());
 
@@ -99,7 +100,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     let handlers = features::handlers(FeatureContext {
         identity,
-        secrets,
+        source_secrets,
         projects,
         connectors,
     });

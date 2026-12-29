@@ -130,6 +130,14 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.source_config_invalid')
     case 'secret_decryption_failed':
       return t('errors.secret_decryption_failed')
+    case 'source_secret_required':
+      return t('errors.source_secret_required')
+    case 'invalid_catalog':
+      return t('errors.invalid_catalog')
+    case 'catalog_too_large':
+      return t('errors.catalog_too_large')
+    case 'discovery_interrupted':
+      return t('errors.discovery_interrupted')
     case 'description_too_long':
       return t('errors.description_too_long')
     case 'network_error':

@@ -1,5 +1,6 @@
 //! Data sources, catalog metadata, background schema discovery, and secret deletion queue.
 
+mod catalog_stream;
 mod deletions;
 mod discovery;
 mod queries;
@@ -11,6 +12,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 pub use self::{
     deletions::{flush_one_deletion, flush_pending_deletions},
     discovery::Sources,
+    queries::fail_interrupted_discoveries,
 };
 use crate::state::AppState;
 
