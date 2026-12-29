@@ -186,3 +186,50 @@ async fn runner_can_revoke_itself_over_websocket(db: PgPool) {
     let runner = run(&server, &data_dir, None);
     assert!(matches!(runner.gave_up().await, GaveUp::Revoked));
 }
+
+#[sqlx::test]
+async fn install_guide_includes_native_linux_metadata_only_when_configured(db: PgPool) {
+    let token = "runner-install-guide-token";
+    let _user_id = support::accounts::sign_in(&db, token).await;
+    let cookie = support::accounts::cookie(token);
+
+    let unconfigured =
+        support::accounts::Api::with(AppState::new(db.clone(), support::config(&[("D2D_RUNNER_IMAGE", IMAGE)])));
+    let res = unconfigured.get("/api/v1/runners/install-guide", &cookie).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value = support::json(res).await;
+    assert_eq!(body["has_runner_image"], true);
+    assert!(body["native_linux"].is_null());
+
+    let configured = support::accounts::Api::with(AppState::new(
+        db,
+        support::config(&[
+            ("D2D_RUNNER_IMAGE", IMAGE),
+            (
+                "D2D_RUNNER_PACKAGES_URL",
+                "https://github.com/Ming-doan/data2dash/releases/download/v0.2.0/",
+            ),
+            ("D2D_RUNNER_VERSION", "0.2.0"),
+        ]),
+    ));
+    let res = configured.get("/api/v1/runners/install-guide", &cookie).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value = support::json(res).await;
+    assert_eq!(body["native_linux"]["version"], "0.2.0");
+    assert_eq!(
+        body["native_linux"]["checksums_url"],
+        "https://github.com/Ming-doan/data2dash/releases/download/v0.2.0/SHA256SUMS"
+    );
+    assert_eq!(
+        body["native_linux"]["deb_amd64_url"],
+        "https://github.com/Ming-doan/data2dash/releases/download/v0.2.0/data2dash-runner_0.2.0-1_amd64.deb"
+    );
+    assert_eq!(
+        body["native_linux"]["rpm_arm64_url"],
+        "https://github.com/Ming-doan/data2dash/releases/download/v0.2.0/data2dash-runner-0.2.0-1.aarch64.rpm"
+    );
+    assert_eq!(
+        body["native_linux"]["attestation_repo"],
+        "Ming-doan/data2dash"
+    );
+}

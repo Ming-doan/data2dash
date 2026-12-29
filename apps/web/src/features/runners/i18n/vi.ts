@@ -67,13 +67,22 @@ export const runnersVi = {
     guide: {
       title: 'Kết nối máy của bạn',
       needs:
-        'Bạn cần Docker, 2 nhân CPU, 4 GB bộ nhớ, 10 GB đĩa, và tài khoản hoặc API key của một nhà cung cấp AI.',
+        'Bạn cần Docker hoặc Linux dùng systemd, 2 nhân CPU, 4 GB bộ nhớ, 10 GB đĩa, và tài khoản hoặc API key của một nhà cung cấp AI.',
       getDocker: 'Tải Docker',
       close: 'Đóng hướng dẫn',
       stepInstall: '1. Chạy trình cài đặt trên máy của bạn',
       stepWait: '2. Chờ kết nối',
       shellTab: 'Linux / macOS',
+      linuxSystemdTab: 'Linux (systemd)',
       powershellTab: 'Windows PowerShell',
+      debHeading: 'Debian / Ubuntu (.deb)',
+      rpmHeading: 'Fedora (.rpm)',
+      verifyAttestation: 'Kiểm tra nguồn gốc bằng GitHub CLI (tùy chọn):',
+      downloadDeb: 'Tải .deb ({{ arch }})',
+      downloadRpm: 'Tải .rpm ({{ arch }})',
+      packagesVersion: 'Phiên bản {{ version }}',
+      noPackages:
+        'Máy chủ này chưa liệt kê liên kết gói Linux gốc. Hãy tải tệp .deb hoặc .rpm từ trang phát hành của dự án, kiểm tra mã băm, rồi chạy:',
       readScript: 'Đọc script trước',
       checksum: 'Mã kiểm tra',
       noImage:

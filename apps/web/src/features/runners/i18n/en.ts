@@ -68,13 +68,22 @@ export const runnersEn = {
     guide: {
       title: 'Connect your machine',
       needs:
-        'You need Docker, 2 CPU cores, 4 GB of memory, 10 GB of disk, and an account or API key of an AI provider.',
+        'You need Docker or Linux with systemd, 2 CPU cores, 4 GB of memory, 10 GB of disk, and an account or API key of an AI provider.',
       getDocker: 'Get Docker',
       close: 'Close the guide',
       stepInstall: '1. Run the installer on your machine',
       stepWait: '2. Wait for the connection',
       shellTab: 'Linux / macOS',
+      linuxSystemdTab: 'Linux (systemd)',
       powershellTab: 'Windows PowerShell',
+      debHeading: 'Debian / Ubuntu (.deb)',
+      rpmHeading: 'Fedora (.rpm)',
+      verifyAttestation: 'Optional provenance check with GitHub CLI:',
+      downloadDeb: 'Download .deb ({{ arch }})',
+      downloadRpm: 'Download .rpm ({{ arch }})',
+      packagesVersion: 'Version {{ version }}',
+      noPackages:
+        'This server does not list native package links yet. Download the .deb or .rpm from the project releases, verify its checksum, and run:',
       readScript: 'Read the script first',
       checksum: 'Checksum',
       noImage:

@@ -3865,6 +3865,17 @@
             "type": "boolean",
             "description": "Without an image both installers stop. The operator sets `D2D_RUNNER_IMAGE`."
           },
+          "native_linux": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NativeLinuxGuide",
+                "description": "Native Linux `.deb`/`.rpm` package download metadata when configured."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "powershell": {
             "type": "string",
             "description": "The line for PowerShell on Windows.",
@@ -4021,6 +4032,47 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "NativeLinuxGuide": {
+        "type": "object",
+        "description": "Native Linux `.deb` and `.rpm` package metadata for systemd installs.",
+        "required": [
+          "version",
+          "checksums_url",
+          "deb_amd64_url",
+          "deb_arm64_url",
+          "rpm_amd64_url",
+          "rpm_arm64_url"
+        ],
+        "properties": {
+          "attestation_repo": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GitHub `owner/repo` for `gh attestation verify`, when hosted on GitHub Releases."
+          },
+          "checksums_url": {
+            "type": "string",
+            "description": "URL of `SHA256SUMS` covering all published packages."
+          },
+          "deb_amd64_url": {
+            "type": "string"
+          },
+          "deb_arm64_url": {
+            "type": "string"
+          },
+          "rpm_amd64_url": {
+            "type": "string"
+          },
+          "rpm_arm64_url": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string",
+            "description": "Package version without leading `v`, for example `0.1.0`."
           }
         }
       },

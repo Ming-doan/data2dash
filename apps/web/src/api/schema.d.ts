@@ -1288,6 +1288,7 @@ export interface components {
         InstallGuide: {
             /** @description Without an image both installers stop. The operator sets `D2D_RUNNER_IMAGE`. */
             has_runner_image: boolean;
+            native_linux?: components["schemas"]["NativeLinuxGuide"] | null;
             /**
              * @description The line for PowerShell on Windows.
              * @example irm https://data.example.com/install.ps1 | iex
@@ -1332,6 +1333,19 @@ export interface components {
             target_email: string | null;
             target_former: boolean;
             target_name: string | null;
+        };
+        /** @description Native Linux `.deb` and `.rpm` package metadata for systemd installs. */
+        NativeLinuxGuide: {
+            /** @description GitHub `owner/repo` for `gh attestation verify`, when hosted on GitHub Releases. */
+            attestation_repo?: string | null;
+            /** @description URL of `SHA256SUMS` covering all published packages. */
+            checksums_url: string;
+            deb_amd64_url: string;
+            deb_arm64_url: string;
+            rpm_amd64_url: string;
+            rpm_arm64_url: string;
+            /** @description Package version without leading `v`, for example `0.1.0`. */
+            version: string;
         };
         /** @description Shown once. The server keeps only a hash. */
         NewPairingCode: {
