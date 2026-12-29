@@ -63,11 +63,12 @@ fn piece(first: &str) -> Bytes {
 
 #[sqlx::test]
 async fn a_200_mib_upload_is_converted_while_memory_stays_small(db: PgPool) {
-    let setup = Setup::new(db).await;
+    // Built before the runner starts: this keeps the thread busy, and its heartbeat would be late.
     let header = format!("{:<20},{:<30},{:<11}\n", "amount", "name", "day");
     let row = format!("{:<20},{:<30},{:<11}\n", 1, "a", "2026-01-01");
     let pieces = [piece(&header), piece(&row)];
     let checksums = [sha256(&pieces[0]), sha256(&pieces[1])];
+    let setup = Setup::new(db).await;
     let file = setup.create_file("large.csv", PIECES * PIECE).await;
     let file_id = file["file_id"].as_str().unwrap().to_owned();
 
