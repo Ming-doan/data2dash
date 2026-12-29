@@ -1,4 +1,4 @@
-# The databases of `crates/sqlguard/tests/readonly_db.rs` in CI, in the versions that the tests
+# The databases of the ignored tests of `crates/sqlguard` in CI, in the versions that the tests
 # are written for. The passwords are for tests only.
 name: sqlguard-test
 

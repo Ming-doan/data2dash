@@ -8,6 +8,7 @@ INTEGRATION_GROUPS=(
   "databases:postgres_connector"
   "databases:mysql_connector"
   "databases:readonly_db"
+  "databases:params_db"
   "server-runner:runner_container"
   "server-runner:runner_install_docker"
   "server-runner:runner_network"
