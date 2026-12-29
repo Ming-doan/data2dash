@@ -102,6 +102,16 @@ async fn the_image_is_on_the_line_that_update_reads() {
 }
 
 #[tokio::test]
+async fn the_help_is_the_one_of_the_installer() {
+    let folder = TestFolder::new();
+    let script = download("/install.sh", IMAGE).await;
+    let output = install(&folder, &script, "", &["--help"]);
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success());
+    assert!(help.contains("--pairing-code-file FILE"), "{help}");
+}
+
+#[tokio::test]
 async fn the_installer_stops_before_it_changes_anything() {
     let script = download("/install.sh", IMAGE).await;
     let without_image = download("/install.sh", " ").await;

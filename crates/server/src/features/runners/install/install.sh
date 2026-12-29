@@ -14,7 +14,7 @@ __D2D_COMMAND__
 DATA2DASH_COMMAND
 }
 
-usage() {
+show_options() {
     cat <<EOF
 Installs a Data2Dash runner on this machine, or repairs it.
 
@@ -151,7 +151,9 @@ use_plan() {
     model=$(planned MODEL)
     [ -n "$code" ] || code=$(planned PAIRING_CODE)
     plan=
-    [ -n "$name" ] && [ -n "$data_source" ] && [ -n "$auth" ] || die "The setup gave no answers."
+    if [ -z "$name" ] || [ -z "$data_source" ] || [ -z "$auth" ]; then
+        die "The setup gave no answers."
+    fi
     [ "$data_kind" = bind ] || return 0
     # shellcheck disable=SC2088 # A person typed it, so no shell has replaced it.
     case "$data_source" in
@@ -220,7 +222,7 @@ main() {
         count=$((count - 1))
         case "$arg" in
             -h | --help)
-                usage
+                show_options
                 return
                 ;;
             --non-interactive) interactive=0 ;;

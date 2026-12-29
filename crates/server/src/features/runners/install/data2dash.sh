@@ -44,7 +44,9 @@ load_settings() {
     proxy=$(setting HTTPS_PROXY)
     no_proxy_for=$(setting NO_PROXY)
     ca_file=$(setting CA_FILE)
-    [ -n "$id" ] && [ -n "$name" ] && [ -n "$data_source" ] || die "$CONFIG_FILE is damaged."
+    if [ -z "$id" ] || [ -z "$name" ] || [ -z "$data_source" ]; then
+        die "$CONFIG_FILE is damaged."
+    fi
 }
 
 save_settings() {
