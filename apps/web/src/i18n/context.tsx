@@ -21,8 +21,9 @@ const dictionaries: Record<Locale, FlatTranslationDict> = {
   vi: i18n.flatten(viDict) as unknown as FlatTranslationDict,
 }
 
-function readInitialLocale(): Locale {
-  if (typeof window === 'undefined') return 'en'
+/** The language chosen in this browser, if one was. */
+export function readStoredLocale(): Locale | null {
+  if (typeof window === 'undefined') return null
   try {
     const stored = window.localStorage.getItem(LOCALE_STORAGE_KEY)
     if (stored === 'en' || stored === 'vi') {
@@ -31,6 +32,12 @@ function readInitialLocale(): Locale {
   } catch {
     // Ignore storage errors when access is restricted.
   }
+  return null
+}
+
+function readInitialLocale(): Locale {
+  const stored = readStoredLocale()
+  if (stored) return stored
   if (typeof navigator !== 'undefined' && navigator.language.toLowerCase().startsWith('vi')) {
     return 'vi'
   }

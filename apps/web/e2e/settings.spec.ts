@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import AxeBuilder from '@axe-core/playwright'
 import { expect, type Page, test } from '@playwright/test'
+import { tabTo } from './keyboard'
 import { type RunningServer, startServer } from './server'
 import { signIn } from './session'
 
@@ -111,6 +112,94 @@ test('settings follow the user to a second browser context', async ({ page, brow
   }
 })
 
+test('one rule for every way into a session: the account wins over the browser', async ({
+  page,
+  browser,
+}) => {
+  server = await startServer()
+  const url = server.url
+  const email = `e2e-${randomUUID()}@example.com`
+  const password = 'a long settings e2e password'
+
+  const expectShown = async (target: Page, lang: string, theme: string) => {
+    await expect(target.locator('html')).toHaveAttribute('lang', lang)
+    await expect(target.locator('html')).toHaveAttribute('data-theme', theme)
+  }
+  const holdInBrowser = async (target: Page) => {
+    await target.evaluate(() => {
+      window.localStorage.setItem('d2d.locale', 'en')
+      window.localStorage.setItem('d2d.theme', 'light')
+    })
+  }
+
+  // Registration: what was chosen before it becomes the choice of the new account.
+  await page.goto(`${url}/register`)
+  await page.getByTestId('theme-select').click()
+  await page.getByRole('option', { name: 'Dark' }).click()
+  await page.getByTestId('locale-select').click()
+  await page.getByRole('option', { name: 'Vietnamese' }).click()
+  await page.getByTestId('register-email').fill(email)
+  await page.getByTestId('register-submit').click()
+  const token = await waitForVerifyToken(email)
+  await page.goto(`${url}/verify#token=${token}`)
+  await page.getByTestId('verify-password').fill(password)
+  await page.getByTestId('verify-confirm-password').fill(password)
+  await page.getByTestId('verify-submit').click()
+  await expect(page.getByTestId('verify-signed-in')).toBeVisible()
+  await expectShown(page, 'vi', 'dark')
+  await expect
+    .poll(async () => (await page.request.get(`${url}/api/v1/auth/me`)).json())
+    .toMatchObject({ language: 'vi', theme: 'dark' })
+
+  const other = await browser.newContext()
+  try {
+    // Password login, in a browser that holds other values.
+    const login = await other.newPage()
+    await login.goto(`${url}/login`)
+    await holdInBrowser(login)
+    await login.reload()
+    await expectShown(login, 'en', 'light')
+    await login.getByTestId('login-email').fill(email)
+    await login.getByTestId('login-password').fill(password)
+    await login.getByTestId('login-submit').click()
+    await expect(login.getByTestId('projects-page')).toBeVisible()
+    await expectShown(login, 'vi', 'dark')
+
+    // A page load with the session that is there.
+    await holdInBrowser(login)
+    await login.reload()
+    await expectShown(login, 'vi', 'dark')
+  } finally {
+    await other.close()
+  }
+
+  const redirected = await browser.newContext()
+  try {
+    // A provider redirect: a new session without the login form, then a load of `/app`.
+    const arrival = await redirected.newPage()
+    await arrival.goto(`${url}/api/v1`)
+    await holdInBrowser(arrival)
+    const status = await arrival.evaluate(async (body) => {
+      const response = await fetch('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body,
+      })
+      return response.status
+    }, JSON.stringify({ email, password }))
+    expect(status).toBe(200)
+    await arrival.goto(`${url}/app`)
+    await expect(arrival.getByTestId('projects-page')).toBeVisible()
+    await expectShown(arrival, 'vi', 'dark')
+
+    await arrival.goto(`${url}/settings?tab=personal`)
+    await expect(arrival.getByTestId('settings-language')).toContainText('Tiếng Việt')
+    await expect(arrival.getByTestId('settings-theme')).toContainText('Tối')
+  } finally {
+    await redirected.close()
+  }
+})
+
 test('collapsed sidebar shows a tooltip on every icon and navigates project routes', async ({
   page,
 }) => {
@@ -137,7 +226,7 @@ test('collapsed sidebar shows a tooltip on every icon and navigates project rout
 
   for (let i = 0; i < count; i += 1) {
     const item = sidebarItems.nth(i)
-    await item.focus()
+    await tabTo(page, item)
     const tooltip = page.getByRole('tooltip')
     await expect(tooltip).toBeVisible()
     expect((await tooltip.innerText()).trim().length).toBeGreaterThan(0)
@@ -233,6 +322,44 @@ test('revokes another session and deletes the account cleanly', async ({ page, b
   )
 })
 
+test('a refused deletion without a password leads through a new login and back', async ({
+  page,
+}) => {
+  server = await startServer()
+  const { email, password } = await createVerifiedAccount(page, server.url)
+
+  // There is no provider to log in with here, so the answers of such an account are given.
+  await page.route('**/api/v1/auth/identities', (route) =>
+    route.fulfill({ json: { password: false, identities: [] } }),
+  )
+  await page.route('**/api/v1/auth/account', (route) =>
+    route.fulfill({
+      status: 403,
+      json: {
+        code: 'reauthentication_required',
+        message_key: 'errors.reauthentication_required',
+        details: null,
+      },
+    }),
+  )
+
+  await page.goto(`${server.url}/settings?tab=personal`)
+  await expect(page.getByTestId('ws-status')).toHaveAttribute('data-state', 'connected')
+  await page.getByTestId('delete-account-open').click()
+  await page.getByTestId('delete-account-email-input').fill(email)
+  await page.getByTestId('delete-account-submit').click()
+  await expect(page.getByTestId('delete-account-dialog')).toContainText('Confirm that it is you')
+  await expectAccessible(page, 'dialog with a new login', '[data-testid="delete-account-dialog"]')
+
+  await page.getByTestId('delete-account-login-again').click()
+  await expect(page).toHaveURL(/\/login\?next=%2Fsettings%3Ftab%3Dpersonal$/)
+  await page.getByTestId('login-email').fill(email)
+  await page.getByTestId('login-password').fill(password)
+  await page.getByTestId('login-submit').click()
+  await expect(page).toHaveURL(/\/settings\?tab=personal$/)
+  await expect(page.getByTestId('settings-personal-tab')).toBeVisible()
+})
+
 test('settings and sources pages pass axe, Swiss-grid rules, and mobile overflow in light/dark and en/vi', async ({
   page,
 }) => {
@@ -247,9 +374,16 @@ test('settings and sources pages pass axe, Swiss-grid rules, and mobile overflow
 
   for (const theme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' })
-    await page.evaluate((nextTheme) => {
-      window.localStorage.setItem('d2d.theme', nextTheme)
+    // The theme of the account wins over the one a browser holds.
+    const saved = await page.evaluate(async (nextTheme) => {
+      const response = await fetch('/api/v1/auth/me', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ theme: nextTheme }),
+      })
+      return response.status
     }, theme)
+    expect(saved).toBe(200)
 
     for (const path of ['/settings', `${projectHref}/settings`, `${projectHref}/sources`]) {
       await page.setViewportSize({ width: 1280, height: 900 })

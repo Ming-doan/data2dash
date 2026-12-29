@@ -88,6 +88,8 @@ export const settingsEn = {
       deleteEmailLabel: 'Confirm email address',
       deletePasswordLabel: 'Current password',
       deleteConfirmButton: 'Permanently delete account',
+      loginAgain: 'Log in again',
+      retry: 'Try again',
     },
   },
 } as const

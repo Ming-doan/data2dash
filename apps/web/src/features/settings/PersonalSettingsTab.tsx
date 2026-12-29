@@ -1,18 +1,10 @@
 import { useNavigate } from '@solidjs/router'
-import {
-  createEffect,
-  createMemo,
-  createSignal,
-  onCleanup,
-  onSettled,
-  Show,
-  untrack,
-} from 'solid-js'
+import { createMemo, createSignal, onCleanup, onSettled, Show } from 'solid-js'
 import IconTrash2 from '~icons/lucide/trash-2'
 import { ApiRequestError, translateApiError } from '../../api/errors'
 import { Button, Input, Select, showToast } from '../../components'
 import { type Locale, useI18n } from '../../i18n/context'
-import type { ThemePreference } from '../../theme/context'
+import { type ThemePreference, useTheme } from '../../theme/context'
 import {
   type Account,
   fetchIdentities,
@@ -36,35 +28,25 @@ export interface PersonalSettingsTabProps {
 const MAX_DISPLAY_NAME_CHARS = 80
 
 export function PersonalSettingsTab(props: PersonalSettingsTabProps) {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
+  const { theme: liveTheme } = useTheme()
   const auth = useAuth()
   const navigate = useNavigate()
 
-  const [displayName, setDisplayName] = createSignal(
-    untrack(() => props.account.display_name ?? ''),
-  )
-  const [language, setLanguage] = createSignal<Locale>(untrack(() => props.account.language))
-  const [theme, setTheme] = createSignal<ThemePreference>(untrack(() => props.account.theme))
+  // Each field follows its own value, so that a choice in the top bar keeps what was typed. The
+  // memo matters: a saved choice replaces the account object, with the same name in it.
+  const savedName = createMemo(() => props.account.display_name ?? '')
+  const [displayName, setDisplayName] = createSignal(() => savedName())
+  const [language, setLanguage] = createSignal<Locale>(() => locale())
+  const [theme, setTheme] = createSignal<ThemePreference>(() => liveTheme())
   const [nameError, setNameError] = createSignal<string | undefined>()
   const [formError, setFormError] = createSignal<string | undefined>()
   const [saving, setSaving] = createSignal(false)
 
   const [methods, setMethods] = createSignal<LoginMethods | null>(null)
+  const [methodsError, setMethodsError] = createSignal<string | undefined>()
   const [providers, setProviders] = createSignal<OAuthProvider[]>([])
   const [deleteOpen, setDeleteOpen] = createSignal(false)
-
-  createEffect(
-    () => props.account,
-    (account) => {
-      setDisplayName(account.display_name ?? '')
-      if (account.language === 'en' || account.language === 'vi') {
-        setLanguage(account.language)
-      }
-      if (account.theme === 'system' || account.theme === 'light' || account.theme === 'dark') {
-        setTheme(account.theme)
-      }
-    },
-  )
 
   let activeController: AbortController | undefined
   onCleanup(() => activeController?.abort())
@@ -73,13 +55,14 @@ export function PersonalSettingsTab(props: PersonalSettingsTabProps) {
     activeController?.abort()
     const controller = new AbortController()
     activeController = controller
+    setMethodsError(undefined)
     void Promise.all([fetchIdentities(controller.signal), fetchProviders(controller.signal)])
       .then(([loadedMethods, loadedProviders]) => {
         setMethods(loadedMethods)
         setProviders(loadedProviders)
       })
-      .catch(() => {
-        // Keep page usable if auxiliary data cannot load.
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) setMethodsError(translateApiError(t, err))
       })
   }
 
@@ -97,6 +80,14 @@ export function PersonalSettingsTab(props: PersonalSettingsTabProps) {
     { value: 'light' as const, label: t('shell.theme.light') },
     { value: 'dark' as const, label: t('shell.theme.dark') },
   ])
+
+  /** A new login makes the session recent again, which deleting without a password needs. */
+  const loginAgain = async () => {
+    const next = props.nextPath
+    // Also without an answer: the new login replaces the session.
+    await auth.logout().catch(() => {})
+    navigate(`/login?next=${encodeURIComponent(next)}`)
+  }
 
   const handleSave = async (event: SubmitEvent) => {
     event.preventDefault()
@@ -207,6 +198,24 @@ export function PersonalSettingsTab(props: PersonalSettingsTabProps) {
         </form>
       </div>
 
+      <Show when={methodsError()}>
+        {(message) => (
+          <div class="flex flex-col items-start gap-3 p-4" data-testid="login-methods-error">
+            <div class="w-full max-w-lg">
+              <AuthAlert variant="err" message={message()} />
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={loadMethods}
+              data-testid="login-methods-retry"
+            >
+              {t('settings.personal.retry')}
+            </Button>
+          </div>
+        )}
+      </Show>
+
       <LinkedLoginsSection
         methods={methods()}
         providers={providers()}
@@ -244,6 +253,7 @@ export function PersonalSettingsTab(props: PersonalSettingsTabProps) {
         email={props.account.email}
         hasPassword={Boolean(methods()?.password)}
         onOpenChange={setDeleteOpen}
+        onLoginAgain={() => void loginAgain()}
         onDeleted={() => {
           setDeleteOpen(false)
           auth.clearAccountAfterDelete()

@@ -1,5 +1,5 @@
 import { createEffect, createSignal, Show } from 'solid-js'
-import { translateApiError } from '../../api/errors'
+import { ApiRequestError, translateApiError } from '../../api/errors'
 import { Button, Dialog, Input } from '../../components'
 import { useI18n } from '../../i18n/context'
 import { deleteAccount } from '../auth/api'
@@ -12,6 +12,7 @@ export interface DeleteAccountDialogProps {
   hasPassword: boolean
   onOpenChange: (open: boolean) => void
   onDeleted: () => void
+  onLoginAgain: () => void
 }
 
 const DELETE_ACCOUNT_FORM_ID = 'delete-account-form'
@@ -22,6 +23,7 @@ export function DeleteAccountDialog(props: DeleteAccountDialogProps) {
   const [password, setPassword] = createSignal('')
   const [submitting, setSubmitting] = createSignal(false)
   const [error, setError] = createSignal<string | undefined>()
+  const [staleLogin, setStaleLogin] = createSignal(false)
 
   createEffect(
     () => props.open,
@@ -30,6 +32,7 @@ export function DeleteAccountDialog(props: DeleteAccountDialogProps) {
         setConfirmEmail('')
         setPassword('')
         setError(undefined)
+        setStaleLogin(false)
         setSubmitting(false)
       }
     },
@@ -44,6 +47,7 @@ export function DeleteAccountDialog(props: DeleteAccountDialogProps) {
     if (!canSubmit()) return
     setSubmitting(true)
     setError(undefined)
+    setStaleLogin(false)
     try {
       await deleteAccount({
         confirm_email: confirmEmail().trim(),
@@ -52,6 +56,12 @@ export function DeleteAccountDialog(props: DeleteAccountDialogProps) {
       props.onDeleted()
     } catch (err) {
       setError(translateApiError(t, err))
+      // With a password, typing it is the way to confirm.
+      setStaleLogin(
+        !props.hasPassword &&
+          err instanceof ApiRequestError &&
+          err.code === 'reauthentication_required',
+      )
     } finally {
       setSubmitting(false)
     }
@@ -93,6 +103,16 @@ export function DeleteAccountDialog(props: DeleteAccountDialogProps) {
     >
       <form id={DELETE_ACCOUNT_FORM_ID} class="flex flex-col gap-3" onSubmit={handleSubmit}>
         <Show when={error()}>{(message) => <AuthAlert variant="err" message={message()} />}</Show>
+        <Show when={staleLogin()}>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => props.onLoginAgain()}
+            data-testid="delete-account-login-again"
+          >
+            {t('settings.personal.loginAgain')}
+          </Button>
+        </Show>
 
         <p class="m-0 text-xs text-text-muted">{t('settings.personal.deleteEmailPrompt')}</p>
         <div

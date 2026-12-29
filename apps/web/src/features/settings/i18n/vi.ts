@@ -92,6 +92,8 @@ export const settingsVi: MatchDictionary<typeof settingsEn> = {
       deleteEmailLabel: 'Xác nhận địa chỉ email',
       deletePasswordLabel: 'Mật khẩu hiện tại',
       deleteConfirmButton: 'Xóa tài khoản vĩnh viễn',
+      loginAgain: 'Đăng nhập lại',
+      retry: 'Thử lại',
     },
   },
 }

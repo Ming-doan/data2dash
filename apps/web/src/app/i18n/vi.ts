@@ -5,6 +5,7 @@ export const shellVi: MatchDictionary<typeof shellEn> = {
   shell: {
     brand: 'Data2Dash',
     back: 'Quay lại',
+    preferenceNotSaved: 'Chưa lưu vào tài khoản. Lựa chọn đã lưu sẽ trở lại khi tải lại trang.',
     nav: {
       label: 'Điều hướng chính',
       home: 'Trang chủ',

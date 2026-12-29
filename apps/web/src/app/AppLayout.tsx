@@ -3,7 +3,16 @@ import { createEffect, createMemo, Errored, Loading, onSettled, Show } from 'sol
 import type { WsConnectionState } from '../api/ws'
 import { useLiveSocket } from '../api/wsContext'
 import { translateSocketState } from '../api/wsLabel'
-import { Badge, type BadgeVariant, Button, Select, ToastRegion, TopBar } from '../components'
+import {
+  Badge,
+  type BadgeVariant,
+  Button,
+  Select,
+  showToast,
+  ToastRegion,
+  TopBar,
+} from '../components'
+import type { UpdateAccountInput } from '../features/auth/api'
 import { useOptionalAuth } from '../features/auth/context'
 import { type Locale, useI18n } from '../i18n/context'
 import { type ThemePreference, useTheme } from '../theme/context'
@@ -54,18 +63,21 @@ export function AppLayout(props: RouteSectionProps) {
     navigate?.('/login')
   }
 
+  const saveToAccount = (patch: UpdateAccountInput) => {
+    if (!auth?.user()) return
+    void auth.savePreferences(patch).catch(() => {
+      showToast({ title: t('shell.preferenceNotSaved'), variant: 'err' })
+    })
+  }
+
   const handleThemeChange = (next: ThemePreference) => {
     setTheme(next)
-    if (auth?.user()) {
-      void auth.updatePreferences({ theme: next })
-    }
+    saveToAccount({ theme: next })
   }
 
   const handleLocaleChange = (next: Locale) => {
     setLocale(next)
-    if (auth?.user()) {
-      void auth.updatePreferences({ language: next })
-    }
+    saveToAccount({ language: next })
   }
 
   const isAppRoute = createMemo(

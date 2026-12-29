@@ -9,8 +9,9 @@ import {
 import { ApiRequestError } from '../../api/errors'
 import type { WsConnectionState } from '../../api/ws'
 import { useLiveSocket } from '../../api/wsContext'
-import { useOptionalI18n } from '../../i18n/context'
+import { readStoredLocale, useOptionalI18n } from '../../i18n/context'
 import { useOptionalTheme } from '../../theme/context'
+import { readStoredThemeChoice } from '../../theme/storage'
 import {
   type Account,
   clearPendingEmail,
@@ -25,7 +26,8 @@ export interface AuthContextValue {
   checked: Accessor<boolean>
   sessionExpired: Accessor<boolean>
   setAuthenticatedUser: (account: Account) => void
-  updatePreferences: (patch: UpdateAccountInput) => Promise<Account | null>
+  /** Saves a choice of the logged-in person to the account. */
+  savePreferences: (patch: UpdateAccountInput) => Promise<void>
   clearAccountAfterDelete: () => void
   clearSessionExpired: () => void
   ensureLoaded: () => Promise<Account | null>
@@ -34,60 +36,6 @@ export interface AuthContextValue {
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null)
-
-const SYNCED_PREFS_KEY = 'd2d.auth.syncedPrefs'
-
-interface SyncedPrefs {
-  userId: string
-  language: string
-  theme: string
-}
-
-function readSyncedPrefs(): SyncedPrefs | null {
-  if (typeof window === 'undefined') return null
-  try {
-    const raw = window.localStorage.getItem(SYNCED_PREFS_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as Partial<SyncedPrefs>
-    if (
-      typeof parsed.userId === 'string' &&
-      typeof parsed.language === 'string' &&
-      typeof parsed.theme === 'string'
-    ) {
-      return parsed as SyncedPrefs
-    }
-    return null
-  } catch {
-    return null
-  }
-}
-
-function writeSyncedPrefs(prefs: SyncedPrefs): void {
-  if (typeof window === 'undefined') return
-  try {
-    window.localStorage.setItem(SYNCED_PREFS_KEY, JSON.stringify(prefs))
-  } catch {
-    // Ignore storage errors.
-  }
-}
-
-function clearSyncedPrefs(): void {
-  if (typeof window === 'undefined') return
-  try {
-    window.localStorage.removeItem(SYNCED_PREFS_KEY)
-  } catch {
-    // Ignore storage errors.
-  }
-}
-
-function hasStoredPreference(key: string): boolean {
-  if (typeof window === 'undefined') return false
-  try {
-    return window.localStorage.getItem(key) !== null
-  } catch {
-    return false
-  }
-}
 
 export function AuthProvider(props: ParentProps) {
   const [user, setUser] = createSignal<Account | null>(null)
@@ -101,46 +49,34 @@ export function AuthProvider(props: ParentProps) {
   let previousWsState: WsConnectionState = 'disconnected'
   let prefSeq = 0
 
-  const recordSynced = (account: Account) => {
-    if (
-      (account.language === 'en' || account.language === 'vi') &&
-      (account.theme === 'system' || account.theme === 'light' || account.theme === 'dark')
-    ) {
-      writeSyncedPrefs({
-        userId: account.id,
-        language: account.language,
-        theme: account.theme,
-      })
-    }
+  const showAccount = (account: Account) => {
+    setUser(account)
+    if (account.language) i18n?.setLocale(account.language)
+    if (account.theme) themeCtx?.setTheme(account.theme)
   }
 
-  const syncPreferences = (account: Account) => {
-    if (account.language === 'en' || account.language === 'vi') {
-      i18n?.setLocale(account.language)
-    }
-    if (account.theme === 'system' || account.theme === 'light' || account.theme === 'dark') {
-      themeCtx?.setTheme(account.theme)
-    }
-    recordSynced(account)
+  const savePreferences = async (patch: UpdateAccountInput): Promise<void> => {
+    const seq = ++prefSeq
+    const updated = await updateAccountSettings(patch)
+    // A later save, a logout or another login makes this answer old.
+    if (seq === prefSeq && user()?.id === updated.id) showAccount(updated)
   }
 
-  const syncPreferencesOnLoad = (account: Account) => {
-    const prev = readSyncedPrefs()
-    const sameUser = prev?.userId === account.id
-
-    if (account.language === 'en' || account.language === 'vi') {
-      const serverChanged = sameUser && prev.language !== account.language
-      if (!hasStoredPreference('d2d.locale') || serverChanged) {
-        i18n?.setLocale(account.language)
-      }
+  /**
+   * The one rule for every way into a session: what the account has saved wins. What it has not
+   * saved yet is taken from the choice made in this browser, and saved to the account.
+   */
+  const adoptAccount = (account: Account) => {
+    showAccount(account)
+    const chosen: UpdateAccountInput = {}
+    const locale = account.language ? null : readStoredLocale()
+    const theme = account.theme ? null : readStoredThemeChoice()
+    if (locale) chosen.language = locale
+    if (theme) chosen.theme = theme
+    if (locale || theme) {
+      // Nobody asked for this save, and the next page load tries it again.
+      void savePreferences(chosen).catch(() => {})
     }
-    if (account.theme === 'system' || account.theme === 'light' || account.theme === 'dark') {
-      const serverChanged = sameUser && prev.theme !== account.theme
-      if (!hasStoredPreference('d2d.theme') || serverChanged) {
-        themeCtx?.setTheme(account.theme)
-      }
-    }
-    recordSynced(account)
   }
 
   const refreshUser = async (): Promise<Account | null> => {
@@ -148,10 +84,9 @@ export function AuthProvider(props: ParentProps) {
     inFlight = (async () => {
       try {
         const account = await fetchMe()
-        setUser(account)
+        adoptAccount(account)
         setChecked(true)
         setSessionExpired(false)
-        syncPreferencesOnLoad(account)
         return account
       } catch (err) {
         if (err instanceof ApiRequestError && err.status === 401) {
@@ -176,35 +111,17 @@ export function AuthProvider(props: ParentProps) {
   }
 
   const setAuthenticatedUser = (account: Account) => {
-    setUser(account)
+    adoptAccount(account)
     setChecked(true)
     setSessionExpired(false)
-    syncPreferences(account)
     if (liveSocket.state() === 'reconnecting' || liveSocket.state() === 'connecting') {
       liveSocket.disconnect()
       liveSocket.connect()
     }
   }
 
-  const updatePreferences = async (patch: UpdateAccountInput): Promise<Account | null> => {
-    const current = user()
-    if (!current) return null
-    const seq = ++prefSeq
-    try {
-      const updated = await updateAccountSettings(patch)
-      if (seq === prefSeq && user() !== null) {
-        setUser(updated)
-        syncPreferences(updated)
-      }
-      return updated
-    } catch {
-      return current
-    }
-  }
-
   const clearAccountAfterDelete = () => {
     clearPendingEmail()
-    clearSyncedPrefs()
     setUser(null)
     setChecked(true)
     setSessionExpired(false)
@@ -220,7 +137,6 @@ export function AuthProvider(props: ParentProps) {
       await logoutSession()
     } finally {
       clearPendingEmail()
-      clearSyncedPrefs()
       setUser(null)
       setChecked(true)
       setSessionExpired(false)
@@ -246,7 +162,7 @@ export function AuthProvider(props: ParentProps) {
         checked,
         sessionExpired,
         setAuthenticatedUser,
-        updatePreferences,
+        savePreferences,
         clearAccountAfterDelete,
         clearSessionExpired,
         ensureLoaded,

@@ -2,6 +2,7 @@ export const shellEn = {
   shell: {
     brand: 'Data2Dash',
     back: 'Back',
+    preferenceNotSaved: 'Not saved to your account. The saved choice returns after a reload.',
     nav: {
       label: 'Main navigation',
       home: 'Home',
