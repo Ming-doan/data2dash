@@ -150,6 +150,7 @@ async fn each_failure_has_its_own_code_and_holds_no_text_of_the_runner(db: PgPoo
         ("corrupted_file", 502, "preview_file_unreadable"),
         ("preview_cursor_invalid", 400, "preview_cursor_invalid"),
         ("source_secret_required", 400, "source_secret_required"),
+        ("sort_not_allowed", 400, "sort_not_allowed"),
         ("internal", 502, "preview_failed"),
         ("something_new", 502, "runner_error"),
     ] {

@@ -15,6 +15,7 @@ use rusqlite::{
 use super::{
     discover::{list_tables, load_row_estimates},
     open::{OpenMode, with_opened},
+    paging::sortable_columns,
     sqlite_error,
     types::{
         ErrorStage, canonical_type, copy_row, format_declared_type, map_sqlite_error,
@@ -34,6 +35,7 @@ pub fn preview_page(
     limit: u32,
     sort: &[(String, bool)],
     after: Option<&str>,
+    by_index: bool,
     memory_bytes: u64,
     timeout: Duration,
 ) -> Result<SqliteRows, SqliteError> {
@@ -43,7 +45,17 @@ pub fn preview_page(
         memory_bytes,
         timeout,
         OpenMode::Discover,
-        |opened| read_page(&opened.conn, table_name, offset, limit, sort, after),
+        |opened| {
+            read_page(
+                &opened.conn,
+                table_name,
+                offset,
+                limit,
+                sort,
+                by_index,
+                after,
+            )
+        },
     )
 }
 
@@ -53,6 +65,7 @@ fn read_page(
     offset: u64,
     limit: u32,
     sort: &[(String, bool)],
+    by_index: bool,
     after: Option<&str>,
 ) -> Result<SqliteRows, SqliteError> {
     let mut table_warnings = Vec::new();
@@ -89,6 +102,15 @@ fn read_page(
             ));
         };
         sort_sql_cols.push((found.sql_name.clone(), *desc));
+    }
+    if by_index && !sort_sql_cols.is_empty() {
+        let sortable = sortable_columns(conn, &entry.name, &entry.table_type, entry.without_rowid)?;
+        if sort_sql_cols.len() > 1 || !sortable.contains(&sort_sql_cols[0].0) {
+            return Err(sqlite_error(
+                SqliteErrorKind::SortNotAllowed,
+                "no index gives this order",
+            ));
+        }
     }
 
     let tiebreak = find_tiebreakers(
@@ -427,16 +449,16 @@ fn columns_from_stmt(stmt: &Statement<'_>) -> Vec<ColumnInfo> {
         .collect()
 }
 
-struct PreviewCol {
-    sql_name: String,
+pub(super) struct PreviewCol {
+    pub(super) sql_name: String,
     name: String,
     data_type: String,
     canonical_type: data2dash_protocol::sources::CanonicalType,
     notnull: bool,
-    pk_pos: i64,
+    pub(super) pk_pos: i64,
 }
 
-fn load_preview_columns(
+pub(super) fn load_preview_columns(
     conn: &Connection,
     table_name: &str,
 ) -> Result<Vec<PreviewCol>, SqliteError> {
@@ -494,7 +516,7 @@ fn load_preview_columns(
 }
 
 /// What orders the rows that the chosen sort leaves equal.
-enum Tiebreak {
+pub(super) enum Tiebreak {
     /// Columns that tell all rows apart, so that a page can go on after the row before it.
     Rowid(&'static str),
     Key(Vec<String>),
@@ -510,7 +532,7 @@ fn rowid_column(columns: &[PreviewCol]) -> Option<&str> {
         .then_some(key.sql_name.as_str())
 }
 
-fn find_tiebreakers(
+pub(super) fn find_tiebreakers(
     conn: &Connection,
     table_name: &str,
     table_type: &str,

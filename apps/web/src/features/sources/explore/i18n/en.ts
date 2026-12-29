@@ -41,6 +41,7 @@ export const exploreEn = {
       previous: 'Previous',
       next: 'Next',
       first: 'First page',
+      unsorted: 'Show without sorting',
       offline: 'The list of tables stays. Start the runner, then retry.',
       offsetLimit:
         'The list ends at 10,000 rows. There is no primary key to page by, so later rows cannot be read here.',

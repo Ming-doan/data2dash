@@ -213,6 +213,23 @@ describe('the rows of a table', () => {
     ])
   })
 
+  it('shows the rows without the sort when no index gives it any more', async () => {
+    const fake = server()
+    const route = `POST ${tables}/${ORDERS}/rows`
+    close = openPage(OPEN_ORDERS)
+    await until(() => cells().length === 8)
+    const usual = fake.answers[route]
+    fake.answers[route] = () =>
+      json({ code: 'sort_not_allowed', message_key: 'errors.sort_not_allowed', details: null }, 400)
+    await click(() => document.querySelector('th button'))
+
+    await until(() => find('rows-error'))
+    if (usual) fake.answers[route] = usual
+    await click(() => find('rows-unsorted'))
+    await until(() => cells().length === 8)
+    expect(rowRequests(fake).at(-1)).toEqual({ sort: null, cursor: null })
+  })
+
   it('says why the list ends at the offset limit', async () => {
     const fake = server()
     fake.answers[`POST ${tables}/${ORDERS}/rows`] = () =>

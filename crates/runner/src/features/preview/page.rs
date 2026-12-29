@@ -53,7 +53,7 @@ pub async fn read(
     };
     loop {
         request.page_size = page_size;
-        let read = connector.preview_page(source, &request).await?;
+        let read = connector.browse_page(source, &request).await?;
         let mut cut = Vec::new();
         let mut rows = Vec::with_capacity(read.rows.len());
         let mut bytes = 0;

@@ -20,7 +20,7 @@ use super::{
 use crate::connectors::{
     CellValue, ConnectorContext, ConnectorError, DEFAULT_QUERY_MAX_BYTES, MAX_PREVIEW_OFFSET,
     PageCursor, PreviewPage, PreviewRequest, QueryChunk, QueryRequest, QuerySummary, ResultColumn,
-    SortDirection, TruncationReason,
+    SortDirection, TruncationReason, sort_not_allowed,
 };
 
 const PORTAL_BATCH_SIZE: usize = 256;
@@ -90,6 +90,7 @@ fn row_digest(columns: &[String]) -> String {
 pub async fn preview_page(
     ctx: &ConnectorContext<'_>,
     req: &PreviewRequest,
+    by_index: bool,
 ) -> Result<PreviewPage, ConnectorError> {
     let cfg = PostgresConfig::parse(ctx.config)?;
     let password = require_password(ctx)?;
@@ -206,6 +207,15 @@ pub async fn preview_page(
                 return Err(ConnectorError::invalid_config(
                     "sort column is not selectable on table",
                 ));
+            }
+        }
+
+        if by_index && !req.sort.is_empty() {
+            let [sort] = req.sort.as_slice() else {
+                return Err(sort_not_allowed());
+            };
+            if !paging::sortable(&tx, table_oid, &sort.column).await? {
+                return Err(sort_not_allowed());
             }
         }
 

@@ -14,6 +14,7 @@ use data2dash_protocol::{
     CallError, Item,
     preview::{
         CURSOR_INVALID, MAX_CURSOR_BYTES, MAX_PAGE_REPLY_BYTES, Page, PageSort, PreviewRows,
+        SORT_NOT_ALLOWED,
     },
 };
 use serde::Deserialize;
@@ -127,7 +128,7 @@ async fn indexed_column(
         .await?
         .into_iter()
         .find(|column| column.id == sort.column_id && column.is_indexed)
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "sort_not_allowed"))?;
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, SORT_NOT_ALLOWED))?;
     Ok(PageSort {
         column: column.name,
         descending: sort.direction == RowsSortDirection::Desc,
@@ -176,6 +177,7 @@ fn rows_error(error: CallError) -> ApiError {
         }
         "catalog_too_large" => (StatusCode::BAD_GATEWAY, "preview_row_too_large"),
         CURSOR_INVALID => (StatusCode::BAD_REQUEST, CURSOR_INVALID),
+        SORT_NOT_ALLOWED => (StatusCode::BAD_REQUEST, SORT_NOT_ALLOWED),
         "missing_secret" | "source_secret_required" => {
             (StatusCode::BAD_REQUEST, "source_secret_required")
         }

@@ -589,7 +589,11 @@ async fn discovers_views_composite_and_missing_fks_without_rowid_strict_vtab_and
     assert_eq!(parents.columns[0].primary_key_position, Some(1));
     assert!(parents.columns[1].is_primary_key);
     assert_eq!(parents.columns[1].primary_key_position, Some(2));
-    assert!(parents.columns[2].is_indexed);
+    // Only the key holds an order: the two indexes of `email` are of an expression and of a part
+    // of the rows.
+    assert!(parents.columns[0].is_indexed);
+    assert!(!parents.columns[1].is_indexed);
+    assert!(!parents.columns[2].is_indexed);
     assert_eq!(parents.columns[0].canonical_type, CanonicalType::Int64);
 
     let children = sink.tables.iter().find(|t| t.name == "children").unwrap();

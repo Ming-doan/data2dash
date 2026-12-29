@@ -1,12 +1,17 @@
 //! How a preview of MySQL and MariaDB goes on by key, and what it reads of long values.
 
+use std::collections::HashSet;
+
 use data2dash_protocol::{
     keyset::{Condition, KeyValue, NullOrder, OrderTerm, decode_marker, encode_marker},
     preview::SOURCE_VALUE_BYTES,
 };
-use mysql_async::{Conn, Value, prelude::Queryable};
+use mysql_async::{Conn, Row, Value, prelude::Queryable};
 
-use super::{query::quote_ident, session::map_driver_error};
+use super::{
+    query::quote_ident,
+    session::{ServerKind, map_driver_error},
+};
 use crate::connectors::{ConnectorError, PageCursor, SortDirection, SortSpec};
 
 /// The server sorts only the first `max_sort_length` bytes of a text, 1024 by default. A text of
@@ -74,32 +79,64 @@ pub fn invalid_cursor() -> ConnectorError {
     ConnectorError::invalid_config("invalid page cursor")
 }
 
-/// The columns of the primary key in the order of the key, or else of the first unique index whose
-/// columns cannot be NULL. Empty when nothing tells all rows apart, as for a view.
-pub async fn find_row_key(
+/// One column of one index, as `information_schema.STATISTICS` lists it.
+pub struct IndexPart {
+    index: String,
+    /// `None` for an expression.
+    column: Option<String>,
+    unique: bool,
+    whole: bool,
+    /// From small to large, in a B-tree that the optimizer may use.
+    ordered: bool,
+}
+
+impl IndexPart {
+    /// Reads a row of `SELECT *`. The two servers name a hidden index in two ways.
+    pub fn read(row: &Row) -> Self {
+        let text = |name: &str| row.get::<Option<String>, &str>(name).flatten();
+        Self {
+            index: text("INDEX_NAME").unwrap_or_default(),
+            column: text("COLUMN_NAME"),
+            unique: row.get::<i64, &str>("NON_UNIQUE") == Some(0),
+            whole: row.get::<Option<u64>, &str>("SUB_PART").flatten().is_none(),
+            ordered: text("INDEX_TYPE").as_deref() == Some("BTREE")
+                && text("COLLATION").as_deref() == Some("A")
+                && text("IS_VISIBLE").as_deref() != Some("NO")
+                && text("IGNORED").as_deref() != Some("YES"),
+        }
+    }
+}
+
+/// The indexes of one table: the primary key first, each one in the order of its columns.
+pub async fn index_parts(
     conn: &mut Conn,
     db_name: &str,
     table_name: &str,
-    columns: &[Column],
     cancelled: impl Fn() -> bool,
-) -> Result<Vec<String>, ConnectorError> {
-    let parts: Vec<(String, Option<String>, Option<u64>)> = conn
+) -> Result<Vec<IndexPart>, ConnectorError> {
+    let rows: Vec<Row> = conn
         .exec(
-            "SELECT INDEX_NAME, COLUMN_NAME, SUB_PART
-             FROM information_schema.STATISTICS
-             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND NON_UNIQUE = 0
+            "SELECT * FROM information_schema.STATISTICS
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
              ORDER BY INDEX_NAME <> 'PRIMARY', INDEX_NAME, SEQ_IN_INDEX",
             (db_name, table_name),
         )
         .await
         .map_err(|e| map_driver_error(e, cancelled()))?;
-    Ok(parts
-        .chunk_by(|a, b| a.0 == b.0)
+    Ok(rows.iter().map(IndexPart::read).collect())
+}
+
+/// The columns of the primary key in the order of the key, or else of the first unique index whose
+/// columns cannot be NULL. Empty when nothing tells all rows apart, as for a view.
+pub fn row_key(parts: &[IndexPart], columns: &[Column]) -> Vec<String> {
+    parts
+        .chunk_by(|a, b| a.index == b.index)
+        .filter(|index| index[0].unique)
         .find_map(|index| {
             index
                 .iter()
-                .map(|(_, column, prefix)| {
-                    let name = column.as_ref().filter(|_| prefix.is_none())?;
+                .map(|part| {
+                    let name = part.column.as_ref().filter(|_| part.whole)?;
                     columns
                         .iter()
                         .any(|c| c.name == *name && !c.nullable)
@@ -107,7 +144,59 @@ pub async fn find_row_key(
                 })
                 .collect::<Option<Vec<String>>>()
         })
-        .unwrap_or_default())
+        .unwrap_or_default()
+}
+
+/// The columns in which no two rows are equal: a sort by one of them needs no key to break ties.
+pub fn unique_columns(parts: &[IndexPart], columns: &[Column]) -> HashSet<String> {
+    parts
+        .chunk_by(|a, b| a.index == b.index)
+        .filter_map(|index| match index {
+            [part] if part.unique && part.whole && part.ordered => part.column.clone(),
+            _ => None,
+        })
+        .filter(|name| {
+            columns.iter().any(|c| {
+                c.name == *name
+                    && !c.nullable
+                    && c.max_chars.is_none_or(|max| max <= MAX_SORTED_CHARS)
+            })
+        })
+        .collect()
+}
+
+/// The columns whose rows an index gives in the order of a preview. That is a unique column, or
+/// else the first column of a whole B-tree index whose other columns, if it has some, are the
+/// next columns of the key: the order is by the column, then by the key. The server adds the rest
+/// of the key to the end of an index, but MariaDB does not plan with that for a unique index.
+pub fn sortable(
+    parts: &[IndexPart],
+    key: &[String],
+    columns: &[Column],
+    kind: ServerKind,
+) -> HashSet<String> {
+    // Without a key, or with one too long to sort by, ties need a sort of their own.
+    let too_long = |name: &String| {
+        columns
+            .iter()
+            .any(|c| c.name == *name && c.max_chars.is_some_and(|max| max > MAX_SORTED_CHARS))
+    };
+    if key.is_empty() || key.iter().any(too_long) {
+        return HashSet::new();
+    }
+    let by_key = parts
+        .chunk_by(|a, b| a.index == b.index)
+        .filter(|index| index.iter().all(|part| part.whole && part.ordered))
+        .filter_map(|index| {
+            let mut names = index.iter().map(|part| part.column.as_ref());
+            let first = names.next()??;
+            let mut rest_of_key = key.iter().filter(|name| *name != first);
+            let in_order = names.all(|name| name.is_some() && name == rest_of_key.next());
+            let extended =
+                kind == ServerKind::MySql || !index[0].unique || rest_of_key.next().is_none();
+            (in_order && extended).then(|| first.clone())
+        });
+    by_key.chain(unique_columns(parts, columns)).collect()
 }
 
 /// The order of pages that go on by key: the chosen sort, then the key.
@@ -117,8 +206,14 @@ pub struct Keyset<'a> {
 }
 
 impl<'a> Keyset<'a> {
-    /// `None` when there is no key, or a column of the order cannot be compared exactly.
-    pub fn new(sort: &[SortSpec], key: &[String], columns: &'a [Column]) -> Option<Self> {
+    /// `None` when there is no key, or a column of the order cannot be compared exactly. With
+    /// `total` the sort alone tells all rows apart, so the key is not part of the order.
+    pub fn new(
+        sort: &[SortSpec],
+        key: &[String],
+        columns: &'a [Column],
+        total: bool,
+    ) -> Option<Self> {
         if key.is_empty() {
             return None;
         }
@@ -135,7 +230,7 @@ impl<'a> Keyset<'a> {
                 nullable: columns.iter().any(|c| c.name == spec.column && c.nullable),
             })
             .collect();
-        for name in key {
+        for name in key.iter().filter(|_| !total) {
             if !order.iter().any(|term| term.column == *name) {
                 order.push(OrderTerm {
                     column: name.clone(),

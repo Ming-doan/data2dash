@@ -27,6 +27,8 @@ pub const MAX_PAGE_REPLY_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_CURSOR_BYTES: usize = 128 * 1024;
 /// The failure of a page marker that the runner did not make for this order.
 pub const CURSOR_INVALID: &str = "preview_cursor_invalid";
+/// The failure of a sort that no index of the source gives.
+pub const SORT_NOT_ALLOWED: &str = "sort_not_allowed";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageSort {

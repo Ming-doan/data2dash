@@ -44,6 +44,7 @@ export const exploreVi: MatchDictionary<typeof exploreEn> = {
       previous: 'Trước',
       next: 'Sau',
       first: 'Trang đầu',
+      unsorted: 'Xem không sắp xếp',
       offline: 'Danh sách bảng vẫn còn. Hãy khởi động runner rồi thử lại.',
       offsetLimit:
         'Danh sách dừng ở 10.000 dòng. Không có khóa chính để chia trang, nên không đọc được các dòng sau ở đây.',

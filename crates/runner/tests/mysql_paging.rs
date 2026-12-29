@@ -1,0 +1,231 @@
+//! The pages of the preview of MySQL and MariaDB: which columns can be sorted, and what a page
+//! reads.
+
+mod paging_support;
+
+use std::time::{Duration, Instant};
+
+use data2dash_protocol::preview::SORT_NOT_ALLOWED;
+use data2dash_runner::connectors::{
+    Connector, ConnectorContext, ConnectorError, PreviewPage, PreviewRequest, SecretMap,
+    SortDirection, SortSpec, TableRef, mysql::MysqlConnector,
+};
+use mysql_async::{Conn, OptsBuilder, Row, prelude::Queryable};
+use paging_support::{Catalog, Container};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const PASSWORD: &str = "only-for-this-test";
+
+struct Mysql {
+    _container: Container,
+    admin: Conn,
+    config: Value,
+    secrets: SecretMap,
+    mariadb: bool,
+}
+
+impl Mysql {
+    async fn start(image: &str) -> Self {
+        let container = Container::start(
+            image,
+            3306,
+            &[
+                &format!("MYSQL_ROOT_PASSWORD={PASSWORD}"),
+                "MYSQL_DATABASE=analytics",
+            ],
+        );
+        let options = OptsBuilder::default()
+            .ip_or_hostname("127.0.0.1")
+            .tcp_port(container.port)
+            .user(Some("root"))
+            .pass(Some(PASSWORD))
+            .db_name(Some("analytics"))
+            .prefer_socket(false);
+        let deadline = Instant::now() + Duration::from_secs(150);
+        let admin = loop {
+            if let Ok(mut conn) = Conn::new(options.clone()).await
+                && conn.query_drop("SELECT 1").await.is_ok()
+            {
+                break conn;
+            }
+            assert!(Instant::now() < deadline, "{image} did not become ready");
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        };
+        let config = json!({
+            "host": "127.0.0.1",
+            "port": container.port,
+            "database": "analytics",
+            "username": "root",
+            "tls_mode": "disable",
+        });
+        Self {
+            _container: container,
+            admin,
+            config,
+            secrets: SecretMap::from_pairs([("password", PASSWORD)]),
+            mariadb: image.contains("mariadb"),
+        }
+    }
+
+    fn context(&self) -> ConnectorContext<'_> {
+        ConnectorContext {
+            project_id: Uuid::now_v7(),
+            source_id: None,
+            config: &self.config,
+            secrets: &self.secrets,
+            project_dir: None,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    async fn run(&mut self, statements: &[&str]) {
+        for statement in statements {
+            self.admin.query_drop(*statement).await.unwrap();
+        }
+    }
+
+    async fn catalog(&self) -> Catalog {
+        let mut catalog = Catalog::default();
+        MysqlConnector::new()
+            .discover(&self.context(), &mut catalog)
+            .await
+            .unwrap();
+        catalog
+    }
+
+    /// A page as the browser gets it.
+    async fn browse(&self, request: &PreviewRequest) -> Result<PreviewPage, ConnectorError> {
+        MysqlConnector::new()
+            .browse_page(&self.context(), request)
+            .await
+    }
+
+    /// Whether the server has to sort the rows for this query.
+    async fn sorts_all(&mut self, sql: &str) -> bool {
+        let rows: Vec<Row> = self.admin.query(format!("EXPLAIN {sql}")).await.unwrap();
+        rows.iter().any(|row| {
+            row.get::<Option<String>, _>("Extra")
+                .flatten()
+                .is_some_and(|extra| extra.contains("filesort"))
+        })
+    }
+}
+
+fn request(table: &str, sort: Option<(&str, SortDirection)>) -> PreviewRequest {
+    PreviewRequest {
+        table: TableRef {
+            database_name: "analytics".to_owned(),
+            schema_name: String::new(),
+            name: table.to_owned(),
+        },
+        page_size: 100,
+        cursor: None,
+        sort: sort
+            .map(|(column, direction)| SortSpec {
+                column: column.to_owned(),
+                direction,
+            })
+            .into_iter()
+            .collect(),
+    }
+}
+
+fn refused(result: Result<PreviewPage, ConnectorError>) -> bool {
+    match result {
+        Ok(_) => false,
+        Err(error) => {
+            assert_eq!(error.hint_key.as_deref(), Some(SORT_NOT_ALLOWED), "{error}");
+            true
+        }
+    }
+}
+
+/// Ten thousand numbers, from 1.
+const NUMBERS: &str = "WITH d AS (SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL
+    SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7
+    UNION ALL SELECT 8 UNION ALL SELECT 9),
+    r AS (SELECT a.d * 1000 + b.d * 100 + c.d * 10 + e.d + 1 AS n FROM d a, d b, d c, d e)";
+
+async fn verify_sortable_columns(image: &str) {
+    let mut db = Mysql::start(image).await;
+    let fill = format!(
+        "INSERT INTO sorts {NUMBERS}
+         SELECT n, n, n, n, n, MD5(n), MD5(n), n, n, MD5(n), n, n, n FROM r"
+    );
+    db.run(&[
+        "CREATE TABLE sorts (
+             id INT PRIMARY KEY, single INT, lead_col INT, second INT, follow INT,
+             prefixed VARCHAR(100), whole VARCHAR(100), downward INT, hidden INT, words TEXT,
+             alone INT UNIQUE, code INT NOT NULL UNIQUE, plain INT,
+             INDEX single_index (single), INDEX (lead_col, second), INDEX (follow, id),
+             INDEX (prefixed(10)), INDEX (whole), INDEX (downward DESC), INDEX hidden_index (hidden),
+             FULLTEXT (words)
+         )",
+        &fill,
+        "CREATE TABLE loose (v INT, INDEX (v))",
+        "ANALYZE TABLE sorts",
+    ])
+    .await;
+    let hide = if db.mariadb { "IGNORED" } else { "INVISIBLE" };
+    db.run(&[&format!(
+        "ALTER TABLE sorts ALTER INDEX hidden_index {hide}"
+    )])
+    .await;
+
+    let catalog = db.catalog().await;
+    // An index on two columns gives the order only when the second one is the key. MariaDB does
+    // not plan with the key at the end of a unique index, which a column with NULLs needs.
+    let mut sortable = vec!["id", "single", "follow", "whole", "alone", "code"];
+    if db.mariadb {
+        sortable.retain(|name| *name != "alone");
+    }
+    assert_eq!(catalog.sortable("sorts"), sortable);
+    // Without a key, rows with equal values have no order that an index holds.
+    assert_eq!(catalog.sortable("loose"), [""; 0]);
+
+    for column in &catalog
+        .tables
+        .iter()
+        .find(|t| t.name == "sorts")
+        .unwrap()
+        .columns
+    {
+        let name = column.name.as_str();
+        let expected = sortable.contains(&name);
+        // `words` can only have an index of whole words.
+        // No two rows are equal in `code`, so its order needs no key.
+        let ties = if name == "code" { "" } else { ", id" };
+        let sql = format!("SELECT * FROM sorts ORDER BY {name}{ties} LIMIT 101");
+        assert_eq!(db.sorts_all(&sql).await, !expected, "the planner: {name}");
+        let page = db
+            .browse(&request("sorts", Some((name, SortDirection::Asc))))
+            .await;
+        assert_eq!(refused(page), !expected, "the runner: {name}");
+    }
+    assert!(refused(
+        db.browse(&request("loose", Some(("v", SortDirection::Asc))))
+            .await
+    ));
+
+    // The catalog still offers the column. The runner looks again.
+    db.run(&["DROP INDEX single_index ON sorts"]).await;
+    assert!(refused(
+        db.browse(&request("sorts", Some(("single", SortDirection::Asc))))
+            .await
+    ));
+    assert!(!refused(db.browse(&request("sorts", None)).await));
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn only_a_column_that_an_index_orders_is_sorted_on_mysql() {
+    verify_sortable_columns("mysql:8.0").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn only_a_column_that_an_index_orders_is_sorted_on_mariadb() {
+    verify_sortable_columns("mariadb:12.3").await;
+}

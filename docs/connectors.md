@@ -17,6 +17,10 @@ A setting can name something that the runner holds, such as an uploaded file. `c
 
 Pages of a sorted preview never repeat or skip a row. Rows with equal sort values need a second order: a key without NULL, or else a digest of the whole row.
 
+A preview of the web app is sorted by one column, and only where an index gives that order, so that the database never sorts a whole table for one page. `is_indexed` in the catalog marks these columns. The index is a whole, visible B-tree on the plain column, which comes first in it, with the collation and the direction of the sort. Ties are broken by the key, so on MySQL, MariaDB and SQLite the index must hold the key next, as it does when it has only the one column. PostgreSQL sorts each group of equal values by itself, so a page inside a large group reads that group, unless the index holds the column and then the key.
+
+A catalog that was read before can offer a column that has no such index. So the runner calls `browse_page`, which looks at the indexes again and refuses with `sort_not_allowed`. A connector whose previews can be sorted implements it. The default sorts by no column.
+
 A table with a key without NULL is paged by that key, so that a late page costs as much as the first one. The connector makes the marker of the next page from the sort values and the key of the last row (`protocol/src/keyset.rs`). The marker comes back from the browser: check that it belongs to the order, and bind its values as parameters. A table without a key is paged by offset, up to 10,000 rows.
 
 A preview reads only the start of a long value (`SOURCE_VALUE_BYTES`). The runner cuts the cell and marks it.

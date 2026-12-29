@@ -4,10 +4,52 @@ use data2dash_protocol::{
     keyset::{Condition, KeyValue, NullOrder, OrderTerm, decode_marker, encode_marker},
     preview::SOURCE_VALUE_BYTES,
 };
-use tokio_postgres::types::{Kind, Type};
+use tokio_postgres::{
+    Transaction,
+    types::{Kind, Type},
+};
 
-use super::types::is_directly_decodable;
+use super::{tls::map_driver_error, types::is_directly_decodable};
 use crate::connectors::{ConnectorError, PageCursor, SortDirection, SortSpec};
+
+/// The columns whose rows an index gives in order, so that the preview can sort by them: the first
+/// column of a whole, valid B-tree index on the column itself, with the collation of the column and
+/// the ordering of its type. A table with child tables has rows that its indexes do not hold.
+pub const ORDERED_COLUMNS: &str = "
+    SELECT i.indrelid, i.indkey[0] AS attnum
+    FROM pg_index i
+    JOIN pg_class t ON t.oid = i.indrelid
+    JOIN pg_class x ON x.oid = i.indexrelid
+    JOIN pg_am method ON method.oid = x.relam
+    JOIN pg_attribute k ON k.attrelid = i.indrelid AND k.attnum = i.indkey[0]
+    JOIN pg_opclass o ON o.oid = i.indclass[0]
+    WHERE method.amname = 'btree'
+      AND i.indisvalid AND i.indisready AND i.indislive
+      AND i.indpred IS NULL
+      AND i.indcollation[0] = k.attcollation
+      AND i.indoption[0] IN (0, 3)
+      AND NOT (t.relkind = 'r' AND t.relhassubclass)
+      AND EXISTS (SELECT FROM pg_opclass d WHERE d.opcfamily = o.opcfamily AND d.opcdefault)";
+
+/// Whether an index gives the order of the column now.
+pub async fn sortable(
+    tx: &Transaction<'_>,
+    table_oid: u32,
+    column: &str,
+) -> Result<bool, ConnectorError> {
+    let sql = format!(
+        "SELECT EXISTS (
+             SELECT FROM ({ORDERED_COLUMNS}) ordered
+             JOIN pg_attribute a ON a.attrelid = ordered.indrelid AND a.attnum = ordered.attnum
+             WHERE ordered.indrelid = $1 AND a.attname = $2
+         )"
+    );
+    let row = tx
+        .query_one(&sql, &[&table_oid, &column])
+        .await
+        .map_err(|err| map_driver_error(&err))?;
+    Ok(row.get(0))
+}
 
 /// A column of the table that the login may read.
 pub struct Column {

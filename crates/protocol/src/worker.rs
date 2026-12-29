@@ -92,6 +92,9 @@ pub enum Job {
         table: String,
         offset: u64,
         limit: u32,
+        /// Sort only when an index gives the order.
+        #[serde(default)]
+        by_index: bool,
         sort: Vec<(String, bool)>,
         /// The marker of [`crate::keyset`] after which the page starts.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,6 +228,7 @@ pub enum SqliteErrorKind {
     OutOfMemory,
     TooLarge,
     PathNotAllowed,
+    SortNotAllowed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

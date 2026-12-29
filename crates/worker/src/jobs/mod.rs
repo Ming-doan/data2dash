@@ -50,6 +50,7 @@ pub fn run(request: &JobRequest) -> Reply {
             limit,
             sort,
             after,
+            by_index,
             timeout_ms,
             ..
         } => {
@@ -63,6 +64,7 @@ pub fn run(request: &JobRequest) -> Reply {
                     *limit,
                     sort,
                     after.as_deref(),
+                    *by_index,
                     request.memory_bytes,
                     timeout,
                 ),

@@ -5,7 +5,7 @@ mod page;
 
 use data2dash_protocol::{
     Bytes, Failure, Handlers, Incoming,
-    preview::{CURSOR_INVALID, PreviewRows, PreviewRowsAnswer},
+    preview::{CURSOR_INVALID, PreviewRows, PreviewRowsAnswer, SORT_NOT_ALLOWED},
     sources::ConnectorErrorCode,
 };
 
@@ -84,8 +84,10 @@ async fn handle(
     let page = page::read(connector.as_ref(), &source, table, sort, cursor)
         .await
         .map_err(|error: ConnectorError| {
+            if error.hint_key.as_deref() == Some(SORT_NOT_ALLOWED) {
+                failure(SORT_NOT_ALLOWED)
             // A connector refuses a page marker as a setting that it cannot use.
-            if had_cursor && error.code == ConnectorErrorCode::InvalidConfig {
+            } else if had_cursor && error.code == ConnectorErrorCode::InvalidConfig {
                 failure(CURSOR_INVALID)
             } else {
                 failure(error.code.as_str())

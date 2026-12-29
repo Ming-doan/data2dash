@@ -10,12 +10,13 @@ use tokio_util::sync::CancellationToken;
 use super::{
     config::MysqlConfig,
     paging::{self, Keyset},
-    session::{SessionInfo, map_driver_error, run_with_cancel},
+    session::{ServerKind, SessionInfo, map_driver_error, run_with_cancel},
     types::{cell_from_mysql, estimate_cell_bytes, param_to_mysql, result_column_from_mysql},
 };
 use crate::connectors::{
     CellValue, ConnectorError, MAX_PREVIEW_OFFSET, PageCursor, PreviewPage, PreviewRequest,
     QueryChunk, QueryRequest, QuerySummary, SortDirection, SortSpec, TruncationReason,
+    sort_not_allowed,
 };
 
 /// Name, key, type, length, whether NULL may be in it, and digits after the point of a column.
@@ -29,6 +30,7 @@ pub async fn execute_preview(
     conn: &mut Conn,
     config: &MysqlConfig,
     req: &PreviewRequest,
+    by_index: bool,
     info: &SessionInfo,
     cancel: &CancellationToken,
     kill_opts: Opts,
@@ -76,6 +78,8 @@ pub async fn execute_preview(
             page_size,
             offset,
             req,
+            by_index,
+            info.kind,
             cancel,
         )
         .await;
@@ -85,6 +89,7 @@ pub async fn execute_preview(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn preview_inside_tx(
     conn: &mut Conn,
     db_name: &str,
@@ -92,6 +97,8 @@ async fn preview_inside_tx(
     page_size: u32,
     offset: u64,
     req: &PreviewRequest,
+    by_index: bool,
+    kind: ServerKind,
     cancel: &CancellationToken,
 ) -> Result<PreviewPage, ConnectorError> {
     let table_meta: Option<(Option<u64>,)> = conn
@@ -160,11 +167,24 @@ async fn preview_inside_tx(
         order_clauses.push(format!("t.{} {dir}", quote_ident(&spec.column)));
     }
 
-    let key =
-        paging::find_row_key(conn, db_name, table_name, &typed, || cancel.is_cancelled()).await?;
-    let keyset = Keyset::new(&req.sort, &key, &typed);
+    let parts = paging::index_parts(conn, db_name, table_name, || cancel.is_cancelled()).await?;
+    let key = paging::row_key(&parts, &typed);
+    if by_index && !req.sort.is_empty() {
+        let [sort] = req.sort.as_slice() else {
+            return Err(sort_not_allowed());
+        };
+        if !paging::sortable(&parts, &key, &typed, kind).contains(&sort.column) {
+            return Err(sort_not_allowed());
+        }
+    }
+    let total = matches!(
+        req.sort.as_slice(),
+        [sort] if paging::unique_columns(&parts, &typed).contains(&sort.column)
+    );
+    let keyset = Keyset::new(&req.sort, &key, &typed, total);
     match &keyset {
         Some(keyset) => order_clauses = keyset.order_clauses(),
+        None if total => {}
         None => order_clauses.extend(tiebreakers(&columns, &req.sort)),
     }
     let (where_sql, mut params) = match (&req.cursor, &keyset) {

@@ -8,6 +8,7 @@ use mysql_async::{Conn, Row, prelude::Queryable};
 
 use super::{
     config::MysqlConfig,
+    paging,
     session::{ServerKind, map_driver_error},
     types::map_discovered_canonical_type,
     warnings::collect_warnings,
@@ -75,7 +76,7 @@ async fn discover_inside_tx(
         conn.exec(
             "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION,
                     COLUMN_TYPE, DATA_TYPE, CHARACTER_SET_NAME, IS_NULLABLE,
-                    COLUMN_KEY, COLUMN_COMMENT
+                    COLUMN_KEY, COLUMN_COMMENT, CHARACTER_MAXIMUM_LENGTH
              FROM information_schema.COLUMNS
              WHERE TABLE_SCHEMA = ?
              ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
@@ -87,7 +88,7 @@ async fn discover_inside_tx(
         conn.query(
             "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION,
                     COLUMN_TYPE, DATA_TYPE, CHARACTER_SET_NAME, IS_NULLABLE,
-                    COLUMN_KEY, COLUMN_COMMENT
+                    COLUMN_KEY, COLUMN_COMMENT, CHARACTER_MAXIMUM_LENGTH
              FROM information_schema.COLUMNS
              WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
              ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
@@ -98,18 +99,18 @@ async fn discover_inside_tx(
 
     let stats_rows: Vec<Row> = if let Some(db) = db_filter {
         conn.exec(
-            "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME
-             FROM information_schema.STATISTICS
-             WHERE TABLE_SCHEMA = ?",
+            "SELECT * FROM information_schema.STATISTICS
+             WHERE TABLE_SCHEMA = ?
+             ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME <> 'PRIMARY', INDEX_NAME, SEQ_IN_INDEX",
             (db,),
         )
         .await
         .map_err(|e| map_driver_error(e, ctx.cancel.is_cancelled()))?
     } else {
         conn.query(
-            "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME
-             FROM information_schema.STATISTICS
-             WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')",
+            "SELECT * FROM information_schema.STATISTICS
+             WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
+             ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME <> 'PRIMARY', INDEX_NAME, SEQ_IN_INDEX",
         )
         .await
         .map_err(|e| map_driver_error(e, ctx.cancel.is_cancelled()))?
@@ -140,14 +141,17 @@ async fn discover_inside_tx(
         .map_err(|e| map_driver_error(e, ctx.cancel.is_cancelled()))?
     };
 
-    let mut indexed_cols: HashSet<(String, String, String)> = HashSet::new();
+    let mut index_parts: HashMap<(String, String), Vec<paging::IndexPart>> = HashMap::new();
     for row in stats_rows {
-        let schema = text(&row, 0).unwrap_or_default();
-        let table = text(&row, 1).unwrap_or_default();
-        // A functional key part has no column name.
-        if let Some(col) = text(&row, 2) {
-            indexed_cols.insert((schema, table, col));
-        }
+        let table = |name: &str| row.get::<Option<String>, &str>(name).flatten();
+        let key = (
+            table("TABLE_SCHEMA").unwrap_or_default(),
+            table("TABLE_NAME").unwrap_or_default(),
+        );
+        index_parts
+            .entry(key)
+            .or_default()
+            .push(paging::IndexPart::read(&row));
     }
 
     let mut mariadb_json_cols: HashSet<(String, String, String)> = HashSet::new();
@@ -213,6 +217,7 @@ async fn discover_inside_tx(
     }
 
     let mut cols_by_table: HashMap<(String, String), Vec<DiscoveredColumn>> = HashMap::new();
+    let mut sizes: HashMap<(String, String), Vec<paging::Column>> = HashMap::new();
     for row in cols_rows {
         let schema = text(&row, 0).unwrap_or_default();
         let table = text(&row, 1).unwrap_or_default();
@@ -229,9 +234,6 @@ async fn discover_inside_tx(
             .get(&(schema.clone(), table.clone(), name.clone()))
             .copied();
         let is_primary_key = pk_pos.is_some() || column_key == "PRI";
-        let is_indexed = is_primary_key
-            || !column_key.is_empty()
-            || indexed_cols.contains(&(schema.clone(), table.clone(), name.clone()));
         let comment = raw_comment.filter(|c| !c.is_empty());
 
         let is_mariadb_json = data_type.eq_ignore_ascii_case("longtext")
@@ -241,6 +243,17 @@ async fn discover_inside_tx(
         } else {
             map_discovered_canonical_type(&data_type, &column_type, charset_name.as_deref())
         };
+
+        sizes
+            .entry((schema.clone(), table.clone()))
+            .or_default()
+            .push(paging::Column {
+                name: name.clone(),
+                data_type: data_type.to_ascii_lowercase(),
+                max_chars: row.get::<Option<u64>, usize>(10).flatten(),
+                nullable: is_nullable.eq_ignore_ascii_case("YES"),
+                scale: 0,
+            });
 
         let column = DiscoveredColumn {
             name,
@@ -254,7 +267,8 @@ async fn discover_inside_tx(
             nullable: is_nullable.eq_ignore_ascii_case("YES"),
             is_primary_key,
             primary_key_position: pk_pos,
-            is_indexed,
+            // Set below, from all indexes of the table.
+            is_indexed: false,
             comment,
         };
         cols_by_table
@@ -289,7 +303,14 @@ async fn discover_inside_tx(
         });
 
         let key = (db_name.clone(), table_name.clone());
-        let columns = cols_by_table.remove(&key).unwrap_or_default();
+        let mut columns = cols_by_table.remove(&key).unwrap_or_default();
+        let parts = index_parts.remove(&key).unwrap_or_default();
+        let typed = sizes.remove(&key).unwrap_or_default();
+        let row_key = paging::row_key(&parts, &typed);
+        let sortable = paging::sortable(&parts, &row_key, &typed, kind);
+        for column in &mut columns {
+            column.is_indexed = sortable.contains(&column.name);
+        }
         let foreign_keys = fks_by_table
             .remove(&key)
             .map(|map| {

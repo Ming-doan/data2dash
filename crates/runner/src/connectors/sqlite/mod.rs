@@ -12,6 +12,7 @@ use std::{
 
 use data2dash_protocol::{
     files::{FileFormat, FileStatus},
+    preview::SORT_NOT_ALLOWED,
     sources::{
         CatalogHierarchy, ConnectorCategory, ConnectorDescriptor, ConnectorErrorCode,
         DiscoverSummary, ErrorPosition, FieldGroup, FieldKind, FieldSpec, FieldValidation,
@@ -142,6 +143,89 @@ impl SqliteConnector {
             }
         }
     }
+
+    fn page<'a>(
+        &'a self,
+        ctx: &'a ConnectorContext<'a>,
+        req: &'a PreviewRequest,
+        by_index: bool,
+    ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
+        Box::pin(async move {
+            if !req.table.database_name.is_empty() || !req.table.schema_name.is_empty() {
+                return Err(ConnectorError::new(
+                    ConnectorErrorCode::TableNotFound,
+                    "requested table was not found",
+                ));
+            }
+            let (offset, after) = match &req.cursor {
+                None => (0, None),
+                Some(PageCursor::Offset(offset)) if *offset <= MAX_PREVIEW_OFFSET => {
+                    (*offset, None)
+                }
+                Some(PageCursor::Keyset(token)) => (0, Some(token.clone())),
+                Some(_) => return Err(ConnectorError::invalid_config("invalid page cursor")),
+            };
+            let page_size = req.clamped_page_size();
+
+            let (target, ensured) =
+                self.resolve_target(ctx.config, ctx.project_dir, ctx.project_id)?;
+            let project = ctx
+                .project_dir
+                .or(ensured.as_ref())
+                .ok_or_else(|| internal("project directory is unavailable"))?;
+
+            let sort = req
+                .sort
+                .iter()
+                .map(|s| (s.column.clone(), s.direction == SortDirection::Desc))
+                .collect();
+
+            let job = Job::SqlitePage {
+                path: target.path,
+                sidecars: target.sidecars,
+                expected_id: target.expected_id,
+                table: req.table.name.clone(),
+                offset,
+                limit: page_size,
+                by_index,
+                sort,
+                after,
+                timeout_ms: timeout_ms(PAGE_TIMEOUT),
+            };
+            let Reply::SqliteRows(rows) = self.run_job(ctx, project, job, PAGE_TIMEOUT).await?
+            else {
+                return Err(internal("unexpected reply from SQLite worker"));
+            };
+
+            let columns = rows
+                .columns
+                .into_iter()
+                .map(|col| ResultColumn {
+                    name: col.name,
+                    data_type: col.data_type,
+                    canonical_type: col.canonical_type,
+                })
+                .collect();
+            let decoded_rows: Vec<Vec<CellValue>> = rows
+                .rows
+                .into_iter()
+                .map(|row| row.into_iter().map(cell_from_sqlite).collect())
+                .collect();
+            let next_offset = offset + decoded_rows.len() as u64;
+            let next_cursor = match rows.marker {
+                Some(marker) => Some(PageCursor::Keyset(marker)),
+                None => (rows.has_more && next_offset <= MAX_PREVIEW_OFFSET)
+                    .then_some(PageCursor::Offset(next_offset)),
+            };
+
+            Ok(PreviewPage {
+                columns,
+                rows: decoded_rows,
+                next_cursor,
+                total_rows_estimate: rows.row_estimate,
+            })
+        })
+    }
 }
 
 enum SqliteSource {
@@ -254,6 +338,9 @@ fn map_worker_sqlite_error(err: SqliteError) -> ConnectorError {
         ),
         SqliteErrorKind::TableNotFound => (ConnectorErrorCode::TableNotFound, None),
         SqliteErrorKind::InvalidConfig => (ConnectorErrorCode::InvalidConfig, None),
+        SqliteErrorKind::SortNotAllowed => {
+            (ConnectorErrorCode::InvalidConfig, Some(SORT_NOT_ALLOWED))
+        }
         SqliteErrorKind::SyntaxError => (ConnectorErrorCode::SyntaxError, None),
         SqliteErrorKind::ReadOnlyViolation => (ConnectorErrorCode::ReadOnlyViolation, None),
         SqliteErrorKind::Timeout => (ConnectorErrorCode::QueryTimeout, None),
@@ -503,80 +590,15 @@ impl Connector for SqliteConnector {
         ctx: &'a ConnectorContext<'a>,
         req: &'a PreviewRequest,
     ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
-        Box::pin(async move {
-            if !req.table.database_name.is_empty() || !req.table.schema_name.is_empty() {
-                return Err(ConnectorError::new(
-                    ConnectorErrorCode::TableNotFound,
-                    "requested table was not found",
-                ));
-            }
-            let (offset, after) = match &req.cursor {
-                None => (0, None),
-                Some(PageCursor::Offset(offset)) if *offset <= MAX_PREVIEW_OFFSET => {
-                    (*offset, None)
-                }
-                Some(PageCursor::Keyset(token)) => (0, Some(token.clone())),
-                Some(_) => return Err(ConnectorError::invalid_config("invalid page cursor")),
-            };
-            let page_size = req.clamped_page_size();
+        self.page(ctx, req, false)
+    }
 
-            let (target, ensured) =
-                self.resolve_target(ctx.config, ctx.project_dir, ctx.project_id)?;
-            let project = ctx
-                .project_dir
-                .or(ensured.as_ref())
-                .ok_or_else(|| internal("project directory is unavailable"))?;
-
-            let sort = req
-                .sort
-                .iter()
-                .map(|s| (s.column.clone(), s.direction == SortDirection::Desc))
-                .collect();
-
-            let job = Job::SqlitePage {
-                path: target.path,
-                sidecars: target.sidecars,
-                expected_id: target.expected_id,
-                table: req.table.name.clone(),
-                offset,
-                limit: page_size,
-                sort,
-                after,
-                timeout_ms: timeout_ms(PAGE_TIMEOUT),
-            };
-            let Reply::SqliteRows(rows) = self.run_job(ctx, project, job, PAGE_TIMEOUT).await?
-            else {
-                return Err(internal("unexpected reply from SQLite worker"));
-            };
-
-            let columns = rows
-                .columns
-                .into_iter()
-                .map(|col| ResultColumn {
-                    name: col.name,
-                    data_type: col.data_type,
-                    canonical_type: col.canonical_type,
-                })
-                .collect();
-            let decoded_rows: Vec<Vec<CellValue>> = rows
-                .rows
-                .into_iter()
-                .map(|row| row.into_iter().map(cell_from_sqlite).collect())
-                .collect();
-            let next_offset = offset + decoded_rows.len() as u64;
-            let next_cursor = match rows.marker {
-                Some(marker) => Some(PageCursor::Keyset(marker)),
-                None => (rows.has_more && next_offset <= MAX_PREVIEW_OFFSET)
-                    .then_some(PageCursor::Offset(next_offset)),
-            };
-
-            Ok(PreviewPage {
-                columns,
-                rows: decoded_rows,
-                next_cursor,
-                total_rows_estimate: rows.row_estimate,
-            })
-        })
+    fn browse_page<'a>(
+        &'a self,
+        ctx: &'a ConnectorContext<'a>,
+        req: &'a PreviewRequest,
+    ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
+        self.page(ctx, req, true)
     }
 
     fn query<'a>(

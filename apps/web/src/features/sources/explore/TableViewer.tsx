@@ -206,6 +206,16 @@ export function TableViewer(props: {
             <Button variant="secondary" size="sm" onClick={rows.retry}>
               {t('projects.retry')}
             </Button>
+            <Show when={errorCode() === 'sort_not_allowed'}>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => rows.sortBy(null)}
+                data-testid="rows-unsorted"
+              >
+                {t('explore.rows.unsorted')}
+              </Button>
+            </Show>
             <Show when={rows.pageNumber() > 1}>
               <Button variant="secondary" size="sm" onClick={rows.first}>
                 {t('explore.rows.first')}

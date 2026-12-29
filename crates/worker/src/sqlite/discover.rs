@@ -18,6 +18,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, types::ValueRef};
 
 use super::{
     open::{OpenMode, OpenedSqlite, with_opened},
+    paging::sortable_columns,
     sqlite_error,
     types::{ErrorStage, canonical_type, format_declared_type, map_sqlite_error, quote_ident},
 };
@@ -119,9 +120,9 @@ fn read_catalog(opened: &OpenedSqlite) -> Result<SqliteDiscovery, SqliteError> {
             Err(err) => return Err(err),
         };
 
-        let indexed = if entry.table_type == "table" {
-            match load_indexed_columns(conn, &entry.name) {
-                Ok(idx) => idx,
+        let sortable = if entry.table_type == "table" {
+            match sortable_columns(conn, &entry.name, &entry.table_type, entry.without_rowid) {
+                Ok(sortable) => sortable,
                 Err(err) if is_skippable_object_error(&err) && !opened.timed_out() => {
                     warnings.push(object_skipped_warning(&entry.name, false, &err.message));
                     continue;
@@ -134,9 +135,7 @@ fn read_catalog(opened: &OpenedSqlite) -> Result<SqliteDiscovery, SqliteError> {
 
         let mut cols_with_idx = columns;
         for col in &mut cols_with_idx {
-            if col.is_primary_key || indexed.contains(&col.name) {
-                col.is_indexed = true;
-            }
+            col.is_indexed = sortable.contains(&col.name);
         }
 
         let raw_fks = if entry.table_type == "table" {
@@ -608,58 +607,6 @@ fn is_missing_module_error(err: &rusqlite::Error) -> bool {
         }
         _ => false,
     }
-}
-
-fn load_indexed_columns(
-    conn: &Connection,
-    table_name: &str,
-) -> Result<HashSet<String>, SqliteError> {
-    let list_sql = format!("PRAGMA index_list({})", quote_ident(table_name));
-    let mut list_stmt = conn
-        .prepare(&list_sql)
-        .map_err(|err| map_sqlite_error(&err, ErrorStage::Prepare))?;
-    let indexes = list_stmt
-        .query_map([], |row| {
-            let name: Option<String> = row.get(1)?;
-            Ok(name)
-        })
-        .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
-
-    let mut index_names = Vec::new();
-    for item in indexes {
-        if let Some(name) = item.map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?
-            && !name.is_empty()
-        {
-            index_names.push(name);
-        }
-    }
-
-    let mut indexed = HashSet::new();
-    for idx_name in index_names {
-        let info_sql = format!("PRAGMA index_info({})", quote_ident(&idx_name));
-        let Ok(mut info_stmt) = conn.prepare(&info_sql) else {
-            continue;
-        };
-        let Ok(cols) = info_stmt.query_map([], |row| {
-            let cid: i64 = row.get(1)?;
-            let col_name: Option<String> = row.get(2)?;
-            Ok((cid, col_name))
-        }) else {
-            continue;
-        };
-        for item in cols {
-            let (cid, col_name) = item.map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
-            // cid == -1 (rowid) and cid == -2 (expression) have no table column name.
-            if cid >= 0
-                && let Some(col) = col_name
-                && !col.is_empty()
-            {
-                indexed.insert(col);
-            }
-        }
-    }
-
-    Ok(indexed)
 }
 
 struct RawForeignKey {
