@@ -74,6 +74,17 @@ fn a_marker_holds_only_for_the_order_it_was_made_for() {
 }
 
 #[test]
+fn a_marker_holds_null_only_for_a_column_that_may_be_null() {
+    let order = [term("n", false, true), term("id", false, false)];
+    let marker = |values| encode_marker(&order, values);
+
+    let at_null = marker(vec![KeyValue::Null, KeyValue::Int(1)]);
+    assert!(decode_marker(&at_null, &order).is_some());
+    let null_key = marker(vec![KeyValue::Int(1), KeyValue::Null]);
+    assert!(decode_marker(&null_key, &order).is_none());
+}
+
+#[test]
 fn a_key_of_several_columns_is_compared_as_a_row() {
     let order = [term("a", false, false), term("b", false, false)];
     let values = [KeyValue::Int(1), KeyValue::Int(2)];

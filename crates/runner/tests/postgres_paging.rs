@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use data2dash_protocol::preview::SORT_NOT_ALLOWED;
 use data2dash_runner::connectors::{
-    Connector, ConnectorContext, ConnectorError, PreviewPage, PreviewRequest, SecretMap,
-    SortDirection, SortSpec, TableRef, postgres::PostgresConnector,
+    Connector, ConnectorContext, ConnectorError, PageCursor, PreviewPage, PreviewRequest,
+    SecretMap, SortDirection, SortSpec, TableRef, postgres::PostgresConnector,
 };
-use paging_support::{Catalog, Container, assert_same_rows, walk};
+use paging_support::{Catalog, Container, assert_refused_cursor, assert_same_rows, forged, walk};
 use serde_json::{Value, json};
 use tokio_postgres::NoTls;
 use tokio_util::sync::CancellationToken;
@@ -324,4 +324,59 @@ async fn a_late_sorted_page_reads_about_what_it_returns_on_postgres_14() {
 #[ignore = "requires Docker daemon"]
 async fn a_late_sorted_page_reads_about_what_it_returns_on_postgres_19() {
     verify_late_pages("postgres:19").await;
+}
+
+async fn verify_forged_cursors(image: &str) {
+    let db = Postgres::start(image).await;
+    db.run(
+        "CREATE TABLE typed (id INT PRIMARY KEY, score FLOAT8 NOT NULL, day DATE);
+         INSERT INTO typed VALUES (1, 'NaN', '2020-01-02'), (2, '-Infinity', 'infinity'),
+             (3, 1e300, NULL), (4, 0, NULL);
+         CREATE INDEX ON typed (score);
+         CREATE INDEX ON typed (day);",
+    )
+    .await;
+    let connector = PostgresConnector::new();
+    let text = |value: &str| json!({ "text": value });
+    for (column, wrong) in [("score", "high"), ("day", "tomorrow-ish")] {
+        for direction in [SortDirection::Asc, SortDirection::Desc] {
+            let mut request = request("typed", Some((column, direction)));
+            request.page_size = 1;
+            let (ids, _) = walk(&connector, &db.context(), &request, &[]).await;
+            assert_eq!(ids.len(), 4, "{column} {direction:?}");
+        }
+        let mut request = request("typed", Some((column, SortDirection::Asc)));
+        request.page_size = 1;
+        let (_, cursors) = walk(&connector, &db.context(), &request, &[1]).await;
+        let real = &cursors[0];
+        let mut values = vec![
+            (0, text(wrong)),
+            (0, json!({ "int": 1 })),
+            (1, json!("null")),
+            (1, text("not_a_number")),
+        ];
+        if column == "score" {
+            values.push((0, json!("null")));
+        }
+        for (index, value) in values {
+            let cursor = forged(real, index, &value);
+            assert_refused_cursor(&connector, &db.context(), &request, cursor).await;
+        }
+        for offset in [0, 2] {
+            let cursor = PageCursor::Offset(offset);
+            assert_refused_cursor(&connector, &db.context(), &request, cursor).await;
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn a_cursor_that_no_page_made_is_refused_on_postgres_14() {
+    verify_forged_cursors("postgres:14").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn a_cursor_that_no_page_made_is_refused_on_postgres_19() {
+    verify_forged_cursors("postgres:19").await;
 }

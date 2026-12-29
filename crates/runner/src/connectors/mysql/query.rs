@@ -190,7 +190,10 @@ async fn preview_inside_tx(
     // A page after a marker is read range by range.
     let ranges = match (&req.cursor, &keyset) {
         (Some(PageCursor::Keyset(token)), Some(keyset)) => keyset.after(token)?,
-        (Some(PageCursor::Keyset(_)), None) => return Err(paging::invalid_cursor()),
+        // A table with a key is paged by its marker alone.
+        (Some(PageCursor::Keyset(_)), None) | (Some(PageCursor::Offset(_)), Some(_)) => {
+            return Err(paging::invalid_cursor());
+        }
         _ => vec![paging::RangeSql::default()],
     };
 

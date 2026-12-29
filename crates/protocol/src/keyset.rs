@@ -81,7 +81,8 @@ pub fn encode_marker(order: &[OrderTerm], values: Vec<KeyValue>) -> String {
     serde_json::to_string(&marker).expect("a marker is texts and numbers")
 }
 
-/// The values of a marker that was made for exactly this order.
+/// The values of a marker that was made for exactly this order, with NULL only where a column may
+/// hold it. Whether a value fits the type of its column is for the connector to check.
 #[must_use]
 pub fn decode_marker(token: &str, order: &[OrderTerm]) -> Option<Vec<KeyValue>> {
     if token.len() > MAX_MARKER_BYTES {
@@ -96,7 +97,14 @@ pub fn decode_marker(token: &str, order: &[OrderTerm]) -> Option<Vec<KeyValue>> 
             .all(|((column, descending), term)| {
                 *column == term.column && *descending == term.descending
             });
-    (same_order && marker.values.len() == order.len()).then_some(marker.values)
+    let fits = same_order
+        && marker.values.len() == order.len()
+        && marker
+            .values
+            .iter()
+            .zip(order)
+            .all(|(value, term)| term.nullable || *value != KeyValue::Null);
+    fits.then_some(marker.values)
 }
 
 /// One stretch of the rows after a marker, which an index gives in one piece.

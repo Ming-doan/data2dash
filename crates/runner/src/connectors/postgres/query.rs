@@ -263,7 +263,10 @@ pub async fn preview_page(
             (Some(PageCursor::Keyset(token)), Some(keyset)) => {
                 keyset.after(token, 3, quote_ident)?
             }
-            (Some(PageCursor::Keyset(_)), None) => return Err(paging::invalid_cursor()),
+            // A table with a key is paged by its marker alone.
+            (Some(PageCursor::Keyset(_)), None) | (Some(PageCursor::Offset(_)), Some(_)) => {
+                return Err(paging::invalid_cursor());
+            }
             _ => vec![(String::new(), Vec::new())],
         };
 

@@ -12,7 +12,7 @@ use rusqlite::{Connection, Statement, params_from_iter, types::Value};
 use super::{
     discover::{list_tables, load_row_estimates},
     open::{OpenMode, with_opened},
-    paging::{key_value, ranges_after, sortable_columns},
+    paging::{key_value, marker_holds, ranges_after, sortable_columns},
     sqlite_error,
     types::{
         ErrorStage, canonical_type, copy_row, format_declared_type, map_sqlite_error,
@@ -185,13 +185,27 @@ pub(super) fn read_page(
             "preview offset out of range",
         )
     })?;
+    // A table with a key is paged by its marker alone.
+    if keyed && offset > 0 {
+        return Err(sqlite_error(
+            SqliteErrorKind::InvalidConfig,
+            "invalid page cursor",
+        ));
+    }
+
     // A page after a marker is read range by range.
     let ranges = match after {
         None => vec![(String::new(), Vec::new())],
         Some(token) => keyed
             .then(|| decode_marker(token, &order))
             .flatten()
-            .and_then(|values| ranges_after(&expressions, &order, &values))
+            .and_then(|values| {
+                let fits = order
+                    .iter()
+                    .zip(&values)
+                    .all(|(term, value)| marker_holds(&col_info, rowid_alias, &term.column, value));
+                fits.then(|| ranges_after(&expressions, &order, &values))?
+            })
             .ok_or_else(|| sqlite_error(SqliteErrorKind::InvalidConfig, "invalid page cursor"))?,
     };
 
@@ -407,7 +421,7 @@ fn columns_from_stmt(stmt: &Statement<'_>) -> Vec<ColumnInfo> {
 pub(super) struct PreviewCol {
     pub(super) sql_name: String,
     name: String,
-    data_type: String,
+    pub(super) data_type: String,
     canonical_type: data2dash_protocol::sources::CanonicalType,
     notnull: bool,
     pub(super) pk_pos: i64,

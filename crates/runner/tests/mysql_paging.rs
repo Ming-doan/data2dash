@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 
 use data2dash_protocol::preview::SORT_NOT_ALLOWED;
 use data2dash_runner::connectors::{
-    Connector, ConnectorContext, ConnectorError, PreviewPage, PreviewRequest, SecretMap,
-    SortDirection, SortSpec, TableRef, mysql::MysqlConnector,
+    Connector, ConnectorContext, ConnectorError, PageCursor, PreviewPage, PreviewRequest,
+    SecretMap, SortDirection, SortSpec, TableRef, mysql::MysqlConnector,
 };
 use mysql_async::{Conn, OptsBuilder, Row, prelude::Queryable};
-use paging_support::{Catalog, Container, assert_same_rows, walk};
+use paging_support::{Catalog, Container, assert_refused_cursor, assert_same_rows, forged, walk};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -334,4 +334,96 @@ async fn a_late_sorted_page_reads_about_what_it_returns_on_mysql() {
 #[ignore = "requires Docker daemon"]
 async fn a_late_sorted_page_reads_about_what_it_returns_on_mariadb() {
     verify_late_pages("mariadb:12.3").await;
+}
+
+/// Every kind of value that a marker holds, and values that no page puts there.
+async fn verify_forged_cursors(image: &str) {
+    let mut db = Mysql::start(image).await;
+    db.run(&[
+        // A date of zeros is a value that an old database holds.
+        "SET SESSION sql_mode = ''",
+        "CREATE TABLE typed (
+             id BIGINT UNSIGNED PRIMARY KEY, score DOUBLE, price DECIMAL(10, 2), day DATE,
+             moment DATETIME(6), span TIME, name VARCHAR(50),
+             INDEX (score), INDEX (price), INDEX (day), INDEX (moment), INDEX (span), INDEX (name)
+         )",
+        "INSERT INTO typed VALUES
+             (1, -1.5, -2.50, '2020-01-02', '2020-01-02 03:04:05.000006', '-838:59:59', 'a'),
+             (2, 0, 0, '0000-00-00', '0000-00-00 00:00:00', '00:00:00', ''),
+             (3, 1e300, 12345678.91, '9999-12-31', '9999-12-31 23:59:59', '838:59:59', 'ž'),
+             (18446744073709551615, NULL, NULL, NULL, NULL, NULL, NULL)",
+    ])
+    .await;
+    let connector = MysqlConnector::new();
+    let columns = ["score", "price", "day", "moment", "span", "name"];
+    for column in columns {
+        for direction in [SortDirection::Asc, SortDirection::Desc] {
+            let mut request = request("typed", Some((column, direction)));
+            request.page_size = 1;
+            let (ids, _) = walk(&connector, &db.context(), &request, &[]).await;
+            assert_eq!(ids.len(), 4, "{column} {direction:?}");
+        }
+    }
+
+    let text = |value: &str| json!({ "text": value });
+    // "abc" as bytes.
+    let bytes = json!({ "bytes": "YWJj" });
+    let cases = [
+        (
+            "score",
+            vec![
+                json!({ "real": "NaN" }),
+                json!({ "real": "inf" }),
+                text("1"),
+                bytes.clone(),
+            ],
+        ),
+        (
+            "price",
+            vec![bytes.clone(), text("1.00"), json!({ "int": 1 })],
+        ),
+        (
+            "day",
+            vec![
+                text("tomorrow"),
+                text("2020-01-02 00:00:00"),
+                json!({ "int": 1 }),
+            ],
+        ),
+        ("moment", vec![text("2020-01-02"), bytes.clone()]),
+        ("span", vec![text("noon"), json!({ "int": 1 })]),
+        ("name", vec![json!({ "int": 1 }), text("a")]),
+    ];
+    for (column, values) in cases {
+        let mut request = request("typed", Some((column, SortDirection::Asc)));
+        request.page_size = 2;
+        let (_, cursors) = walk(&connector, &db.context(), &request, &[2]).await;
+        let real = &cursors[0];
+        for value in values {
+            let cursor = forged(real, 0, &value);
+            assert_refused_cursor(&connector, &db.context(), &request, cursor).await;
+        }
+        // The key: never NULL, and a number.
+        for value in [json!("null"), text("not_a_number"), bytes.clone()] {
+            let cursor = forged(real, 1, &value);
+            assert_refused_cursor(&connector, &db.context(), &request, cursor).await;
+        }
+        // A table with a key is not paged by offset.
+        for offset in [0, 2] {
+            let cursor = PageCursor::Offset(offset);
+            assert_refused_cursor(&connector, &db.context(), &request, cursor).await;
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn a_cursor_that_no_page_made_is_refused_on_mysql() {
+    verify_forged_cursors("mysql:8.0").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn a_cursor_that_no_page_made_is_refused_on_mariadb() {
+    verify_forged_cursors("mariadb:12.3").await;
 }

@@ -817,7 +817,7 @@ async fn run_full_suite_for_image(image: &str, expected_major_prefix: &str) {
                     name: "col_priv_tbl".to_owned(),
                 },
                 page_size: 10,
-                cursor: Some(PageCursor::Offset(0)),
+                cursor: None,
                 sort: Vec::new(),
             },
         )

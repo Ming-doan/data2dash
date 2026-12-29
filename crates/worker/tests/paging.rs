@@ -6,6 +6,7 @@ use std::path::Path;
 
 use data2dash_protocol::worker::{Job, Reply, SqliteErrorKind};
 use rusqlite::Connection;
+use serde_json::{Value, json};
 use support::Folder;
 
 fn seed(path: &Path, sql: &str) {
@@ -125,4 +126,119 @@ fn only_a_column_that_an_index_orders_is_sorted() {
     // The catalog still offers the column. The worker looks again.
     seed(&db, "DROP INDEX single_index");
     assert!(refused(&folder, &db, "sorts", "single"));
+}
+
+fn page(
+    folder: &Folder,
+    path: &Path,
+    sort: (&str, bool),
+    offset: u64,
+    after: Option<String>,
+) -> Reply {
+    folder.run(Job::SqlitePage {
+        path: path.to_owned(),
+        sidecars: Vec::new(),
+        expected_id: None,
+        table: "typed".to_owned(),
+        offset,
+        limit: 1,
+        by_index: true,
+        sort: vec![(sort.0.to_owned(), sort.1)],
+        after,
+        timeout_ms: 5_000,
+    })
+}
+
+fn assert_refused_cursor(reply: Reply, case: &str) {
+    match reply {
+        Reply::SqliteError(error) => {
+            assert_eq!(
+                error.kind,
+                SqliteErrorKind::InvalidConfig,
+                "{case}: {error:?}"
+            );
+        }
+        other => panic!("{case}: taken: {other:?}"),
+    }
+}
+
+#[test]
+fn a_cursor_that_no_page_made_is_refused() {
+    let folder = Folder::new();
+    let db = folder.path().join("data/typed.sqlite");
+    // A column of SQLite holds other kinds than its type says, and pages go over them.
+    seed(
+        &db,
+        "CREATE TABLE typed (id INTEGER PRIMARY KEY, name TEXT, score REAL, n INTEGER, x);
+         INSERT INTO typed VALUES
+             (1, 'a', 9e999, 'many', 1), (2, x'00', -9e999, 2.5, 'one'),
+             (3, NULL, NULL, NULL, x'01'), (4, CAST(x'ff' AS TEXT), 0, 7, 2.5);
+         CREATE INDEX typed_name ON typed (name);
+         CREATE INDEX typed_score ON typed (score);
+         CREATE INDEX typed_n ON typed (n);
+         CREATE INDEX typed_x ON typed (x);",
+    );
+
+    for column in ["id", "name", "score", "n", "x"] {
+        for descending in [false, true] {
+            let mut after = None;
+            let mut rows = 0;
+            loop {
+                let reply = page(&folder, &db, (column, descending), 0, after.take());
+                let Reply::SqliteRows(found) = reply else {
+                    panic!("{column}: {reply:?}");
+                };
+                rows += found.rows.len();
+                assert!(rows <= 4, "{column}: the pages do not end");
+                let Some(marker) = found.marker else { break };
+                after = Some(marker);
+            }
+            assert_eq!(rows, 4, "{column} descending={descending}");
+        }
+    }
+
+    let text = |value: &str| json!({ "text": value });
+    let nan = json!({ "real": "NaN" });
+    let huge = json!({ "uint": u64::MAX });
+    let cases: [(&str, usize, Vec<Value>); 5] = [
+        (
+            "name",
+            0,
+            vec![json!({ "int": 1 }), json!({ "real": "1" }), huge.clone()],
+        ),
+        (
+            "score",
+            0,
+            vec![json!({ "int": 1 }), nan.clone(), huge.clone()],
+        ),
+        ("n", 0, vec![nan.clone(), huge.clone()]),
+        // The rowid is the second value, never NULL, and a whole number.
+        (
+            "name",
+            1,
+            vec![json!("null"), text("1"), json!({ "real": "1" })],
+        ),
+        (
+            "id",
+            0,
+            vec![json!("null"), text("1"), json!({ "bytes": "YQ==" })],
+        ),
+    ];
+    for (column, index, values) in cases {
+        let Reply::SqliteRows(first) = page(&folder, &db, (column, false), 0, None) else {
+            panic!("no first page of {column}");
+        };
+        let marker: Value = serde_json::from_str(&first.marker.unwrap()).unwrap();
+        for value in values {
+            let mut forged = marker.clone();
+            forged["values"][index] = value;
+            let after = Some(forged.to_string());
+            assert_refused_cursor(
+                page(&folder, &db, (column, false), 0, after),
+                &forged.to_string(),
+            );
+        }
+    }
+    // A table with a key is not paged by offset.
+    assert_refused_cursor(page(&folder, &db, ("name", false), 2, None), "offset");
 }

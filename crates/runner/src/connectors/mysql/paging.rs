@@ -58,6 +58,43 @@ impl Column {
         ) && self.max_chars.is_none_or(|length| length <= max_chars)
     }
 
+    /// The parameter of a value of a marker, `None` when no marker of this column holds such a
+    /// value. The server would compare it all the same, as a zero or as NULL.
+    fn bind(&self, value: &KeyValue) -> Option<Value> {
+        if *value == KeyValue::Null {
+            return Some(Value::NULL);
+        }
+        match (self.data_type.as_str(), value) {
+            ("tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "year", value) => {
+                match value {
+                    KeyValue::Int(n) => Some(Value::Int(*n)),
+                    KeyValue::Uint(n) => Some(Value::UInt(*n)),
+                    _ => None,
+                }
+            }
+            ("float" | "double", KeyValue::Real(text)) => text
+                .parse::<f64>()
+                .ok()
+                .filter(|number| number.is_finite())
+                .map(Value::Double),
+            ("float" | "double", _) => None,
+            (data_type, KeyValue::Text(text)) => {
+                let shape = match data_type {
+                    "date" => shaped(text, "9999-99-99"),
+                    "datetime" | "timestamp" => shaped(text, "9999-99-99 99:99:99.999999"),
+                    "time" => is_time(text),
+                    _ => false,
+                };
+                shape.then(|| Value::Bytes(text.clone().into_bytes()))
+            }
+            ("date" | "datetime" | "timestamp" | "time", _) => None,
+            (data_type, KeyValue::Bytes(encoded)) => KeyValue::decode_bytes(encoded)
+                .filter(|bytes| data_type != "decimal" || is_decimal(bytes))
+                .map(Value::Bytes),
+            _ => None,
+        }
+    }
+
     /// How the column is read: a long value only far enough to see that its cell has to be cut.
     pub fn select_expr(&self, name: &str) -> String {
         let quoted = quote_ident(name);
@@ -73,6 +110,35 @@ impl Column {
             format!("t.{quoted}")
         }
     }
+}
+
+/// Whether `text` is `pattern`, where each `9` of it stands for a digit.
+fn shaped(text: &str, pattern: &str) -> bool {
+    text.len() == pattern.len()
+        && text.bytes().zip(pattern.bytes()).all(|(byte, expected)| {
+            if expected == b'9' {
+                byte.is_ascii_digit()
+            } else {
+                byte == expected
+            }
+        })
+}
+
+/// A `TIME`, which can be negative and longer than a day.
+fn is_time(text: &str) -> bool {
+    let text = text.strip_prefix('-').unwrap_or(text);
+    text.split_once(':').is_some_and(|(hours, rest)| {
+        hours.len() >= 2
+            && hours.bytes().all(|byte| byte.is_ascii_digit())
+            && shaped(rest, "99:99.999999")
+    })
+}
+
+fn is_decimal(text: &[u8]) -> bool {
+    let digits = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    let text = text.strip_prefix(b"-").unwrap_or(text);
+    let mut parts = text.splitn(2, |byte| *byte == b'.');
+    parts.next().is_some_and(digits) && parts.next().is_none_or(digits)
 }
 
 pub fn invalid_cursor() -> ConnectorError {
@@ -280,18 +346,8 @@ impl<'a> Keyset<'a> {
         let values = decode_marker(token, &self.order).ok_or_else(invalid_cursor)?;
         let bound: Vec<Value> = values
             .iter()
-            .map(|value| {
-                Some(match value {
-                    KeyValue::Null => Value::NULL,
-                    KeyValue::Int(n) => Value::Int(*n),
-                    KeyValue::Uint(n) => Value::UInt(*n),
-                    KeyValue::Real(text) => Value::Double(text.parse().ok()?),
-                    KeyValue::Text(text) => Value::Bytes(text.clone().into_bytes()),
-                    KeyValue::Bytes(encoded) | KeyValue::RawText(encoded) => {
-                        Value::Bytes(KeyValue::decode_bytes(encoded)?)
-                    }
-                })
-            })
+            .zip(&self.columns)
+            .map(|(value, column)| column.bind(value))
             .collect::<Option<_>>()
             .ok_or_else(invalid_cursor)?;
         let quoted: Vec<String> = self

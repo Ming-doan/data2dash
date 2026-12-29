@@ -1091,7 +1091,8 @@ async fn verify_keyset_pages(
         let error = connector.preview_page(ctx, &request).await.unwrap_err();
         assert_eq!(error.code, ConnectorErrorCode::InvalidConfig, "{forged}");
     }
-    let injected = r#"{"order":[["a",false],["b",false]],"values":[{"text":"z'); DROP TABLE analytics.paged; --"},{"int":1}]}"#;
+    // The bytes are "z'); DROP TABLE analytics.paged; --".
+    let injected = r#"{"order":[["a",false],["b",false]],"values":[{"bytes":"eicpOyBEUk9QIFRBQkxFIGFuYWx5dGljcy5wYWdlZDsgLS0="},{"int":1}]}"#;
     request.cursor = Some(PageCursor::Keyset(injected.to_owned()));
     let page = connector.preview_page(ctx, &request).await.unwrap();
     assert!(page.rows.is_empty());

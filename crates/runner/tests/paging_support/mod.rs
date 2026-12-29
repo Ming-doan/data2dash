@@ -2,7 +2,7 @@
 
 use std::process::Command;
 
-use data2dash_protocol::sources::DiscoveredTable;
+use data2dash_protocol::sources::{ConnectorErrorCode, DiscoveredTable};
 use data2dash_runner::connectors::{
     CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, PageCursor,
     PreviewRequest,
@@ -124,6 +124,8 @@ pub async fn walk(
         let page = connector.browse_page(context, &request).await.unwrap();
         ids.extend(page.rows.iter().map(|row| match row[0] {
             CellValue::Int64(id) => id,
+            // The largest numbers do not fit, and only their count matters.
+            CellValue::Uint64(id) => i64::try_from(id).unwrap_or(i64::MAX),
             ref other => panic!("an id, not {other:?}"),
         }));
         let Some(next) = page.next_cursor else {
@@ -141,4 +143,34 @@ pub fn assert_same_rows(found: &[i64], expected: &[i64], case: &str) {
     let differs = found.iter().zip(expected).position(|(a, b)| a != b);
     assert_eq!(differs, None, "{case}: the rows differ from one query");
     assert_eq!(found.len(), expected.len(), "{case}: rows lost or repeated");
+}
+
+/// The cursor of a browser that changed one value of a real one.
+pub fn forged(cursor: &PageCursor, index: usize, value: &serde_json::Value) -> PageCursor {
+    let PageCursor::Keyset(token) = cursor else {
+        panic!("not a cursor by key: {cursor:?}");
+    };
+    let mut marker: serde_json::Value = serde_json::from_str(token).unwrap();
+    marker["values"][index] = value.clone();
+    PageCursor::Keyset(marker.to_string())
+}
+
+/// Fails unless the connector refuses `cursor` as one that no page made.
+pub async fn assert_refused_cursor(
+    connector: &dyn Connector,
+    context: &ConnectorContext<'_>,
+    request: &PreviewRequest,
+    cursor: PageCursor,
+) {
+    let mut request = request.clone();
+    let case = format!("{:?} {cursor:?}", request.sort);
+    request.cursor = Some(cursor);
+    match connector.browse_page(context, &request).await {
+        Ok(page) => panic!("{case}: taken, {} rows", page.rows.len()),
+        Err(error) => assert_eq!(
+            error.code,
+            ConnectorErrorCode::InvalidConfig,
+            "{case}: {error}"
+        ),
+    }
 }

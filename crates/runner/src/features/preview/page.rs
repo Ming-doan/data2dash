@@ -25,7 +25,8 @@ pub fn decode_cursor(text: &str) -> Option<PageCursor> {
     }
     let json = BASE64_URL_SAFE_NO_PAD.decode(text).ok()?;
     match serde_json::from_slice(&json).ok()? {
-        PageCursor::Offset(offset) if offset >= MAX_PREVIEW_OFFSET => None,
+        // A page of rows by offset is followed by one that starts after its first row, at least.
+        PageCursor::Offset(offset) if offset == 0 || offset >= MAX_PREVIEW_OFFSET => None,
         cursor => Some(cursor),
     }
 }
@@ -301,8 +302,11 @@ mod tests {
         let good = encode_cursor(&PageCursor::Offset(100)).unwrap();
         assert_eq!(decode_cursor(&good), Some(PageCursor::Offset(100)));
         let far = encode_cursor(&PageCursor::Offset(MAX_PREVIEW_OFFSET)).unwrap();
+        // No page ends before its first row.
+        let start = encode_cursor(&PageCursor::Offset(0)).unwrap();
         for bad in [
             far.as_str(),
+            start.as_str(),
             "",
             "1 OR 1=1",
             &"A".repeat(MAX_CURSOR_BYTES + 1),

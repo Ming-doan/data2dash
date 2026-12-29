@@ -14,7 +14,7 @@ use rusqlite::{
 };
 
 use super::{
-    query::{Tiebreak, find_tiebreakers, load_preview_columns},
+    query::{PreviewCol, Tiebreak, find_tiebreakers, load_preview_columns},
     types::{ErrorStage, map_sqlite_error, quote_ident},
 };
 
@@ -25,6 +25,44 @@ pub fn key_value(value: ValueRef<'_>) -> KeyValue {
         ValueRef::Real(f) => KeyValue::Real(f.to_string()),
         ValueRef::Text(bytes) => KeyValue::raw_text(bytes),
         ValueRef::Blob(bytes) => KeyValue::bytes(bytes),
+    }
+}
+
+/// Whether a row can hold `value` in `column`. A column of SQLite holds most kinds, whatever its
+/// type says. Text affinity turns numbers into text, and real affinity turns whole numbers into
+/// reals. A name that no column has, and `rowid`, stand for the rowid.
+pub fn marker_holds(
+    columns: &[PreviewCol],
+    rowid: Option<&str>,
+    column: &str,
+    value: &KeyValue,
+) -> bool {
+    match value {
+        // No value of SQLite is NaN, and none is a number of 64 bits without a sign.
+        KeyValue::Uint(_) => return false,
+        KeyValue::Real(text) if !text.parse::<f64>().is_ok_and(|number| !number.is_nan()) => {
+            return false;
+        }
+        _ => {}
+    }
+    let found = columns
+        .iter()
+        .find(|c| c.sql_name == column)
+        .filter(|_| rowid != Some(column));
+    let Some(column) = found else {
+        return matches!(value, KeyValue::Int(_));
+    };
+    // The rules of SQLite for the affinity of a declared type.
+    let declared = column.data_type.to_ascii_uppercase();
+    let has = |names: &[&str]| names.iter().any(|name| declared.contains(name));
+    if has(&["INT"]) {
+        true
+    } else if has(&["CHAR", "CLOB", "TEXT"]) {
+        !matches!(value, KeyValue::Int(_) | KeyValue::Real(_))
+    } else if !has(&["BLOB"]) && has(&["REAL", "FLOA", "DOUB"]) {
+        !matches!(value, KeyValue::Int(_))
+    } else {
+        true
     }
 }
 
