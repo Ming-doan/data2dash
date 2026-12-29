@@ -289,6 +289,9 @@ fn stream_rows_inner(
                     "a single row exceeded the size limit",
                 ));
             }
+            Err(RowWriteError::Unsupported(msg)) => {
+                return Err(sqlite_error(SqliteErrorKind::ValueError, msg));
+            }
             Err(RowWriteError::Io(io_err)) => return Ok(Err(io_err)),
         }
     }

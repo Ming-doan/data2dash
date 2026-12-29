@@ -77,6 +77,11 @@ pub fn run(request: &JobRequest) -> Reply {
     match dispatch(request) {
         Ok(reply) => reply,
         Err(JobError::File(error)) => Reply::File(error),
+        Err(JobError::Query {
+            kind: data2dash_protocol::worker::QueryErrorKind::Unsupported,
+            message,
+            ..
+        }) => Reply::Unsupported(message),
         Err(JobError::Query { message, .. }) => Reply::Query(message),
     }
 }

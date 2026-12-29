@@ -1,15 +1,19 @@
 //! Rows of converted tables: a page of one, or the answer to a query.
+//!
+//! Both query streaming and table previews share one type-resolution path and one streaming
+//! Arrow-to-JSON encoder so every type has the same exact representation without building
+//! intermediate JSON value trees in memory.
 
-use std::{fmt::Write as _, io::Write};
+use std::io::Write;
 
-use base64::{display::Base64Display, prelude::BASE64_STANDARD};
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use data2dash_protocol::{
     files::FileErrorCode,
     sources::{CanonicalType, ErrorPosition},
     worker::{ColumnInfo, Cut, Param, QueryErrorKind, Rows, StreamEnd, StreamHeader, TableFile},
 };
 use duckdb::{
-    Connection,
+    Connection, Statement,
     arrow::{
         array::{
             Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
@@ -26,16 +30,12 @@ use duckdb::{
             DataType, Int8Type, Int16Type, Int32Type, Int64Type, TimeUnit, UInt8Type, UInt16Type,
             UInt32Type, UInt64Type,
         },
-        util::display::{ArrayFormatter, FormatOptions},
     },
-    core::LogicalTypeId,
+    core::{LogicalTypeHandle, LogicalTypeId},
     params_from_iter,
     types::Value,
 };
-use serde::{
-    Deserialize, Serialize, Serializer,
-    ser::{Error as SerError, SerializeSeq},
-};
+use serde::Deserialize;
 
 use crate::{
     engine::{identifier, path_literal},
@@ -83,7 +83,7 @@ pub fn page(
         rows: limit as usize,
         bytes: PAGE_BYTES,
     };
-    execute(connection, &sql, Vec::new(), limits)
+    execute_page(connection, &sql, &[], limits)
 }
 
 pub fn stream_query(
@@ -137,55 +137,142 @@ fn convert_params(params: &[Param]) -> Vec<Value> {
         .collect()
 }
 
-fn logical_type_needs_varchar(ty: &duckdb::core::LogicalTypeHandle) -> bool {
+fn unsupported_type_error(message: impl Into<String>) -> JobError {
+    JobError::Query {
+        kind: QueryErrorKind::Unsupported,
+        message: message.into(),
+        position: None,
+    }
+}
+
+/// Rewrites any DuckDB expression whose type (or nested child type) does not have a lossless
+/// Arrow representation into an equivalent expression with exact VARCHAR leaf casts while
+/// preserving containers (`LIST`, `ARRAY`, `STRUCT`, `MAP`), NULLs, and struct field order.
+fn rewrite_expr(expr: &str, ty: &LogicalTypeHandle, depth: usize) -> Result<Option<String>> {
+    if depth >= MAX_NESTING_DEPTH {
+        return Err(unsupported_type_error(
+            "nested column type exceeds maximum depth",
+        ));
+    }
     match ty.id() {
         LogicalTypeId::Bit
         | LogicalTypeId::TimeTZ
         | LogicalTypeId::Interval
+        | LogicalTypeId::UHugeint
+        | LogicalTypeId::Hugeint
+        | LogicalTypeId::Uuid
+        | LogicalTypeId::Bignum
         | LogicalTypeId::Union
         | LogicalTypeId::Variant
-        | LogicalTypeId::Geometry
-        | LogicalTypeId::Bignum => true,
+        | LogicalTypeId::Geometry => Ok(Some(format!("CAST({expr} AS VARCHAR)"))),
+        LogicalTypeId::Unsupported | LogicalTypeId::Invalid | LogicalTypeId::Any => Err(
+            unsupported_type_error("column type has no exact representation"),
+        ),
         LogicalTypeId::List | LogicalTypeId::Array => {
-            ty.num_children() > 0 && logical_type_needs_varchar(&ty.child(0))
+            if ty.num_children() == 0 {
+                return Err(unsupported_type_error(
+                    "list column type has no element type",
+                ));
+            }
+            let var = format!("_d2d_e{depth}");
+            let child = ty.child(0);
+            if let Some(inner) = rewrite_expr(&var, &child, depth + 1)? {
+                Ok(Some(format!(
+                    "list_transform({expr}, lambda {var}: {inner})"
+                )))
+            } else {
+                Ok(None)
+            }
         }
-        _ => false,
+        LogicalTypeId::Struct => {
+            let n = ty.num_children();
+            let mut any_rewrite = false;
+            let mut unnamed = false;
+            let mut fields = Vec::with_capacity(n);
+            for idx in 0..n {
+                let name = ty.child_name(idx);
+                if name.is_empty() {
+                    unnamed = true;
+                }
+                let child_ty = ty.child(idx);
+                let access = format!("struct_extract_at({expr}, {})", idx + 1);
+                let rewritten = rewrite_expr(&access, &child_ty, depth + 1)?;
+                if rewritten.is_some() {
+                    any_rewrite = true;
+                }
+                fields.push((name, rewritten.unwrap_or(access)));
+            }
+            if !any_rewrite {
+                return Ok(None);
+            }
+            if unnamed {
+                let args: Vec<&str> = fields.iter().map(|(_, e)| e.as_str()).collect();
+                Ok(Some(format!(
+                    "CASE WHEN {expr} IS NULL THEN NULL ELSE row({}) END",
+                    args.join(", ")
+                )))
+            } else {
+                let args: Vec<String> = fields
+                    .iter()
+                    .map(|(name, e)| format!("{} := {e}", identifier(name)))
+                    .collect();
+                Ok(Some(format!(
+                    "CASE WHEN {expr} IS NULL THEN NULL ELSE struct_pack({}) END",
+                    args.join(", ")
+                )))
+            }
+        }
+        LogicalTypeId::Map => {
+            if ty.num_children() < 2 {
+                return Err(unsupported_type_error(
+                    "map column type is missing key or value type",
+                ));
+            }
+            let var = format!("_d2d_m{depth}");
+            let key_ty = ty.child(0);
+            let val_ty = ty.child(1);
+            let key_access = format!("{var}.\"key\"");
+            let val_access = format!("{var}.\"value\"");
+            let key_rw = rewrite_expr(&key_access, &key_ty, depth + 1)?;
+            let val_rw = rewrite_expr(&val_access, &val_ty, depth + 1)?;
+            if key_rw.is_none() && val_rw.is_none() {
+                return Ok(None);
+            }
+            let key_expr = key_rw.unwrap_or(key_access);
+            let val_expr = val_rw.unwrap_or(val_access);
+            Ok(Some(format!(
+                "CASE WHEN {expr} IS NULL THEN NULL ELSE \
+                 map_from_entries(list_transform(map_entries({expr}), \
+                 lambda {var}: struct_pack(\"key\" := {key_expr}, \"value\" := {val_expr}))) END"
+            )))
+        }
+        _ => Ok(None),
     }
 }
 
-fn column_info_from_logical(name: String, ty: &duckdb::core::LogicalTypeHandle) -> ColumnInfo {
-    match ty.id() {
-        LogicalTypeId::Bit => ColumnInfo {
-            name,
-            data_type: "BIT".to_owned(),
-            canonical_type: CanonicalType::Text,
-        },
-        LogicalTypeId::TimeTZ => ColumnInfo {
-            name,
-            data_type: "TIMETZ".to_owned(),
-            canonical_type: CanonicalType::Time,
-        },
-        LogicalTypeId::Interval => ColumnInfo {
-            name,
-            data_type: "INTERVAL".to_owned(),
-            canonical_type: CanonicalType::Unknown,
-        },
-        LogicalTypeId::Hugeint => ColumnInfo {
-            name,
-            data_type: "HUGEINT".to_owned(),
-            canonical_type: CanonicalType::Decimal,
-        },
-        LogicalTypeId::UHugeint => ColumnInfo {
-            name,
-            data_type: "UHUGEINT".to_owned(),
-            canonical_type: CanonicalType::Decimal,
-        },
-        _ => ColumnInfo {
-            name,
-            data_type: format!("{:?}", ty.id()),
-            canonical_type: CanonicalType::Unknown,
-        },
-    }
+fn column_info_override(name: String, ty: &LogicalTypeHandle) -> Option<ColumnInfo> {
+    let (data_type, canonical_type) = match ty.id() {
+        LogicalTypeId::Bit => ("BIT", CanonicalType::Text),
+        LogicalTypeId::TimeTZ => ("TIMETZ", CanonicalType::Time),
+        LogicalTypeId::Interval => ("INTERVAL", CanonicalType::Unknown),
+        LogicalTypeId::Hugeint => ("HUGEINT", CanonicalType::Decimal),
+        LogicalTypeId::UHugeint => ("UHUGEINT", CanonicalType::Decimal),
+        LogicalTypeId::Uuid => ("UUID", CanonicalType::Uuid),
+        LogicalTypeId::Bignum => ("BIGNUM", CanonicalType::Decimal),
+        LogicalTypeId::Union => ("UNION", CanonicalType::Unknown),
+        LogicalTypeId::Variant => ("VARIANT", CanonicalType::Unknown),
+        LogicalTypeId::Geometry => ("GEOMETRY", CanonicalType::Unknown),
+        LogicalTypeId::Enum => ("ENUM", CanonicalType::Text),
+        LogicalTypeId::Varchar if ty.get_alias().as_deref() == Some("JSON") => {
+            ("JSON", CanonicalType::Json)
+        }
+        _ => return None,
+    };
+    Some(ColumnInfo {
+        name,
+        data_type: data_type.to_owned(),
+        canonical_type,
+    })
 }
 
 fn probe_real_column_names(
@@ -222,22 +309,30 @@ fn apply_column_metadata(
     }
 }
 
-fn prepare_and_stream(
-    connection: &Connection,
-    tables: &[TableFile],
+struct PreparedQuery<'conn> {
+    stmt: Statement<'conn>,
+    restored_names: Option<Vec<String>>,
+    overrides: Option<Vec<Option<ColumnInfo>>>,
+}
+
+/// Validates `sql`, inspects logical types (including nested lists, structs, maps, unions, and
+/// enums), and wraps projections only when lossless VARCHAR leaf casts are required.
+fn prepare_typed_query<'conn>(
+    connection: &'conn Connection,
     sql: &str,
-    params: &[Param],
-    out: &mut dyn Write,
-) -> Result<Option<std::io::Error>> {
-    prepare_views(connection, tables)?;
-    let params = convert_params(params);
+    params: &[Value],
+) -> Result<PreparedQuery<'conn>> {
     // Validate the unwrapped query first so prepare/binder error positions align cleanly.
     let statement = connection.prepare(sql).map_err(|err| refused(sql, err))?;
 
     let inner = sql.trim().trim_end_matches(';');
-    let real_names = probe_real_column_names(connection, inner, &params);
+    let real_names = probe_real_column_names(connection, inner, params);
     let probe_sql = format!("SELECT * FROM ({inner}\n) AS _d2d_probe LIMIT 0");
-    let mut wrapped_info: Option<(String, Vec<String>, Vec<Option<ColumnInfo>>)> = None;
+
+    let mut wrapped_sql: Option<String> = None;
+    let mut restored_names: Option<Vec<String>> = None;
+    let mut overrides: Option<Vec<Option<ColumnInfo>>> = None;
+
     if let Ok(mut probe_stmt) = connection.prepare(&probe_sql)
         && let Ok(probe_rows) = probe_stmt.query(params_from_iter(params.iter().cloned()))
         && let Some(exec) = probe_rows.as_ref()
@@ -245,10 +340,12 @@ fn prepare_and_stream(
         let count = exec.column_count();
         let real_names = real_names.filter(|names| names.len() == count);
         let mut any_cast = false;
+        let mut any_override = false;
         let mut aliases = Vec::with_capacity(count);
         let mut projections = Vec::with_capacity(count);
         let mut column_names = Vec::with_capacity(count);
-        let mut overrides = Vec::with_capacity(count);
+        let mut col_overrides = Vec::with_capacity(count);
+
         for i in 0..count {
             let logical_ty = exec.column_logical_type(i);
             let col_name = real_names
@@ -262,44 +359,68 @@ fn prepare_and_stream(
             let alias = format!("c{i}");
             aliases.push(alias.clone());
             column_names.push(col_name.clone());
-            if logical_type_needs_varchar(&logical_ty) {
+
+            let ov = column_info_override(col_name, &logical_ty);
+            if ov.is_some() {
+                any_override = true;
+            }
+            col_overrides.push(ov);
+
+            if let Some(rewritten) = rewrite_expr(&alias, &logical_ty, 0)? {
                 any_cast = true;
-                projections.push(format!("CAST({alias} AS VARCHAR)"));
-                overrides.push(Some(column_info_from_logical(col_name, &logical_ty)));
+                projections.push(rewritten);
             } else {
                 projections.push(alias);
-                overrides.push(None);
             }
         }
+
         if any_cast {
-            let wrapped_sql = format!(
+            wrapped_sql = Some(format!(
                 "SELECT {} FROM ({inner}\n) AS _d2d_q({})",
                 projections.join(", "),
                 aliases.join(", ")
-            );
-            wrapped_info = Some((wrapped_sql, column_names, overrides));
+            ));
+            restored_names = Some(column_names);
+            overrides = Some(col_overrides);
+        } else if any_override {
+            overrides = Some(col_overrides);
         }
     }
 
-    let (mut exec_stmt, restored_names, overrides) = match wrapped_info {
-        Some((wrapped_sql, column_names, overrides)) => {
+    let stmt = match wrapped_sql {
+        Some(sql_wrapped) => {
             drop(statement);
-            (
-                connection
-                    .prepare(&wrapped_sql)
-                    .map_err(|err| refused(sql, err))?,
-                Some(column_names),
-                Some(overrides),
-            )
+            connection
+                .prepare(&sql_wrapped)
+                .map_err(|err| refused(sql, err))?
         }
-        None => (statement, None, None),
+        None => statement,
     };
 
-    let batches = exec_stmt
+    Ok(PreparedQuery {
+        stmt,
+        restored_names,
+        overrides,
+    })
+}
+
+fn prepare_and_stream(
+    connection: &Connection,
+    tables: &[TableFile],
+    sql: &str,
+    params: &[Param],
+    out: &mut dyn Write,
+) -> Result<Option<std::io::Error>> {
+    prepare_views(connection, tables)?;
+    let params = convert_params(params);
+    let mut prepared = prepare_typed_query(connection, sql, &params)?;
+
+    let batches = prepared
+        .stmt
         .stream_arrow(params_from_iter(params))
         .map_err(|err| refused(sql, err))?;
     let mut columns = columns_from_schema(&batches.get_schema());
-    apply_column_metadata(&mut columns, restored_names, overrides);
+    apply_column_metadata(&mut columns, prepared.restored_names, prepared.overrides);
 
     if let Err(err) = write_control_line(out, &StreamHeader { columns }) {
         return Ok(Some(err));
@@ -309,11 +430,8 @@ fn prepare_and_stream(
     for batch in batches {
         let batch = batch.map_err(|err| refused(sql, err))?;
         for row in 0..batch.num_rows() {
-            let line = ArrowRowLine {
-                columns: batch.columns(),
-                row,
-            };
-            match line_writer.write_row(out, &line) {
+            match line_writer.write_line_with(out, |buf| write_arrow_row(batch.columns(), row, buf))
+            {
                 Ok(()) => {}
                 Err(RowWriteError::RowTooLarge) => {
                     if let Err(io_err) = write_control_line(
@@ -321,6 +439,19 @@ fn prepare_and_stream(
                         &StreamEnd::QueryError {
                             kind: QueryErrorKind::RowTooLarge,
                             message: "a single row exceeded the size limit".to_owned(),
+                            position: None,
+                        },
+                    ) {
+                        return Ok(Some(io_err));
+                    }
+                    return Ok(None);
+                }
+                Err(RowWriteError::Unsupported(message)) => {
+                    if let Err(io_err) = write_control_line(
+                        out,
+                        &StreamEnd::QueryError {
+                            kind: QueryErrorKind::Unsupported,
+                            message,
                             position: None,
                         },
                     ) {
@@ -338,288 +469,597 @@ fn prepare_and_stream(
     Ok(None)
 }
 
-struct ArrowRowLine<'a> {
-    columns: &'a [ArrayRef],
-    row: usize,
-}
+fn execute_page(
+    connection: &Connection,
+    sql: &str,
+    params: &[Value],
+    limits: Limits,
+) -> Result<Rows> {
+    let mut prepared = prepare_typed_query(connection, sql, params)?;
+    let batches = prepared
+        .stmt
+        .stream_arrow(params_from_iter(params.iter().cloned()))
+        .map_err(|err| refused(sql, err))?;
+    let mut columns = columns_from_schema(&batches.get_schema());
+    apply_column_metadata(&mut columns, prepared.restored_names, prepared.overrides);
 
-impl Serialize for ArrowRowLine<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.columns.len()))?;
-        for column in self.columns {
-            seq.serialize_element(&ArrowCell {
-                array: column.as_ref(),
-                row: self.row,
-                mode: CellMode::TopLevel,
-                depth: 0,
-            })?;
+    let mut result = Rows {
+        columns,
+        rows: Vec::new(),
+        bytes: 0,
+        cut: None,
+    };
+    let mut cell_buf = BoundedLineWriter::with_limit(limits.bytes.saturating_add(1));
+
+    for batch in batches {
+        let batch = batch.map_err(|err| refused(sql, err))?;
+        for row in 0..batch.num_rows() {
+            if result.rows.len() >= limits.rows {
+                result.cut = Some(Cut::Rows);
+                return Ok(result);
+            }
+            let remaining = limits.bytes.saturating_sub(result.bytes as usize);
+            let mut row_bytes = 2usize; // `[` and `]`
+            let mut values = Vec::with_capacity(batch.num_columns());
+            let mut row_exceeded = false;
+
+            for (idx, column) in batch.columns().iter().enumerate() {
+                if idx > 0 {
+                    row_bytes = row_bytes.saturating_add(1);
+                }
+                if column.is_null(row) {
+                    row_bytes = row_bytes.saturating_add(4);
+                    if row_bytes > remaining {
+                        row_exceeded = true;
+                        break;
+                    }
+                    values.push(None);
+                    continue;
+                }
+
+                cell_buf.reset_with_limit(remaining.saturating_sub(row_bytes).saturating_add(1));
+                match write_arrow_cell(column.as_ref(), row, 0, false, &mut cell_buf) {
+                    Ok(()) => {}
+                    Err(RowWriteError::RowTooLarge) => {
+                        row_exceeded = true;
+                        break;
+                    }
+                    Err(RowWriteError::Unsupported(msg)) => {
+                        return Err(unsupported_type_error(msg));
+                    }
+                    Err(RowWriteError::Io(err)) => {
+                        return Err(unsupported_type_error(err.to_string()));
+                    }
+                }
+                row_bytes = row_bytes.saturating_add(cell_buf.len());
+                if row_bytes > remaining {
+                    row_exceeded = true;
+                    break;
+                }
+
+                let cell_bytes = cell_buf.as_bytes();
+                let cell_str = if cell_bytes.starts_with(b"\"") {
+                    serde_json::from_slice::<String>(cell_bytes).map_err(|_| {
+                        unsupported_type_error("cannot decode formatted preview cell")
+                    })?
+                } else {
+                    std::str::from_utf8(cell_bytes)
+                        .map_err(|_| unsupported_type_error("invalid UTF-8 in preview cell"))?
+                        .to_owned()
+                };
+                values.push(Some(cell_str));
+            }
+
+            if row_exceeded {
+                result.cut = Some(Cut::Bytes);
+                return Ok(result);
+            }
+            result.bytes += row_bytes as u64;
+            result.rows.push(values);
         }
-        seq.end()
+    }
+    Ok(result)
+}
+
+/// Sink for streaming JSON bytes into a bounded row buffer without intermediate value trees.
+trait JsonSink {
+    fn push_bytes(&mut self, bytes: &[u8]) -> std::result::Result<(), RowWriteError>;
+    fn push_byte(&mut self, byte: u8) -> std::result::Result<(), RowWriteError> {
+        self.push_bytes(&[byte])
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CellMode {
-    TopLevel,
-    ListItem,
+impl JsonSink for BoundedLineWriter {
+    fn push_bytes(&mut self, bytes: &[u8]) -> std::result::Result<(), RowWriteError> {
+        BoundedLineWriter::push_bytes(self, bytes)
+    }
+
+    fn push_byte(&mut self, byte: u8) -> std::result::Result<(), RowWriteError> {
+        BoundedLineWriter::push_byte(self, byte)
+    }
 }
 
-struct ArrowCell<'a> {
-    array: &'a dyn Array,
+/// Streams raw JSON text directly into an enclosing JSON string literal, escaping characters on
+/// the fly so nested `STRUCT`/`MAP` values never allocate a temporary `String` or `Value` tree.
+struct EscapingJsonWriter<'a> {
+    inner: &'a mut dyn JsonSink,
+}
+
+impl JsonSink for EscapingJsonWriter<'_> {
+    fn push_bytes(&mut self, bytes: &[u8]) -> std::result::Result<(), RowWriteError> {
+        let mut start = 0usize;
+        for (idx, &b) in bytes.iter().enumerate() {
+            let escaped: &[u8] = match b {
+                b'"' => b"\\\"",
+                b'\\' => b"\\\\",
+                0x08 => b"\\b",
+                0x0c => b"\\f",
+                b'\n' => b"\\n",
+                b'\r' => b"\\r",
+                b'\t' => b"\\t",
+                c if c < 0x20 => {
+                    if start < idx {
+                        self.inner.push_bytes(&bytes[start..idx])?;
+                    }
+                    let hex = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        hex_nibble(c >> 4),
+                        hex_nibble(c & 0x0f),
+                    ];
+                    self.inner.push_bytes(&hex)?;
+                    start = idx + 1;
+                    continue;
+                }
+                _ => continue,
+            };
+            if start < idx {
+                self.inner.push_bytes(&bytes[start..idx])?;
+            }
+            self.inner.push_bytes(escaped)?;
+            start = idx + 1;
+        }
+        if start < bytes.len() {
+            self.inner.push_bytes(&bytes[start..])?;
+        }
+        Ok(())
+    }
+}
+
+const fn hex_nibble(n: u8) -> u8 {
+    match n {
+        0..=9 => b'0' + n,
+        _ => b'a' + (n - 10),
+    }
+}
+
+fn write_json_str(s: &str, out: &mut dyn JsonSink) -> std::result::Result<(), RowWriteError> {
+    out.push_byte(b'"')?;
+    let mut esc = EscapingJsonWriter { inner: out };
+    esc.push_bytes(s.as_bytes())?;
+    out.push_byte(b'"')
+}
+
+fn write_base64_json_str(
+    bytes: &[u8],
+    out: &mut dyn JsonSink,
+) -> std::result::Result<(), RowWriteError> {
+    out.push_byte(b'"')?;
+    let mut chunk_out = [0u8; 4096];
+    // 3072 input bytes encode to exactly 4096 base64 bytes with no intermediate padding.
+    for chunk in bytes.chunks(3072) {
+        let written = BASE64_STANDARD
+            .encode_slice(chunk, &mut chunk_out)
+            .map_err(|_| RowWriteError::Unsupported("base64 encoding failed".to_owned()))?;
+        out.push_bytes(&chunk_out[..written])?;
+    }
+    out.push_byte(b'"')
+}
+
+fn write_arrow_row(
+    columns: &[ArrayRef],
     row: usize,
-    mode: CellMode,
-    depth: usize,
-}
-
-impl Serialize for ArrowCell<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serialize_arrow_value(self.array, self.row, self.mode, self.depth, serializer)
+    out: &mut dyn JsonSink,
+) -> std::result::Result<(), RowWriteError> {
+    out.push_byte(b'[')?;
+    for (idx, column) in columns.iter().enumerate() {
+        if idx > 0 {
+            out.push_byte(b',')?;
+        }
+        write_arrow_cell(column.as_ref(), row, 0, false, out)?;
     }
+    out.push_byte(b']')
 }
 
-fn downcast<T: 'static, E: SerError>(array: &dyn Array) -> std::result::Result<&T, E> {
+fn downcast<T: 'static>(array: &dyn Array) -> std::result::Result<&T, RowWriteError> {
     array
         .as_any()
         .downcast_ref::<T>()
-        .ok_or_else(|| SerError::custom("unexpected Arrow array backing type"))
+        .ok_or_else(|| RowWriteError::Unsupported("unexpected Arrow array backing type".to_owned()))
 }
 
-fn serialize_float_wire<S: Serializer>(
-    value: f64,
-    mode: CellMode,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
+fn write_int_cell(
+    val: i64,
+    in_object: bool,
+    out: &mut dyn JsonSink,
+) -> std::result::Result<(), RowWriteError> {
+    let mut buf = [0u8; 32];
+    let mut cursor = &mut buf[..];
+    if in_object {
+        let _ = write!(cursor, "{val}");
+    } else {
+        let _ = write!(cursor, "\"{val}\"");
+    }
+    let written = 32 - cursor.len();
+    out.push_bytes(&buf[..written])
+}
+
+fn write_uint_cell(
+    val: u64,
+    in_object: bool,
+    out: &mut dyn JsonSink,
+) -> std::result::Result<(), RowWriteError> {
+    let mut buf = [0u8; 32];
+    let mut cursor = &mut buf[..];
+    if in_object {
+        let _ = write!(cursor, "{val}");
+    } else {
+        let _ = write!(cursor, "\"{val}\"");
+    }
+    let written = 32 - cursor.len();
+    out.push_bytes(&buf[..written])
+}
+
+fn write_float_cell(value: f64, out: &mut dyn JsonSink) -> std::result::Result<(), RowWriteError> {
     if value.is_nan() {
-        serializer.serialize_str("NaN")
+        out.push_bytes(b"\"NaN\"")
     } else if value == f64::INFINITY {
-        serializer.serialize_str("Infinity")
+        out.push_bytes(b"\"Infinity\"")
     } else if value == f64::NEG_INFINITY {
-        serializer.serialize_str("-Infinity")
+        out.push_bytes(b"\"-Infinity\"")
     } else {
         let normalized = if value == 0.0 { 0.0 } else { value };
-        if mode == CellMode::TopLevel {
-            let mut num = String::new();
-            let _ = write!(num, "{normalized}");
-            serializer.serialize_str(&num)
-        } else {
-            serializer.serialize_f64(normalized)
-        }
+        let num = serde_json::Number::from_f64(normalized)
+            .ok_or_else(|| RowWriteError::Unsupported("invalid floating-point value".to_owned()))?;
+        let text = num.to_string();
+        out.push_bytes(text.as_bytes())
     }
 }
 
-fn serialize_binary_wire<S: Serializer>(
-    bytes: &[u8],
-    mode: CellMode,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    if mode == CellMode::TopLevel {
-        use serde::ser::SerializeMap;
-        struct Display<'a>(&'a [u8]);
-        impl Serialize for Display<'_> {
-            fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-                s.collect_str(&Base64Display::new(self.0, &BASE64_STANDARD))
-            }
-        }
-        let mut map = serializer.serialize_map(Some(1))?;
-        map.serialize_entry("b", &Display(bytes))?;
-        map.end()
-    } else {
-        serializer.collect_str(&Base64Display::new(bytes, &BASE64_STANDARD))
-    }
-}
-
-fn serialize_array_slice<S: Serializer>(
+fn write_arrow_list(
     values: &dyn Array,
     depth: usize,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    let mut seq = serializer.serialize_seq(Some(values.len()))?;
+    in_object: bool,
+    out: &mut dyn JsonSink,
+) -> std::result::Result<(), RowWriteError> {
+    out.push_byte(b'[')?;
     for idx in 0..values.len() {
-        seq.serialize_element(&ArrowCell {
-            array: values,
-            row: idx,
-            mode: CellMode::ListItem,
-            depth: depth + 1,
-        })?;
+        if idx > 0 {
+            out.push_byte(b',')?;
+        }
+        write_arrow_cell(values, idx, depth + 1, in_object, out)?;
     }
-    seq.end()
+    out.push_byte(b']')
 }
 
-fn serialize_arrow_value<S: Serializer>(
+fn write_arrow_struct_object(
+    st: &StructArray,
+    row: usize,
+    depth: usize,
+    out: &mut dyn JsonSink,
+) -> std::result::Result<(), RowWriteError> {
+    if depth >= MAX_NESTING_DEPTH {
+        return Err(RowWriteError::Unsupported(
+            "nested struct exceeds maximum depth".to_owned(),
+        ));
+    }
+    out.push_byte(b'{')?;
+    // Iterate in Arrow schema order so keys keep the exact order of the query.
+    for (idx, (field, col)) in st.fields().iter().zip(st.columns()).enumerate() {
+        if idx > 0 {
+            out.push_byte(b',')?;
+        }
+        write_json_str(field.name(), out)?;
+        out.push_byte(b':')?;
+        write_arrow_cell(col.as_ref(), row, depth + 1, true, out)?;
+    }
+    out.push_byte(b'}')
+}
+
+fn write_arrow_map_key(
+    keys: &dyn Array,
+    idx: usize,
+    depth: usize,
+    out: &mut dyn JsonSink,
+) -> std::result::Result<(), RowWriteError> {
+    if keys.is_null(idx) {
+        return write_json_str("null", out);
+    }
+    match keys.data_type() {
+        DataType::Utf8 => write_json_str(downcast::<StringArray>(keys)?.value(idx), out),
+        DataType::LargeUtf8 => write_json_str(downcast::<LargeStringArray>(keys)?.value(idx), out),
+        DataType::Utf8View => write_json_str(downcast::<StringViewArray>(keys)?.value(idx), out),
+        DataType::Dictionary(key_ty, _) => {
+            let (values, target) = dictionary_target(keys, key_ty, idx)?;
+            write_arrow_map_key(values, target, depth + 1, out)
+        }
+        _ => {
+            // Stream scalar key JSON directly into a string key without allocating a Value tree.
+            out.push_byte(b'"')?;
+            let mut key_buf = KeyTextWriter { inner: out };
+            write_arrow_cell(keys, idx, depth + 1, true, &mut key_buf)?;
+            out.push_byte(b'"')
+        }
+    }
+}
+
+/// Streams a non-string map key's JSON representation as an escaped JSON string body, stripping
+/// surrounding quotes if the scalar itself emitted a JSON string (e.g. dates or decimals).
+struct KeyTextWriter<'a> {
+    inner: &'a mut dyn JsonSink,
+}
+
+impl JsonSink for KeyTextWriter<'_> {
+    fn push_bytes(&mut self, bytes: &[u8]) -> std::result::Result<(), RowWriteError> {
+        let mut esc = EscapingJsonWriter { inner: self.inner };
+        esc.push_bytes(bytes)
+    }
+}
+
+fn write_arrow_map_object(
+    entries: &StructArray,
+    depth: usize,
+    out: &mut dyn JsonSink,
+) -> std::result::Result<(), RowWriteError> {
+    if depth >= MAX_NESTING_DEPTH {
+        return Err(RowWriteError::Unsupported(
+            "nested map exceeds maximum depth".to_owned(),
+        ));
+    }
+    if entries.num_columns() < 2 {
+        return Err(RowWriteError::Unsupported(
+            "map column has fewer than two entry fields".to_owned(),
+        ));
+    }
+    let keys = entries.column(0).as_ref();
+    let vals = entries.column(1).as_ref();
+    out.push_byte(b'{')?;
+    for idx in 0..entries.len() {
+        if idx > 0 {
+            out.push_byte(b',')?;
+        }
+        match keys.data_type() {
+            DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Dictionary(..) => {
+                write_arrow_map_key(keys, idx, depth, out)?;
+            }
+            DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Timestamp(..)
+            | DataType::Decimal32(..)
+            | DataType::Decimal64(..)
+            | DataType::Decimal128(..)
+            | DataType::Decimal256(..)
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::FixedSizeBinary(_)
+            | DataType::BinaryView => {
+                // These scalar types already emit a quoted JSON string.
+                write_arrow_cell(keys, idx, depth + 1, true, out)?;
+            }
+            _ => {
+                write_arrow_map_key(keys, idx, depth, out)?;
+            }
+        }
+        out.push_byte(b':')?;
+        write_arrow_cell(vals, idx, depth + 1, true, out)?;
+    }
+    out.push_byte(b'}')
+}
+
+fn write_arrow_cell(
     array: &dyn Array,
     row: usize,
-    mode: CellMode,
     depth: usize,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
+    in_object: bool,
+    out: &mut dyn JsonSink,
+) -> std::result::Result<(), RowWriteError> {
     if array.is_null(row) {
-        return serializer.serialize_none();
+        return out.push_bytes(b"null");
     }
     if depth >= MAX_NESTING_DEPTH {
-        return Err(SerError::custom("nested Arrow value exceeds max depth"));
+        return Err(RowWriteError::Unsupported(
+            "nested value exceeds maximum depth".to_owned(),
+        ));
     }
 
     match array.data_type() {
-        DataType::Null => serializer.serialize_none(),
+        DataType::Null => out.push_bytes(b"null"),
         DataType::Boolean => {
-            let v = downcast::<BooleanArray, _>(array)?.value(row);
-            if mode == CellMode::TopLevel {
-                serializer.serialize_str(if v { "true" } else { "false" })
-            } else {
-                serializer.serialize_bool(v)
-            }
+            let v = downcast::<BooleanArray>(array)?.value(row);
+            out.push_bytes(if v { b"true" } else { b"false" })
         }
-        DataType::Int8 => serializer.collect_str(&downcast::<Int8Array, _>(array)?.value(row)),
-        DataType::Int16 => serializer.collect_str(&downcast::<Int16Array, _>(array)?.value(row)),
-        DataType::Int32 => serializer.collect_str(&downcast::<Int32Array, _>(array)?.value(row)),
-        DataType::Int64 => serializer.collect_str(&downcast::<Int64Array, _>(array)?.value(row)),
-        DataType::UInt8 => serializer.collect_str(&downcast::<UInt8Array, _>(array)?.value(row)),
-        DataType::UInt16 => serializer.collect_str(&downcast::<UInt16Array, _>(array)?.value(row)),
-        DataType::UInt32 => serializer.collect_str(&downcast::<UInt32Array, _>(array)?.value(row)),
-        DataType::UInt64 => serializer.collect_str(&downcast::<UInt64Array, _>(array)?.value(row)),
+        DataType::Int8 => write_int_cell(
+            i64::from(downcast::<Int8Array>(array)?.value(row)),
+            in_object,
+            out,
+        ),
+        DataType::Int16 => write_int_cell(
+            i64::from(downcast::<Int16Array>(array)?.value(row)),
+            in_object,
+            out,
+        ),
+        DataType::Int32 => write_int_cell(
+            i64::from(downcast::<Int32Array>(array)?.value(row)),
+            in_object,
+            out,
+        ),
+        DataType::Int64 => {
+            write_int_cell(downcast::<Int64Array>(array)?.value(row), in_object, out)
+        }
+        DataType::UInt8 => write_uint_cell(
+            u64::from(downcast::<UInt8Array>(array)?.value(row)),
+            in_object,
+            out,
+        ),
+        DataType::UInt16 => write_uint_cell(
+            u64::from(downcast::<UInt16Array>(array)?.value(row)),
+            in_object,
+            out,
+        ),
+        DataType::UInt32 => write_uint_cell(
+            u64::from(downcast::<UInt32Array>(array)?.value(row)),
+            in_object,
+            out,
+        ),
+        DataType::UInt64 => {
+            write_uint_cell(downcast::<UInt64Array>(array)?.value(row), in_object, out)
+        }
         DataType::Float16 => {
-            let v = f64::from(f32::from(downcast::<Float16Array, _>(array)?.value(row)));
-            serialize_float_wire(v, mode, serializer)
+            let v = f64::from(f32::from(downcast::<Float16Array>(array)?.value(row)));
+            write_float_cell(v, out)
         }
         DataType::Float32 => {
-            let v = widen_float(downcast::<Float32Array, _>(array)?.value(row));
-            serialize_float_wire(v, mode, serializer)
+            let v = widen_float(downcast::<Float32Array>(array)?.value(row));
+            write_float_cell(v, out)
         }
-        DataType::Float64 => {
-            let v = downcast::<Float64Array, _>(array)?.value(row);
-            serialize_float_wire(v, mode, serializer)
-        }
-        DataType::Decimal32(..) => {
-            serializer.serialize_str(&downcast::<Decimal32Array, _>(array)?.value_as_string(row))
-        }
-        DataType::Decimal64(..) => {
-            serializer.serialize_str(&downcast::<Decimal64Array, _>(array)?.value_as_string(row))
-        }
-        DataType::Decimal128(..) => {
-            serializer.serialize_str(&downcast::<Decimal128Array, _>(array)?.value_as_string(row))
-        }
-        DataType::Decimal256(..) => {
-            serializer.serialize_str(&downcast::<Decimal256Array, _>(array)?.value_as_string(row))
-        }
-        DataType::Utf8 => serializer.serialize_str(downcast::<StringArray, _>(array)?.value(row)),
-        DataType::LargeUtf8 => {
-            serializer.serialize_str(downcast::<LargeStringArray, _>(array)?.value(row))
-        }
-        DataType::Utf8View => {
-            serializer.serialize_str(downcast::<StringViewArray, _>(array)?.value(row))
-        }
-        DataType::Binary => serialize_binary_wire(
-            downcast::<BinaryArray, _>(array)?.value(row),
-            mode,
-            serializer,
+        DataType::Float64 => write_float_cell(downcast::<Float64Array>(array)?.value(row), out),
+        DataType::Decimal32(..) => write_json_str(
+            &downcast::<Decimal32Array>(array)?.value_as_string(row),
+            out,
         ),
-        DataType::LargeBinary => serialize_binary_wire(
-            downcast::<LargeBinaryArray, _>(array)?.value(row),
-            mode,
-            serializer,
+        DataType::Decimal64(..) => write_json_str(
+            &downcast::<Decimal64Array>(array)?.value_as_string(row),
+            out,
         ),
-        DataType::FixedSizeBinary(_) => serialize_binary_wire(
-            downcast::<FixedSizeBinaryArray, _>(array)?.value(row),
-            mode,
-            serializer,
+        DataType::Decimal128(..) => write_json_str(
+            &downcast::<Decimal128Array>(array)?.value_as_string(row),
+            out,
         ),
-        DataType::BinaryView => serialize_binary_wire(
-            downcast::<BinaryViewArray, _>(array)?.value(row),
-            mode,
-            serializer,
+        DataType::Decimal256(..) => write_json_str(
+            &downcast::<Decimal256Array>(array)?.value_as_string(row),
+            out,
         ),
+        DataType::Utf8 => write_json_str(downcast::<StringArray>(array)?.value(row), out),
+        DataType::LargeUtf8 => write_json_str(downcast::<LargeStringArray>(array)?.value(row), out),
+        DataType::Utf8View => write_json_str(downcast::<StringViewArray>(array)?.value(row), out),
+        DataType::Binary => write_base64_json_str(downcast::<BinaryArray>(array)?.value(row), out),
+        DataType::LargeBinary => {
+            write_base64_json_str(downcast::<LargeBinaryArray>(array)?.value(row), out)
+        }
+        DataType::FixedSizeBinary(_) => {
+            write_base64_json_str(downcast::<FixedSizeBinaryArray>(array)?.value(row), out)
+        }
+        DataType::BinaryView => {
+            write_base64_json_str(downcast::<BinaryViewArray>(array)?.value(row), out)
+        }
         DataType::Date32 => {
-            let days = downcast::<Date32Array, _>(array)?.value(row);
-            serializer.serialize_str(&format_duckdb_date32(days))
+            let days = downcast::<Date32Array>(array)?.value(row);
+            write_json_str(&format_duckdb_date32(days), out)
         }
         DataType::Date64 => {
-            let ms = downcast::<Date64Array, _>(array)?.value(row);
-            serializer.serialize_str(&format_duckdb_date64(ms))
+            let ms = downcast::<Date64Array>(array)?.value(row);
+            write_json_str(&format_duckdb_date64(ms), out)
         }
         DataType::Time32(TimeUnit::Second) => {
-            let s = i128::from(downcast::<Time32SecondArray, _>(array)?.value(row));
-            serializer.serialize_str(&format_nanos_time(s * NANOS_PER_SEC))
+            let s = i128::from(downcast::<Time32SecondArray>(array)?.value(row));
+            write_json_str(&format_nanos_time(s * NANOS_PER_SEC), out)
         }
         DataType::Time32(TimeUnit::Millisecond) => {
-            let ms = i128::from(downcast::<Time32MillisecondArray, _>(array)?.value(row));
-            serializer.serialize_str(&format_nanos_time(ms * 1_000_000))
+            let ms = i128::from(downcast::<Time32MillisecondArray>(array)?.value(row));
+            write_json_str(&format_nanos_time(ms * 1_000_000), out)
         }
         DataType::Time64(TimeUnit::Microsecond) => {
-            let us = i128::from(downcast::<Time64MicrosecondArray, _>(array)?.value(row));
-            serializer.serialize_str(&format_nanos_time(us * 1_000))
+            let us = i128::from(downcast::<Time64MicrosecondArray>(array)?.value(row));
+            write_json_str(&format_nanos_time(us * 1_000), out)
         }
         DataType::Time64(TimeUnit::Nanosecond) => {
-            let ns = i128::from(downcast::<Time64NanosecondArray, _>(array)?.value(row));
-            serializer.serialize_str(&format_nanos_time(ns))
+            let ns = i128::from(downcast::<Time64NanosecondArray>(array)?.value(row));
+            write_json_str(&format_nanos_time(ns), out)
         }
-        DataType::Time32(_) | DataType::Time64(_) => {
-            Err(SerError::custom("unsupported Arrow time unit"))
-        }
+        DataType::Time32(_) | DataType::Time64(_) => Err(RowWriteError::Unsupported(
+            "unsupported Arrow time unit".to_owned(),
+        )),
         DataType::Timestamp(unit, tz) => {
             let raw = timestamp_raw(array, *unit, row)?;
-            serializer.serialize_str(&format_duckdb_timestamp(raw, *unit, tz.is_some()))
+            write_json_str(&format_duckdb_timestamp(raw, *unit, tz.is_some()), out)
         }
         DataType::List(_) => {
-            let list = downcast::<ListArray, _>(array)?;
-            serialize_array_slice(list.value(row).as_ref(), depth, serializer)
+            let list = downcast::<ListArray>(array)?;
+            write_arrow_list(list.value(row).as_ref(), depth, in_object, out)
         }
         DataType::LargeList(_) => {
-            let list = downcast::<LargeListArray, _>(array)?;
-            serialize_array_slice(list.value(row).as_ref(), depth, serializer)
+            let list = downcast::<LargeListArray>(array)?;
+            write_arrow_list(list.value(row).as_ref(), depth, in_object, out)
         }
         DataType::FixedSizeList(..) => {
-            let list = downcast::<FixedSizeListArray, _>(array)?;
-            serialize_array_slice(list.value(row).as_ref(), depth, serializer)
+            let list = downcast::<FixedSizeListArray>(array)?;
+            write_arrow_list(list.value(row).as_ref(), depth, in_object, out)
         }
         DataType::Struct(_) => {
-            let st = downcast::<StructArray, _>(array)?;
-            let json_val = arrow_struct_to_json(st, row, depth)?;
-            let json_text = serde_json::to_string(&json_val).map_err(SerError::custom)?;
-            serializer.serialize_str(&json_text)
+            let st = downcast::<StructArray>(array)?;
+            if in_object {
+                write_arrow_struct_object(st, row, depth, out)
+            } else {
+                out.push_byte(b'"')?;
+                let mut esc = EscapingJsonWriter { inner: out };
+                write_arrow_struct_object(st, row, depth, &mut esc)?;
+                out.push_byte(b'"')
+            }
         }
         DataType::Map(..) => {
-            let mp = downcast::<MapArray, _>(array)?;
+            let mp = downcast::<MapArray>(array)?;
             let entries = mp.value(row);
-            let json_val = arrow_map_to_json(&entries, depth)?;
-            let json_text = serde_json::to_string(&json_val).map_err(SerError::custom)?;
-            serializer.serialize_str(&json_text)
+            if in_object {
+                write_arrow_map_object(&entries, depth, out)
+            } else {
+                out.push_byte(b'"')?;
+                let mut esc = EscapingJsonWriter { inner: out };
+                write_arrow_map_object(&entries, depth, &mut esc)?;
+                out.push_byte(b'"')
+            }
         }
         DataType::Dictionary(key_ty, _) => {
             let (values, idx) = dictionary_target(array, key_ty, row)?;
-            serialize_arrow_value(values, idx, mode, depth + 1, serializer)
+            write_arrow_cell(values, idx, depth + 1, in_object, out)
         }
-        other => Err(SerError::custom(format!(
-            "unsupported Arrow column type {other:?}"
+        other => Err(RowWriteError::Unsupported(format!(
+            "column type {other:?} has no exact representation"
         ))),
     }
 }
 
-fn timestamp_raw<E: SerError>(
+fn timestamp_raw(
     array: &dyn Array,
     unit: TimeUnit,
     row: usize,
-) -> std::result::Result<i64, E> {
+) -> std::result::Result<i64, RowWriteError> {
     Ok(match unit {
-        TimeUnit::Second => downcast::<TimestampSecondArray, _>(array)?.value(row),
-        TimeUnit::Millisecond => downcast::<TimestampMillisecondArray, _>(array)?.value(row),
-        TimeUnit::Microsecond => downcast::<TimestampMicrosecondArray, _>(array)?.value(row),
-        TimeUnit::Nanosecond => downcast::<TimestampNanosecondArray, _>(array)?.value(row),
+        TimeUnit::Second => downcast::<TimestampSecondArray>(array)?.value(row),
+        TimeUnit::Millisecond => downcast::<TimestampMillisecondArray>(array)?.value(row),
+        TimeUnit::Microsecond => downcast::<TimestampMicrosecondArray>(array)?.value(row),
+        TimeUnit::Nanosecond => downcast::<TimestampNanosecondArray>(array)?.value(row),
     })
 }
 
-fn dictionary_target<'a, E: SerError>(
+fn dictionary_target<'a>(
     array: &'a dyn Array,
     key_ty: &DataType,
     row: usize,
-) -> std::result::Result<(&'a dyn Array, usize), E> {
+) -> std::result::Result<(&'a dyn Array, usize), RowWriteError> {
     macro_rules! lookup {
         ($kt:ty) => {{
-            let dict = downcast::<DictionaryArray<$kt>, _>(array)?;
-            let idx = dict
-                .keys()
-                .value(row)
-                .try_into()
-                .map_err(|_| SerError::custom("negative dictionary key"))?;
+            let dict = downcast::<DictionaryArray<$kt>>(array)?;
+            let idx =
+                dict.keys().value(row).try_into().map_err(|_| {
+                    RowWriteError::Unsupported("negative dictionary key".to_owned())
+                })?;
             Ok((dict.values().as_ref(), idx))
         }};
     }
@@ -632,156 +1072,9 @@ fn dictionary_target<'a, E: SerError>(
         DataType::UInt16 => lookup!(UInt16Type),
         DataType::UInt32 => lookup!(UInt32Type),
         DataType::UInt64 => lookup!(UInt64Type),
-        _ => Err(SerError::custom("unsupported dictionary key type")),
-    }
-}
-
-fn arrow_struct_to_json<E: SerError>(
-    st: &StructArray,
-    row: usize,
-    depth: usize,
-) -> std::result::Result<serde_json::Value, E> {
-    if depth >= MAX_NESTING_DEPTH {
-        return Err(SerError::custom("nested struct exceeds max depth"));
-    }
-    let mut map = serde_json::Map::with_capacity(st.num_columns());
-    for (field, col) in st.fields().iter().zip(st.columns()) {
-        let val = arrow_value_to_json(col.as_ref(), row, depth + 1)?;
-        map.insert(field.name().clone(), val);
-    }
-    Ok(serde_json::Value::Object(map))
-}
-
-fn arrow_map_to_json<E: SerError>(
-    entries: &StructArray,
-    depth: usize,
-) -> std::result::Result<serde_json::Value, E> {
-    if depth >= MAX_NESTING_DEPTH || entries.num_columns() < 2 {
-        return Err(SerError::custom("invalid or deeply nested map"));
-    }
-    let keys = entries.column(0).as_ref();
-    let vals = entries.column(1).as_ref();
-    let mut map = serde_json::Map::with_capacity(entries.len());
-    for idx in 0..entries.len() {
-        let key_json = arrow_value_to_json(keys, idx, depth + 1)?;
-        let key_str = match key_json {
-            serde_json::Value::String(s) => s,
-            other => other.to_string(),
-        };
-        let val_json = arrow_value_to_json(vals, idx, depth + 1)?;
-        map.insert(key_str, val_json);
-    }
-    Ok(serde_json::Value::Object(map))
-}
-
-fn arrow_value_to_json<E: SerError>(
-    array: &dyn Array,
-    row: usize,
-    depth: usize,
-) -> std::result::Result<serde_json::Value, E> {
-    if array.is_null(row) {
-        return Ok(serde_json::Value::Null);
-    }
-    if depth >= MAX_NESTING_DEPTH {
-        return Err(SerError::custom("nested JSON field exceeds max depth"));
-    }
-    match array.data_type() {
-        DataType::Null => Ok(serde_json::Value::Null),
-        DataType::Boolean => Ok(serde_json::Value::Bool(
-            downcast::<BooleanArray, _>(array)?.value(row),
+        _ => Err(RowWriteError::Unsupported(
+            "unsupported dictionary key type".to_owned(),
         )),
-        DataType::Int8 => Ok(serde_json::json!(
-            downcast::<Int8Array, _>(array)?.value(row)
-        )),
-        DataType::Int16 => Ok(serde_json::json!(
-            downcast::<Int16Array, _>(array)?.value(row)
-        )),
-        DataType::Int32 => Ok(serde_json::json!(
-            downcast::<Int32Array, _>(array)?.value(row)
-        )),
-        DataType::Int64 => Ok(serde_json::json!(
-            downcast::<Int64Array, _>(array)?.value(row)
-        )),
-        DataType::UInt8 => Ok(serde_json::json!(
-            downcast::<UInt8Array, _>(array)?.value(row)
-        )),
-        DataType::UInt16 => Ok(serde_json::json!(
-            downcast::<UInt16Array, _>(array)?.value(row)
-        )),
-        DataType::UInt32 => Ok(serde_json::json!(
-            downcast::<UInt32Array, _>(array)?.value(row)
-        )),
-        DataType::UInt64 => Ok(serde_json::json!(
-            downcast::<UInt64Array, _>(array)?.value(row)
-        )),
-        DataType::Float16 => json_float(f64::from(f32::from(
-            downcast::<Float16Array, _>(array)?.value(row),
-        ))),
-        DataType::Float32 => {
-            json_float(widen_float(downcast::<Float32Array, _>(array)?.value(row)))
-        }
-        DataType::Float64 => json_float(downcast::<Float64Array, _>(array)?.value(row)),
-        DataType::List(_) => {
-            let list = downcast::<ListArray, _>(array)?;
-            let slice = list.value(row);
-            arrow_slice_to_json(slice.as_ref(), depth)
-        }
-        DataType::LargeList(_) => {
-            let list = downcast::<LargeListArray, _>(array)?;
-            let slice = list.value(row);
-            arrow_slice_to_json(slice.as_ref(), depth)
-        }
-        DataType::FixedSizeList(..) => {
-            let list = downcast::<FixedSizeListArray, _>(array)?;
-            let slice = list.value(row);
-            arrow_slice_to_json(slice.as_ref(), depth)
-        }
-        DataType::Struct(_) => arrow_struct_to_json(downcast::<StructArray, _>(array)?, row, depth),
-        DataType::Map(..) => {
-            let entries = downcast::<MapArray, _>(array)?.value(row);
-            arrow_map_to_json(&entries, depth)
-        }
-        DataType::Dictionary(key_ty, _) => {
-            let (values, idx) = dictionary_target(array, key_ty, row)?;
-            arrow_value_to_json(values, idx, depth + 1)
-        }
-        _ => {
-            // Reuse scalar formatting (dates, times, decimals, binary, strings).
-            let val = serde_json::to_value(ArrowCell {
-                array,
-                row,
-                mode: CellMode::ListItem,
-                depth,
-            })
-            .map_err(SerError::custom)?;
-            Ok(val)
-        }
-    }
-}
-
-fn arrow_slice_to_json<E: SerError>(
-    slice: &dyn Array,
-    depth: usize,
-) -> std::result::Result<serde_json::Value, E> {
-    let mut items = Vec::with_capacity(slice.len());
-    for i in 0..slice.len() {
-        items.push(arrow_value_to_json(slice, i, depth + 1)?);
-    }
-    Ok(serde_json::Value::Array(items))
-}
-
-fn json_float<E: SerError>(value: f64) -> std::result::Result<serde_json::Value, E> {
-    if value.is_nan() {
-        Ok(serde_json::Value::String("NaN".to_owned()))
-    } else if value == f64::INFINITY {
-        Ok(serde_json::Value::String("Infinity".to_owned()))
-    } else if value == f64::NEG_INFINITY {
-        Ok(serde_json::Value::String("-Infinity".to_owned()))
-    } else {
-        let normalized = if value == 0.0 { 0.0 } else { value };
-        serde_json::Number::from_f64(normalized)
-            .map(serde_json::Value::Number)
-            .ok_or_else(|| SerError::custom("invalid float"))
     }
 }
 
@@ -897,79 +1190,6 @@ fn columns_from_schema(schema: &duckdb::arrow::datatypes::SchemaRef) -> Vec<Colu
         .collect()
 }
 
-const PREVIEW_FORMAT: FormatOptions = FormatOptions::new().with_display_error(true);
-
-fn format_preview_cell(array: &dyn Array, row: usize) -> Option<String> {
-    if array.is_null(row) {
-        return None;
-    }
-    let val = serde_json::to_value(ArrowCell {
-        array,
-        row,
-        mode: CellMode::ListItem,
-        depth: 0,
-    })
-    .ok()?;
-    Some(match val {
-        serde_json::Value::String(s) => s,
-        other => other.to_string(),
-    })
-}
-
-fn execute(connection: &Connection, sql: &str, params: Vec<Value>, limits: Limits) -> Result<Rows> {
-    let mut statement = connection.prepare(sql).map_err(|err| refused(sql, err))?;
-    let batches = statement
-        .stream_arrow(params_from_iter(params))
-        .map_err(|err| refused(sql, err))?;
-    let columns = columns_from_schema(&batches.get_schema());
-    let mut result = Rows {
-        columns,
-        rows: Vec::new(),
-        bytes: 0,
-        cut: None,
-    };
-    for batch in batches {
-        let batch = batch.map_err(|err| refused(sql, err))?;
-        let formatters: Vec<Option<ArrayFormatter<'_>>> = batch
-            .columns()
-            .iter()
-            .map(|column| ArrayFormatter::try_new(column.as_ref(), &PREVIEW_FORMAT).ok())
-            .collect();
-        for row in 0..batch.num_rows() {
-            if result.rows.len() >= limits.rows {
-                result.cut = Some(Cut::Rows);
-                return Ok(result);
-            }
-            let values: Vec<Option<String>> = batch
-                .columns()
-                .iter()
-                .zip(formatters.iter())
-                .map(|(column, formatter)| {
-                    if column.is_null(row) {
-                        None
-                    } else if let Some(fmt) = formatter {
-                        fmt.value(row).try_to_string().ok()
-                    } else {
-                        format_preview_cell(column.as_ref(), row)
-                    }
-                })
-                .collect();
-            // Each value costs some bytes in the answer, also when it is empty.
-            let size: usize = values
-                .iter()
-                .map(|value| value.as_ref().map_or(4, |value| value.len() + 2))
-                .sum();
-            if result.bytes as usize + size > limits.bytes {
-                result.cut = Some(Cut::Bytes);
-                return Ok(result);
-            }
-            result.bytes += size as u64;
-            result.rows.push(values);
-        }
-    }
-    Ok(result)
-}
-
 #[derive(Deserialize)]
 struct DuckDbJsonError {
     exception_type: String,
@@ -1079,9 +1299,10 @@ fn types(data_type: &DataType) -> (String, CanonicalType) {
         DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => {
             ("LIST", CanonicalType::Array)
         }
-        DataType::Struct(_) | DataType::Map(..) | DataType::Union(..) => {
-            ("STRUCT", CanonicalType::Json)
-        }
+        DataType::Struct(_) => ("STRUCT", CanonicalType::Json),
+        DataType::Map(..) => ("MAP", CanonicalType::Json),
+        DataType::Union(..) => ("UNION", CanonicalType::Unknown),
+        DataType::Dictionary(_, val_ty) => return types(val_ty),
         _ => ("UNKNOWN", CanonicalType::Unknown),
     };
     (name.to_owned(), canonical)
@@ -1089,6 +1310,8 @@ fn types(data_type: &DataType) -> (String, CanonicalType) {
 
 #[cfg(test)]
 mod tests {
+    use duckdb::arrow::array::DurationMicrosecondArray;
+
     use super::*;
 
     #[test]
@@ -1173,5 +1396,41 @@ mod tests {
         );
         let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["", "a\"b", "dup", "dup"]);
+    }
+
+    #[test]
+    fn unsupported_arrow_type_returns_clear_unsupported_error_never_null_or_row_too_large() {
+        let arr = DurationMicrosecondArray::from(vec![Some(1_000_000)]);
+        let mut buf = BoundedLineWriter::new();
+        let err = write_arrow_cell(&arr, 0, 0, false, &mut buf).unwrap_err();
+        assert!(
+            matches!(err, RowWriteError::Unsupported(_)),
+            "expected Unsupported, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn deep_nesting_past_limit_returns_unsupported_not_row_too_large() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut expr = "1".to_owned();
+        for _ in 0..35 {
+            expr = format!("[{expr}]");
+        }
+        let sql = format!("SELECT {expr} AS deep");
+        let mut out = Vec::new();
+        stream_query(&conn, &[], &sql, &[], &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let last = text.lines().last().unwrap();
+        let end: StreamEnd = serde_json::from_str(last).unwrap();
+        assert!(
+            matches!(
+                end,
+                StreamEnd::QueryError {
+                    kind: QueryErrorKind::Unsupported,
+                    ..
+                }
+            ),
+            "expected Unsupported end marker, got {end:?}"
+        );
     }
 }

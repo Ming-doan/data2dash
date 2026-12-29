@@ -239,6 +239,7 @@ pub enum QueryErrorKind {
     Syntax,
     Value,
     RowTooLarge,
+    Unsupported,
 }
 
 /// Maximum size in bytes of a single NDJSON line emitted by a streaming query worker.
@@ -440,6 +441,8 @@ pub enum Reply {
     File(FileError),
     /// DuckDB refused a query. The message holds no value of a row.
     Query(String),
+    /// A column type has no exact representation.
+    Unsupported(String),
     SqliteTest(SqliteTestInfo),
     SqliteDiscovered(SqliteDiscovery),
     SqliteRows(SqliteRows),

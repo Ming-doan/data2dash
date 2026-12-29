@@ -147,6 +147,10 @@ impl FileConnector {
                 ConnectorErrorCode::SyntaxError,
                 message,
             )),
+            Ok(Reply::Unsupported(message)) => Err(ConnectorError::new(
+                ConnectorErrorCode::Unsupported,
+                message,
+            )),
             Ok(Reply::File(error)) if error.code == FileErrorCode::WorkerOutOfMemory => {
                 Err(internal("the query needs too much memory"))
             }
@@ -459,6 +463,17 @@ impl Connector for FileConnector {
                     position,
                 }) => {
                     let mut err = ConnectorError::new(ConnectorErrorCode::ValueError, message);
+                    if let Some(pos) = position {
+                        err = err.with_position(pos);
+                    }
+                    Err(err)
+                }
+                Err(StreamFailure::QueryError {
+                    kind: QueryErrorKind::Unsupported,
+                    message,
+                    position,
+                }) => {
+                    let mut err = ConnectorError::new(ConnectorErrorCode::Unsupported, message);
                     if let Some(pos) = position {
                         err = err.with_position(pos);
                     }

@@ -339,15 +339,30 @@ pub fn cell_from_duckdb_str(canonical_type: CanonicalType, text: String) -> Cell
         CanonicalType::Uint64 => text.parse().map(CellValue::Uint64).ok(),
         CanonicalType::Float64 => text.parse().map(CellValue::Float64).ok(),
         CanonicalType::Decimal => return CellValue::Decimal(text),
+        CanonicalType::Uuid => uuid::Uuid::parse_str(&text).map(CellValue::Uuid).ok(),
         CanonicalType::Date => return CellValue::Date(text),
         CanonicalType::Time => return CellValue::Time(text),
         CanonicalType::Timestamp => return CellValue::Timestamp(text),
         CanonicalType::TimestampTz => return CellValue::TimestampTz(text),
         CanonicalType::Json => return CellValue::JsonRaw(text),
         CanonicalType::Binary => BASE64_STANDARD.decode(&text).map(CellValue::Bytes).ok(),
+        CanonicalType::Array => parse_json_array_cell(text.as_bytes()).ok(),
         _ => None,
     }
     .unwrap_or(CellValue::Text(text))
+}
+
+fn parse_json_array_cell(bytes: &[u8]) -> Result<CellValue, String> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let cell = CellSeed {
+        canonical_type: CanonicalType::Array,
+        text_typed: false,
+        depth: 0,
+    }
+    .deserialize(&mut de)
+    .map_err(|err| err.to_string())?;
+    de.end().map_err(|err| err.to_string())?;
+    Ok(cell)
 }
 
 fn cell_from_duckdb_borrowed(canonical_type: CanonicalType, text: &str) -> CellValue {
