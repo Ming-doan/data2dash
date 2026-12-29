@@ -1,4 +1,4 @@
-//! CLI argument parsing for `wizard`, `setup`, `login`, `config`, and `revoke`.
+//! The commands of the wizard and their options.
 
 use std::{
     fs,
@@ -9,6 +9,30 @@ use std::{
 use zeroize::Zeroizing;
 
 use super::config_store::{AgentKind, AuthMethod};
+
+/// `--auth current` keeps the sign-in that is in the data folder.
+pub const CURRENT: &str = "current";
+
+pub const HELP: &str = "\
+Options for the AI program, its sign-in and its model:
+
+  --agent claude|codex   The AI program
+  --auth METHOD          For claude: api-key, claude-plan, anthropic-console
+                         For codex: api-key, azure-openai, custom-provider, chatgpt-device
+  --provider-url URL     Address, for custom-provider and azure-openai
+  --model NAME           Model or Azure deployment, for custom-provider and azure-openai
+  --api-key-stdin        Reads the key from standard input
+  --non-interactive      Asks nothing
+
+An option after `--` goes to the login command of the vendor: data2dash login -- --sso";
+
+/// What stands behind `--` belongs to the vendor, also a `--help`.
+#[must_use]
+pub fn wants_help(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--help" || arg == "-h")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SuggestAgent {
@@ -63,16 +87,17 @@ impl DataKind {
 #[derive(Clone, Debug, Default)]
 pub struct WizardOptions {
     pub non_interactive: bool,
-    pub plan_json: Option<PathBuf>,
-    pub plan_env: Option<PathBuf>,
+    pub plan: Option<PathBuf>,
     pub server_url: Option<String>,
-    pub pairing_code: Option<String>,
-    pub pairing_code_file: Option<PathBuf>,
+    /// The installer has the code already and passes it to `pair`.
+    pub pairing_code_ready: bool,
     pub pairing_code_stdin: bool,
     pub agent: Option<AgentKind>,
     pub auth_raw: Option<String>,
     pub api_key_file: Option<PathBuf>,
     pub api_key_stdin: bool,
+    /// The installer has a key already and passes it to `setup`.
+    pub api_key_ready: bool,
     pub provider_url: Option<String>,
     pub model: Option<String>,
     pub cpus: Option<u32>,
@@ -90,8 +115,31 @@ pub struct WizardOptions {
     pub existing_data_source: Option<String>,
     pub existing_agent: Option<AgentKind>,
     pub existing_auth: Option<AuthMethod>,
-    pub skip_verify: bool,
-    pub skip_connect: bool,
+}
+
+impl WizardOptions {
+    #[must_use]
+    pub fn keeps_sign_in(&self) -> bool {
+        self.auth_raw.as_deref() == Some(CURRENT)
+    }
+
+    #[must_use]
+    pub fn changes_sign_in(&self) -> bool {
+        self.agent.is_some()
+            || self.auth_raw.is_some()
+            || self.provider_url.is_some()
+            || self.model.is_some()
+            || self.api_key_file.is_some()
+            || self.api_key_stdin
+    }
+
+    /// The method that `--auth` names.
+    pub fn method(&self, agent: AgentKind) -> Result<Option<AuthMethod>, String> {
+        self.auth_raw
+            .as_deref()
+            .map(|name| AuthMethod::parse_for_agent(agent, name))
+            .transpose()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -190,17 +238,10 @@ fn parse_wizard_args(
             "--non-interactive" => opts.non_interactive = true,
             "--api-key-stdin" => opts.api_key_stdin = true,
             "--pairing-code-stdin" => opts.pairing_code_stdin = true,
-            "--skip-verify" => opts.skip_verify = true,
-            "--skip-connect" => opts.skip_connect = true,
-            "--plan" => opts.plan_json = Some(PathBuf::from(next_val(&mut i, inline_val, flag)?)),
-            "--plan-env" => {
-                opts.plan_env = Some(PathBuf::from(next_val(&mut i, inline_val, flag)?))
-            }
+            "--pairing-code-ready" => opts.pairing_code_ready = true,
+            "--api-key-ready" => opts.api_key_ready = true,
+            "--plan" => opts.plan = Some(PathBuf::from(next_val(&mut i, inline_val, flag)?)),
             "--server-url" => opts.server_url = Some(next_val(&mut i, inline_val, flag)?),
-            "--pairing-code" => opts.pairing_code = Some(next_val(&mut i, inline_val, flag)?),
-            "--pairing-code-file" => {
-                opts.pairing_code_file = Some(PathBuf::from(next_val(&mut i, inline_val, flag)?));
-            }
             "--agent" => {
                 let v = next_val(&mut i, inline_val, flag)?;
                 opts.agent = Some(AgentKind::parse(&v)?);
@@ -283,12 +324,6 @@ fn parse_wizard_args(
 
     if opts.api_key_file.is_some() && opts.api_key_stdin {
         return Err("cannot pass both --api-key-file and --api-key-stdin".to_owned());
-    }
-    if opts.pairing_code_file.is_some() && opts.pairing_code_stdin {
-        return Err("cannot pass both --pairing-code-file and --pairing-code-stdin".to_owned());
-    }
-    if opts.api_key_stdin && opts.pairing_code_stdin {
-        return Err("cannot read both API key and pairing code from stdin".to_owned());
     }
     if opts.volume.is_some() && opts.data_dir_host.is_some() {
         return Err("cannot pass both --volume and --data-dir".to_owned());

@@ -209,7 +209,6 @@ fn login_reads_api_key_from_stdin_and_redacts_output() {
             "--auth",
             "api-key",
             "--api-key-stdin",
-            "--skip-verify",
         ])
         .env_clear()
         .env("D2D_DATA_DIR", &folder.0)
@@ -247,4 +246,21 @@ fn login_reads_api_key_from_stdin_and_redacts_output() {
 
     let cfg = fs::read_to_string(layout.state_dir().join("ai-config.json")).unwrap();
     assert!(!cfg.contains(secret), "secret leaked in ai-config.json");
+}
+
+/// The release refuses an image without the wizard, and asks for its help to find out.
+#[test]
+fn the_wizard_shows_its_help_without_any_setting() {
+    let output = Command::new(env!("CARGO_BIN_EXE_data2dash-runner"))
+        .args(["wizard", "--help"])
+        .env_clear()
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("--auth METHOD")
+    );
 }

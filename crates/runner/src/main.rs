@@ -15,7 +15,7 @@ use data2dash_runner::{
     logging,
     projects::ProjectRegistry,
     secrets::SecretStore,
-    wizard,
+    wizard::{self, Failure},
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
@@ -39,9 +39,11 @@ async fn main() -> ExitCode {
         ) {
             return match wizard::run_cli(&sub, &rest).await {
                 Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("Error: {err}");
-                    ExitCode::FAILURE
+                Err(failure) => {
+                    if let Failure::Other(reason) = &failure {
+                        eprintln!("Error: {reason}");
+                    }
+                    ExitCode::from(failure.exit_code())
                 }
             };
         }

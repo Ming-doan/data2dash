@@ -136,10 +136,14 @@ impl Launcher {
         let wall_time = spec.limits.wall_time;
         let mut handle = self.spawn(spec)?;
 
-        if let (Some(bytes), Some(mut stdin)) = (stdin_bytes, handle.stdin()) {
-            let _ = stdin.write_all(bytes).await;
-            let _ = stdin.shutdown().await;
-        }
+        // Without bytes the input is closed at once, because some programs read it to its end.
+        let stdin = handle.stdin();
+        let feed = async move {
+            if let (Some(bytes), Some(mut stdin)) = (stdin_bytes, stdin) {
+                let _ = stdin.write_all(bytes).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
 
         let stdout_task = handle.stdout().map(|mut out| {
             tokio::spawn(async move {
@@ -158,19 +162,24 @@ impl Launcher {
 
         let mut timed_out = false;
         let mut cancelled = false;
-        let status = tokio::select! {
-            res = handle.wait() => Some(res?),
-            () = tokio::time::sleep(wall_time) => {
-                timed_out = true;
-                handle.kill_tree().await?;
-                None
-            }
-            () = cancel.cancelled() => {
-                cancelled = true;
-                handle.kill_tree().await?;
-                None
+        let finish = async {
+            tokio::select! {
+                res = handle.wait() => Ok(Some(res?)),
+                () = tokio::time::sleep(wall_time) => {
+                    timed_out = true;
+                    handle.kill_tree().await?;
+                    Ok(None)
+                }
+                () = cancel.cancelled() => {
+                    cancelled = true;
+                    handle.kill_tree().await?;
+                    Ok::<_, LaunchError>(None)
+                }
             }
         };
+        // Together, so that the time limit also holds while the child does not read.
+        let ((), status) = tokio::join!(feed, finish);
+        let status = status?;
 
         let stdout = match stdout_task {
             Some(task) => task.await.unwrap_or_default(),

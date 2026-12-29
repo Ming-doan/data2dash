@@ -5,6 +5,8 @@ use std::fmt::Write;
 
 use url::{Host, Url};
 
+use super::config_store::{AiConfig, AuthMethod};
+
 const AZURE_HINT: &str = "Use https://<resource>.openai.azure.com/openai/v1 or \
     https://<resource>.services.ai.azure.com/openai/v1 (without api-version or /deployments/).";
 
@@ -126,27 +128,33 @@ pub fn validate_model_name(input: &str, label: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-/// Renders `~/.codex/config.toml` for a custom provider or Azure OpenAI.
+/// The `config.toml` of Codex for a method with its own address, or `None` for the others.
 ///
-/// The API key is never written here; Codex reads it from the named `env_key`.
-#[must_use]
-pub fn render_codex_provider_toml(
-    provider_id: &str,
-    display_name: &str,
-    base_url: &str,
-    model: &str,
-    env_key: &str,
-) -> String {
+/// The key is never in it. Codex reads it from the variable that `env_key` names.
+pub fn render_codex_config(login: &AiConfig) -> Result<Option<String>, String> {
+    // Codex recognises Azure by this name, on both forms of the address.
+    let (id, name) = match login.auth_method {
+        AuthMethod::AzureOpenAi => ("azure", "Azure"),
+        AuthMethod::CustomProvider => ("custom", "Custom"),
+        _ => return Ok(None),
+    };
+    let (Some(url), Some(model), Some(variable)) = (
+        &login.provider_url,
+        &login.model,
+        login.auth_method.env_var_name(),
+    ) else {
+        return Err("this sign-in method needs an address and a model name".to_owned());
+    };
     let mut out = String::new();
     let _ = writeln!(out, "model = {}", toml_string(model));
-    let _ = writeln!(out, "model_provider = {}", toml_string(provider_id));
+    let _ = writeln!(out, "model_provider = {}", toml_string(id));
     let _ = writeln!(out);
-    let _ = writeln!(out, "[model_providers.{provider_id}]");
-    let _ = writeln!(out, "name = {}", toml_string(display_name));
-    let _ = writeln!(out, "base_url = {}", toml_string(base_url));
-    let _ = writeln!(out, "env_key = {}", toml_string(env_key));
+    let _ = writeln!(out, "[model_providers.{id}]");
+    let _ = writeln!(out, "name = {}", toml_string(name));
+    let _ = writeln!(out, "base_url = {}", toml_string(url));
+    let _ = writeln!(out, "env_key = {}", toml_string(variable));
     let _ = writeln!(out, "wire_api = \"responses\"");
-    out
+    Ok(Some(out))
 }
 
 fn toml_string(value: &str) -> String {
