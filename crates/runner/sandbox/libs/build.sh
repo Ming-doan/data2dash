@@ -83,7 +83,7 @@ const imports: Record<string, string> = {
 const sorted = [...builtinModules].sort();
 for (const mod of sorted) {
   const bare = mod.startsWith("node:") ? mod.slice(5) : mod;
-  imports[`node:${bare}`] = "./blocked.js";
+  imports["node:" + bare] = "./blocked.js";
   imports[bare] = "./blocked.js";
 }
 
