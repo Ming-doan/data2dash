@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO projects (id, owner_id, name, gradient_seed)\n         SELECT $1, $2, $3, $4\n         WHERE (SELECT count(*) FROM projects WHERE owner_id = $2) < $5\n         RETURNING id, name, gradient_seed, runner_id, created_at, updated_at",
+  "query": "INSERT INTO projects (id, owner_id, name, gradient_seed, runner_id)\n         SELECT $1, $2, $3, $4, $6\n         WHERE (SELECT count(*) FROM projects WHERE owner_id = $2) < $5\n         RETURNING id, name, gradient_seed, runner_id, created_at, updated_at",
   "describe": {
     "columns": [
       {
@@ -76,7 +76,8 @@
         "Uuid",
         "Text",
         "Text",
-        "Int8"
+        "Int8",
+        "Uuid"
       ]
     },
     "nullable": [
@@ -88,5 +89,5 @@
       false
     ]
   },
-  "hash": "a2c0fdb45e68783f6387b97235b27107d541aa99cacf61eabf2f15137863f37e"
+  "hash": "aac0458129c644d3a5f1137490154a56880a421290041378919282d938109c6b"
 }

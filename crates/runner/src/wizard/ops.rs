@@ -11,7 +11,10 @@ use super::{
     install_ai::Installer,
 };
 use crate::{
-    agents::{self, Env, draft_home, env_in, login_home},
+    agents::{
+        self, AgentAdapter, Env, Login, claude::ClaudeAdapter, claude::ClaudeOptions, draft_home,
+        env_in, login_home,
+    },
     launcher::{
         Launcher, RunOutput,
         spec::{LaunchSpec, ResourceLimits, Role},
@@ -70,6 +73,23 @@ impl LauncherAiOps {
         self.layout.agent_bin_dir().join(agent.as_str())
     }
 
+    /// The same program, in the same way, as for a chat.
+    async fn check_claude(&self, login: Login) -> Result<(), String> {
+        let adapter = ClaudeAdapter::new(
+            self.layout.clone(),
+            self.launcher.clone(),
+            ClaudeOptions::default(),
+        );
+        agents::signed_in(&adapter, &login).await?;
+        let leftover = Login::without_key(login.method, login.home.clone());
+        let (reply, result) = agents::ask(&adapter, login, None, "Reply with OK").await;
+        if let Some(session) = reply.session {
+            // The answer of the check counts, not the file that it leaves.
+            let _ = adapter.delete_session(&leftover, &session).await;
+        }
+        result.map_err(|error| format!("the test message failed: {error}"))
+    }
+
     fn draft_env(&self, method: AuthMethod, key: Option<&SecretBytes>) -> Result<Env, String> {
         env_in(&draft_home(&self.layout, method), method, key).map_err(|error| error.to_string())
     }
@@ -84,9 +104,7 @@ impl LauncherAiOps {
             limits: ResourceLimits {
                 wall_time,
                 cpu_seconds: wall_time.as_secs(),
-                // The programs reserve far more address space than they use.
-                memory_bytes: None,
-                ..ResourceLimits::agent_default()
+                ..ResourceLimits::ai_program()
             },
         }
     }
@@ -225,21 +243,26 @@ impl AiProgramOps for LauncherAiOps {
                 Slot::Current => login_home(&self.layout, method),
                 Slot::Draft => draft_home(&self.layout, method),
             };
+            if method.agent() == AgentKind::Claude {
+                let login = Login {
+                    method,
+                    home,
+                    key,
+                    provider_url: login.provider_url,
+                    model: login.model,
+                };
+                return self.check_claude(login).await;
+            }
             let env = env_in(&home, method, key.as_ref()).map_err(|error| error.to_string())?;
             let program = self.program(method.agent());
-            let (status, message): (&[&str], &[&str]) = match method.agent() {
-                AgentKind::Claude => (&["auth", "status"], &["-p", "Reply with OK"]),
-                AgentKind::Codex => (
-                    &["login", "status"],
-                    &[
-                        "exec",
-                        "--skip-git-repo-check",
-                        "--sandbox",
-                        "read-only",
-                        "Reply with OK",
-                    ],
-                ),
-            };
+            let status: &[&str] = &["login", "status"];
+            let message: &[&str] = &[
+                "exec",
+                "--skip-git-repo-check",
+                "--sandbox",
+                "read-only",
+                "Reply with OK",
+            ];
             // Codex knows no login for another provider. Its key is only in the environment.
             if !method.has_provider() {
                 let status = self.spec(

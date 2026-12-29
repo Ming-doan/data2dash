@@ -70,6 +70,8 @@ pub enum CreateSourceOutcome {
     Created(Box<SourceRow>),
     LimitReached,
     NameTaken,
+    /// The project left the runner that checked the settings.
+    RunnerChanged,
 }
 
 pub enum UpdateSourceOutcome {
@@ -184,6 +186,24 @@ pub async fn create_source(
     kind: &str,
     config: &Value,
 ) -> Result<CreateSourceOutcome, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    // The runner before the project, in the order of a revoke and of a deleted account.
+    sqlx::query!(
+        "SELECT id FROM runners WHERE id = $1 FOR KEY SHARE",
+        runner_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    // A change of the runner waits for the new source, and then finds it.
+    let current = sqlx::query_scalar!(
+        "SELECT runner_id FROM projects WHERE id = $1 FOR SHARE",
+        project_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if current.flatten() != Some(runner_id) {
+        return Ok(CreateSourceOutcome::RunnerChanged);
+    }
     let res = sqlx::query_as!(
         SourceRow,
         "INSERT INTO sources (id, project_id, runner_id, name, kind, config)
@@ -200,8 +220,11 @@ pub async fn create_source(
         config,
         MAX_SOURCES_PER_PROJECT
     )
-    .fetch_optional(db)
+    .fetch_optional(&mut *tx)
     .await;
+    if res.is_ok() {
+        tx.commit().await?;
+    }
 
     match res {
         Ok(Some(row)) => Ok(CreateSourceOutcome::Created(Box::new(row))),

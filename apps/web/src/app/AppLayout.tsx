@@ -47,7 +47,12 @@ export function AppLayout(props: RouteSectionProps) {
   onSettled(() => {
     void auth?.ensureLoaded()
     return liveSocket.subscribe((message) => {
-      if (message.type === 'project_access_changed' || message.type === 'project_members_changed') {
+      if (
+        message.type === 'project_access_changed' ||
+        message.type === 'project_members_changed' ||
+        // A revoked runner leaves its projects.
+        (message.type === 'runner_status' && message.status === 'revoked')
+      ) {
         notifyProjectsChanged()
       }
     })

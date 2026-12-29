@@ -25,7 +25,7 @@ describe('SettingsPage', () => {
     vi.restoreAllMocks()
   })
 
-  it('hides Project tab on /settings, renders Runner placeholder, and saves Personal preferences', async () => {
+  it('hides Project tab on /settings, renders the Runner tab, and saves Personal preferences', async () => {
     let account = {
       id: '01950000-0000-7000-8000-000000000001',
       email: 'ada@example.com',
@@ -54,6 +54,9 @@ describe('SettingsPage', () => {
       }
       if (url.endsWith('/api/v1/auth/providers')) {
         return jsonResponse({ providers: ['google'] })
+      }
+      if (url.endsWith('/api/v1/runners')) {
+        return jsonResponse([])
       }
       if (url.endsWith('/api/v1/auth/sessions')) {
         return jsonResponse([
@@ -94,9 +97,10 @@ describe('SettingsPage', () => {
       ) as HTMLElement
       runnerTab.click()
       flush()
-      expect(container.querySelector('[data-testid="settings-runner-tab"]')?.textContent).toContain(
-        'Runner settings coming soon',
-      )
+      await vi.waitFor(() => {
+        flush()
+        expect(container.querySelector('[data-testid="runners-empty"]')).toBeTruthy()
+      })
 
       const personalTab = [...container.querySelectorAll('[role="tab"]')].find((el) =>
         el.textContent?.includes('Personal'),
@@ -144,7 +148,7 @@ describe('SettingsPage', () => {
       if (url.endsWith('/api/v1/auth/providers')) {
         return jsonResponse({ providers: [] })
       }
-      if (url.endsWith('/api/v1/auth/sessions')) {
+      if (url.endsWith('/api/v1/auth/sessions') || url.endsWith('/api/v1/runners')) {
         return jsonResponse([])
       }
       return jsonResponse({})

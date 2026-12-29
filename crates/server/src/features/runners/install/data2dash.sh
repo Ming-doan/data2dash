@@ -436,6 +436,7 @@ cmd_update() {
     finish_interrupted_change
     if [ "$new_image" = "$image" ] && [ "$(state "$name")" = running ]; then
         say "The runner $name has the newest version."
+        update_agent
         return
     fi
     get_image "$new_image"
@@ -443,6 +444,13 @@ cmd_update() {
     replace_container "$name" || die "The update failed."
     save_settings
     say "The runner $name is updated and online."
+    update_agent
+}
+
+# The AI program is in the data folder, so a new image does not bring a new one.
+update_agent() {
+    docker exec "$name" /usr/local/bin/data2dash-runner update-agent ||
+        warn "The AI program was not updated. Run data2dash update again later."
 }
 
 # An image that is named by its digest never changes, so it is loaded only once.

@@ -21,6 +21,7 @@ use data2dash_protocol::{
     },
 };
 use data2dash_runner::{
+    agents::{Agents, Chats, TurnLimits},
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
     connectors::{
@@ -155,6 +156,7 @@ async fn start_runner_with(
         projects,
         connectors: Arc::new(registry),
         files,
+        agents: agents(&layout),
     });
     let network = Network {
         proxy: ProxySettings::default(),
@@ -1242,6 +1244,36 @@ async fn a_browser_that_leaves_does_not_stop_a_new_source_halfway(db: PgPool) {
 }
 
 #[sqlx::test]
+async fn a_source_is_not_added_to_a_runner_that_the_project_left(db: PgPool) {
+    let (reached, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let at_runner = (reached.clone(), go_on.clone());
+    let setup = Setup::new(&db, |_| {
+        Handlers::new().on(move |_: CheckSourceConfig, _| {
+            let (reached, go_on) = at_runner.clone();
+            async move {
+                reached.notify_one();
+                go_on.notified().await;
+                Ok::<_, Failure>(CheckSourceConfigAnswer {})
+            }
+        })
+    })
+    .await;
+
+    let request = setup.create();
+    timeout(PATIENCE, reached.notified()).await.unwrap();
+    let path = format!("/api/v1/projects/{}", setup.project_id);
+    let detach = json!({ "runner_id": null });
+    let (status, body) = setup.user.req(Method::PATCH, &path, Some(detach)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    go_on.notify_one();
+
+    let (status, body) = request.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "project_runner_changed");
+    assert_eq!(count(&db, "sources").await, 0);
+}
+
+#[sqlx::test]
 async fn an_endless_catalog_line_ends_the_discovery(db: PgPool) {
     let stopped = Arc::new(Notify::new());
     let at_runner = stopped.clone();
@@ -1432,4 +1464,11 @@ async fn a_runner_that_does_not_answer_does_not_hold_up_the_deletion(db: PgPool)
         .expect("the runner was asked");
     assert_eq!(count(&db, "users").await, 0);
     assert!(setup.server.state.runners.get(setup.runner_id).is_none());
+}
+
+/// No AI program: these tests are about data sources.
+fn agents(layout: &DataLayout) -> Arc<Agents> {
+    let chats = Chats::open(layout).unwrap();
+    let limits = TurnLimits::default();
+    Arc::new(Agents::new(layout.clone(), chats, limits, Vec::new()))
 }

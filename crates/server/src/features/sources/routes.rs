@@ -362,6 +362,12 @@ async fn store_new_source(state: AppState, new: NewSource) -> Result<Source, Api
         CreateSourceOutcome::NameTaken => {
             return Err(ApiError::new(StatusCode::CONFLICT, "source_name_taken"));
         }
+        CreateSourceOutcome::RunnerChanged => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "project_runner_changed",
+            ));
+        }
     };
 
     if let Some(sealed_secret) = new.sealed_secret {

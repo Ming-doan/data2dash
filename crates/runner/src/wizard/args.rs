@@ -156,6 +156,10 @@ pub enum Command {
         show_json: bool,
     },
     Revoke,
+    UpdateAgent,
+    AgentCheck {
+        marker: bool,
+    },
 }
 
 pub fn parse_command(subcommand: &str, args: &[String]) -> Result<Command, String> {
@@ -189,6 +193,17 @@ pub fn parse_command(subcommand: &str, args: &[String]) -> Result<Command, Strin
             }
             Ok(Command::Revoke)
         }
+        "update-agent" => {
+            if !args.is_empty() {
+                return Err("`update-agent` takes no arguments".to_owned());
+            }
+            Ok(Command::UpdateAgent)
+        }
+        "agent-check" => match args {
+            [] => Ok(Command::AgentCheck { marker: false }),
+            [only] if only == "--marker" => Ok(Command::AgentCheck { marker: true }),
+            _ => Err("`agent-check` takes only `--marker`".to_owned()),
+        },
         _ => Err(format!("unknown subcommand {subcommand:?}")),
     }
 }

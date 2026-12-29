@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{
     access::{ProjectAccessChangedEvent, ProjectPermission, ProjectRole, require_project_access},
-    queries::{self, ProjectRow},
+    queries::{self, CreateOutcome, ProjectRow, UpdateOutcome},
     words,
 };
 use crate::{
@@ -60,6 +60,7 @@ impl From<ProjectRow> for Project {
 pub struct CreateProject {
     /// 1 to 80 characters after trimming. Omit to generate a random adjective-noun name.
     name: Option<String>,
+    /// A paired runner of the account.
     runner_id: Option<Uuid>,
 }
 
@@ -103,6 +104,10 @@ fn not_found() -> ApiError {
     ApiError::from_status(StatusCode::NOT_FOUND)
 }
 
+fn runner_not_found() -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "runner_not_found")
+}
+
 /// Lists all projects accessible to the logged-in user, newest first.
 #[utoipa::path(
     get,
@@ -133,20 +138,23 @@ pub(super) async fn create_project(
         Some(raw) => validate_name(raw)?.to_owned(),
         None => words::random_name(),
     };
-    if body.runner_id.is_some() {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "runner_not_found"));
-    }
     let gradient_seed = words::random_gradient_seed();
-    let row = queries::create(
+    let outcome = queries::create(
         &state.db,
         user.id,
         &name,
         &gradient_seed,
+        body.runner_id,
         MAX_PROJECTS_PER_OWNER,
     )
-    .await?
-    .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "too_many_projects"))?;
-    Ok((StatusCode::CREATED, Json(Project::from(row))))
+    .await?;
+    match outcome {
+        CreateOutcome::Created(row) => Ok((StatusCode::CREATED, Json(Project::from(*row)))),
+        CreateOutcome::LimitReached => {
+            Err(ApiError::new(StatusCode::CONFLICT, "too_many_projects"))
+        }
+        CreateOutcome::RunnerNotFound => Err(runner_not_found()),
+    }
 }
 
 /// Returns one project if the user has view access.
@@ -186,16 +194,20 @@ pub(super) async fn update_project(
     let access =
         require_project_access(&state.db, user.id, id, ProjectPermission::ManageProject).await?;
     let name = body.name.as_deref().map(validate_name).transpose()?;
-    if matches!(body.runner_id, Some(Some(_))) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "runner_not_found"));
+    if name.is_none() && body.runner_id.is_none() {
+        let row = queries::find_for_user(&state.db, access.project_id, user.id)
+            .await?
+            .ok_or_else(not_found)?;
+        return Ok(Json(Project::from(row)));
     }
-    let row = if name.is_none() && body.runner_id.is_none() {
-        queries::find_for_user(&state.db, access.project_id, user.id).await?
-    } else {
-        queries::update(&state.db, access.project_id, user.id, name, body.runner_id).await?
+    match queries::update(&state.db, access.project_id, user.id, name, body.runner_id).await? {
+        UpdateOutcome::Updated(row) => Ok(Json(Project::from(*row))),
+        UpdateOutcome::NotFound => Err(not_found()),
+        UpdateOutcome::RunnerNotFound => Err(runner_not_found()),
+        UpdateOutcome::RunnerInUse => {
+            Err(ApiError::new(StatusCode::CONFLICT, "project_runner_in_use"))
+        }
     }
-    .ok_or_else(not_found)?;
-    Ok(Json(Project::from(row)))
 }
 
 /// Deletes a project after confirming its current name.

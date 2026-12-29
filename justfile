@@ -175,7 +175,7 @@ e2e-install:
 # Run end-to-end Playwright tests when configured
 test-e2e: db mail
     pnpm --filter @data2dash/web build
-    cargo build --locked -p data2dash-server
+    cargo build --locked -p data2dash-server -p data2dash-runner
     @just _e2e test
 
 # Fail when the OpenAPI file or the TypeScript types are out of date

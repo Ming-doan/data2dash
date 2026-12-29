@@ -14,6 +14,7 @@ use data2dash_protocol::{
     transport::Transport,
 };
 use data2dash_runner::{
+    agents::{Agents, Chats, TurnLimits},
     connectors::{
         CellValue, Connector, ConnectorContext, ConnectorError, ConnectorRegistry, DiscoverSink,
         PreviewPage, PreviewRequest, QueryChunk, QueryParam, QueryRequest, QuerySummary, SecretMap,
@@ -80,6 +81,7 @@ fn memory_pair() -> (
         projects,
         connectors: Arc::new(registry),
         files,
+        agents: agents(&layout),
     }));
 
     let (a_tx, mut b_rx) = mpsc::channel(16);
@@ -658,4 +660,11 @@ async fn settings_need_declared_fields_without_secrets() {
         let code = failure_code(call(&stored.peer, check).await);
         assert_eq!(code, "source_config_invalid", "{config}");
     }
+}
+
+/// No AI program: these tests are about data sources.
+fn agents(layout: &DataLayout) -> Arc<Agents> {
+    let chats = Chats::open(layout).unwrap();
+    let limits = TurnLimits::default();
+    Arc::new(Agents::new(layout.clone(), chats, limits, Vec::new()))
 }

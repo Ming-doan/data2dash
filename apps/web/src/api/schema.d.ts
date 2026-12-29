@@ -811,6 +811,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/runners/install-guide": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The commands that install a runner of this server. */
+        get: operations["install_guide"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/runners/{id}": {
         parameters: {
             query?: never;
@@ -827,6 +844,23 @@ export interface paths {
         head?: never;
         /** Gives a runner another name. */
         patch: operations["rename_runner"];
+        trace?: never;
+    };
+    "/api/v1/runners/{id}/agent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The AI program of a runner and its sign-in. */
+        get: operations["runner_agent"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/runners/{id}/pairing-code": {
@@ -938,6 +972,8 @@ export interface components {
             language: components["schemas"]["LanguagePreference"] | null;
             theme: components["schemas"]["ThemePreference"] | null;
         };
+        /** @enum {string} */
+        AgentState: "ready" | "not_set_up" | "not_installed" | "outdated" | "not_logged_in" | "other_login" | "not_supported" | "unknown";
         /** @description Where the browser has to go next. */
         Authorize: {
             url: string;
@@ -1088,7 +1124,10 @@ export interface components {
         CreateProject: {
             /** @description 1 to 80 characters after trimming. Omit to generate a random adjective-noun name. */
             name?: string | null;
-            /** Format: uuid */
+            /**
+             * Format: uuid
+             * @description A paired runner of the account.
+             */
             runner_id?: string | null;
         };
         CreateSource: {
@@ -1216,6 +1255,23 @@ export interface components {
             created_at: string;
             provider: components["schemas"]["Provider"];
         };
+        /** @description What the app shows to somebody who installs a runner. */
+        InstallGuide: {
+            /** @description Without an image both installers stop. The operator sets `D2D_RUNNER_IMAGE`. */
+            has_runner_image: boolean;
+            /**
+             * @description The line for PowerShell on Windows.
+             * @example irm https://data.example.com/install.ps1 | iex
+             */
+            powershell: string;
+            /** @description The public address of this server. */
+            server_url: string;
+            /**
+             * @description The line for Linux and macOS.
+             * @example curl -fsSL https://data.example.com/install.sh | sh
+             */
+            shell: string;
+        };
         /** @enum {string} */
         InviteRole: "editor" | "viewer";
         /** @enum {string} */
@@ -1254,6 +1310,11 @@ export interface components {
             code: string;
             /** Format: date-time */
             expires_at: string;
+            /**
+             * Format: int64
+             * @description The time that is left. It does not depend on the clock of the browser.
+             */
+            expires_in_seconds: number;
         };
         NewRunner: {
             pairing: components["schemas"]["NewPairingCode"];
@@ -1361,9 +1422,27 @@ export interface components {
              * @description The end of the newest pairing code. Empty after the pairing.
              */
             pairing_expires_at: string | null;
+            /** @description The projects of the account that use this runner, by name. */
+            projects: components["schemas"]["RunnerProject"][];
             /** @description The version of the runner program. */
             software: string | null;
             status: components["schemas"]["RunnerStatus"];
+        };
+        RunnerAgent: {
+            /** @description `claude` or `codex`. Empty when nothing is set up. */
+            agent: string;
+            /** @description It ends in 10 days or less, or has ended. */
+            ends_soon: boolean;
+            /**
+             * Format: date-time
+             * @description The earliest time at which the sign-in can end. Keys have no such time.
+             */
+            login_ends_at: string | null;
+            /** @description The name of the sign-in method, such as `claude-plan`. */
+            login_method: string | null;
+            minimum_version: string | null;
+            state: components["schemas"]["AgentState"];
+            version: string | null;
         };
         /** @description The public keys as the runner sent them, in base64. `docs/pairing.md` says how to check them. */
         RunnerKeys: {
@@ -1378,6 +1457,11 @@ export interface components {
         };
         RunnerName: {
             /** @description 1 to 60 characters. Spaces around it are removed. */
+            name: string;
+        };
+        RunnerProject: {
+            /** Format: uuid */
+            id: string;
             name: string;
         };
         /** @enum {string} */
@@ -3314,6 +3398,33 @@ export interface operations {
             };
         };
     };
+    install_guide: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstallGuide"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     revoke_runner: {
         parameters: {
             query?: never;
@@ -3362,6 +3473,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Runner"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    runner_agent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunnerAgent"];
                 };
             };
             "4XX": {

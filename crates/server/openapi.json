@@ -2363,6 +2363,32 @@
         }
       }
     },
+    "/api/v1/runners/install-guide": {
+      "get": {
+        "summary": "The commands that install a runner of this server.",
+        "operationId": "install_guide",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstallGuide"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/runners/{id}": {
       "delete": {
         "summary": "Disconnects a runner and never lets it back in. Its open code stops working too.",
@@ -2421,6 +2447,43 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Runner"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/runners/{id}/agent": {
+      "get": {
+        "summary": "The AI program of a runner and its sign-in.",
+        "operationId": "runner_agent",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunnerAgent"
                 }
               }
             }
@@ -2633,6 +2696,19 @@
             ]
           }
         }
+      },
+      "AgentState": {
+        "type": "string",
+        "enum": [
+          "ready",
+          "not_set_up",
+          "not_installed",
+          "outdated",
+          "not_logged_in",
+          "other_login",
+          "not_supported",
+          "unknown"
+        ]
       },
       "Authorize": {
         "type": "object",
@@ -3224,7 +3300,8 @@
               "string",
               "null"
             ],
-            "format": "uuid"
+            "format": "uuid",
+            "description": "A paired runner of the account."
           }
         }
       },
@@ -3683,6 +3760,36 @@
           }
         }
       },
+      "InstallGuide": {
+        "type": "object",
+        "description": "What the app shows to somebody who installs a runner.",
+        "required": [
+          "server_url",
+          "shell",
+          "powershell",
+          "has_runner_image"
+        ],
+        "properties": {
+          "has_runner_image": {
+            "type": "boolean",
+            "description": "Without an image both installers stop. The operator sets `D2D_RUNNER_IMAGE`."
+          },
+          "powershell": {
+            "type": "string",
+            "description": "The line for PowerShell on Windows.",
+            "example": "irm https://data.example.com/install.ps1 | iex"
+          },
+          "server_url": {
+            "type": "string",
+            "description": "The public address of this server."
+          },
+          "shell": {
+            "type": "string",
+            "description": "The line for Linux and macOS.",
+            "example": "curl -fsSL https://data.example.com/install.sh | sh"
+          }
+        }
+      },
       "InviteRole": {
         "type": "string",
         "enum": [
@@ -3831,7 +3938,8 @@
         "description": "Shown once. The server keeps only a hash.",
         "required": [
           "code",
-          "expires_at"
+          "expires_at",
+          "expires_in_seconds"
         ],
         "properties": {
           "code": {
@@ -3841,6 +3949,12 @@
           "expires_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "expires_in_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The time that is left. It does not depend on the clock of the browser.",
+            "minimum": 0
           }
         }
       },
@@ -4143,7 +4257,8 @@
           "paired_at",
           "last_seen_at",
           "software",
-          "keys"
+          "keys",
+          "projects"
         ],
         "properties": {
           "connected_twice": {
@@ -4195,6 +4310,13 @@
             "format": "date-time",
             "description": "The end of the newest pairing code. Empty after the pairing."
           },
+          "projects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunnerProject"
+            },
+            "description": "The projects of the account that use this runner, by name."
+          },
           "software": {
             "type": [
               "string",
@@ -4204,6 +4326,58 @@
           },
           "status": {
             "$ref": "#/components/schemas/RunnerStatus"
+          }
+        }
+      },
+      "RunnerAgent": {
+        "type": "object",
+        "required": [
+          "agent",
+          "state",
+          "version",
+          "minimum_version",
+          "login_method",
+          "login_ends_at",
+          "ends_soon"
+        ],
+        "properties": {
+          "agent": {
+            "type": "string",
+            "description": "`claude` or `codex`. Empty when nothing is set up."
+          },
+          "ends_soon": {
+            "type": "boolean",
+            "description": "It ends in 10 days or less, or has ended."
+          },
+          "login_ends_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The earliest time at which the sign-in can end. Keys have no such time."
+          },
+          "login_method": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name of the sign-in method, such as `claude-plan`."
+          },
+          "minimum_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/AgentState"
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -4244,6 +4418,22 @@
           "name": {
             "type": "string",
             "description": "1 to 60 characters. Spaces around it are removed."
+          }
+        }
+      },
+      "RunnerProject": {
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
           }
         }
       },

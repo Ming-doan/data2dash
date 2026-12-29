@@ -21,6 +21,11 @@ export type ServerWsMessage =
       type: 'project_members_changed'
       project_id: string
     }
+  | {
+      type: 'runner_status'
+      runner_id: string
+      status: 'online' | 'offline' | 'update_needed' | 'revoked'
+    }
 
 export type ClientWsMessage = {
   type: 'ping'
@@ -136,6 +141,20 @@ export function parseServerMessage(raw: unknown): ServerWsMessage | null {
         type: 'project_access_changed',
         project_id: candidate.project_id,
         role: candidate.role,
+      }
+    }
+    if (
+      candidate.type === 'runner_status' &&
+      typeof candidate.runner_id === 'string' &&
+      (candidate.status === 'online' ||
+        candidate.status === 'offline' ||
+        candidate.status === 'update_needed' ||
+        candidate.status === 'revoked')
+    ) {
+      return {
+        type: 'runner_status',
+        runner_id: candidate.runner_id,
+        status: candidate.status,
       }
     }
     if (candidate.type === 'project_members_changed' && typeof candidate.project_id === 'string') {

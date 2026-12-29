@@ -11,6 +11,7 @@ use axum::{
 };
 use data2dash_protocol::identity::PairingCode;
 use data2dash_runner::{
+    agents::{Agents, Chats, TurnLimits},
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
     connectors::{ConnectorRegistry, file, source_secrets::SourceSecrets},
@@ -109,12 +110,15 @@ async fn run_runner(server: &TestServer, folder: &TestFolder, code: &PairingCode
     for connector in file::connectors(&files) {
         connectors.register(connector);
     }
+    let chats = Chats::open(&layout).unwrap();
+    let agents = Agents::new(layout.clone(), chats, TurnLimits::default(), Vec::new());
     let handlers = features::handlers(FeatureContext {
         identity: credentials.identity_arc(),
         source_secrets: Arc::new(SourceSecrets::new(secrets)),
         projects,
         connectors: Arc::new(connectors),
         files,
+        agents: Arc::new(agents),
     });
     let network = Network {
         proxy: ProxySettings::default(),

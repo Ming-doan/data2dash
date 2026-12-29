@@ -1,15 +1,27 @@
 //! The AI programs, and the separate home of each sign-in method.
 
+mod adapter;
+mod chats;
 pub mod claude;
 pub mod codex;
+mod error;
+mod probe;
 #[cfg(test)]
 mod tests;
+mod turns;
 
 use std::path::{Path, PathBuf};
 
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+pub use self::{
+    adapter::{AgentAdapter, AgentEvent, Login, SessionId, ToolServer, Turn},
+    chats::{ChatRow, Chats},
+    error::AgentError,
+    probe::{Reply, ask, signed_in},
+    turns::{Agents, RunningTurn, TurnLimits},
+};
 use crate::{
     launcher::{
         Launcher,
@@ -17,7 +29,7 @@ use crate::{
     },
     layout::DataLayout,
     secrets::SecretBytes,
-    wizard::config_store::{AgentKind, AuthMethod},
+    wizard::config_store::{AgentKind, AiConfig, AuthMethod, load_api_key},
 };
 
 /// Variables for a child process.
@@ -33,19 +45,25 @@ const PASSED_ON: [&str; 6] = [
     "TERM",
 ];
 
-#[derive(Debug, thiserror::Error)]
-pub enum AgentError {
-    #[error("the API key contains characters that no key has")]
-    KeyNotText,
-    #[error("cannot prepare the folder of the sign-in: {0}")]
-    Home(String),
-}
-
 /// The home folder of one sign-in method. No two methods share a file, so a program can never
 /// continue with the login of another method.
 #[must_use]
 pub fn login_home(layout: &DataLayout, method: AuthMethod) -> PathBuf {
     layout.agent_home_dir().join(method.as_str())
+}
+
+/// The sign-in that is set up, with its stored key.
+pub fn stored_login(layout: &DataLayout, config: &AiConfig) -> Result<Login, AgentError> {
+    let method = config.auth_method;
+    let key = load_api_key(&layout.secrets_dir(), method)
+        .map_err(|error| AgentError::Failed(format!("cannot read the stored key: {error}")))?;
+    Ok(Login {
+        method,
+        home: login_home(layout, method),
+        key,
+        provider_url: config.provider_url.clone(),
+        model: config.model.clone(),
+    })
 }
 
 /// Where a new sign-in is tried, so that the working one stays until the new one is checked.
@@ -159,7 +177,7 @@ fn key_env(
     Ok(Some((name.to_owned(), Zeroizing::new(key.to_owned()))))
 }
 
-async fn run_as_agent(
+pub(crate) async fn run_as_agent(
     launcher: &Launcher,
     layout: &DataLayout,
     script: &str,

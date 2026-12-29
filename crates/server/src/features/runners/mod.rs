@@ -1,6 +1,7 @@
 //! The runners of the accounts, and `/ws/runner`, where they connect. `docs/protocol.md`
 //! describes the messages and `docs/pairing.md` how a runner proves who it is.
 
+mod agent;
 mod attempts;
 mod auth;
 mod error;
@@ -40,6 +41,10 @@ const BUFFER_BYTES: usize = 16 * 1024;
 /// Each visitor address may make this many codes at once, then one every six seconds.
 const CODES_BURST: u32 = 20;
 const CODES_REPLENISH: Duration = Duration::from_secs(6);
+/// Each visitor address may ask runners about their AI programs this often at once, then every
+/// three seconds.
+const STATUS_BURST: u32 = 20;
+const STATUS_REPLENISH: Duration = Duration::from_secs(3);
 
 /// The websocket of the runners and the public host installer scripts.
 pub fn public_routes() -> OpenApiRouter<AppState> {
@@ -55,10 +60,16 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::renew_pairing_code))
         .layer(rate_limit::per_client(CODES_REPLENISH, CODES_BURST));
 
+    let agent_status = OpenApiRouter::new()
+        .routes(routes!(agent::runner_agent))
+        .layer(rate_limit::per_client(STATUS_REPLENISH, STATUS_BURST));
+
     OpenApiRouter::new()
+        .routes(routes!(install::install_guide))
         .routes(routes!(routes::list_runners))
         .routes(routes!(routes::rename_runner, routes::revoke_runner))
         .merge(new_codes)
+        .merge(agent_status)
 }
 
 async fn upgrade(

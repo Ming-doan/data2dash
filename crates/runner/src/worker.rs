@@ -195,24 +195,18 @@ impl Worker {
             let mut nowhere = tokio::io::sink();
             let drain = tokio::io::copy(&mut stderr, &mut nowhere);
             let ((), reply, _) = tokio::join!(write, read_reply(stdout), drain);
-            let status = child
-                .wait()
-                .await
-                .map_err(|error| WorkerError::Failed(error.to_string()))?;
-            Ok::<_, WorkerError>((status, reply?))
+            child.exited().await;
+            reply
         };
         let finished = tokio::select! {
-            finished = exchange => Ok(finished),
+            finished = exchange => finished,
             () = tokio::time::sleep(wall_time) => Err(WorkerError::Timeout),
             () = cancel.cancelled() => Err(WorkerError::Cancelled),
         };
-        let (status, reply) = match finished {
-            Ok(finished) => finished?,
-            Err(error) => {
-                let _ = child.kill_tree().await;
-                return Err(error);
-            }
-        };
+        // Also after the worker ended, so that nothing that it started stays behind.
+        let status = child.kill_tree().await;
+        let reply = finished?;
+        let status = status.map_err(|error| WorkerError::Failed(error.to_string()))?;
         if !status.success() {
             return Err(stopped(status));
         }
