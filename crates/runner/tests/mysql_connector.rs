@@ -636,70 +636,57 @@ async fn verify_image(image: &str) {
         .unwrap();
     assert_eq!(q_sink.row_count(), 1);
     let cols = &q_sink.columns;
-    let row = &q_sink.rows[0];
+    let row = q_sink.row_json_values(0);
     assert_eq!(cols[0].canonical_type, CanonicalType::Uint64);
-    assert_eq!(row[0], CellValue::Uint64(u64::MAX));
-    assert_eq!(row[0].to_wire_json(), json!("18446744073709551615"));
+    assert_eq!(row[0], json!("18446744073709551615"));
 
     assert_eq!(cols[1].canonical_type, CanonicalType::Decimal);
     assert_eq!(cols[1].precision, Some(38));
     assert_eq!(cols[1].scale, Some(10));
-    assert_eq!(
-        row[1],
-        CellValue::Decimal("1234567890123456789012345678.1234567890".to_owned())
-    );
+    assert_eq!(row[1], json!("1234567890123456789012345678.1234567890"));
 
     assert_eq!(cols[2].canonical_type, CanonicalType::Date);
-    assert_eq!(row[2], CellValue::Date("0000-00-00".to_owned()));
+    assert_eq!(row[2], json!("0000-00-00"));
 
     assert_eq!(cols[3].canonical_type, CanonicalType::Timestamp);
-    assert_eq!(
-        row[3],
-        CellValue::Timestamp("0000-00-00T00:00:00".to_owned())
-    );
+    assert_eq!(row[3], json!("0000-00-00T00:00:00"));
 
     assert_eq!(cols[4].canonical_type, CanonicalType::TimestampTz);
-    assert_eq!(
-        row[4],
-        CellValue::TimestampTz("2026-01-31T06:05:00.5Z".to_owned())
-    );
+    assert_eq!(row[4], json!("2026-01-31T06:05:00.5Z"));
 
     assert_eq!(cols[5].canonical_type, CanonicalType::Float64);
-    assert_eq!(row[5].to_wire_json(), json!(0.1));
+    assert_eq!(row[5], json!(0.1));
 
     assert_eq!(cols[6].canonical_type, CanonicalType::Uint64);
-    assert_eq!(row[6], CellValue::Uint64(170));
-    assert_eq!(row[7], CellValue::Uint64(u64::MAX));
+    assert_eq!(row[6], json!("170"));
+    assert_eq!(row[7], json!("18446744073709551615"));
 
     let is_mariadb = image.contains("mariadb");
-    // MariaDB stores JSON as text and reports it so in results.
-    let raw_json = match &row[8] {
-        CellValue::Text(s) if is_mariadb => s,
-        CellValue::JsonRaw(s) if !is_mariadb => s,
-        other => panic!("unexpected json cell: {other:?}"),
-    };
+    assert_eq!(
+        cols[8].canonical_type,
+        if is_mariadb {
+            CanonicalType::Text
+        } else {
+            CanonicalType::Json
+        }
+    );
+    let raw_json = row[8].as_str().expect("json cell must be a JSON string");
     assert_eq!(
         serde_json::from_str::<Value>(raw_json).unwrap(),
         json!({ "city": "Hà Nội", "tags": ["vip", "🚀"] })
     );
-    assert_eq!(row[9], CellValue::Text("paid".to_owned()));
-    assert_eq!(row[10], CellValue::Text("read,export".to_owned()));
-    assert_eq!(row[11], CellValue::Int64(2026));
-    assert_eq!(row[12], CellValue::Time("123:45:06.789".to_owned()));
-    assert_eq!(row[13], CellValue::Time("-48:15:30".to_owned()));
-    assert_eq!(row[14], CellValue::Text("Phở bò Hà Nội 🍜🚀🎉".to_owned()));
+    assert_eq!(row[9], json!("paid"));
+    assert_eq!(row[10], json!("read,export"));
+    assert_eq!(row[11], json!("2026"));
+    assert_eq!(row[12], json!("123:45:06.789"));
+    assert_eq!(row[13], json!("-48:15:30"));
+    assert_eq!(row[14], json!("Phở bò Hà Nội 🍜🚀🎉"));
     assert_eq!(cols[15].canonical_type, CanonicalType::Text);
-    assert_eq!(row[15], CellValue::Text("Tiếng Việt 🇻🇳".to_owned()));
+    assert_eq!(row[15], json!("Tiếng Việt 🇻🇳"));
     assert_eq!(cols[16].canonical_type, CanonicalType::Binary);
-    assert_eq!(
-        row[16],
-        CellValue::Bytes(vec![0x00, 0xFF, 0x80, 0xFE, 0x01, 0x02])
-    );
+    assert_eq!(row[16], json!("AP+A/gEC"));
     assert_eq!(cols[17].canonical_type, CanonicalType::Binary);
-    assert_eq!(
-        row[17],
-        CellValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE])
-    );
+    assert_eq!(row[17], json!("3q2+78r+"));
 
     let preview = connector
         .preview_page(
@@ -929,7 +916,7 @@ async fn verify_image(image: &str) {
     assert_eq!(res_cancel.unwrap_err().code, ConnectorErrorCode::Cancelled);
     res_ok.unwrap();
     assert_eq!(ok_sink.row_count(), 1);
-    assert_eq!(ok_sink.rows[0][0], CellValue::Int64(5));
+    assert_eq!(ok_sink.row_json_values(0)[0], json!("5"));
 
     // Confirm no stray long query remains running on the server
     let mut admin = c.root_conn().await;
@@ -1030,7 +1017,7 @@ async fn run_query(
     connector: &MysqlConnector,
     ctx: &ConnectorContext<'_>,
     sql: &str,
-) -> Result<Vec<Vec<CellValue>>, ConnectorError> {
+) -> Result<Vec<Vec<Value>>, ConnectorError> {
     let mut sink = CollectSink::new(ResultLimits::default());
     let request = QueryRequest {
         sql: sql.to_owned(),
@@ -1038,7 +1025,7 @@ async fn run_query(
         timeout: DEFAULT_QUERY_TIMEOUT,
     };
     connector.query(ctx, &request, &mut sink).await?;
-    Ok(sink.rows)
+    Ok(sink.all_json_rows())
 }
 
 async fn verify_errors_hide_row_values(
@@ -1179,13 +1166,7 @@ async fn verify_server_sql_mode_does_not_change_the_syntax(
     )
     .await
     .unwrap();
-    assert_eq!(
-        rows,
-        [[
-            CellValue::Text("name".to_owned()),
-            CellValue::Text("a\nb".to_owned())
-        ]]
-    );
+    assert_eq!(rows, [[json!("name"), json!("a\nb")]]);
     root.exec_drop("SET GLOBAL sql_mode = ?", (original,))
         .await
         .unwrap();
@@ -1610,4 +1591,116 @@ async fn cancel_leaves_no_process() {
 
         let _ = root.disconnect().await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon (MySQL 9.7)"]
+async fn preview_100_4mb_rows_stays_bounded() {
+    let read_hwm = || -> u64 {
+        fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmHWM:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse().ok())
+            })
+            .unwrap_or(0)
+    };
+
+    if let Ok(port_str) = std::env::var("D2D_MYSQL_PREVIEW_MEM_PORT") {
+        let port: u16 = port_str.parse().unwrap();
+        let ca_pem = std::env::var("D2D_MYSQL_PREVIEW_MEM_CA").unwrap();
+        let start_hwm = read_hwm();
+        let config = json!({
+            "host": "127.0.0.1",
+            "port": port,
+            "database": "analytics",
+            "username": "d2d_ro",
+            "tls_mode": "require",
+            "ca_cert": ca_pem,
+            "tls_server_name": "localhost",
+            "query_timeout_secs": 30,
+        });
+        let secrets = SecretMap::from_pairs([("password", "testpass1")]);
+        let ctx = ConnectorContext {
+            project_id: Uuid::now_v7(),
+            source_id: None,
+            config: &config,
+            secrets: &secrets,
+            project_dir: None,
+            cancel: CancellationToken::new(),
+        };
+        let connector = MysqlConnector::new();
+        let page = connector
+            .preview_page(
+                &ctx,
+                &PreviewRequest {
+                    table: TableRef {
+                        database_name: "analytics".to_owned(),
+                        schema_name: String::new(),
+                        name: "big_preview".to_owned(),
+                    },
+                    page_size: 100,
+                    cursor: None,
+                    sort: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let peak_hwm = read_hwm();
+        let delta_kib = peak_hwm.saturating_sub(start_hwm);
+        println!(
+            "mysql_preview_4mb: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB rows={}",
+            start_hwm as f64 / 1024.0,
+            peak_hwm as f64 / 1024.0,
+            delta_kib as f64 / 1024.0,
+            page.rows.len(),
+        );
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!(
+            page.next_cursor,
+            Some(data2dash_runner::connectors::PageCursor::Offset(2))
+        );
+        assert!(
+            delta_kib < 100 * 1024,
+            "MySQL 100x4MB preview exceeded 100 MiB delta: {delta_kib} KiB"
+        );
+        return;
+    }
+
+    let c = MysqlContainer::start_with_args("mysql:9.7", &["--max-allowed-packet=67108864"]).await;
+    c.seed().await;
+    let mut root = c.root_conn().await;
+    root.query_drop("CREATE TABLE analytics.big_preview (id INT PRIMARY KEY, body LONGTEXT)")
+        .await
+        .unwrap();
+    root.query_drop(
+        "INSERT INTO analytics.big_preview (id, body) \
+         WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 105) \
+         SELECT n, REPEAT('x', 4194304) FROM r",
+    )
+    .await
+    .unwrap();
+    let _ = root.disconnect().await;
+
+    let exe = std::env::current_exe().unwrap();
+    let out = Command::new(&exe)
+        .args([
+            "--ignored",
+            "--exact",
+            "preview_100_4mb_rows_stays_bounded",
+            "--nocapture",
+        ])
+        .env("D2D_MYSQL_PREVIEW_MEM_PORT", c.port.to_string())
+        .env("D2D_MYSQL_PREVIEW_MEM_CA", &c.tls.ca_pem)
+        .output()
+        .expect("spawn mysql preview memory subprocess");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    print!("{stdout}");
+    assert!(
+        out.status.success(),
+        "preview_100_4mb_rows_stays_bounded failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
 }

@@ -1,4 +1,5 @@
-//! Exact JSON encoding, column checks, and a single row/byte budget for query results.
+//! Exact JSON encoding, column checks, zero-tree row validation, and a single row/byte budget
+//! shared by every connector and preview path.
 
 use std::io::Write;
 
@@ -6,7 +7,7 @@ use base64::{Engine as _, prelude::BASE64_STANDARD};
 use data2dash_protocol::sources::{CanonicalType, ConnectorErrorCode, ErrorPosition};
 use data2dash_sqlguard::{ErrorCode as GuardErrorCode, GuardError};
 use futures_util::future::BoxFuture;
-use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -15,6 +16,12 @@ use super::{CellValue, ConnectorError, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MA
 pub const MAX_QUERY_COLUMNS: usize = 1_000;
 pub const MAX_COLUMNS_HEADER_BYTES: usize = 256 * 1024;
 pub const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_JSON_ROW_DEPTH: u8 = 32;
+
+/// Marker returned by [`JsonRowWriter`] when writing the next byte would exceed the active row
+/// byte budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowBudgetExceeded;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverLimit {
@@ -63,13 +70,31 @@ pub struct QueryColumn {
     pub scale: Option<i32>,
 }
 
+/// Destination for a connector's streaming query output.
+///
+/// Connectors decode each row straight into one compact JSON array line (`[c0,c1,...]\n`) capped
+/// by [`Self::row_byte_cap`] and never materialize a cell tree in memory.
 pub trait ResultSink: Send {
     fn columns<'a>(
         &'a mut self,
         columns: Vec<QueryColumn>,
     ) -> BoxFuture<'a, Result<(), ConnectorError>>;
 
-    fn row<'a>(&'a mut self, cells: Vec<CellValue>) -> BoxFuture<'a, Result<Flow, ConnectorError>>;
+    /// Maximum bytes allowed for the next encoded JSON row line (including the trailing `\n`),
+    /// or `0` when the row limit has already been reached.
+    fn row_byte_cap(&self) -> usize {
+        MAX_LINE_BYTES
+    }
+
+    /// Admits one pre-encoded compact JSON array line ending with `\n`.
+    fn row_json<'a>(
+        &'a mut self,
+        json_line: &'a [u8],
+    ) -> BoxFuture<'a, Result<Flow, ConnectorError>>;
+
+    /// Called when encoding or reading the next row stopped because it exceeded
+    /// [`Self::row_byte_cap`].
+    fn row_exceeded_cap<'a>(&'a mut self) -> BoxFuture<'a, Result<Flow, ConnectorError>>;
 }
 
 /// Validates column count and serialized header size before the first row is admitted.
@@ -93,6 +118,8 @@ pub fn check_columns(columns: &[QueryColumn]) -> Result<(), ConnectorError> {
 }
 
 /// Tracks row count and exact JSON-line byte count against [`ResultLimits`].
+///
+/// This is the single budget type used by all connectors and previews.
 #[derive(Clone, Debug)]
 pub struct RowBudget {
     limits: ResultLimits,
@@ -132,6 +159,23 @@ impl RowBudget {
         self.cut
     }
 
+    /// Maximum bytes allowed for the next encoded JSON row line (including `\n`), capped at
+    /// [`MAX_LINE_BYTES`], or `0` if the row limit is already reached.
+    #[must_use]
+    pub fn row_byte_cap(&self) -> usize {
+        if self.rows >= self.limits.max_rows {
+            return 0;
+        }
+        let remaining = if self.rows == 0 {
+            self.limits.max_bytes
+        } else {
+            self.limits.max_bytes.saturating_sub(self.bytes)
+        };
+        usize::try_from(remaining)
+            .unwrap_or(MAX_LINE_BYTES)
+            .min(MAX_LINE_BYTES)
+    }
+
     /// Checks whether a row of `line_bytes` fits in the budget. Sees row `max_rows + 1` before
     /// cutting, so an exact `max_rows` result finishes without `cut`.
     pub fn admit(&mut self, line_bytes: u64) -> Result<Flow, ConnectorError> {
@@ -155,6 +199,13 @@ impl RowBudget {
             };
         }
 
+        if line_bytes > MAX_LINE_BYTES as u64 {
+            return Err(ConnectorError::new(
+                ConnectorErrorCode::RowTooLarge,
+                "row exceeds the maximum byte limit",
+            ));
+        }
+
         if self.bytes.saturating_add(line_bytes) > self.limits.max_bytes {
             return match self.limits.over {
                 OverLimit::Cut => {
@@ -172,43 +223,276 @@ impl RowBudget {
         self.bytes += line_bytes;
         Ok(Flow::More)
     }
-}
 
-/// Writes one row as a compact JSON array ending with `\n` into `out`, stopping immediately if
-/// the encoded line would exceed `max` bytes.
-pub fn write_row(cells: &[CellValue], out: &mut Vec<u8>, max: usize) -> Result<(), ConnectorError> {
-    out.clear();
-    push_bytes(out, b"[", max)?;
-    for (idx, cell) in cells.iter().enumerate() {
-        if idx > 0 {
-            push_bytes(out, b",", max)?;
+    /// Applies the budget decision when writing or reading the next row stopped at
+    /// [`Self::row_byte_cap`].
+    pub fn on_row_exceeded_cap(&mut self) -> Result<Flow, ConnectorError> {
+        if self.rows >= self.limits.max_rows {
+            return match self.limits.over {
+                OverLimit::Cut => {
+                    self.cut = Some(CutReason::Rows);
+                    Ok(Flow::Stop)
+                }
+                OverLimit::Fail => Err(ConnectorError::new(
+                    ConnectorErrorCode::ResultTooLarge,
+                    "query result exceeds the row limit",
+                )),
+            };
         }
-        write_cell(cell, out, max)?;
+        if self.rows == 0 {
+            return Err(ConnectorError::new(
+                ConnectorErrorCode::RowTooLarge,
+                "first row exceeds the result byte limit",
+            ));
+        }
+        let remaining = self.limits.max_bytes.saturating_sub(self.bytes);
+        if remaining <= MAX_LINE_BYTES as u64 {
+            match self.limits.over {
+                OverLimit::Cut => {
+                    self.cut = Some(CutReason::Bytes);
+                    Ok(Flow::Stop)
+                }
+                OverLimit::Fail => Err(ConnectorError::new(
+                    ConnectorErrorCode::ResultTooLarge,
+                    "query result exceeds the byte limit",
+                )),
+            }
+        } else {
+            Err(ConnectorError::new(
+                ConnectorErrorCode::RowTooLarge,
+                "row exceeds the maximum byte limit",
+            ))
+        }
     }
-    push_bytes(out, b"]\n", max)?;
-    Ok(())
 }
 
-fn push_bytes(out: &mut Vec<u8>, bytes: &[u8], max: usize) -> Result<(), ConnectorError> {
-    if out.len().saturating_add(bytes.len()) > max {
-        return Err(ConnectorError::new(
-            ConnectorErrorCode::RowTooLarge,
-            "row exceeds the maximum byte limit",
-        ));
-    }
-    out.extend_from_slice(bytes);
-    Ok(())
-}
-
-struct BoundedWrite<'a> {
+/// Streams one compact JSON array row (`[c0,c1,...]\n`) directly into a reusable byte buffer,
+/// counting every written byte (brackets, commas, quotes, escapes) and stopping immediately at
+/// `max_bytes`.
+pub struct JsonRowWriter<'a> {
     out: &'a mut Vec<u8>,
-    max: usize,
+    max_bytes: usize,
+    cells_written: usize,
+}
+
+impl<'a> JsonRowWriter<'a> {
+    /// Clears `out` and starts a new JSON array line capped at `max_bytes` total bytes
+    /// (including `[`, `]`, and trailing `\n`).
+    pub fn begin(out: &'a mut Vec<u8>, max_bytes: usize) -> Result<Self, RowBudgetExceeded> {
+        out.clear();
+        let mut writer = Self {
+            out,
+            max_bytes,
+            cells_written: 0,
+        };
+        writer.push_byte(b'[')?;
+        Ok(writer)
+    }
+
+    /// Writes `,` before any cell after the first.
+    pub fn begin_cell(&mut self) -> Result<(), RowBudgetExceeded> {
+        if self.cells_written > 0 {
+            self.push_byte(b',')?;
+        }
+        self.cells_written += 1;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn push_byte(&mut self, byte: u8) -> Result<(), RowBudgetExceeded> {
+        if self.out.len() >= self.max_bytes {
+            return Err(RowBudgetExceeded);
+        }
+        self.out.push(byte);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), RowBudgetExceeded> {
+        if self.out.len().saturating_add(bytes.len()) > self.max_bytes {
+            return Err(RowBudgetExceeded);
+        }
+        self.out.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    pub fn write_null(&mut self) -> Result<(), RowBudgetExceeded> {
+        self.push_bytes(b"null")
+    }
+
+    pub fn write_bool(&mut self, v: bool) -> Result<(), RowBudgetExceeded> {
+        self.push_bytes(if v { b"true" } else { b"false" })
+    }
+
+    pub fn write_i64(&mut self, v: i64) -> Result<(), RowBudgetExceeded> {
+        let mut buf = [0u8; 32];
+        let mut cursor = &mut buf[..];
+        let _ = write!(cursor, "\"{v}\"");
+        let written = 32 - cursor.len();
+        self.push_bytes(&buf[..written])
+    }
+
+    pub fn write_u64(&mut self, v: u64) -> Result<(), RowBudgetExceeded> {
+        let mut buf = [0u8; 32];
+        let mut cursor = &mut buf[..];
+        let _ = write!(cursor, "\"{v}\"");
+        let written = 32 - cursor.len();
+        self.push_bytes(&buf[..written])
+    }
+
+    pub fn write_f64(&mut self, v: f64) -> Result<(), RowBudgetExceeded> {
+        if v.is_nan() {
+            self.push_bytes(b"\"NaN\"")
+        } else if v == f64::INFINITY {
+            self.push_bytes(b"\"Infinity\"")
+        } else if v == f64::NEG_INFINITY {
+            self.push_bytes(b"\"-Infinity\"")
+        } else {
+            let normalized = if v == 0.0 { 0.0 } else { v };
+            let Some(num) = serde_json::Number::from_f64(normalized) else {
+                return self.push_bytes(b"null");
+            };
+            let text = num.to_string();
+            self.push_bytes(text.as_bytes())
+        }
+    }
+
+    pub fn write_uuid(&mut self, u: uuid::Uuid) -> Result<(), RowBudgetExceeded> {
+        let mut buf = [0u8; 38];
+        buf[0] = b'"';
+        let len = u.hyphenated().encode_lower(&mut buf[1..37]).len();
+        buf[1 + len] = b'"';
+        self.push_bytes(&buf[..len + 2])
+    }
+
+    /// Writes `s` as an escaped JSON string straight into `self.out`, stopping immediately if
+    /// writing any escaped character would exceed `max_bytes`.
+    pub fn write_str(&mut self, s: &str) -> Result<(), RowBudgetExceeded> {
+        if self.out.len().saturating_add(s.len()).saturating_add(2) > self.max_bytes {
+            return Err(RowBudgetExceeded);
+        }
+        self.push_byte(b'"')?;
+        let bytes = s.as_bytes();
+        let mut start = 0usize;
+        for (idx, &b) in bytes.iter().enumerate() {
+            let escaped: &[u8] = match b {
+                b'"' => b"\\\"",
+                b'\\' => b"\\\\",
+                0x08 => b"\\b",
+                0x0c => b"\\f",
+                b'\n' => b"\\n",
+                b'\r' => b"\\r",
+                b'\t' => b"\\t",
+                c if c < 0x20 => {
+                    if start < idx {
+                        self.push_bytes(&bytes[start..idx])?;
+                    }
+                    let hex = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        hex_nibble(c >> 4),
+                        hex_nibble(c & 0x0f),
+                    ];
+                    self.push_bytes(&hex)?;
+                    start = idx + 1;
+                    continue;
+                }
+                _ => continue,
+            };
+            if start < idx {
+                self.push_bytes(&bytes[start..idx])?;
+            }
+            self.push_bytes(escaped)?;
+            start = idx + 1;
+        }
+        if start < bytes.len() {
+            self.push_bytes(&bytes[start..])?;
+        }
+        self.push_byte(b'"')
+    }
+
+    /// Streams base64-encoded bytes straight into `self.out` using a small stack buffer, stopping
+    /// immediately if the encoded string would exceed `max_bytes`.
+    pub fn write_base64(&mut self, bytes: &[u8]) -> Result<(), RowBudgetExceeded> {
+        let encoded_len = bytes.len().div_ceil(3).saturating_mul(4);
+        if self.out.len().saturating_add(encoded_len).saturating_add(2) > self.max_bytes {
+            return Err(RowBudgetExceeded);
+        }
+        self.push_byte(b'"')?;
+        let mut chunk_out = [0u8; 4096];
+        for chunk in bytes.chunks(3072) {
+            let written = BASE64_STANDARD
+                .encode_slice(chunk, &mut chunk_out)
+                .map_err(|_| RowBudgetExceeded)?;
+            self.push_bytes(&chunk_out[..written])?;
+        }
+        self.push_byte(b'"')
+    }
+
+    pub fn write_cell(&mut self, cell: &CellValue) -> Result<(), RowBudgetExceeded> {
+        match cell {
+            CellValue::Null => self.write_null(),
+            CellValue::Boolean(v) => self.write_bool(*v),
+            CellValue::Int64(v) => self.write_i64(*v),
+            CellValue::Uint64(v) => self.write_u64(*v),
+            CellValue::Float64(v) => self.write_f64(*v),
+            CellValue::Decimal(s)
+            | CellValue::Text(s)
+            | CellValue::Date(s)
+            | CellValue::Time(s)
+            | CellValue::Timestamp(s)
+            | CellValue::TimestampTz(s)
+            | CellValue::JsonRaw(s) => self.write_str(s),
+            CellValue::Uuid(u) => self.write_uuid(*u),
+            CellValue::Json(v) => self.write_json_value(v),
+            CellValue::Bytes(bytes) => self.write_base64(bytes),
+            CellValue::Array(items) => {
+                self.push_byte(b'[')?;
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        self.push_byte(b',')?;
+                    }
+                    self.write_cell(item)?;
+                }
+                self.push_byte(b']')
+            }
+        }
+    }
+
+    fn write_json_value(&mut self, v: &Value) -> Result<(), RowBudgetExceeded> {
+        let mut writer = BoundedSliceWrite {
+            out: self.out,
+            max_bytes: self.max_bytes,
+            overflowed: false,
+        };
+        serde_json::to_writer(&mut writer, v).map_err(|_| RowBudgetExceeded)
+    }
+
+    /// Terminates the JSON array with `]\n` and returns the completed line slice.
+    pub fn finish(mut self) -> Result<&'a [u8], RowBudgetExceeded> {
+        self.push_bytes(b"]\n")?;
+        Ok(&self.out[..])
+    }
+}
+
+const fn hex_nibble(n: u8) -> u8 {
+    match n {
+        0..=9 => b'0' + n,
+        _ => b'a' + (n - 10),
+    }
+}
+
+struct BoundedSliceWrite<'a> {
+    out: &'a mut Vec<u8>,
+    max_bytes: usize,
     overflowed: bool,
 }
 
-impl Write for BoundedWrite<'_> {
+impl Write for BoundedSliceWrite<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.out.len().saturating_add(buf.len()) > self.max {
+        if self.out.len().saturating_add(buf.len()) > self.max_bytes {
             self.overflowed = true;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
@@ -224,113 +508,170 @@ impl Write for BoundedWrite<'_> {
     }
 }
 
-fn write_json_str(s: &str, out: &mut Vec<u8>, max: usize) -> Result<(), ConnectorError> {
-    // Pre-check raw byte length and enforce the exact encoded byte ceiling inside the writer so
-    // escaped characters (e.g. `\u0001`) stop at `max` before allocating an expanded buffer.
-    if out.len().saturating_add(s.len()).saturating_add(2) > max {
-        return Err(ConnectorError::new(
+/// Writes one row of [`CellValue`]s as a compact JSON array ending with `\n` into `out`,
+/// stopping immediately if the encoded line would exceed `max` bytes.
+pub fn write_row(cells: &[CellValue], out: &mut Vec<u8>, max: usize) -> Result<(), ConnectorError> {
+    let mut writer = JsonRowWriter::begin(out, max).map_err(|_| {
+        ConnectorError::new(
             ConnectorErrorCode::RowTooLarge,
             "row exceeds the maximum byte limit",
-        ));
-    }
-    let mut writer = BoundedWrite {
-        out,
-        max,
-        overflowed: false,
-    };
-    if let Err(_err) = serde_json::to_writer(&mut writer, s) {
-        if writer.overflowed {
-            return Err(ConnectorError::new(
+        )
+    })?;
+    for cell in cells {
+        writer.begin_cell().map_err(|_| {
+            ConnectorError::new(
                 ConnectorErrorCode::RowTooLarge,
                 "row exceeds the maximum byte limit",
-            ));
-        }
-        return Err(ConnectorError::new(
-            ConnectorErrorCode::Internal,
-            "cannot encode cell",
-        ));
+            )
+        })?;
+        writer.write_cell(cell).map_err(|_| {
+            ConnectorError::new(
+                ConnectorErrorCode::RowTooLarge,
+                "row exceeds the maximum byte limit",
+            )
+        })?;
     }
+    writer.finish().map_err(|_| {
+        ConnectorError::new(
+            ConnectorErrorCode::RowTooLarge,
+            "row exceeds the maximum byte limit",
+        )
+    })?;
     Ok(())
 }
 
-fn write_cell(cell: &CellValue, out: &mut Vec<u8>, max: usize) -> Result<(), ConnectorError> {
-    match cell {
-        CellValue::Null => push_bytes(out, b"null", max),
-        CellValue::Boolean(true) => push_bytes(out, b"true", max),
-        CellValue::Boolean(false) => push_bytes(out, b"false", max),
-        CellValue::Int64(v) => {
-            let mut buf = [0u8; 32];
-            let mut cursor = &mut buf[..];
-            let _ = write!(cursor, "\"{v}\"");
-            let written = 32 - cursor.len();
-            push_bytes(out, &buf[..written], max)
-        }
-        CellValue::Uint64(v) => {
-            let mut buf = [0u8; 32];
-            let mut cursor = &mut buf[..];
-            let _ = write!(cursor, "\"{v}\"");
-            let written = 32 - cursor.len();
-            push_bytes(out, &buf[..written], max)
-        }
-        CellValue::Float64(v) => {
-            if v.is_nan() {
-                push_bytes(out, b"\"NaN\"", max)
-            } else if *v == f64::INFINITY {
-                push_bytes(out, b"\"Infinity\"", max)
-            } else if *v == f64::NEG_INFINITY {
-                push_bytes(out, b"\"-Infinity\"", max)
-            } else {
-                let normalized = if *v == 0.0 { 0.0 } else { *v };
-                let num = serde_json::Number::from_f64(normalized).ok_or_else(|| {
-                    ConnectorError::new(ConnectorErrorCode::Internal, "invalid float value")
-                })?;
-                let text = num.to_string();
-                push_bytes(out, text.as_bytes(), max)
-            }
-        }
-        CellValue::Decimal(s)
-        | CellValue::Text(s)
-        | CellValue::Date(s)
-        | CellValue::Time(s)
-        | CellValue::Timestamp(s)
-        | CellValue::TimestampTz(s)
-        | CellValue::JsonRaw(s) => write_json_str(s, out, max),
-        CellValue::Uuid(u) => {
-            let s = u.to_string();
-            write_json_str(&s, out, max)
-        }
-        CellValue::Json(v) => write_json_value(v, out, max),
-        CellValue::Bytes(bytes) => {
-            let encoded_len = bytes.len().div_ceil(3) * 4;
-            if out.len().saturating_add(encoded_len).saturating_add(2) > max {
-                return Err(ConnectorError::new(
-                    ConnectorErrorCode::RowTooLarge,
-                    "row exceeds the maximum byte limit",
-                ));
-            }
-            let encoded = BASE64_STANDARD.encode(bytes);
-            write_json_str(&encoded, out, max)
-        }
-        CellValue::Array(items) => {
-            push_bytes(out, b"[", max)?;
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    push_bytes(out, b",", max)?;
-                }
-                write_cell(item, out, max)?;
-            }
-            push_bytes(out, b"]", max)
-        }
+/// Validates that `line` is one compact JSON array of exactly `expected_cols` cells with nested
+/// array depth capped at [`MAX_JSON_ROW_DEPTH`] and no unexpected JSON objects, without building
+/// any value tree in memory.
+pub fn validate_json_row_line(line: &[u8], expected_cols: usize) -> Result<(), String> {
+    let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
+    // Validate raw JSON syntax without allocating a Value tree.
+    let raw: &serde_json::value::RawValue =
+        serde_json::from_slice(trimmed).map_err(|err| err.to_string())?;
+    let mut de = serde_json::Deserializer::from_str(raw.get());
+    RowShapeSeed { expected_cols }
+        .deserialize(&mut de)
+        .map_err(|err| err.to_string())?;
+    de.end().map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+struct RowShapeSeed {
+    expected_cols: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for RowShapeSeed {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(RowShapeVisitor {
+            expected_cols: self.expected_cols,
+        })
     }
 }
 
-fn write_json_value(v: &Value, out: &mut Vec<u8>, max: usize) -> Result<(), ConnectorError> {
-    let encoded = serde_json::to_vec(v)
-        .map_err(|_| ConnectorError::new(ConnectorErrorCode::Internal, "cannot encode json"))?;
-    push_bytes(out, &encoded, max)
+struct RowShapeVisitor {
+    expected_cols: usize,
 }
 
-/// Converts a single DuckDB formatted cell string into its typed [`CellValue`].
+impl<'de> Visitor<'de> for RowShapeVisitor {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON array of row cells")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        for _ in 0..self.expected_cols {
+            if seq.next_element_seed(CellShapeSeed { depth: 0 })?.is_none() {
+                return Err(de::Error::custom("row has fewer cells than columns"));
+            }
+        }
+        if seq.next_element_seed(RejectExtraCell)?.is_some() {
+            return Err(de::Error::custom("row has more cells than columns"));
+        }
+        Ok(())
+    }
+}
+
+struct RejectExtraCell;
+
+impl<'de> DeserializeSeed<'de> for RejectExtraCell {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, _deserializer: D) -> Result<(), D::Error> {
+        Err(de::Error::custom("row has more cells than columns"))
+    }
+}
+
+struct CellShapeSeed {
+    depth: u8,
+}
+
+impl<'de> DeserializeSeed<'de> for CellShapeSeed {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for CellShapeSeed {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a scalar or nested array cell")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_bool<E: de::Error>(self, _v: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _v: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _v: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _v: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, _v: &'de str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _v: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        if self.depth >= MAX_JSON_ROW_DEPTH {
+            return Err(de::Error::custom("nested array exceeds depth limit"));
+        }
+        while seq
+            .next_element_seed(CellShapeSeed {
+                depth: self.depth + 1,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+}
+
+/// Converts a single DuckDB preview cell string into its typed [`CellValue`].
 #[must_use]
 pub fn cell_from_duckdb_str(canonical_type: CanonicalType, text: String) -> CellValue {
     match canonical_type {
@@ -346,68 +687,83 @@ pub fn cell_from_duckdb_str(canonical_type: CanonicalType, text: String) -> Cell
         CanonicalType::TimestampTz => return CellValue::TimestampTz(text),
         CanonicalType::Json => return CellValue::JsonRaw(text),
         CanonicalType::Binary => BASE64_STANDARD.decode(&text).map(CellValue::Bytes).ok(),
-        CanonicalType::Array => parse_json_array_cell(text.as_bytes()).ok(),
+        CanonicalType::Array => parse_preview_array_cell(text.as_bytes()).ok(),
         _ => None,
     }
     .unwrap_or(CellValue::Text(text))
 }
 
-fn parse_json_array_cell(bytes: &[u8]) -> Result<CellValue, String> {
+fn parse_preview_array_cell(bytes: &[u8]) -> Result<CellValue, String> {
     let mut de = serde_json::Deserializer::from_slice(bytes);
-    let cell = CellSeed {
-        canonical_type: CanonicalType::Array,
-        text_typed: false,
-        depth: 0,
-    }
-    .deserialize(&mut de)
-    .map_err(|err| err.to_string())?;
+    let cell = PreviewArraySeed { depth: 0 }
+        .deserialize(&mut de)
+        .map_err(|err| err.to_string())?;
     de.end().map_err(|err| err.to_string())?;
     Ok(cell)
 }
 
-fn cell_from_duckdb_borrowed(canonical_type: CanonicalType, text: &str) -> CellValue {
-    match canonical_type {
-        CanonicalType::Boolean => {
-            if let Ok(v) = text.parse::<bool>() {
-                return CellValue::Boolean(v);
-            }
-        }
-        CanonicalType::Int64 => {
-            if let Ok(v) = text.parse::<i64>() {
-                return CellValue::Int64(v);
-            }
-        }
-        CanonicalType::Uint64 => {
-            if let Ok(v) = text.parse::<u64>() {
-                return CellValue::Uint64(v);
-            }
-        }
-        CanonicalType::Float64 => {
-            if let Ok(v) = text.parse::<f64>() {
-                return CellValue::Float64(v);
-            }
-        }
-        _ => {}
-    }
-    cell_from_duckdb_str(canonical_type, text.to_owned())
+struct PreviewArraySeed {
+    depth: u8,
 }
 
-/// Parses one NDJSON row line `[c0, c1, ...]` directly into `Vec<CellValue>`, stopping
-/// mid-parse without allocating further elements if a row has more cells than `columns`.
-pub fn parse_stream_row_line(
-    line: &[u8],
-    columns: &[QueryColumn],
-    text_typed: bool,
-) -> Result<Vec<CellValue>, String> {
-    let mut de = serde_json::Deserializer::from_slice(line);
-    let cells = RowSeed {
-        columns,
-        text_typed,
+impl<'de> DeserializeSeed<'de> for PreviewArraySeed {
+    type Value = CellValue;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
     }
-    .deserialize(&mut de)
-    .map_err(|err| err.to_string())?;
-    de.end().map_err(|err| err.to_string())?;
-    Ok(cells)
+}
+
+impl<'de> Visitor<'de> for PreviewArraySeed {
+    type Value = CellValue;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a preview JSON array cell")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(CellValue::Null)
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(CellValue::Boolean(v))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(CellValue::Int64(v))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(CellValue::Uint64(v))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(CellValue::Float64(v))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(CellValue::Text(v.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(CellValue::Text(v))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        if self.depth >= MAX_JSON_ROW_DEPTH {
+            return Err(de::Error::custom("nested array exceeds depth limit"));
+        }
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(PreviewArraySeed {
+            depth: self.depth + 1,
+        })? {
+            items.push(item);
+        }
+        Ok(CellValue::Array(items))
+    }
 }
 
 /// Maps a [`GuardError`] consistently across every SQL-capable connector.
@@ -426,179 +782,14 @@ pub fn map_guard_error(err: GuardError) -> ConnectorError {
         .with_hint(err.message_key)
 }
 
-struct RowSeed<'a> {
-    columns: &'a [QueryColumn],
-    text_typed: bool,
-}
-
-impl<'de> DeserializeSeed<'de> for RowSeed<'_> {
-    type Value = Vec<CellValue>;
-
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_seq(RowVisitor {
-            columns: self.columns,
-            text_typed: self.text_typed,
-        })
-    }
-}
-
-struct RowVisitor<'a> {
-    columns: &'a [QueryColumn],
-    text_typed: bool,
-}
-
-impl<'de> Visitor<'de> for RowVisitor<'_> {
-    type Value = Vec<CellValue>;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a JSON array of row cells")
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut cells = Vec::with_capacity(self.columns.len());
-        for col in self.columns {
-            let Some(cell) = seq.next_element_seed(CellSeed {
-                canonical_type: col.canonical_type,
-                text_typed: self.text_typed,
-                depth: 0,
-            })?
-            else {
-                return Err(de::Error::custom("row has fewer cells than columns"));
-            };
-            cells.push(cell);
-        }
-        // Fail immediately at the first extra element without parsing remaining array items.
-        if seq.next_element_seed(RejectExtraCell)?.is_some() {
-            return Err(de::Error::custom("row has more cells than columns"));
-        }
-        Ok(cells)
-    }
-}
-
-struct RejectExtraCell;
-
-impl<'de> DeserializeSeed<'de> for RejectExtraCell {
-    type Value = ();
-
-    fn deserialize<D: serde::Deserializer<'de>>(self, _deserializer: D) -> Result<(), D::Error> {
-        Err(de::Error::custom("row has more cells than columns"))
-    }
-}
-
-struct CellSeed {
-    canonical_type: CanonicalType,
-    text_typed: bool,
-    depth: u8,
-}
-
-impl<'de> DeserializeSeed<'de> for CellSeed {
-    type Value = CellValue;
-
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for CellSeed {
-    type Value = CellValue;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a query cell value")
-    }
-
-    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(CellValue::Null)
-    }
-
-    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
-        Ok(CellValue::Boolean(v))
-    }
-
-    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-        Ok(CellValue::Int64(v))
-    }
-
-    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-        if !self.text_typed
-            && let Ok(signed) = i64::try_from(v)
-        {
-            return Ok(CellValue::Int64(signed));
-        }
-        Ok(CellValue::Uint64(v))
-    }
-
-    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-        Ok(CellValue::Float64(v))
-    }
-
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-        if self.text_typed {
-            Ok(cell_from_duckdb_borrowed(self.canonical_type, v))
-        } else {
-            Ok(CellValue::Text(v.to_owned()))
-        }
-    }
-
-    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-        if self.text_typed {
-            Ok(cell_from_duckdb_str(self.canonical_type, v))
-        } else {
-            Ok(CellValue::Text(v))
-        }
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        if self.depth == 0 && self.canonical_type != CanonicalType::Array {
-            return Err(de::Error::custom(
-                "unexpected JSON array for non-array column",
-            ));
-        }
-        if self.depth >= 32 {
-            return Err(de::Error::custom("nested array exceeds depth limit"));
-        }
-        let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(CellSeed {
-            canonical_type: CanonicalType::Array,
-            text_typed: false,
-            depth: self.depth + 1,
-        })? {
-            items.push(item);
-        }
-        Ok(CellValue::Array(items))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let Some(key) = map.next_key::<&str>()? else {
-            return Err(de::Error::custom("empty cell object"));
-        };
-        if key != "b" {
-            return Err(de::Error::custom("unexpected cell object key"));
-        }
-        let encoded: &str = map.next_value()?;
-        let bytes = BASE64_STANDARD
-            .decode(encoded)
-            .map_err(|_| de::Error::custom("invalid base64 cell bytes"))?;
-        if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
-            return Err(de::Error::custom("unexpected extra key in cell object"));
-        }
-        Ok(CellValue::Bytes(bytes))
-    }
-}
-
-/// In-memory [`ResultSink`] backed by [`RowBudget`], used by tests and conformance checks.
+/// In-memory [`ResultSink`] backed by [`RowBudget`], storing only raw compact JSON lines without
+/// materializing cell trees.
 #[derive(Debug)]
 pub struct CollectSink {
     pub columns: Vec<QueryColumn>,
     pub columns_calls: usize,
-    pub rows: Vec<Vec<CellValue>>,
+    pub rows: Vec<Vec<u8>>,
     pub budget: RowBudget,
-    scratch: Vec<u8>,
 }
 
 impl CollectSink {
@@ -609,7 +800,6 @@ impl CollectSink {
             columns_calls: 0,
             rows: Vec::new(),
             budget: RowBudget::new(limits),
-            scratch: Vec::new(),
         }
     }
 
@@ -626,6 +816,20 @@ impl CollectSink {
     #[must_use]
     pub fn cut(&self) -> Option<CutReason> {
         self.budget.cut()
+    }
+
+    /// Parses row `index` from its stored JSON line into JSON values for test assertions.
+    #[must_use]
+    pub fn row_json_values(&self, index: usize) -> Vec<Value> {
+        serde_json::from_slice(&self.rows[index]).expect("collected row must be a JSON array")
+    }
+
+    /// Parses all stored JSON lines into JSON value rows for test assertions.
+    #[must_use]
+    pub fn all_json_rows(&self) -> Vec<Vec<Value>> {
+        (0..self.rows.len())
+            .map(|i| self.row_json_values(i))
+            .collect()
     }
 }
 
@@ -648,24 +852,25 @@ impl ResultSink for CollectSink {
         })
     }
 
-    fn row<'a>(&'a mut self, cells: Vec<CellValue>) -> BoxFuture<'a, Result<Flow, ConnectorError>> {
+    fn row_byte_cap(&self) -> usize {
+        self.budget.row_byte_cap()
+    }
+
+    fn row_json<'a>(
+        &'a mut self,
+        json_line: &'a [u8],
+    ) -> BoxFuture<'a, Result<Flow, ConnectorError>> {
         Box::pin(async move {
-            let max = usize::try_from(self.budget.limits().max_bytes).unwrap_or(usize::MAX);
-            // Only the first row failing the max-bytes check maps to RowTooLarge; later rows
-            // exceeding the total limit are governed by RowBudget::admit (Cut or ResultTooLarge).
-            let write_cap = if self.budget.rows() == 0 && self.budget.limits().max_rows > 0 {
-                max
-            } else {
-                MAX_LINE_BYTES
-            };
-            write_row(&cells, &mut self.scratch, write_cap)?;
-            let line_bytes = self.scratch.len() as u64;
-            let flow = self.budget.admit(line_bytes)?;
+            let flow = self.budget.admit(json_line.len() as u64)?;
             if flow == Flow::More {
-                self.rows.push(cells);
+                self.rows.push(json_line.to_vec());
             }
             Ok(flow)
         })
+    }
+
+    fn row_exceeded_cap<'a>(&'a mut self) -> BoxFuture<'a, Result<Flow, ConnectorError>> {
+        Box::pin(async move { self.budget.on_row_exceeded_cap() })
     }
 }
 
@@ -680,8 +885,11 @@ mod tests {
             max_bytes: 100,
             over: OverLimit::Cut,
         });
+        assert_eq!(budget.row_byte_cap(), 100);
         assert_eq!(budget.admit(10).unwrap(), Flow::More);
+        assert_eq!(budget.row_byte_cap(), 90);
         assert_eq!(budget.admit(10).unwrap(), Flow::More);
+        assert_eq!(budget.row_byte_cap(), 0);
         assert_eq!(budget.rows(), 2);
         assert_eq!(budget.cut(), None);
 
@@ -699,6 +907,9 @@ mod tests {
         });
         let err = budget.admit(11).unwrap_err();
         assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
+
+        let err2 = budget.on_row_exceeded_cap().unwrap_err();
+        assert_eq!(err2.code, ConnectorErrorCode::RowTooLarge);
     }
 
     #[test]
@@ -781,6 +992,7 @@ mod tests {
         let mut line = Vec::new();
         write_row(&cells, &mut line, usize::MAX).unwrap();
         assert!(line.ends_with(b"\n"));
+        validate_json_row_line(&line, cells.len()).unwrap();
         let text = std::str::from_utf8(&line[..line.len() - 1]).unwrap();
         assert_eq!(
             text,
@@ -808,5 +1020,25 @@ mod tests {
             "line buffer expanded to {} bytes instead of stopping at {MAX_LINE_BYTES}",
             line.capacity()
         );
+    }
+
+    #[test]
+    fn validate_json_row_line_checks_shape_depth_and_objects() {
+        validate_json_row_line(b"[1,\"a\",null,[true,0.5]]\n", 4).unwrap();
+        assert!(validate_json_row_line(b"[1,2]\n", 1).is_err());
+        assert!(validate_json_row_line(b"[1]\n", 2).is_err());
+        assert!(validate_json_row_line(b"[{\"x\":1}]\n", 1).is_err());
+        assert!(validate_json_row_line(b"[1] trailing\n", 1).is_err());
+
+        let mut deep = String::new();
+        for _ in 0..35 {
+            deep.push('[');
+        }
+        deep.push('1');
+        for _ in 0..35 {
+            deep.push(']');
+        }
+        deep.push('\n');
+        assert!(validate_json_row_line(deep.as_bytes(), 1).is_err());
     }
 }

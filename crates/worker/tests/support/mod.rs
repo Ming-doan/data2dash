@@ -160,19 +160,24 @@ fn collect_stream_reply(bytes: &[u8], is_sqlite: bool) -> Reply {
             if is_sqlite {
                 let row = vals
                     .into_iter()
-                    .map(|v| match v {
+                    .zip(header.columns.iter())
+                    .map(|(v, col)| match v {
                         Value::Null => SqliteCell::Null,
                         Value::Number(n) => n
                             .as_i64()
                             .map(SqliteCell::Int64)
                             .unwrap_or_else(|| SqliteCell::Float64(n.as_f64().unwrap())),
-                        Value::String(s) => SqliteCell::Text(s),
-                        Value::Object(mut obj) => {
-                            let b64 = obj.remove("b").unwrap();
-                            SqliteCell::Bytes(
-                                BASE64_STANDARD.decode(b64.as_str().unwrap()).unwrap(),
-                            )
-                        }
+                        Value::String(s) => match col.canonical_type {
+                            data2dash_protocol::sources::CanonicalType::Int64 => s
+                                .parse::<i64>()
+                                .map(SqliteCell::Int64)
+                                .unwrap_or(SqliteCell::Text(s)),
+                            data2dash_protocol::sources::CanonicalType::Binary => BASE64_STANDARD
+                                .decode(&s)
+                                .map(SqliteCell::Bytes)
+                                .unwrap_or(SqliteCell::Text(s)),
+                            _ => SqliteCell::Text(s),
+                        },
                         other => panic!("unexpected sqlite stream value: {other:?}"),
                     })
                     .collect();

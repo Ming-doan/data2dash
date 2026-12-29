@@ -1,10 +1,13 @@
 use data2dash_protocol::sources::CanonicalType;
 use mysql_async::{
-    Column, Value,
+    Column, Row, Value,
     consts::{ColumnFlags, ColumnType},
 };
 
-use crate::connectors::{CellValue, ConnectorError, QueryColumn, QueryParam, ResultColumn};
+use crate::connectors::{
+    CellValue, ConnectorError, JsonRowWriter, QueryColumn, QueryParam, ResultColumn,
+    RowBudgetExceeded,
+};
 
 const BINARY_CHARSET_ID: u16 = 63;
 
@@ -219,6 +222,15 @@ fn decode_utf8(bytes: Vec<u8>) -> Result<String, ConnectorError> {
     })
 }
 
+fn decode_utf8_ref(bytes: &[u8]) -> Result<&str, ConnectorError> {
+    std::str::from_utf8(bytes).map_err(|_| {
+        ConnectorError::new(
+            data2dash_protocol::sources::ConnectorErrorCode::Internal,
+            "received non-UTF-8 text value from server",
+        )
+    })
+}
+
 fn bit_bytes_to_u64(bytes: &[u8]) -> Option<u64> {
     if bytes.is_empty() || bytes.len() > 8 {
         return None;
@@ -307,6 +319,187 @@ fn format_decimal_float(value: f64) -> String {
     } else {
         value.to_string()
     }
+}
+
+pub fn decode_mysql_row_to_json(
+    row: &Row,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<Result<(), RowBudgetExceeded>, ConnectorError> {
+    let mut writer = match JsonRowWriter::begin(buf, max_bytes) {
+        Ok(w) => w,
+        Err(exceeded) => return Ok(Err(exceeded)),
+    };
+    let cols = row.columns_ref();
+    for (idx, col) in cols.iter().enumerate() {
+        if writer.begin_cell().is_err() {
+            return Ok(Err(RowBudgetExceeded));
+        }
+        let val = row.as_ref(idx).unwrap_or(&Value::NULL);
+        match write_mysql_value_to_json(col, val, &mut writer)? {
+            Ok(()) => {}
+            Err(exceeded) => return Ok(Err(exceeded)),
+        }
+    }
+    match writer.finish() {
+        Ok(_) => Ok(Ok(())),
+        Err(exceeded) => Ok(Err(exceeded)),
+    }
+}
+
+fn write_mysql_value_to_json(
+    col: &Column,
+    value: &Value,
+    writer: &mut JsonRowWriter<'_>,
+) -> Result<Result<(), RowBudgetExceeded>, ConnectorError> {
+    if matches!(value, Value::NULL) {
+        return Ok(writer.write_null());
+    }
+    let canonical = result_column_canonical_type(col);
+    match canonical {
+        CanonicalType::Uint64 => {
+            if col.column_type() == ColumnType::MYSQL_TYPE_BIT {
+                return match value {
+                    Value::Bytes(bytes) => match bit_bytes_to_u64(bytes) {
+                        Some(v) => Ok(writer.write_u64(v)),
+                        None => Ok(writer.write_base64(bytes)),
+                    },
+                    Value::UInt(u) => Ok(writer.write_u64(*u)),
+                    Value::Int(i) => Ok(writer.write_u64(*i as u64)),
+                    other => write_mysql_fallback(other, writer),
+                };
+            }
+            match value {
+                Value::UInt(u) => Ok(writer.write_u64(*u)),
+                Value::Int(i) => Ok(writer.write_u64(*i as u64)),
+                Value::Bytes(bytes) => {
+                    let s = decode_utf8_ref(bytes)?;
+                    let parsed = s.trim().parse::<u64>().map_err(|_| {
+                        ConnectorError::new(
+                            data2dash_protocol::sources::ConnectorErrorCode::Internal,
+                            "invalid unsigned integer value from server",
+                        )
+                    })?;
+                    Ok(writer.write_u64(parsed))
+                }
+                other => write_mysql_fallback(other, writer),
+            }
+        }
+        CanonicalType::Int64 => match value {
+            Value::Int(i) => Ok(writer.write_i64(*i)),
+            Value::UInt(u) => match i64::try_from(*u) {
+                Ok(i) => Ok(writer.write_i64(i)),
+                Err(_) => Ok(writer.write_u64(*u)),
+            },
+            Value::Bytes(bytes) => {
+                let s = decode_utf8_ref(bytes)?;
+                let parsed = s.trim().parse::<i64>().map_err(|_| {
+                    ConnectorError::new(
+                        data2dash_protocol::sources::ConnectorErrorCode::Internal,
+                        "invalid integer value from server",
+                    )
+                })?;
+                Ok(writer.write_i64(parsed))
+            }
+            other => write_mysql_fallback(other, writer),
+        },
+        CanonicalType::Float64 => match value {
+            Value::Float(f) => Ok(writer.write_f64(widen_float(*f))),
+            Value::Double(d) => Ok(writer.write_f64(*d)),
+            Value::Int(i) => Ok(writer.write_f64(*i as f64)),
+            Value::UInt(u) => Ok(writer.write_f64(*u as f64)),
+            Value::Bytes(bytes) => {
+                let s = decode_utf8_ref(bytes)?;
+                let parsed = s.trim().parse::<f64>().map_err(|_| {
+                    ConnectorError::new(
+                        data2dash_protocol::sources::ConnectorErrorCode::Internal,
+                        "invalid float value from server",
+                    )
+                })?;
+                Ok(writer.write_f64(parsed))
+            }
+            other => write_mysql_fallback(other, writer),
+        },
+        CanonicalType::Decimal => match value {
+            Value::Bytes(bytes) => Ok(writer.write_str(decode_utf8_ref(bytes)?)),
+            Value::Int(i) => Ok(writer.write_i64(*i)),
+            Value::UInt(u) => Ok(writer.write_u64(*u)),
+            Value::Float(f) => Ok(writer.write_str(&format_decimal_float(widen_float(*f)))),
+            Value::Double(d) => Ok(writer.write_str(&format_decimal_float(*d))),
+            other => write_mysql_fallback(other, writer),
+        },
+        CanonicalType::Date => match value {
+            Value::Date(y, m, d, _, _, _, _) => Ok(writer.write_str(&format_date(*y, *m, *d))),
+            Value::Bytes(bytes) => Ok(writer.write_str(decode_utf8_ref(bytes)?)),
+            other => write_mysql_fallback(other, writer),
+        },
+        CanonicalType::Time => match value {
+            Value::Time(neg, days, hours, mins, secs, micros) => {
+                Ok(writer.write_str(&format_time(*neg, *days, *hours, *mins, *secs, *micros)))
+            }
+            Value::Bytes(bytes) => {
+                Ok(writer.write_str(&trim_trailing_fraction(decode_utf8_ref(bytes)?)))
+            }
+            other => write_mysql_fallback(other, writer),
+        },
+        CanonicalType::Timestamp => match value {
+            Value::Date(y, m, d, h, min, s, micros) => {
+                Ok(writer.write_str(&format_datetime(*y, *m, *d, *h, *min, *s, *micros)))
+            }
+            Value::Bytes(bytes) => {
+                Ok(writer.write_str(&normalize_datetime_text(decode_utf8_ref(bytes)?, "")))
+            }
+            other => write_mysql_fallback(other, writer),
+        },
+        CanonicalType::TimestampTz => match value {
+            Value::Date(y, m, d, h, min, s, micros) => {
+                let mut formatted = format_datetime(*y, *m, *d, *h, *min, *s, *micros);
+                formatted.push('Z');
+                Ok(writer.write_str(&formatted))
+            }
+            Value::Bytes(bytes) => {
+                Ok(writer.write_str(&normalize_datetime_text(decode_utf8_ref(bytes)?, "Z")))
+            }
+            other => write_mysql_fallback(other, writer),
+        },
+        CanonicalType::Json => match value {
+            Value::Bytes(bytes) => Ok(writer.write_str(decode_utf8_ref(bytes)?)),
+            other => write_mysql_fallback(other, writer),
+        },
+        CanonicalType::Binary => match value {
+            Value::Bytes(bytes) => Ok(writer.write_base64(bytes)),
+            other => write_mysql_fallback(other, writer),
+        },
+        CanonicalType::Text
+        | CanonicalType::Uuid
+        | CanonicalType::Boolean
+        | CanonicalType::Array
+        | CanonicalType::Unknown => write_mysql_fallback(value, writer),
+    }
+}
+
+fn write_mysql_fallback(
+    value: &Value,
+    writer: &mut JsonRowWriter<'_>,
+) -> Result<Result<(), RowBudgetExceeded>, ConnectorError> {
+    Ok(match value {
+        Value::NULL => writer.write_null(),
+        Value::Bytes(bytes) => match std::str::from_utf8(bytes) {
+            Ok(s) => writer.write_str(s),
+            Err(_) => writer.write_base64(bytes),
+        },
+        Value::Int(i) => writer.write_i64(*i),
+        Value::UInt(u) => writer.write_u64(*u),
+        Value::Float(f) => writer.write_f64(widen_float(*f)),
+        Value::Double(d) => writer.write_f64(*d),
+        Value::Date(y, m, d, 0, 0, 0, 0) => writer.write_str(&format_date(*y, *m, *d)),
+        Value::Date(y, m, d, h, min, s, micros) => {
+            writer.write_str(&format_datetime(*y, *m, *d, *h, *min, *s, *micros))
+        }
+        Value::Time(neg, days, hours, mins, secs, micros) => {
+            writer.write_str(&format_time(*neg, *days, *hours, *mins, *secs, *micros))
+        }
+    })
 }
 
 pub fn cell_from_mysql(col: &Column, value: Value) -> Result<CellValue, ConnectorError> {

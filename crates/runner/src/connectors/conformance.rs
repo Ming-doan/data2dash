@@ -23,7 +23,7 @@ use uuid::Uuid;
 use super::{
     CollectSink, Connector, ConnectorContext, ConnectorError, CutReason, DEFAULT_QUERY_TIMEOUT,
     DiscoverSink, MAX_PREVIEW_OFFSET, MAX_PREVIEW_PAGE_SIZE, OverLimit, PageCursor, PreviewRequest,
-    QueryParam, QueryRequest, ResultLimits, SecretMap, TableRef, check_fields, write_row,
+    QueryParam, QueryRequest, ResultLimits, SecretMap, TableRef, check_fields,
 };
 use crate::projects::ProjectDir;
 
@@ -484,11 +484,9 @@ async fn query_fails_over_the_limit_when_asked(
         .expect_err("OverLimit::Fail must fail on excess rows");
     assert_eq!(err.code, ConnectorErrorCode::ResultTooLarge);
 
-    let mut line = Vec::new();
-    write_row(&full.rows[0], &mut line, usize::MAX).unwrap();
     let mut byte_sink = CollectSink::new(ResultLimits {
         max_rows: u64::MAX,
-        max_bytes: line.len() as u64,
+        max_bytes: full.rows[0].len() as u64,
         over: OverLimit::Fail,
     });
     let err = connector

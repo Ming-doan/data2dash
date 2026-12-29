@@ -929,7 +929,7 @@ async fn discovers_healthy_tables_and_fts5_while_skipping_broken_objects_and_rtr
         .await
         .unwrap();
     assert_eq!(q_sink.row_count(), 1);
-    assert_eq!(q_sink.rows[0][0], CellValue::Text("Manual".to_owned()));
+    assert_eq!(q_sink.row_json_values(0)[0], json!("Manual"));
 }
 
 #[tokio::test]
@@ -1400,11 +1400,11 @@ async fn real_values_round_trip_bit_exact_through_stream() {
         .unwrap();
 
     assert_eq!(sink.rows.len(), expected.len());
-    for (idx, (row, orig)) in sink.rows.iter().zip(expected.iter()).enumerate() {
-        let got = match row[0] {
-            CellValue::Float64(v) => v,
-            ref other => panic!("row {idx}: expected Float64, got {other:?}"),
-        };
+    for (idx, orig) in expected.iter().enumerate() {
+        let row = sink.row_json_values(idx);
+        let got = row[0]
+            .as_f64()
+            .unwrap_or_else(|| panic!("row {idx}: expected float JSON number, got {:?}", row[0]));
         assert_eq!(
             got.to_bits(),
             orig.to_bits(),

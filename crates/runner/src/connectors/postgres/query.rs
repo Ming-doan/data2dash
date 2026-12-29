@@ -18,14 +18,14 @@ use super::{
         map_prepare_error_shifted,
     },
     types::{
-        BoundParam, canonical_type_for, decode_row_cells, is_directly_decodable,
-        numeric_precision_scale,
+        BoundParam, canonical_type_for, decode_row_cells, decode_row_to_json,
+        is_directly_decodable, numeric_precision_scale,
     },
 };
 use crate::connectors::{
-    ConnectorContext, ConnectorError, DEFAULT_QUERY_MAX_BYTES, Flow, MAX_PREVIEW_OFFSET,
-    PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryRequest, ResultColumn, ResultSink,
-    SortDirection, map_guard_error, write_row,
+    ConnectorContext, ConnectorError, DEFAULT_QUERY_MAX_BYTES, Flow, MAX_PREVIEW_OFFSET, OverLimit,
+    PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryRequest, ResultColumn, ResultLimits,
+    ResultSink, RowBudget, SortDirection, map_guard_error,
 };
 
 const PORTAL_BATCH_SIZE: usize = 64;
@@ -326,11 +326,12 @@ pub async fn preview_page(
             .await
             .map_err(|err| map_execute_error_with_guard(&err, &page_sql, &rejected))?;
 
-        let max_bytes = usize::try_from(DEFAULT_QUERY_MAX_BYTES).unwrap_or(usize::MAX);
+        let mut budget = RowBudget::new(ResultLimits {
+            max_rows: u64::from(page_size),
+            max_bytes: DEFAULT_QUERY_MAX_BYTES,
+            over: OverLimit::Cut,
+        });
         let mut rows = Vec::with_capacity(page_size as usize);
-        let mut has_more_rows = false;
-        let mut stopped_by_bytes = false;
-        let mut total_bytes = 0usize;
         let mut row_line_buf = Vec::new();
         // Start with 1 row to probe width, then batch up to 16 for normal narrow rows so 100-row
         // giant previews never pull 100 x 4 MB rows into memory before stopping on bytes.
@@ -351,27 +352,27 @@ pub async fn preview_page(
                 .map_err(|err| map_execute_error_with_guard(&err, &page_sql, &rejected))?
             {
                 fetched += 1;
-                if rows.len() >= page_size as usize {
-                    has_more_rows = true;
+                let cap = budget.row_byte_cap();
+                if cap == 0 {
+                    let _ = budget.on_row_exceeded_cap()?;
                     break 'preview;
                 }
-                let cells = decode_row_cells(&row)?;
-                if write_row(&cells, &mut row_line_buf, max_bytes).is_err()
-                    || total_bytes.saturating_add(row_line_buf.len()) > max_bytes
-                {
-                    if rows.is_empty() {
-                        drop(portal);
-                        return Err(ConnectorError::invalid_config(
-                            "preview row exceeds maximum allowed byte size",
-                        ));
+                match decode_row_to_json(&row, &mut row_line_buf, cap)? {
+                    Err(_) => {
+                        if budget.on_row_exceeded_cap()? == Flow::Stop {
+                            break 'preview;
+                        }
                     }
-                    stopped_by_bytes = true;
-                    break 'preview;
-                }
-                total_bytes = total_bytes.saturating_add(row_line_buf.len());
-                rows.push(cells);
-                if batch_size == 1 && row_line_buf.len() < 64 * 1024 {
-                    batch_size = 16;
+                    Ok(()) => {
+                        if budget.admit(row_line_buf.len() as u64)? == Flow::Stop {
+                            break 'preview;
+                        }
+                        let cells = decode_row_cells(&row)?;
+                        rows.push(cells);
+                        if batch_size == 1 && row_line_buf.len() < 64 * 1024 {
+                            batch_size = 16;
+                        }
+                    }
                 }
             }
 
@@ -382,8 +383,7 @@ pub async fn preview_page(
         drop(portal);
 
         let next_offset = offset + rows.len() as u64;
-        let next_cursor = ((has_more_rows || stopped_by_bytes)
-            && next_offset <= MAX_PREVIEW_OFFSET)
+        let next_cursor = (budget.cut().is_some() && next_offset <= MAX_PREVIEW_OFFSET)
             .then_some(PageCursor::Offset(next_offset));
 
         tx.rollback().await.map_err(|err| map_driver_error(&err))?;
@@ -476,6 +476,7 @@ pub async fn run_query(
         sink.columns(result_columns).await?;
 
         let mut stopped = false;
+        let mut row_buf = Vec::new();
         'stream: loop {
             let stream = db_tx
                 .query_portal_raw(&portal, PORTAL_BATCH_SIZE as i32)
@@ -490,8 +491,16 @@ pub async fn run_query(
                 map_execute_error_with_guard_shifted(&err, &checked_sql, shift, &rejected)
             })? {
                 fetched += 1;
-                let cells = decode_row_cells(&row)?;
-                if sink.row(cells).await? == Flow::Stop {
+                let cap = sink.row_byte_cap();
+                let flow = if cap == 0 {
+                    sink.row_exceeded_cap().await?
+                } else {
+                    match decode_row_to_json(&row, &mut row_buf, cap)? {
+                        Ok(()) => sink.row_json(&row_buf).await?,
+                        Err(_) => sink.row_exceeded_cap().await?,
+                    }
+                };
+                if flow == Flow::Stop {
                     stopped = true;
                     break 'stream;
                 }

@@ -12,9 +12,9 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 
 use super::{
-    CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow, MAX_PREVIEW_OFFSET,
-    PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam, QueryRequest, ResultColumn,
-    ResultSink,
+    CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow, JsonRowWriter,
+    MAX_PREVIEW_OFFSET, PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam,
+    QueryRequest, ResultColumn, ResultSink,
 };
 
 /// In-memory connector used exclusively for tests and the shared conformance suite.
@@ -599,12 +599,29 @@ impl Connector for MemoryConnector {
                 Some(QueryParam::Date(d)) => d.to_string(),
                 _ => "default".to_owned(),
             };
+            let mut row_buf = Vec::new();
             for i in 0..10 {
-                let row = vec![
-                    CellValue::Int64((i + 1) as i64),
-                    CellValue::Text(param_text.clone()),
-                ];
-                if sink.row(row).await? == Flow::Stop {
+                let cap = sink.row_byte_cap();
+                if cap == 0 {
+                    if sink.row_exceeded_cap().await? == Flow::Stop {
+                        break;
+                    }
+                    continue;
+                }
+                let encoded = (|| {
+                    let mut w = JsonRowWriter::begin(&mut row_buf, cap)?;
+                    w.begin_cell()?;
+                    w.write_i64((i + 1) as i64)?;
+                    w.begin_cell()?;
+                    w.write_str(&param_text)?;
+                    w.finish()?;
+                    Ok::<(), super::RowBudgetExceeded>(())
+                })();
+                let flow = match encoded {
+                    Ok(()) => sink.row_json(&row_buf).await?,
+                    Err(_) => sink.row_exceeded_cap().await?,
+                };
+                if flow == Flow::Stop {
                     break;
                 }
             }

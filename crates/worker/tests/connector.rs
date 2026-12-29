@@ -401,7 +401,7 @@ async fn duckdb_types_follow_exact_json_table() {
         ],
         "every column must keep its real name when another column is cast"
     );
-    let json_cells: Vec<Value> = sink.rows[0].iter().map(|c| c.to_wire_json()).collect();
+    let json_cells = sink.row_json_values(0);
     assert_eq!(json_cells[0], json!("2026-01-31T06:05:00Z"), "TIMESTAMPTZ");
     assert_eq!(json_cells[1], json!("infinity"), "infinity DATE");
     assert_eq!(json_cells[2], json!("-infinity"), "-infinity DATE");
@@ -545,7 +545,7 @@ async fn parquet_preview_and_query_use_one_exact_type_path() {
     .await
     .unwrap();
     assert_eq!(sink.rows.len(), 1);
-    let query_json: Vec<Value> = sink.rows[0].iter().map(|c| c.to_wire_json()).collect();
+    let query_json = sink.row_json_values(0);
 
     let page = pq
         .preview_page(
@@ -640,7 +640,7 @@ async fn duckdb_nested_rare_types_structs_maps_lists_unions_and_enums() {
     .unwrap();
 
     assert_eq!(sink.rows.len(), 1);
-    let cells: Vec<Value> = sink.rows[0].iter().map(|c| c.to_wire_json()).collect();
+    let cells = sink.row_json_values(0);
     assert_eq!(cells[0], json!(["1 day", null]));
     assert_eq!(
         sink.columns[0].canonical_type,
@@ -728,4 +728,78 @@ async fn duckdb_nested_rare_types_structs_maps_lists_unions_and_enums() {
         ConnectorErrorCode::Unsupported,
         "{preview_err:?}"
     );
+}
+
+fn read_vm_hwm_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn duckdb_large_lists_structs_maps_nulls_and_empty_texts_stay_bounded() {
+    let runner = Runner::new();
+    let project_id = Uuid::now_v7();
+    let file = runner.imported(project_id, "orders.csv", ORDERS).await;
+    let project = runner.dir(project_id);
+    let config = json!({ "file_id": file });
+    let secrets = SecretMap::empty();
+    let csv = runner.connector("csv");
+    let ctx = context(&config, &secrets, &project);
+
+    // Long keys of structs: a 4 KiB key repeated across 3,000 struct items (~12.3 MiB of keys)
+    // while keeping the SQL query itself well below sqlguard's 64 KiB cap.
+    let long_key = "k".repeat(4096);
+    let long_struct_sql = format!("SELECT list({{'{long_key}': 1}}) FROM range(3000)");
+
+    // Review 2 Cases 2 & 4 plus own cases: many empty texts, many NULLs, long struct keys, huge map.
+    let cases: &[(&str, &str)] = &[
+        ("list_singleton_5m", "SELECT list([1]) FROM range(5000000)"),
+        ("list_char_7m", "SELECT list('a') FROM range(7000000)"),
+        ("many_empty_texts", "SELECT list('') FROM range(5000000)"),
+        ("many_nulls", "SELECT list(NULL::INT) FROM range(5000000)"),
+        ("long_struct_keys", &long_struct_sql),
+        (
+            "huge_map",
+            "SELECT map(list(range), list(repeat('a', 10))) FROM range(1500000)",
+        ),
+    ];
+
+    for (label, sql) in cases {
+        let start_kib = read_vm_hwm_kib();
+        let mut sink = CollectSink::new(ResultLimits::default());
+        let err = csv
+            .query(
+                &ctx,
+                &QueryRequest {
+                    sql: (*sql).to_owned(),
+                    params: Vec::new(),
+                    timeout: DEFAULT_QUERY_TIMEOUT,
+                },
+                &mut sink,
+            )
+            .await
+            .expect_err(&format!("{label} must fail with RowTooLarge"));
+        let delta_kib = read_vm_hwm_kib().saturating_sub(start_kib);
+        eprintln!(
+            "duckdb_mem[{label}]: delta={:.1}MiB err={:?}",
+            delta_kib as f64 / 1024.0,
+            err.code
+        );
+        assert_eq!(
+            err.code,
+            ConnectorErrorCode::RowTooLarge,
+            "{label}: {err:?}"
+        );
+        assert!(
+            delta_kib < 100 * 1024,
+            "{label}: runner delta exceeded 100 MiB: {delta_kib} KiB"
+        );
+    }
 }

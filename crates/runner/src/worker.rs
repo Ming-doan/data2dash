@@ -389,8 +389,14 @@ pub trait StreamHandler: Send {
         columns: Vec<ColumnInfo>,
     ) -> BoxFuture<'a, Result<(), ConnectorError>>;
 
+    fn row_byte_cap(&self) -> usize {
+        MAX_STREAM_LINE_BYTES
+    }
+
     fn on_row_line<'a>(&'a mut self, line: &'a [u8])
     -> BoxFuture<'a, Result<Flow, ConnectorError>>;
+
+    fn on_row_exceeded_cap<'a>(&'a mut self) -> BoxFuture<'a, Result<Flow, ConnectorError>>;
 }
 
 #[derive(Debug)]
@@ -574,29 +580,11 @@ impl<'de> Deserialize<'de> for FirstStreamLine {
     }
 }
 
-async fn read_next_stream_line(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    buf: &mut Vec<u8>,
-) -> Result<Option<()>, StreamFailure> {
-    let avail = reader
-        .fill_buf()
-        .await
-        .map_err(|err| StreamFailure::Worker(WorkerError::Failed(err.to_string())))?;
-    if avail.is_empty() {
-        return Ok(None);
-    }
-    let limit = if avail[0] == b'[' {
-        MAX_STREAM_LINE_BYTES
-    } else {
-        MAX_STREAM_CONTROL_LINE_BYTES
-    };
-    read_line_bounded(reader, buf, limit).await
-}
-
 async fn read_line_bounded(
     reader: &mut (impl AsyncBufRead + Unpin),
     buf: &mut Vec<u8>,
     max_bytes: usize,
+    include_newline: bool,
 ) -> Result<Option<()>, StreamFailure> {
     buf.clear();
     loop {
@@ -613,10 +601,15 @@ async fn read_line_bounded(
             )));
         }
         if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-            if buf.len().saturating_add(pos).saturating_add(1) > max_bytes {
+            let line_total = buf.len().saturating_add(pos).saturating_add(1);
+            if line_total > max_bytes {
                 return Err(StreamFailure::RowTooLarge);
             }
-            buf.extend_from_slice(&avail[..pos]);
+            if include_newline {
+                buf.extend_from_slice(&avail[..=pos]);
+            } else {
+                buf.extend_from_slice(&avail[..pos]);
+            }
             reader.consume(pos + 1);
             return Ok(Some(()));
         }
@@ -667,7 +660,8 @@ async fn drive_stream(
     handler: &mut dyn StreamHandler,
 ) -> Result<StreamOutcome, StreamFailure> {
     let mut line_buf = Vec::new();
-    let Some(()) = read_line_bounded(reader, &mut line_buf, MAX_STREAM_CONTROL_LINE_BYTES).await?
+    let Some(()) =
+        read_line_bounded(reader, &mut line_buf, MAX_STREAM_CONTROL_LINE_BYTES, false).await?
     else {
         return Err(StreamFailure::Worker(WorkerError::Failed(
             "worker stream produced no output".to_owned(),
@@ -701,14 +695,47 @@ async fn drive_stream(
         }
     }
 
-    while let Some(()) = read_next_stream_line(reader, &mut line_buf).await? {
-        if line_buf.starts_with(b"[") {
-            match handler.on_row_line(&line_buf).await {
-                Ok(Flow::More) => {}
-                Ok(Flow::Stop) => return Ok(StreamOutcome::StoppedEarly),
-                Err(err) => return Err(StreamFailure::Sink(err)),
+    loop {
+        let first_byte = {
+            let avail = reader
+                .fill_buf()
+                .await
+                .map_err(|err| StreamFailure::Worker(WorkerError::Failed(err.to_string())))?;
+            if avail.is_empty() {
+                break;
             }
-        } else if line_buf.starts_with(b"{") {
+            avail[0]
+        };
+
+        if first_byte == b'[' {
+            let cap = handler.row_byte_cap().min(MAX_STREAM_LINE_BYTES);
+            if cap == 0 {
+                match handler.on_row_exceeded_cap().await {
+                    Ok(Flow::Stop) | Ok(Flow::More) => return Ok(StreamOutcome::StoppedEarly),
+                    Err(err) => return Err(StreamFailure::Sink(err)),
+                }
+            }
+            match read_line_bounded(reader, &mut line_buf, cap, true).await {
+                Ok(Some(())) => match handler.on_row_line(&line_buf).await {
+                    Ok(Flow::More) => {}
+                    Ok(Flow::Stop) => return Ok(StreamOutcome::StoppedEarly),
+                    Err(err) => return Err(StreamFailure::Sink(err)),
+                },
+                Ok(None) => break,
+                Err(StreamFailure::RowTooLarge) => match handler.on_row_exceeded_cap().await {
+                    Ok(Flow::Stop) => return Ok(StreamOutcome::StoppedEarly),
+                    Ok(Flow::More) => return Err(StreamFailure::RowTooLarge),
+                    Err(err) => return Err(StreamFailure::Sink(err)),
+                },
+                Err(err) => return Err(err),
+            }
+        } else if first_byte == b'{' {
+            let Some(()) =
+                read_line_bounded(reader, &mut line_buf, MAX_STREAM_CONTROL_LINE_BYTES, false)
+                    .await?
+            else {
+                break;
+            };
             let end: StreamEnd = serde_json::from_slice(&line_buf).map_err(|_| {
                 StreamFailure::Worker(WorkerError::Failed(
                     "invalid worker stream end marker".to_owned(),
@@ -776,7 +803,7 @@ mod tests {
 
     use super::*;
     use crate::connectors::{
-        CollectSink, QueryColumn, ResultLimits, ResultSink, parse_stream_row_line,
+        CollectSink, QueryColumn, ResultLimits, ResultSink, validate_json_row_line,
     };
 
     struct TestHandler {
@@ -805,19 +832,27 @@ mod tests {
             })
         }
 
+        fn row_byte_cap(&self) -> usize {
+            self.sink.row_byte_cap()
+        }
+
         fn on_row_line<'a>(
             &'a mut self,
             line: &'a [u8],
         ) -> BoxFuture<'a, Result<Flow, ConnectorError>> {
             Box::pin(async move {
-                let cells = parse_stream_row_line(line, &self.columns, false).map_err(|msg| {
+                validate_json_row_line(line, self.columns.len()).map_err(|msg| {
                     ConnectorError::new(
                         data2dash_protocol::sources::ConnectorErrorCode::Internal,
                         msg,
                     )
                 })?;
-                self.sink.row(cells).await
+                self.sink.row_json(line).await
             })
+        }
+
+        fn on_row_exceeded_cap<'a>(&'a mut self) -> BoxFuture<'a, Result<Flow, ConnectorError>> {
+            Box::pin(async move { self.sink.row_exceeded_cap().await })
         }
     }
 
@@ -937,7 +972,17 @@ mod tests {
         let err = drive_stream(&mut reader, &mut h).await.unwrap_err();
         drop(reader);
         let _ = feed.await;
-        assert!(matches!(err, StreamFailure::RowTooLarge), "got {err:?}");
+        assert!(
+            matches!(
+                err,
+                StreamFailure::RowTooLarge
+                    | StreamFailure::Sink(ConnectorError {
+                        code: data2dash_protocol::sources::ConnectorErrorCode::RowTooLarge,
+                        ..
+                    })
+            ),
+            "got {err:?}"
+        );
     }
 
     #[tokio::test]
@@ -1004,11 +1049,7 @@ mod tests {
         assert!(matches!(err, StreamFailure::Worker(WorkerError::Failed(_))));
 
         if let Some(pid_text) = grandchild_pid {
-            let stat = PathBuf::from("/proc").join(pid_text.trim()).join("stat");
-            assert!(
-                fs::read_to_string(&stat).is_err(),
-                "grandchild process {pid_text} must be gone"
-            );
+            assert_process_gone(pid_text.trim());
         }
         let child_stat = PathBuf::from("/proc")
             .join(child_pid.to_string())
@@ -1017,6 +1058,27 @@ mod tests {
             fs::read_to_string(&child_stat).is_err(),
             "child {child_pid} must be reaped"
         );
+    }
+
+    fn assert_process_gone(pid: &str) {
+        let stat = PathBuf::from("/proc").join(pid).join("stat");
+        let started = std::time::Instant::now();
+        loop {
+            match fs::read_to_string(&stat) {
+                Ok(line)
+                    if !line
+                        .rsplit_once(") ")
+                        .is_some_and(|(_, s)| s.starts_with('Z')) =>
+                {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(1),
+                        "grandchild process {pid} must be gone"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => return,
+            }
+        }
     }
 
     #[tokio::test]
@@ -1069,11 +1131,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, StreamFailure::Worker(WorkerError::Timeout)));
         if let Some(pid_text) = grandchild_pid {
-            let stat = PathBuf::from("/proc").join(pid_text.trim()).join("stat");
-            assert!(
-                fs::read_to_string(&stat).is_err(),
-                "grandchild process {pid_text} must be gone"
-            );
+            assert_process_gone(pid_text.trim());
         }
         let child_stat = PathBuf::from("/proc")
             .join(child_pid.to_string())
@@ -1167,5 +1225,109 @@ mod tests {
             let _ = writer.write_all(b"0]}\n").await;
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn hostile_worker_one_array_cell_31_mib_of_nested_singletons_stays_bounded() {
+        let start_kib = read_vm_hwm_kib();
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let feed = tokio::spawn(async move {
+            let header = b"{\"columns\":[{\"name\":\"a\",\"data_type\":\"LIST\",\"canonical_type\":\"array\"}]}\n";
+            if writer.write_all(header).await.is_err() {
+                return;
+            }
+            if writer.write_all(b"[[").await.is_err() {
+                return;
+            }
+            let chunk = "[1],".repeat(4096);
+            let mut written = 2usize;
+            while written + chunk.len() + 6 < 31 * 1024 * 1024 {
+                if writer.write_all(chunk.as_bytes()).await.is_err() {
+                    return;
+                }
+                written += chunk.len();
+            }
+            let _ = writer.write_all(b"[1]]]\n{\"end\":\"ok\"}\n").await;
+        });
+
+        let mut h = TestHandler {
+            columns: Vec::new(),
+            sink: CollectSink::new(ResultLimits {
+                max_rows: 100,
+                max_bytes: 32 * 1024 * 1024,
+                ..ResultLimits::default()
+            }),
+        };
+        let mut reader = BufReader::new(reader);
+        let _ = drive_stream(&mut reader, &mut h).await;
+        drop(reader);
+        let _ = feed.await;
+        let delta_kib = read_vm_hwm_kib().saturating_sub(start_kib);
+        assert!(
+            delta_kib < 100 * 1024,
+            "nested singleton array cell exceeded 100 MiB delta: {delta_kib} KiB"
+        );
+    }
+
+    #[tokio::test]
+    async fn hostile_worker_deep_nesting_empty_texts_and_nulls_stay_bounded() {
+        // 1. Deep nesting past 32 levels fails cleanly.
+        let mut deep = String::from(
+            "{\"columns\":[{\"name\":\"a\",\"data_type\":\"LIST\",\"canonical_type\":\"array\"}]}\n[",
+        );
+        for _ in 0..35 {
+            deep.push('[');
+        }
+        deep.push('1');
+        for _ in 0..35 {
+            deep.push(']');
+        }
+        deep.push_str("]\n{\"end\":\"ok\"}\n");
+        let mut h_deep = handler(100);
+        let mut reader = BufReader::new(Cursor::new(deep.as_bytes()));
+        let err = drive_stream(&mut reader, &mut h_deep).await.unwrap_err();
+        assert!(matches!(err, StreamFailure::Sink(_)), "got {err:?}");
+
+        // 2. Many empty texts and many NULLs just under 32 MiB stay bounded without value trees.
+        for (label, elem) in [("many_empty_texts", "\"\","), ("many_nulls", "null,")] {
+            let start_kib = read_vm_hwm_kib();
+            let elem_owned = elem.to_owned();
+            let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+            let feed = tokio::spawn(async move {
+                let header = b"{\"columns\":[{\"name\":\"a\",\"data_type\":\"LIST\",\"canonical_type\":\"array\"}]}\n";
+                if writer.write_all(header).await.is_err() {
+                    return;
+                }
+                if writer.write_all(b"[[").await.is_err() {
+                    return;
+                }
+                let chunk = elem_owned.repeat(4096);
+                let mut written = 2usize;
+                while written + chunk.len() + 10 < 31 * 1024 * 1024 {
+                    if writer.write_all(chunk.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    written += chunk.len();
+                }
+                let _ = writer.write_all(b"null]]\n{\"end\":\"ok\"}\n").await;
+            });
+            let mut h = TestHandler {
+                columns: Vec::new(),
+                sink: CollectSink::new(ResultLimits {
+                    max_rows: 100,
+                    max_bytes: 32 * 1024 * 1024,
+                    ..ResultLimits::default()
+                }),
+            };
+            let mut reader = BufReader::new(reader);
+            drive_stream(&mut reader, &mut h).await.unwrap();
+            drop(reader);
+            let _ = feed.await;
+            let delta_kib = read_vm_hwm_kib().saturating_sub(start_kib);
+            assert!(
+                delta_kib < 100 * 1024,
+                "{label}: delta too high: {delta_kib} KiB"
+            );
+        }
     }
 }

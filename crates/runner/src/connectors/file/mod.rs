@@ -22,7 +22,7 @@ use super::{
     CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow, MAX_PREVIEW_OFFSET,
     PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam, QueryRequest, ResultColumn,
     ResultSink, SortDirection, TableRef, cell_from_duckdb_str, map_guard_error,
-    parse_stream_row_line,
+    validate_json_row_line,
 };
 use crate::{
     files::{Files, store},
@@ -431,7 +431,7 @@ impl Connector for FileConnector {
                 params: req.params.iter().map(param).collect(),
             };
             let mut handler = FileStreamHandler {
-                columns: Vec::new(),
+                column_count: 0,
                 sink,
             };
             let res = self
@@ -521,7 +521,7 @@ impl Connector for FileConnector {
 }
 
 struct FileStreamHandler<'a> {
-    columns: Vec<QueryColumn>,
+    column_count: usize,
     sink: &'a mut dyn ResultSink,
 }
 
@@ -541,9 +541,13 @@ impl StreamHandler for FileStreamHandler<'_> {
                     scale: None,
                 })
                 .collect();
-            self.columns = query_cols.clone();
+            self.column_count = query_cols.len();
             self.sink.columns(query_cols).await
         })
+    }
+
+    fn row_byte_cap(&self) -> usize {
+        self.sink.row_byte_cap()
     }
 
     fn on_row_line<'a>(
@@ -551,9 +555,13 @@ impl StreamHandler for FileStreamHandler<'_> {
         line: &'a [u8],
     ) -> BoxFuture<'a, Result<Flow, ConnectorError>> {
         Box::pin(async move {
-            let cells = parse_stream_row_line(line, &self.columns, true)
+            validate_json_row_line(line, self.column_count)
                 .map_err(|_| internal("malformed row from file worker"))?;
-            self.sink.row(cells).await
+            self.sink.row_json(line).await
         })
+    }
+
+    fn on_row_exceeded_cap<'a>(&'a mut self) -> BoxFuture<'a, Result<Flow, ConnectorError>> {
+        Box::pin(async move { self.sink.row_exceeded_cap().await })
     }
 }

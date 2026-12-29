@@ -8,10 +8,7 @@ use data2dash_protocol::worker::{
     StreamHeader,
 };
 use rusqlite::{Connection, Statement, params_from_iter, types::ValueRef};
-use serde::{
-    Serialize, Serializer,
-    ser::{SerializeMap, SerializeSeq},
-};
+use serde::{Serialize, Serializer, ser::SerializeSeq};
 
 use super::{
     discover::{list_tables, load_row_estimates},
@@ -306,24 +303,23 @@ struct SqliteRowLine<'a> {
 
 impl Serialize for SqliteRowLine<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        struct BytesCell<'a>(&'a [u8]);
-        impl Serialize for BytesCell<'_> {
+        struct Base64Cell<'a>(&'a [u8]);
+        impl Serialize for Base64Cell<'_> {
             fn serialize<S: Serializer>(
                 &self,
                 serializer: S,
             ) -> std::result::Result<S::Ok, S::Error> {
-                struct Display<'a>(&'a [u8]);
-                impl Serialize for Display<'_> {
-                    fn serialize<S: Serializer>(
-                        &self,
-                        serializer: S,
-                    ) -> std::result::Result<S::Ok, S::Error> {
-                        serializer.collect_str(&Base64Display::new(self.0, &BASE64_STANDARD))
-                    }
-                }
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry("b", &Display(self.0))?;
-                map.end()
+                serializer.collect_str(&Base64Display::new(self.0, &BASE64_STANDARD))
+            }
+        }
+
+        struct IntStringCell(i64);
+        impl Serialize for IntStringCell {
+            fn serialize<S: Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                serializer.collect_str(&self.0)
             }
         }
 
@@ -335,7 +331,7 @@ impl Serialize for SqliteRowLine<'_> {
                 .map_err(|e| serde::ser::Error::custom(e.to_string()))?;
             match value {
                 ValueRef::Null => seq.serialize_element(&Option::<()>::None)?,
-                ValueRef::Integer(n) => seq.serialize_element(&n)?,
+                ValueRef::Integer(n) => seq.serialize_element(&IntStringCell(n))?,
                 ValueRef::Real(f) => {
                     if f.is_nan() {
                         seq.serialize_element("NaN")?;
@@ -344,14 +340,15 @@ impl Serialize for SqliteRowLine<'_> {
                     } else if f == f64::NEG_INFINITY {
                         seq.serialize_element("-Infinity")?;
                     } else {
-                        seq.serialize_element(&f)?;
+                        let normalized = if f == 0.0 { 0.0 } else { f };
+                        seq.serialize_element(&normalized)?;
                     }
                 }
                 ValueRef::Text(bytes) => {
                     let text = String::from_utf8_lossy(bytes);
                     seq.serialize_element(&*text)?;
                 }
-                ValueRef::Blob(bytes) => seq.serialize_element(&BytesCell(bytes))?,
+                ValueRef::Blob(bytes) => seq.serialize_element(&Base64Cell(bytes))?,
             }
         }
         seq.end()

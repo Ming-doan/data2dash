@@ -13,9 +13,9 @@ use data2dash_protocol::sources::{
     CanonicalType, ConnectorErrorCode, SqlDialect, TableKind, WarningCode,
 };
 use data2dash_runner::connectors::{
-    CellValue, CollectSink, Connector, ConnectorContext, CutReason, DEFAULT_QUERY_TIMEOUT,
-    DiscoverSink, PageCursor, PreviewRequest, QueryParam, QueryRequest, ResultLimits, SecretMap,
-    SortDirection, SortSpec, TableRef, check_fields,
+    CollectSink, Connector, ConnectorContext, CutReason, DEFAULT_QUERY_TIMEOUT, DiscoverSink,
+    PageCursor, PreviewRequest, QueryParam, QueryRequest, ResultLimits, SecretMap, SortDirection,
+    SortSpec, TableRef, check_fields,
     conformance::{
         BadCredentials, ConformanceFixture, assert_query_error_never_leaks_row_value,
         run_conformance_suite,
@@ -1002,69 +1002,57 @@ async fn verify_types_on_image(image: &str) {
     assert_eq!(q_sink.columns[1].precision, Some(12));
     assert_eq!(q_sink.columns[1].scale, Some(2));
 
-    let row = &q_sink.rows[0];
+    let row = q_sink.row_json_values(0);
     assert_eq!(
-        row[0].to_wire_json(),
+        row[0],
         json!("1234567890123456789012345678901234567890.12345678901234567890")
     );
-    assert_eq!(row[1].to_wire_json(), json!("1.50"));
-    assert_eq!(row[2].to_wire_json(), json!("NaN"));
-    assert_eq!(row[3].to_wire_json(), json!("Infinity"));
-    assert_eq!(row[4].to_wire_json(), json!("-Infinity"));
-    assert_eq!(row[5].to_wire_json(), json!(0.1));
-    assert_eq!(row[6].to_wire_json(), json!("Infinity"));
-    assert_eq!(row[7].to_wire_json(), json!("9223372036854775807"));
-    assert_eq!(row[8].to_wire_json(), json!("-9223372036854775808"));
-    assert_eq!(row[9].to_wire_json(), json!("2026-12-29T03:44:46.123456Z"));
-    assert_eq!(row[10].to_wire_json(), json!("infinity"));
-    assert_eq!(row[11].to_wire_json(), json!(r#"{"k":"v","n":1}"#));
-    assert_eq!(row[12].to_wire_json(), json!(r#"{"tags": ["a", "b"]}"#));
-    assert_eq!(
-        row[13].to_wire_json(),
-        json!(r#"{"n":123456789012345678901234567890}"#)
-    );
-    assert_eq!(
-        row[14].to_wire_json(),
-        json!(r#"{"n": 123456789012345678.123456789}"#)
-    );
+    assert_eq!(row[1], json!("1.50"));
+    assert_eq!(row[2], json!("NaN"));
+    assert_eq!(row[3], json!("Infinity"));
+    assert_eq!(row[4], json!("-Infinity"));
+    assert_eq!(row[5], json!(0.1));
+    assert_eq!(row[6], json!("Infinity"));
+    assert_eq!(row[7], json!("9223372036854775807"));
+    assert_eq!(row[8], json!("-9223372036854775808"));
+    assert_eq!(row[9], json!("2026-12-29T03:44:46.123456Z"));
+    assert_eq!(row[10], json!("infinity"));
+    assert_eq!(row[11], json!(r#"{"k":"v","n":1}"#));
+    assert_eq!(row[12], json!(r#"{"tags": ["a", "b"]}"#));
+    assert_eq!(row[13], json!(r#"{"n":123456789012345678901234567890}"#));
+    assert_eq!(row[14], json!(r#"{"n": 123456789012345678.123456789}"#));
     let jsonb_1e400 = format!(r#"{{"n": 1{}}}"#, "0".repeat(400));
-    assert_eq!(row[15].to_wire_json(), json!(jsonb_1e400));
-    assert_eq!(row[16].to_wire_json(), json!("null"));
+    assert_eq!(row[15], json!(jsonb_1e400));
+    assert_eq!(row[16], json!("null"));
     assert_eq!(
-        row[17].to_wire_json(),
+        row[17],
         json!([jsonb_1e400, r#"{"n": 123456789012345678.123456789}"#])
     );
-    assert_eq!(row[18].to_wire_json(), json!("10000-01-01"));
-    assert_eq!(row[19].to_wire_json(), json!("0044-03-15 BC"));
-    assert_eq!(row[20].to_wire_json(), json!("10000-01-01T00:00:00Z"));
-    assert_eq!(row[21].to_wire_json(), json!("0044-03-15T00:00:00Z BC"));
-    assert_eq!(row[22].to_wire_json(), json!("24:00:00"));
-    assert_eq!(row[23].to_wire_json(), json!("24:00:00+00:00"));
+    assert_eq!(row[18], json!("10000-01-01"));
+    assert_eq!(row[19], json!("0044-03-15 BC"));
+    assert_eq!(row[20], json!("10000-01-01T00:00:00Z"));
+    assert_eq!(row[21], json!("0044-03-15T00:00:00Z BC"));
+    assert_eq!(row[22], json!("24:00:00"));
+    assert_eq!(row[23], json!("24:00:00+00:00"));
+    assert_eq!(row[24], json!("1 year 2 mons 3 days 04:05:06"));
     assert_eq!(
-        row[24].to_wire_json(),
-        json!("1 year 2 mons 3 days 04:05:06")
-    );
-    assert_eq!(
-        row[25].to_wire_json(),
+        row[25],
         json!(["9007199254740993", null, "-9223372036854775808"])
     );
     assert_eq!(
-        row[26].to_wire_json(),
+        row[26],
         json!(["123456789012345678901234567890.987654321", "NaN", null])
     );
-    assert_eq!(row[27].to_wire_json(), json!([["1", "2"], ["3", "4"]]));
-    assert_eq!(row[28].to_wire_json(), json!([]));
-    assert_eq!(
-        row[29].to_wire_json(),
-        json!("01900000-0000-7000-8000-000000000042")
-    );
-    assert_eq!(row[30], CellValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
-    assert_eq!(row[31].to_wire_json(), json!("curious"));
-    assert_eq!(row[32].to_wire_json(), json!("42.1250"));
-    assert_eq!(row[33], CellValue::Null);
-    assert_eq!(row[34].to_wire_json(), json!("[1,10)"));
-    assert_eq!(row[35].to_wire_json(), json!("(7,hello)"));
-    assert_eq!(row[36].to_wire_json(), json!("2026-12-29T03:44:46.123456"));
+    assert_eq!(row[27], json!([["1", "2"], ["3", "4"]]));
+    assert_eq!(row[28], json!([]));
+    assert_eq!(row[29], json!("01900000-0000-7000-8000-000000000042"));
+    assert_eq!(row[30], json!("3q2+7w=="));
+    assert_eq!(row[31], json!("curious"));
+    assert_eq!(row[32], json!("42.1250"));
+    assert_eq!(row[33], json!(null));
+    assert_eq!(row[34], json!("[1,10)"));
+    assert_eq!(row[35], json!("(7,hello)"));
+    assert_eq!(row[36], json!("2026-12-29T03:44:46.123456"));
 
     // Verify preview_page also handles 1e400 JSONB, FLOAT4, and extended dates/times without failure.
     let preview = connector
@@ -1920,6 +1908,42 @@ async fn oversized_and_large_rows_stay_under_100_mib_and_tls_cancel_stops_query(
                 let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
                 assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
             }
+            "arr_3m_6d" => {
+                let req = QueryRequest {
+                    sql: "SELECT array_fill(1, ARRAY[3000000,1,1,1,1,1])".to_owned(),
+                    params: Vec::new(),
+                    timeout: DEFAULT_QUERY_TIMEOUT,
+                };
+                let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
+                assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
+            }
+            "arr_2m_2d" => {
+                let req = QueryRequest {
+                    sql: "SELECT array_fill(1, ARRAY[2000000,1])".to_owned(),
+                    params: Vec::new(),
+                    timeout: DEFAULT_QUERY_TIMEOUT,
+                };
+                let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
+                assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
+            }
+            "arr_2_7m_date" => {
+                let req = QueryRequest {
+                    sql: "SELECT array_fill(date '2026-01-01', ARRAY[2700000])".to_owned(),
+                    params: Vec::new(),
+                    timeout: DEFAULT_QUERY_TIMEOUT,
+                };
+                let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
+                assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
+            }
+            "empty_texts" => {
+                let req = QueryRequest {
+                    sql: "SELECT array_fill(''::text, ARRAY[4000000])".to_owned(),
+                    params: Vec::new(),
+                    timeout: DEFAULT_QUERY_TIMEOUT,
+                };
+                let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
+                assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
+            }
             other => panic!("unknown subprocess mode: {other}"),
         }
         let peak_hwm = read_vm_hwm_kib();
@@ -1931,8 +1955,8 @@ async fn oversized_and_large_rows_stay_under_100_mib_and_tls_cancel_stops_query(
             delta_kib as f64 / 1024.0,
         );
         assert!(
-            delta_kib < 128 * 1024,
-            "PostgreSQL {mode} exceeded 128 MiB delta: {} KiB",
+            delta_kib < 100 * 1024,
+            "PostgreSQL {mode} exceeded 100 MiB delta: {} KiB",
             delta_kib
         );
         return;
@@ -1942,7 +1966,16 @@ async fn oversized_and_large_rows_stay_under_100_mib_and_tls_cancel_stops_query(
     let certs = pg.tls.as_ref().unwrap();
     let exe = std::env::current_exe().unwrap();
 
-    for mode in ["4mb", "300mb", "null8m", "chr1"] {
+    for mode in [
+        "4mb",
+        "300mb",
+        "null8m",
+        "chr1",
+        "arr_3m_6d",
+        "arr_2m_2d",
+        "arr_2_7m_date",
+        "empty_texts",
+    ] {
         let out = Command::new(&exe)
             .args([
                 "--ignored",
@@ -2382,16 +2415,8 @@ async fn session_styles_ignore_role_defaults_and_rare_arrays_decode_as_arrays() 
     };
     connector.query(&ctx, &req, &mut sink).await.unwrap();
     assert_eq!(sink.rows.len(), 1);
-    assert_eq!(
-        sink.rows[0][0].to_wire_json(),
-        json!("1 year 2 mons 3 days 04:05:06")
-    );
-    assert_eq!(
-        sink.rows[0][1].to_wire_json(),
-        json!(["1 day", null, "02:00:00"])
-    );
-    assert_eq!(
-        sink.rows[0][2].to_wire_json(),
-        json!("2026-01-31T06:05:00Z")
-    );
+    let row = sink.row_json_values(0);
+    assert_eq!(row[0], json!("1 year 2 mons 3 days 04:05:06"));
+    assert_eq!(row[1], json!(["1 day", null, "02:00:00"]));
+    assert_eq!(row[2], json!("2026-01-31T06:05:00Z"));
 }

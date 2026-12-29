@@ -19,11 +19,14 @@ use tokio_postgres::{
 use uuid::Uuid;
 
 use super::tls::map_driver_error;
-use crate::connectors::{CellValue, ConnectorError, QueryParam, result::MAX_LINE_BYTES};
+use crate::connectors::{
+    CellValue, ConnectorError, JsonRowWriter, QueryParam, RowBudgetExceeded, result::MAX_LINE_BYTES,
+};
 
 const UNIX_EPOCH_PG_OFFSET_DAYS: i64 = 10_957;
 const USECS_PER_DAY: i64 = 86_400_000_000;
 const MAX_ARRAY_MEM_BYTES: usize = 96 * 1024 * 1024;
+const MAX_PREVIEW_ARRAY_NODES: usize = 256 * 1024;
 
 #[derive(Debug)]
 pub struct ArrayTooLargeError;
@@ -154,6 +157,319 @@ pub fn is_directly_decodable(ty: &Type) -> bool {
             ) || matches!(ty.name(), "citext" | "macaddr8")
         }
     }
+}
+
+/// Zero-copy view of one PostgreSQL column value inside a [`Row`]'s wire buffer.
+struct RawPgCell<'a>(Option<&'a [u8]>);
+
+impl<'a> FromSql<'a> for RawPgCell<'a> {
+    fn from_sql(_ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        Ok(Self(Some(raw)))
+    }
+
+    fn from_sql_null(_ty: &Type) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        Ok(Self(None))
+    }
+
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+}
+
+#[derive(Debug)]
+enum PgWriteError {
+    Budget,
+    Decode,
+}
+
+impl From<RowBudgetExceeded> for PgWriteError {
+    fn from(_: RowBudgetExceeded) -> Self {
+        Self::Budget
+    }
+}
+
+/// Decodes one PostgreSQL [`Row`] straight into compact JSON (`[c0,c1,...]\n`) inside `buf`,
+/// stopping immediately if writing the next byte would exceed `max_bytes`. Never allocates a
+/// [`CellValue`] tree for scalars or arrays.
+pub fn decode_row_to_json(
+    row: &Row,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<Result<(), RowBudgetExceeded>, ConnectorError> {
+    let mut writer = match JsonRowWriter::begin(buf, max_bytes) {
+        Ok(w) => w,
+        Err(exceeded) => return Ok(Err(exceeded)),
+    };
+    let cols = row.columns();
+    for (idx, col) in cols.iter().enumerate() {
+        if writer.begin_cell().is_err() {
+            return Ok(Err(RowBudgetExceeded));
+        }
+        let cell = row
+            .try_get::<_, RawPgCell<'_>>(idx)
+            .map_err(|err| map_driver_error(&err))?;
+        match cell.0 {
+            None => {
+                if writer.write_null().is_err() {
+                    return Ok(Err(RowBudgetExceeded));
+                }
+            }
+            Some(raw) => match write_pg_value_to_json(col.type_(), raw, &mut writer) {
+                Ok(()) => {}
+                Err(PgWriteError::Budget) => return Ok(Err(RowBudgetExceeded)),
+                Err(PgWriteError::Decode) => {
+                    return Err(ConnectorError::new(
+                        data2dash_protocol::sources::ConnectorErrorCode::Internal,
+                        "cannot decode PostgreSQL column value",
+                    ));
+                }
+            },
+        }
+    }
+    match writer.finish() {
+        Ok(_) => Ok(Ok(())),
+        Err(exceeded) => Ok(Err(exceeded)),
+    }
+}
+
+fn write_pg_value_to_json(
+    mut ty: &Type,
+    raw: &[u8],
+    writer: &mut JsonRowWriter<'_>,
+) -> Result<(), PgWriteError> {
+    while let Kind::Domain(base) = ty.kind() {
+        ty = base;
+    }
+    match ty.kind() {
+        Kind::Enum(_) => {
+            let text = std::str::from_utf8(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(text)?;
+            return Ok(());
+        }
+        Kind::Array(elem) => return write_pg_array_to_json(elem, raw, writer),
+        _ => {}
+    }
+
+    match *ty {
+        Type::BOOL => {
+            let v = bool::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_bool(v)?;
+        }
+        Type::INT2 => {
+            let v = i16::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_i64(i64::from(v))?;
+        }
+        Type::INT4 => {
+            let v = i32::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_i64(i64::from(v))?;
+        }
+        Type::INT8 => {
+            let v = i64::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_i64(v)?;
+        }
+        Type::OID => {
+            let v = u32::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_i64(i64::from(v))?;
+        }
+        Type::CHAR => {
+            let v = i8::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?;
+            if v == 0 {
+                writer.write_str("")?;
+            } else {
+                let mut utf8 = [0u8; 4];
+                let s = char::from(v as u8).encode_utf8(&mut utf8);
+                writer.write_str(s)?;
+            }
+        }
+        Type::FLOAT4 => {
+            let v = widen_float(f32::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?);
+            writer.write_f64(v)?;
+        }
+        Type::FLOAT8 => {
+            let v = f64::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_f64(v)?;
+        }
+        Type::NUMERIC => {
+            let s = decode_numeric(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::XML | Type::UNKNOWN => {
+            let s = std::str::from_utf8(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(s)?;
+        }
+        Type::DATE => {
+            let s = decode_date(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        Type::TIME => {
+            let s = decode_time(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        Type::TIMETZ => {
+            let s = decode_timetz(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        Type::TIMESTAMP => {
+            let s = decode_timestamp(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        Type::TIMESTAMPTZ => {
+            let s = decode_timestamptz(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        Type::UUID => {
+            let u = Uuid::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_uuid(u)?;
+        }
+        Type::JSON => {
+            let text = std::str::from_utf8(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(text)?;
+        }
+        Type::JSONB => {
+            if raw.first() != Some(&1) {
+                return Err(PgWriteError::Decode);
+            }
+            let text = std::str::from_utf8(&raw[1..]).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(text)?;
+        }
+        Type::BYTEA => {
+            writer.write_base64(raw)?;
+        }
+        Type::INET | Type::CIDR => {
+            let s = decode_inet(raw, *ty == Type::CIDR).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        Type::MACADDR => {
+            let s = decode_mac(raw, 6).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        Type::BIT | Type::VARBIT => {
+            let s = decode_bit(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        _ if ty.name() == "citext" => {
+            let s = std::str::from_utf8(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(s)?;
+        }
+        _ if ty.name() == "macaddr8" => {
+            let s = decode_mac(raw, 8).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        _ => match std::str::from_utf8(raw) {
+            Ok(text) => writer.write_str(text)?,
+            Err(_) => return Err(PgWriteError::Decode),
+        },
+    }
+    Ok(())
+}
+
+/// Streams a PostgreSQL binary array of up to 6 dimensions straight into `writer` with O(1) stack
+/// space, counting every bracket, comma, quote, and element against the row byte budget.
+fn write_pg_array_to_json(
+    elem_ty: &Type,
+    raw: &[u8],
+    writer: &mut JsonRowWriter<'_>,
+) -> Result<(), PgWriteError> {
+    if raw.len() < 12 {
+        return Err(PgWriteError::Decode);
+    }
+    let ndim = i32::from_be_bytes(raw[0..4].try_into().map_err(|_| PgWriteError::Decode)?);
+    if !(0..=MAX_PG_ARRAY_DIMS).contains(&ndim) {
+        return Err(PgWriteError::Decode);
+    }
+    let ndim = ndim as usize;
+    if ndim == 0 {
+        writer.push_bytes(b"[]")?;
+        return Ok(());
+    }
+    let header_end = 12usize
+        .checked_add(ndim.checked_mul(8).ok_or(PgWriteError::Decode)?)
+        .ok_or(PgWriteError::Decode)?;
+    if raw.len() < header_end {
+        return Err(PgWriteError::Decode);
+    }
+
+    let mut dims = [0usize; 6];
+    let mut total_elems: usize = 1;
+    for (d, slot) in dims.iter_mut().enumerate().take(ndim) {
+        let offset = 12 + d * 8;
+        let dim_len = i32::from_be_bytes(
+            raw[offset..offset + 4]
+                .try_into()
+                .map_err(|_| PgWriteError::Decode)?,
+        );
+        if dim_len < 0 {
+            return Err(PgWriteError::Decode);
+        }
+        let dim_len = dim_len as usize;
+        total_elems = total_elems
+            .checked_mul(dim_len)
+            .ok_or(PgWriteError::Decode)?;
+        *slot = dim_len;
+    }
+
+    if total_elems == 0 {
+        writer.push_bytes(b"[]")?;
+        return Ok(());
+    }
+
+    let max_possible_elems = (raw.len() - header_end) / 4;
+    if total_elems > max_possible_elems {
+        return Err(PgWriteError::Decode);
+    }
+
+    let mut coords = [0usize; 6];
+    let mut pos = header_end;
+    for elem_idx in 0..total_elems {
+        if elem_idx == 0 {
+            for _ in 0..ndim {
+                writer.push_byte(b'[')?;
+            }
+        } else {
+            writer.push_byte(b',')?;
+            let mut open = 0usize;
+            for d in (0..ndim).rev() {
+                if coords[d] == 0 {
+                    open += 1;
+                } else {
+                    break;
+                }
+            }
+            for _ in 0..open {
+                writer.push_byte(b'[')?;
+            }
+        }
+
+        if pos + 4 > raw.len() {
+            return Err(PgWriteError::Decode);
+        }
+        let len = i32::from_be_bytes(
+            raw[pos..pos + 4]
+                .try_into()
+                .map_err(|_| PgWriteError::Decode)?,
+        );
+        pos += 4;
+        if len < 0 {
+            writer.write_null()?;
+        } else {
+            let len = len as usize;
+            if pos + len > raw.len() {
+                return Err(PgWriteError::Decode);
+            }
+            write_pg_value_to_json(elem_ty, &raw[pos..pos + len], writer)?;
+            pos += len;
+        }
+
+        for d in (0..ndim).rev() {
+            coords[d] += 1;
+            if coords[d] < dims[d] {
+                break;
+            }
+            writer.push_byte(b']')?;
+            coords[d] = 0;
+        }
+    }
+    Ok(())
 }
 
 pub fn decode_row_cells(row: &Row) -> Result<Vec<CellValue>, ConnectorError> {
@@ -555,6 +871,18 @@ pub fn decode_array(
         return Err(Box::new(ArrayTooLargeError));
     }
 
+    // Count all inner array container nodes too so high-dimensional `[3000000,1,1,1,1,1]`
+    // payloads never allocate millions of nested `Vec`s in preview paths.
+    let mut total_nodes = total_elems;
+    let mut prefix_prod = 1usize;
+    for &d in dims.iter().take(dims.len().saturating_sub(1)) {
+        prefix_prod = prefix_prod.saturating_mul(d);
+        total_nodes = total_nodes.saturating_add(prefix_prod);
+    }
+    if total_nodes > MAX_PREVIEW_ARRAY_NODES {
+        return Err(Box::new(ArrayTooLargeError));
+    }
+
     // Pre-scan element lengths with zero heap allocation so NULLs (`null,` = 5 bytes) and
     // scalar items exceeding MAX_LINE_BYTES fail before reserving `Vec<CellValue>`.
     let mut scan_pos = header_end;
@@ -948,5 +1276,126 @@ mod tests {
         let (prec2, scale2) = numeric_precision_scale(&Type::NUMERIC, typmod_pos);
         assert_eq!(prec2, Some(12));
         assert_eq!(scale2.map(i64::from), Some(4));
+    }
+
+    fn build_pg_array_payload(dims: &[i32], elem_oid: i32, elem_bytes: Option<&[u8]>) -> Vec<u8> {
+        let mut total = 1usize;
+        for &d in dims {
+            total *= d as usize;
+        }
+        let elem_wire_len = elem_bytes.map_or(0, <[u8]>::len);
+        let mut raw = Vec::with_capacity(12 + dims.len() * 8 + total * (4 + elem_wire_len));
+        raw.extend_from_slice(&(dims.len() as i32).to_be_bytes());
+        raw.extend_from_slice(&i32::from(elem_bytes.is_none()).to_be_bytes());
+        raw.extend_from_slice(&elem_oid.to_be_bytes());
+        for &d in dims {
+            raw.extend_from_slice(&d.to_be_bytes());
+            raw.extend_from_slice(&1i32.to_be_bytes());
+        }
+        for _ in 0..total {
+            match elem_bytes {
+                None => raw.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(b) => {
+                    raw.extend_from_slice(&(b.len() as i32).to_be_bytes());
+                    raw.extend_from_slice(b);
+                }
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn streaming_pg_array_matches_multidim_json_and_stops_at_budget_without_tree() {
+        // 2x3 matrix -> [["1","2","3"],["4","5","6"]]
+        let mut mat = Vec::new();
+        mat.extend_from_slice(&2i32.to_be_bytes());
+        mat.extend_from_slice(&0i32.to_be_bytes());
+        mat.extend_from_slice(&23i32.to_be_bytes());
+        mat.extend_from_slice(&2i32.to_be_bytes());
+        mat.extend_from_slice(&1i32.to_be_bytes());
+        mat.extend_from_slice(&3i32.to_be_bytes());
+        mat.extend_from_slice(&1i32.to_be_bytes());
+        for v in 1..=6i32 {
+            mat.extend_from_slice(&4i32.to_be_bytes());
+            mat.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut out = Vec::new();
+        {
+            let mut w = JsonRowWriter::begin(&mut out, 1024).unwrap();
+            w.begin_cell().unwrap();
+            write_pg_array_to_json(&Type::INT4, &mat, &mut w).unwrap();
+            w.finish().unwrap();
+        }
+        assert_eq!(out, b"[[[\"1\",\"2\",\"3\"],[\"4\",\"5\",\"6\"]]]\n");
+
+        // All hostile array shapes stop cleanly at the 10 MiB row budget with zero tree allocation.
+        struct ArrayCase<'a> {
+            name: &'a str,
+            dims: &'a [i32],
+            ty: Type,
+            oid: i32,
+            payload: Option<&'a [u8]>,
+        }
+        let one_i32 = 1i32.to_be_bytes();
+        let date_2026 = (9527i32).to_be_bytes(); // 2026-01-31 in PG days
+        let cases = [
+            ArrayCase {
+                name: "3m_6d",
+                dims: &[3_000_000, 1, 1, 1, 1, 1],
+                ty: Type::INT4,
+                oid: 23,
+                payload: Some(&one_i32),
+            },
+            ArrayCase {
+                name: "2m_2d",
+                dims: &[2_000_000, 1],
+                ty: Type::INT4,
+                oid: 23,
+                payload: Some(&one_i32),
+            },
+            ArrayCase {
+                name: "2_7m_dates",
+                dims: &[2_700_000],
+                ty: Type::DATE,
+                oid: 1082,
+                payload: Some(&date_2026),
+            },
+            ArrayCase {
+                name: "4m_empty_texts",
+                dims: &[4_000_000],
+                ty: Type::TEXT,
+                oid: 25,
+                payload: Some(b""),
+            },
+            ArrayCase {
+                name: "8m_nulls",
+                dims: &[8_000_000],
+                ty: Type::INT4,
+                oid: 23,
+                payload: None,
+            },
+        ];
+        let budget = 10 * 1024 * 1024;
+        for case in &cases {
+            let raw = build_pg_array_payload(case.dims, case.oid, case.payload);
+            let mut buf = Vec::new();
+            let res = {
+                let mut w = JsonRowWriter::begin(&mut buf, budget).unwrap();
+                w.begin_cell().unwrap();
+                write_pg_array_to_json(&case.ty, &raw, &mut w)
+            };
+            assert!(
+                matches!(res, Err(PgWriteError::Budget)),
+                "{}: expected budget overflow, got {}",
+                case.name,
+                res.is_ok()
+            );
+            assert!(
+                buf.capacity() <= budget * 2,
+                "{}: buffer grew to {} bytes",
+                case.name,
+                buf.capacity()
+            );
+        }
     }
 }

@@ -28,7 +28,7 @@ use self::import_dir::{resolve_import_path, validate_relative_path};
 use super::{
     CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow, MAX_PREVIEW_OFFSET,
     PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam, QueryRequest, ResultColumn,
-    ResultSink, SortDirection, map_guard_error, parse_stream_row_line,
+    ResultSink, SortDirection, map_guard_error, validate_json_row_line,
 };
 use crate::{
     files::{Files, store},
@@ -592,7 +592,7 @@ impl Connector for SqliteConnector {
                 timeout_ms: timeout_ms(timeout),
             };
             let mut handler = SqliteStreamHandler {
-                columns: Vec::new(),
+                column_count: 0,
                 sink,
             };
             match self
@@ -634,7 +634,7 @@ impl Connector for SqliteConnector {
 }
 
 struct SqliteStreamHandler<'a> {
-    columns: Vec<QueryColumn>,
+    column_count: usize,
     sink: &'a mut dyn ResultSink,
 }
 
@@ -654,9 +654,13 @@ impl StreamHandler for SqliteStreamHandler<'_> {
                     scale: None,
                 })
                 .collect();
-            self.columns = query_cols.clone();
+            self.column_count = query_cols.len();
             self.sink.columns(query_cols).await
         })
+    }
+
+    fn row_byte_cap(&self) -> usize {
+        self.sink.row_byte_cap()
     }
 
     fn on_row_line<'a>(
@@ -664,9 +668,13 @@ impl StreamHandler for SqliteStreamHandler<'_> {
         line: &'a [u8],
     ) -> BoxFuture<'a, Result<Flow, ConnectorError>> {
         Box::pin(async move {
-            let cells = parse_stream_row_line(line, &self.columns, false)
+            validate_json_row_line(line, self.column_count)
                 .map_err(|_| internal("malformed row from SQLite worker"))?;
-            self.sink.row(cells).await
+            self.sink.row_json(line).await
         })
+    }
+
+    fn on_row_exceeded_cap<'a>(&'a mut self) -> BoxFuture<'a, Result<Flow, ConnectorError>> {
+        Box::pin(async move { self.sink.row_exceeded_cap().await })
     }
 }

@@ -8,15 +8,16 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     config::MysqlConfig,
-    session::{
-        KillOnDrop, SessionInfo, disconnect_clean, map_driver_error, map_query_error,
-        run_with_cancel,
+    session::{KillOnDrop, SessionInfo, disconnect_clean, map_driver_error, map_query_error},
+    types::{
+        cell_from_mysql, decode_mysql_row_to_json, param_to_mysql, query_column_from_mysql,
+        result_column_from_mysql,
     },
-    types::{cell_from_mysql, param_to_mysql, query_column_from_mysql, result_column_from_mysql},
 };
 use crate::connectors::{
-    CellValue, ConnectorError, Flow, MAX_PREVIEW_OFFSET, PageCursor, PreviewPage, PreviewRequest,
-    QueryRequest, ResultSink, SortDirection, SortSpec, map_guard_error,
+    CellValue, ConnectorError, DEFAULT_QUERY_MAX_BYTES, Flow, MAX_PREVIEW_OFFSET, OverLimit,
+    PageCursor, PreviewPage, PreviewRequest, QueryRequest, ResultLimits, ResultSink, RowBudget,
+    SortDirection, SortSpec, map_guard_error,
 };
 
 /// The server compares only the first `max_sort_length` bytes of a text, 1024 by default.
@@ -67,38 +68,70 @@ pub async fn execute_preview(
         ));
     }
 
-    let page = run_with_cancel(
-        kill_opts,
-        info.connection_id,
-        deadline,
-        cancel,
-        "MySQL preview exceeded timeout",
-        async {
-            conn.query_drop("START TRANSACTION READ ONLY")
-                .await
-                .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
+    let mut drop_guard = KillOnDrop::new(kill_opts, info.connection_id);
 
-            let page = preview_inside_tx(
-                &mut conn,
-                db_name,
-                &req.table.name,
-                page_size,
-                offset,
-                req,
-                cancel,
-            )
-            .await?;
+    let run = async {
+        conn.query_drop("START TRANSACTION READ ONLY")
+            .await
+            .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
 
+        let (page, stopped_early) = preview_inside_tx(
+            &mut conn,
+            db_name,
+            &req.table.name,
+            page_size,
+            offset,
+            req,
+            cancel,
+        )
+        .await?;
+
+        if !stopped_early {
             conn.query_drop("ROLLBACK")
                 .await
                 .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
-            Ok(page)
-        },
-    )
-    .await?;
+        }
+        Ok::<(PreviewPage, bool), ConnectorError>((page, stopped_early))
+    };
 
-    disconnect_clean(conn).await;
-    Ok(page)
+    let outcome = tokio::select! {
+        res = run => res,
+        () = cancel.cancelled() => Err(ConnectorError::cancelled()),
+        () = tokio::time::sleep_until(deadline) => Err(ConnectorError::new(
+            ConnectorErrorCode::QueryTimeout,
+            "MySQL preview exceeded timeout",
+        )),
+    };
+
+    match outcome {
+        Ok((page, false)) => {
+            drop_guard.disarm();
+            disconnect_clean(conn).await;
+            Ok(page)
+        }
+        Ok((page, true)) => {
+            // Stopped early at the row or byte limit: kill and drop the connection immediately so
+            // mysql_async does not drain megabytes of unread rows on ROLLBACK or disconnect.
+            let kill_task = drop_guard.trigger();
+            drop(conn);
+            if let Some(handle) = kill_task {
+                let _ = handle.await;
+            }
+            Ok(page)
+        }
+        Err(err) => {
+            let kill_task = drop_guard.trigger();
+            drop(conn);
+            if let Some(handle) = kill_task {
+                let _ = handle.await;
+            }
+            if cancel.is_cancelled() {
+                Err(ConnectorError::cancelled())
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 async fn preview_inside_tx(
@@ -109,7 +142,7 @@ async fn preview_inside_tx(
     offset: u64,
     req: &PreviewRequest,
     cancel: &CancellationToken,
-) -> Result<PreviewPage, ConnectorError> {
+) -> Result<(PreviewPage, bool), ConnectorError> {
     let table_meta: Option<(Option<u64>,)> = conn
         .exec_first(
             "SELECT TABLE_ROWS
@@ -185,7 +218,13 @@ async fn preview_inside_tx(
 
     let mut columns = Vec::new();
     let mut rows: Vec<Vec<CellValue>> = Vec::new();
-    let mut has_more = false;
+    let mut budget = RowBudget::new(ResultLimits {
+        max_rows: u64::from(page_size),
+        max_bytes: DEFAULT_QUERY_MAX_BYTES,
+        over: OverLimit::Cut,
+    });
+    let mut row_line_buf = Vec::new();
+    let mut stopped_early = false;
 
     if let Some(mut stream) = result
         .stream_and_drop::<Row>()
@@ -203,30 +242,50 @@ async fn preview_inside_tx(
             .await
             .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?
         {
-            if rows.len() >= page_size as usize {
-                has_more = true;
+            let cap = budget.row_byte_cap();
+            if cap == 0 {
+                let _ = budget.on_row_exceeded_cap()?;
+                stopped_early = true;
                 break;
             }
-            let raw_cols = row.columns();
-            let values = row.unwrap();
-            let mut cells = Vec::with_capacity(values.len());
-            for (col, val) in raw_cols.iter().zip(values) {
-                cells.push(cell_from_mysql(col, val)?);
+            match decode_mysql_row_to_json(&row, &mut row_line_buf, cap)? {
+                Err(_) => {
+                    if budget.on_row_exceeded_cap()? == Flow::Stop {
+                        stopped_early = true;
+                        break;
+                    }
+                }
+                Ok(()) => {
+                    if budget.admit(row_line_buf.len() as u64)? == Flow::Stop {
+                        stopped_early = true;
+                        break;
+                    }
+                    let raw_cols = row.columns();
+                    let values = row.unwrap();
+                    let mut cells = Vec::with_capacity(values.len());
+                    for (col, val) in raw_cols.iter().zip(values) {
+                        cells.push(cell_from_mysql(col, val)?);
+                    }
+                    rows.push(cells);
+                }
             }
-            rows.push(cells);
         }
     }
 
+    let has_more = budget.cut().is_some();
     let next_offset = offset.saturating_add(rows.len() as u64);
     let next_cursor =
         (has_more && next_offset <= MAX_PREVIEW_OFFSET).then_some(PageCursor::Offset(next_offset));
 
-    Ok(PreviewPage {
-        columns,
-        rows,
-        next_cursor,
-        total_rows_estimate,
-    })
+    Ok((
+        PreviewPage {
+            columns,
+            rows,
+            next_cursor,
+            total_rows_estimate,
+        },
+        stopped_early,
+    ))
 }
 
 struct PreviewColumn {
@@ -316,18 +375,22 @@ pub async fn execute_query(
                 .collect();
             sink.columns(columns).await?;
 
+            let mut row_buf = Vec::new();
             while let Some(row) = stream
                 .try_next()
                 .await
                 .map_err(|e| map_query_error(e, sql, cancel.is_cancelled()))?
             {
-                let raw_cols = row.columns();
-                let values = row.unwrap();
-                let mut cells = Vec::with_capacity(values.len());
-                for (col, val) in raw_cols.iter().zip(values) {
-                    cells.push(cell_from_mysql(col, val)?);
-                }
-                if sink.row(cells).await? == Flow::Stop {
+                let cap = sink.row_byte_cap();
+                let flow = if cap == 0 {
+                    sink.row_exceeded_cap().await?
+                } else {
+                    match decode_mysql_row_to_json(&row, &mut row_buf, cap)? {
+                        Ok(()) => sink.row_json(&row_buf).await?,
+                        Err(_) => sink.row_exceeded_cap().await?,
+                    }
+                };
+                if flow == Flow::Stop {
                     stopped = true;
                     break;
                 }

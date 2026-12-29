@@ -32,8 +32,9 @@ use zeroize::Zeroizing;
 
 pub use self::registry::ConnectorRegistry;
 pub use self::result::{
-    CollectSink, CutReason, Flow, OverLimit, QueryColumn, ResultLimits, ResultSink, RowBudget,
-    cell_from_duckdb_str, map_guard_error, parse_stream_row_line, write_row,
+    CollectSink, CutReason, Flow, JsonRowWriter, OverLimit, QueryColumn, ResultLimits, ResultSink,
+    RowBudget, RowBudgetExceeded, cell_from_duckdb_str, map_guard_error, validate_json_row_line,
+    write_row,
 };
 use crate::{files::Files, projects::ProjectDir};
 
