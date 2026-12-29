@@ -112,8 +112,10 @@ fn refuses_a_file_that_unpacks_to_too_much() {
 #[test]
 fn refuses_macros_and_files_that_are_no_workbook() {
     let folder = Folder::new();
-    let file = archive(&folder, &[("xl/vbaProject.bin", 0)]);
-    assert_eq!(refused(&folder, file), FileErrorCode::UnsupportedFormat);
+    for part in ["xl/vbaProject.bin", "xl/VBAProject.bin"] {
+        let file = archive(&folder, &[(part, 0)]);
+        assert_eq!(refused(&folder, file), FileErrorCode::UnsupportedFormat);
+    }
 
     let file = folder.file("b.xlsx", b"name,qty\nbolt,4\n");
     assert_eq!(refused(&folder, file), FileErrorCode::FileCorrupted);

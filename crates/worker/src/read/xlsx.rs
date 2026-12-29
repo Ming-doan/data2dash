@@ -77,7 +77,12 @@ fn check_zip(path: &Path) -> Result<()> {
     let mut left = MAX_UNPACKED_BYTES;
     for index in 0..zip.len() {
         let part = zip.by_index(index).map_err(corrupted)?;
-        if part.name_raw().ends_with(b"vbaProject.bin") {
+        // Excel reads the names of parts without regard to case.
+        if part
+            .name_raw()
+            .to_ascii_lowercase()
+            .ends_with(b"vbaproject.bin")
+        {
             return Err(FileErrorCode::UnsupportedFormat.into());
         }
         let size = std::io::copy(&mut part_reader(part, left), &mut std::io::sink())
