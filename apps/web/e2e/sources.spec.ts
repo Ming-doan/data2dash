@@ -108,7 +108,11 @@ async function picture(name: string) {
   const before = page.viewportSize() ?? { width: 1280, height: 720 }
   for (const theme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme: theme })
-    await page.screenshot({ path: join(SHOTS, `${name}-${theme}.png`), fullPage: true, animations: 'disabled' })
+    await page.screenshot({
+      path: join(SHOTS, `${name}-${theme}.png`),
+      fullPage: true,
+      animations: 'disabled',
+    })
   }
   await accessible(`${name} dark`)
   await page.emulateMedia({ colorScheme: 'light' })
@@ -116,7 +120,11 @@ async function picture(name: string) {
   // The app does not fold its sidebar by itself. A person on a phone does.
   const sidebar = page.getByTestId('sidebar-toggle')
   await sidebar.click()
-  await page.screenshot({ path: join(SHOTS, `${name}-phone.png`), fullPage: true, animations: 'disabled' })
+  await page.screenshot({
+    path: join(SHOTS, `${name}-phone.png`),
+    fullPage: true,
+    animations: 'disabled',
+  })
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   )
