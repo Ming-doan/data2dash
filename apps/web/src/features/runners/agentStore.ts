@@ -1,9 +1,16 @@
-import { createContext, createSignal, onCleanup, onSettled, useContext } from 'solid-js'
+import {
+  createContext,
+  createEffect,
+  createSignal,
+  onCleanup,
+  onSettled,
+  useContext,
+} from 'solid-js'
 import { ApiRequestError } from '../../api/errors'
 import { useLiveSocket } from '../../api/wsContext'
-import { getRunnerAgent, type RunnerAgent } from './agentApi'
+import { getRunnerAgent, type RateLimit, type RunnerAgent } from './agentApi'
 
-/** What is known about the AI program of one runner. Empty while the first answer is awaited. */
+/** What is known about the AI program of one runner. Empty while an answer is awaited. */
 export interface AgentEntry {
   agent?: RunnerAgent
   error?: unknown
@@ -16,33 +23,42 @@ export interface AgentStore {
    * than that or was an error.
    */
   ensure: (id: string, maxAge?: number) => void
+  /** Drops the answer and asks again. */
   refresh: (id: string) => void
+  /** Drops what is known about a runner that is not connected. */
+  forget: (id: string) => void
   clear: () => void
 }
 
 /** The server limits these requests, and each one can take as long as a slow runner. */
 const AT_ONCE = 3
-const WAIT_SECONDS = 3
+/** A request that the rate limit refuses is tried this often again, then shown as an error. */
+const RETRIES = 3
+/** It doubles with each try. A longer wait that the server asks for counts. */
+const FIRST_WAIT_SECONDS = 3
 
-function waitAfter(error: ApiRequestError): number {
-  const details = error.details as { retry_after_seconds?: number } | null
-  return Math.max(1, details?.retry_after_seconds ?? WAIT_SECONDS) * 1000
+function waitBefore(retry: number, error: ApiRequestError): number {
+  const asked = (error.details as RateLimit | null)?.retry_after_seconds ?? 0
+  return Math.max(asked, FIRST_WAIT_SECONDS * 2 ** (retry - 1)) * 1000
 }
 
 /**
  * One cache of the answers for the whole app, so that each runner is asked once. A runner that
- * connects is asked again.
+ * connects is asked again, and so are all after the socket was away.
  */
 export function createAgentStore(): AgentStore {
   const socket = useLiveSocket()
   const [entries, setEntries] = createSignal<Record<string, AgentEntry>>({})
   // `stale` is a request whose answer is already too old.
   const pending = new Map<string, 'queued' | 'running' | 'stale'>()
+  // The request under way for each runner. An answer of another one does not count.
+  const tickets = new Map<string, symbol>()
+  // How often the rate limit refused a runner in a row.
+  const refused = new Map<string, number>()
   // When the last good answer came. Nothing for an error.
   const answered = new Map<string, number | undefined>()
   let queue: string[] = []
   let running = 0
-  let generation = 0
   let paused: ReturnType<typeof setTimeout> | undefined
 
   const pump = () => {
@@ -54,50 +70,60 @@ export function createAgentStore(): AgentStore {
   }
 
   const run = async (id: string) => {
-    const started = generation
+    const ticket = Symbol()
+    tickets.set(id, ticket)
     pending.set(id, 'running')
     running++
     let entry: AgentEntry
     try {
       entry = { agent: await getRunnerAgent(id) }
     } catch (error) {
-      if (error instanceof ApiRequestError && error.code === 'rate_limited') {
-        running--
-        if (started !== generation) return
-        // It says nothing about the runner. Wait, then ask again.
-        pending.set(id, 'queued')
-        queue.unshift(id)
-        paused ??= setTimeout(() => {
-          paused = undefined
-          pump()
-        }, waitAfter(error))
-        return
-      }
       entry = { error }
     }
     running--
-    if (started === generation) {
-      const stale = pending.get(id) === 'stale'
-      pending.delete(id)
-      if (stale) {
-        refresh(id)
-      } else {
-        answered.set(id, entry.agent ? Date.now() : undefined)
-        setEntries((all) => ({ ...all, [id]: entry }))
-      }
-    }
+    if (tickets.get(id) === ticket) settle(id, entry)
     pump()
   }
 
+  const settle = (id: string, entry: AgentEntry) => {
+    const stale = pending.get(id) === 'stale'
+    pending.delete(id)
+    tickets.delete(id)
+    if (stale) return refresh(id)
+
+    const { error } = entry
+    const retry = (refused.get(id) ?? 0) + 1
+    if (error instanceof ApiRequestError && error.status === 429 && retry <= RETRIES) {
+      // It says nothing about the runner yet. Wait, then ask again.
+      refused.set(id, retry)
+      pending.set(id, 'queued')
+      queue.unshift(id)
+      paused ??= setTimeout(
+        () => {
+          paused = undefined
+          pump()
+        },
+        waitBefore(retry, error),
+      )
+      return
+    }
+    refused.delete(id)
+    answered.set(id, entry.agent ? Date.now() : undefined)
+    setEntries((all) => ({ ...all, [id]: entry }))
+  }
+
   const refresh = (id: string) => {
+    // The old answer must not look current while the new one is awaited.
+    setEntries((all) => (all[id] ? { ...all, [id]: {} } : all))
     const state = pending.get(id)
     if (state !== undefined) {
       if (state === 'running') pending.set(id, 'stale')
       return
     }
+    refused.delete(id)
+    answered.delete(id)
     pending.set(id, 'queued')
     queue.push(id)
-    setEntries((all) => (all[id]?.error === undefined ? all : { ...all, [id]: {} }))
     pump()
   }
 
@@ -110,20 +136,40 @@ export function createAgentStore(): AgentStore {
     refresh(id)
   }
 
+  const forget = (id: string) => {
+    queue = queue.filter((queued) => queued !== id)
+    for (const known of [pending, tickets, refused, answered]) known.delete(id)
+    setEntries((all) => {
+      if (!all[id]) return all
+      const { [id]: _, ...rest } = all
+      return rest
+    })
+  }
+
   const stop = () => {
-    generation++
     queue = []
-    pending.clear()
-    answered.clear()
+    for (const known of [pending, tickets, refused, answered]) known.clear()
     clearTimeout(paused)
     paused = undefined
   }
 
+  let hasBeenConnected = false
+  createEffect(
+    () => socket.state() === 'connected',
+    (connected) => {
+      if (!connected) return
+      // Events were missed while the socket was away, so every answer can be old.
+      if (hasBeenConnected) {
+        for (const id of new Set([...answered.keys(), ...pending.keys()])) refresh(id)
+      }
+      hasBeenConnected = true
+    },
+  )
   onSettled(() =>
     socket.subscribe((message) => {
-      if (message.type === 'runner_status' && message.status === 'online') {
-        refresh(message.runner_id)
-      }
+      if (message.type !== 'runner_status') return
+      if (message.status === 'online') refresh(message.runner_id)
+      else forget(message.runner_id)
     }),
   )
   onCleanup(stop)
@@ -132,6 +178,7 @@ export function createAgentStore(): AgentStore {
     entry: (id) => entries()[id],
     ensure,
     refresh,
+    forget,
     clear: () => {
       stop()
       setEntries({})

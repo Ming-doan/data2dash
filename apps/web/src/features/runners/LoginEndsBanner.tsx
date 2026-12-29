@@ -16,34 +16,34 @@ const isNews = (error: unknown) =>
 
 /**
  * Warns the owner of a runner before its sign-in ends. The list has only the runners of the
- * account, so nobody else sees this. It asks about the connected ones.
+ * account, so nobody else sees this. It asks about and shows the connected ones only.
  */
 export function LoginEndsBanner() {
   const { t, locale } = useI18n()
   const list = createRunnerList()
   const store = useAgentStore()
 
+  const connected = () => (list.runners() ?? []).filter((runner) => runner.status === 'online')
+
   createEffect(
-    () =>
-      (list.runners() ?? [])
-        .filter((runner) => runner.status === 'online')
-        .map((runner) => runner.id),
-    (online) => {
-      for (const id of online) store.ensure(id)
+    () => list.runners() ?? [],
+    (runners) => {
+      // Also covers a runner that left while the socket was away.
+      for (const runner of runners) {
+        if (runner.status === 'online') store.ensure(runner.id)
+        else store.forget(runner.id)
+      }
     },
   )
 
   const ending = () =>
-    (list.runners() ?? []).flatMap((runner) => {
+    connected().flatMap((runner) => {
       const agent = store.entry(runner.id)?.agent
       const endsAt = agent?.ends_soon ? agent.login_ends_at : undefined
       return endsAt ? [{ id: runner.id, name: runner.name, endsAt }] : []
     })
 
-  const failed = () =>
-    (list.runners() ?? []).filter(
-      (runner) => runner.status === 'online' && isNews(store.entry(runner.id)?.error),
-    )
+  const failed = () => connected().filter((runner) => isNews(store.entry(runner.id)?.error))
 
   const failure = () => list.error() ?? store.entry(failed()[0]?.id ?? '')?.error
 

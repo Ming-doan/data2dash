@@ -44,6 +44,9 @@ const server = {
   failure: undefined as string | undefined,
   /** How many status requests the rate limit refuses first. */
   limited: 0,
+  retryAfter: 1,
+  /** Holds back the status answers until it is called. */
+  release: undefined as Promise<void> | undefined,
   inFlight: 0,
   mostAtOnce: 0,
   listFails: false,
@@ -65,12 +68,14 @@ async function status(): Promise<Response> {
   if (server.limited > 0) {
     server.limited--
     const body = { code: 'rate_limited', message_key: 'errors.rate_limited' }
-    return json({ ...body, details: { retry_after_seconds: 1 } }, 429)
+    return json({ ...body, details: { retry_after_seconds: server.retryAfter } }, 429)
   }
   server.mostAtOnce = Math.max(server.mostAtOnce, ++server.inFlight)
   await new Promise((resolve) => setTimeout(resolve, 5))
+  const answered = server.failure ? failed(server.failure) : json(server.agent)
+  await server.release
   server.inFlight--
-  return server.failure ? failed(server.failure) : json(server.agent)
+  return answered
 }
 
 async function answer(request: Request): Promise<Response> {
@@ -153,6 +158,8 @@ beforeEach(() => {
     agent: agent(),
     failure: undefined,
     limited: 0,
+    retryAfter: 1,
+    release: undefined,
     inFlight: 0,
     mostAtOnce: 0,
     listFails: false,
@@ -166,6 +173,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   dispose?.()
   document.body.innerHTML = ''
   vi.restoreAllMocks()
@@ -343,20 +351,133 @@ describe('Sign-in that ends soon', () => {
     expect(server.mostAtOnce).toBeLessThanOrEqual(3)
   })
 
+  /** Lets this much time pass on the fake clock. */
+  async function pass(ms: number) {
+    for (let left = ms; left > 0; left -= 100) {
+      await vi.advanceTimersByTimeAsync(100)
+      flush()
+    }
+  }
+
+  const fakeClock = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+
   it('waits and asks again when the rate limit refuses, without an error', async () => {
+    fakeClock()
     server.limited = 1
     server.agent = agent(ENDING)
     open('/settings?tab=runner')
-    await until(() => server.asked === 1)
-    await new Promise((resolve) => setTimeout(resolve, 50))
-    flush()
+    await pass(1000)
     expect(find('login-ends-error')).toBeNull()
     expect(find('agent-retry')).toBeNull()
     expect(server.asked).toBe(1)
 
-    await until(() => find('login-ends-banner'))
+    await pass(3000)
 
+    expect(find('login-ends-banner')).not.toBeNull()
     expect(find('agent-state')).not.toBeNull()
     expect(server.asked).toBe(2)
+  })
+
+  it('waits as long as the server asks', async () => {
+    fakeClock()
+    server.limited = 1
+    server.retryAfter = 10
+    open('/app')
+
+    await pass(9500)
+    expect(server.asked).toBe(1)
+
+    await pass(1000)
+    expect(server.asked).toBe(2)
+  })
+
+  it('stops after three more tries and offers a retry', async () => {
+    fakeClock()
+    server.limited = Number.POSITIVE_INFINITY
+    open('/settings?tab=runner')
+
+    await pass(20_000)
+    expect(server.asked).toBe(3)
+    expect(find('login-ends-error')).toBeNull()
+
+    await pass(60_000)
+    expect(server.asked).toBe(4)
+    expect(text('login-ends-error')).toContain('Too many')
+    expect(find('agent-retry')).not.toBeNull()
+
+    server.limited = 0
+    find('agent-retry')?.click()
+    await pass(500)
+    expect(find('agent-state')).not.toBeNull()
+    expect(find('login-ends-error')).toBeNull()
+  })
+
+  const offline = () => {
+    server.runners = [{ ...RUNNER, status: 'offline' }]
+    Socket.current?.runnerStatus('offline')
+  }
+
+  async function connectedWithBanner() {
+    server.agent = agent(ENDING)
+    open('/settings?tab=runner')
+    await until(() => Socket.current)
+    Socket.current?.open()
+    await until(() => find('login-ends-banner') && find('agent-state'))
+  }
+
+  it('drops the banner and the card of a runner that goes offline', async () => {
+    await connectedWithBanner()
+
+    offline()
+    await until(() => !find('login-ends-banner'))
+    expect(find('agent-card')).toBeNull()
+
+    // It comes back with a new sign-in. Nothing of the old answer is shown.
+    let release = () => {}
+    server.release = new Promise((resolve) => {
+      release = resolve
+    })
+    server.agent = agent()
+    server.runners = [RUNNER]
+    Socket.current?.runnerStatus('online')
+    await until(() => find('agent-card'))
+    expect(find('agent-state')).toBeNull()
+    expect(find('login-ends-banner')).toBeNull()
+
+    release()
+    await until(() => find('agent-state'))
+    expect(find('login-ends-banner')).toBeNull()
+  })
+
+  it('ignores an answer that arrives after the runner went offline', async () => {
+    let release = () => {}
+    server.release = new Promise((resolve) => {
+      release = resolve
+    })
+    server.agent = agent(ENDING)
+    open('/app')
+    await until(() => Socket.current)
+    Socket.current?.open()
+    await until(() => server.asked === 1)
+
+    offline()
+    release()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    flush()
+
+    expect(find('login-ends-banner')).toBeNull()
+  })
+
+  it('asks again after the socket was away', async () => {
+    await connectedWithBanner()
+    const asked = server.asked
+
+    server.agent = agent()
+    Socket.current?.onclose?.({} as CloseEvent)
+    await until(() => Socket.current?.readyState === 0)
+    Socket.current?.open()
+
+    await until(() => !find('login-ends-banner') && find('agent-state'))
+    expect(server.asked).toBe(asked + 1)
   })
 })
