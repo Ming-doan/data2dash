@@ -20,7 +20,7 @@ use super::{
     config::{MysqlConfig, TlsMode, is_local_host, parse_mysql_url},
     session::{map_driver_error, map_query_error, without_dialect_modes},
     types::{
-        cell_from_mysql, map_discovered_canonical_type, param_to_mysql,
+        cell_from_mysql, map_discovered_canonical_type, param_to_mysql, query_column_from_mysql,
         result_column_canonical_type,
     },
     warnings::{PrivilegeFindings, inspect_grant_line, mysql_like_match},
@@ -1273,4 +1273,30 @@ async fn stalled_rollback_respects_timeout_kills_and_closes_connection() {
         .await
         .expect("connection after stalled ROLLBACK must be closed immediately");
     server.abort();
+}
+
+#[test]
+fn unsigned_decimal_precision_does_not_subtract_sign_byte() {
+    let signed = Column::new(ColumnType::MYSQL_TYPE_NEWDECIMAL)
+        .with_column_length(14)
+        .with_decimals(2);
+    let q_signed = query_column_from_mysql(&signed);
+    assert_eq!(q_signed.precision, Some(12));
+    assert_eq!(q_signed.scale, Some(2));
+
+    let unsigned = Column::new(ColumnType::MYSQL_TYPE_NEWDECIMAL)
+        .with_flags(ColumnFlags::UNSIGNED_FLAG)
+        .with_column_length(13)
+        .with_decimals(2);
+    let q_unsigned = query_column_from_mysql(&unsigned);
+    assert_eq!(q_unsigned.precision, Some(12));
+    assert_eq!(q_unsigned.scale, Some(2));
+
+    let unsigned_int = Column::new(ColumnType::MYSQL_TYPE_NEWDECIMAL)
+        .with_flags(ColumnFlags::UNSIGNED_FLAG)
+        .with_column_length(12)
+        .with_decimals(0);
+    let q_uint = query_column_from_mysql(&unsigned_int);
+    assert_eq!(q_uint.precision, Some(12));
+    assert_eq!(q_uint.scale, Some(0));
 }

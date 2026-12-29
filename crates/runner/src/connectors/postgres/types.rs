@@ -83,7 +83,7 @@ pub fn canonical_type_for(ty: &Type) -> CanonicalType {
 
 /// Extracts `(precision, scale)` from a PostgreSQL column type modifier when known.
 #[must_use]
-pub fn numeric_precision_scale(ty: &Type, type_modifier: i32) -> (Option<u32>, Option<u32>) {
+pub fn numeric_precision_scale(ty: &Type, type_modifier: i32) -> (Option<u32>, Option<i32>) {
     match ty.kind() {
         Kind::Domain(base) => numeric_precision_scale(base, type_modifier),
         _ if *ty == Type::NUMERIC && type_modifier >= 4 => {
@@ -91,9 +91,9 @@ pub fn numeric_precision_scale(ty: &Type, type_modifier: i32) -> (Option<u32>, O
             let precision = u32::try_from((adjusted >> 16) & 0xFFFF)
                 .ok()
                 .filter(|&p| p > 0);
-            let scale_i16 = (adjusted & 0xFFFF) as i16;
-            let scale = u32::try_from(scale_i16).ok();
-            (precision, scale)
+            // PostgreSQL stores numeric scale as an 11-bit signed two's-complement integer.
+            let scale = ((adjusted & 0x7FF) ^ 1024) - 1024;
+            (precision, Some(scale))
         }
         _ => (None, None),
     }
@@ -933,5 +933,20 @@ mod tests {
                 ]),
             ])
         );
+    }
+
+    #[test]
+    fn numeric_negative_and_positive_scales_decode_exact_11bit_typmod() {
+        // PostgreSQL typmod for numeric(5, -2): precision = 5, 11-bit signed scale = -2 (0x7FE).
+        let typmod_neg = ((5i32 << 16) | ((-2i32) & 0x7FF)) + 4;
+        let (prec, scale) = numeric_precision_scale(&Type::NUMERIC, typmod_neg);
+        assert_eq!(prec, Some(5));
+        assert_eq!(scale.map(i64::from), Some(-2));
+
+        // PostgreSQL typmod for numeric(12, 4).
+        let typmod_pos = ((12i32 << 16) | 4) + 4;
+        let (prec2, scale2) = numeric_precision_scale(&Type::NUMERIC, typmod_pos);
+        assert_eq!(prec2, Some(12));
+        assert_eq!(scale2.map(i64::from), Some(4));
     }
 }

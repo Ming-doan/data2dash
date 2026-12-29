@@ -191,12 +191,12 @@ pub fn query_column_from_mysql(col: &Column) -> QueryColumn {
     let canonical_type = result_column_canonical_type(col);
     let (precision, scale) = match col.column_type() {
         ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL => {
-            let scale = u32::from(col.decimals());
+            let decimals = col.decimals();
+            let scale = i32::from(decimals);
             let total = col.column_length();
-            let precision = total
-                .checked_sub(1)
-                .and_then(|p| if scale > 0 { p.checked_sub(1) } else { Some(p) })
-                .filter(|&p| p > 0);
+            let sign_len = u32::from(!col.flags().contains(ColumnFlags::UNSIGNED_FLAG));
+            let dot_len = u32::from(decimals > 0);
+            let precision = total.checked_sub(sign_len + dot_len).filter(|&p| p > 0);
             (precision, Some(scale))
         }
         _ => (None, None),

@@ -60,7 +60,7 @@ pub struct QueryColumn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precision: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scale: Option<u32>,
+    pub scale: Option<i32>,
 }
 
 pub trait ResultSink: Send {
