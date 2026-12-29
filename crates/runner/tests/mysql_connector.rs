@@ -1437,8 +1437,13 @@ async fn wait_mysql_process(root: &mut Conn, pat: &str) -> bool {
     false
 }
 
-async fn wait_mysql_gone(root: &mut Conn, pat: &str, deadline: Instant) -> bool {
-    while Instant::now() < deadline {
+async fn wait_mysql_gone(
+    root: &mut Conn,
+    pat: &str,
+    started: Instant,
+    limit: Duration,
+) -> Option<Duration> {
+    while started.elapsed() < limit {
         let ids: Vec<u64> = root
             .exec(
                 "SELECT ID FROM information_schema.PROCESSLIST WHERE ID != CONNECTION_ID() AND INFO LIKE ?",
@@ -1447,11 +1452,12 @@ async fn wait_mysql_gone(root: &mut Conn, pat: &str, deadline: Instant) -> bool 
             .await
             .unwrap();
         if ids.is_empty() {
-            return true;
+            let elapsed = started.elapsed();
+            return (elapsed < limit).then_some(elapsed);
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    false
+    None
 }
 
 #[tokio::test]
@@ -1503,10 +1509,13 @@ async fn cancel_leaves_no_process() {
             t0
         };
         let (res, t0) = tokio::join!(q_fut, mon_fut);
+        let answer_elapsed = t0.elapsed();
         assert_eq!(res.unwrap_err().code, ConnectorErrorCode::Cancelled);
-        assert!(
-            wait_mysql_gone(&mut root, &pat_cancel, t0 + Duration::from_secs(2)).await,
-            "{image}: cancelled query still in PROCESSLIST after 2s"
+        let db_elapsed = wait_mysql_gone(&mut root, &pat_cancel, t0, Duration::from_secs(2))
+            .await
+            .unwrap_or_else(|| panic!("{image}: cancelled query still in PROCESSLIST after 2s"));
+        println!(
+            "mysql_cancel_stop[{image}]: answer={answer_elapsed:?} db_inactive={db_elapsed:?}"
         );
 
         // 2. Dropping the query future leaves no process in information_schema.processlist.
@@ -1541,15 +1550,13 @@ async fn cancel_leaves_no_process() {
                 } => {}
             }
         }
-        assert!(
-            wait_mysql_gone(
-                &mut root,
-                &pat_drop,
-                Instant::now() + Duration::from_secs(2)
-            )
-            .await,
-            "{image}: dropped future query still in PROCESSLIST after 2s"
-        );
+        let t_drop = Instant::now();
+        let drop_elapsed = wait_mysql_gone(&mut root, &pat_drop, t_drop, Duration::from_secs(2))
+            .await
+            .unwrap_or_else(|| {
+                panic!("{image}: dropped future query still in PROCESSLIST after 2s")
+            });
+        println!("mysql_drop_stop[{image}]: db_inactive={drop_elapsed:?}");
 
         // 3. Cutting a query by row limit leaves no process in information_schema.processlist.
         let marker_cut = "d2d_mysql_cut_proc";
@@ -1562,9 +1569,11 @@ async fn cancel_leaves_no_process() {
             project_dir: None,
             cancel: CancellationToken::new(),
         };
+        // MySQL builds the hash table of one side before the first row. With nine tables that
+        // takes longer than the query timeout, seven still give far more rows than it can send.
         let req_cut = QueryRequest {
             sql: format!(
-                "WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM d WHERE n < 10) SELECT a.n, '{marker_cut}' FROM d a, d b, d c, d d1, d e, d f, d g, d h, d i"
+                "WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM d WHERE n < 10) SELECT a.n, '{marker_cut}' FROM d a, d b, d c, d d1, d e, d f, d g"
             ),
             params: Vec::new(),
             timeout: DEFAULT_QUERY_TIMEOUT,
@@ -1578,10 +1587,11 @@ async fn cancel_leaves_no_process() {
             .await
             .unwrap();
         assert_eq!(sink_cut.row_count(), 5);
-        assert!(
-            wait_mysql_gone(&mut root, &pat_cut, Instant::now() + Duration::from_secs(2)).await,
-            "{image}: cut query still in PROCESSLIST after 2s"
-        );
+        let t_cut = Instant::now();
+        let cut_elapsed = wait_mysql_gone(&mut root, &pat_cut, t_cut, Duration::from_secs(2))
+            .await
+            .unwrap_or_else(|| panic!("{image}: cut query still in PROCESSLIST after 2s"));
+        println!("mysql_cut_stop[{image}]: db_inactive={cut_elapsed:?}");
 
         let _ = root.disconnect().await;
     }

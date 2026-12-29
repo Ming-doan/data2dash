@@ -1339,7 +1339,8 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
         cancel: CancellationToken::new(),
     };
     let req_stream = QueryRequest {
-        sql: "SELECT g FROM generate_series(1, 100000000) AS g".to_owned(),
+        // In `FROM`, PostgreSQL would write all the rows out before it returns the first one.
+        sql: "SELECT generate_series(1, 100000000) AS g".to_owned(),
         params: Vec::new(),
         timeout: DEFAULT_QUERY_TIMEOUT,
     };
@@ -1524,26 +1525,37 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
     };
 
     let (query_res, cancel_started) = tokio::join!(query_fut, monitor_fut);
+    let answer_elapsed = cancel_started.elapsed();
     assert!(
-        cancel_started.elapsed() < Duration::from_secs(2),
-        "cancellation took too long: {:?}",
-        cancel_started.elapsed()
+        answer_elapsed < Duration::from_secs(2),
+        "cancellation took too long: {answer_elapsed:?}"
     );
     let err = query_res
         .expect("query must return promptly after cancellation")
         .unwrap_err();
     assert_eq!(err.code, ConnectorErrorCode::Cancelled);
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let remaining: i64 = admin
-        .query_one(
-            "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1",
-            &[&format!("%{marker}%")],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(remaining, 0, "cancelled query must stop on PostgreSQL");
+    // The answer only says that the cancel request was sent. #26 asks for the database itself.
+    let db_elapsed = loop {
+        let remaining: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1",
+                &[&format!("%{marker}%")],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let elapsed = cancel_started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{remaining} cancelled queries active on PostgreSQL after {elapsed:?}"
+        );
+        if remaining == 0 {
+            break elapsed;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    println!("pg_cancel_stop: answer={answer_elapsed:?} db_inactive={db_elapsed:?}");
 
     // 4. Error mapping never exposes password or host/port.
     let unreachable_port = pick_port();
