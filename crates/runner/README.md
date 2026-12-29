@@ -1,6 +1,6 @@
 # Runner
 
-The program on the user's machine. It connects to the platform server and works on its requests. See the [protocol](../../docs/protocol.md), [pairing and identity](../../docs/pairing.md), [how to install it](../../docs/runner-install.md) and the [network guide](../../docs/network.md).
+The program on the user's machine. It connects to the platform server and works on its requests. See the [protocol](../../docs/protocol.md), [pairing and identity](../../docs/pairing.md), [how to install it](../../docs/runner-install.md), the [network guide](../../docs/network.md) and [how it runs the AI program](../../docs/agents.md).
 
 ## Settings
 
@@ -20,15 +20,17 @@ The runner stops with an error when trying again cannot help, for example after 
 
 Without a command, the program is the runner. The installer uses these commands in containers with the same data:
 
-| Command  | What it does                                                                          |
-| -------- | ------------------------------------------------------------------------------------- |
-| `wizard` | Asks the questions and writes the answers to the file of `--plan`. It changes nothing |
-| `pair`   | Pairs the data folder. It ends with code 3 when it needs another pairing code         |
-| `setup`  | Installs the AI program, signs in and checks it                                       |
-| `login`  | Signs in again                                                                        |
-| `config` | Shows or changes the sign-in, with `--json` for scripts                               |
-| `revoke` | Revokes this runner on the platform                                                   |
-| `health` | Shows the state of the running runner                                                 |
+| Command        | What it does                                                                                          |
+| -------------- | ----------------------------------------------------------------------------------------------------- |
+| `wizard`       | Asks the questions and writes the answers to the file of `--plan`. It changes nothing                 |
+| `pair`         | Pairs the data folder. It ends with code 3 when it needs another pairing code                         |
+| `setup`        | Installs the AI program, signs in and checks it                                                       |
+| `login`        | Signs in again                                                                                        |
+| `config`       | Shows or changes the sign-in, with `--json` for scripts                                               |
+| `revoke`       | Revokes this runner on the platform                                                                   |
+| `health`       | Shows the state of the running runner                                                                 |
+| `update-agent` | Installs the newest Claude Code, when it differs from the installed one                               |
+| `agent-check`  | Tries the sign-in of Claude Code with a few short messages, and with `--marker` that it reads no file |
 
 ## Running the container
 
@@ -51,12 +53,13 @@ Without a command, the program is the runner. The installer uses these commands 
 - `secrets/secrets.key`, `secrets/secrets.db`: master key and encrypted secret store (`d2d`, `0600`).
 - `state/projects.db`: project UUID to Linux GID mapping (`d2d`, `0600`).
 - `state/ai-config.json`: the AI program, its sign-in method, address and model. No key.
+- `state/agents.db`: which session of the AI program belongs to which chat (`d2d`, `0600`).
 - `agent/`: AI CLI binaries (`bin/`), one home for each sign-in method (`home/<method>/`), scratch (`tmp/`), and read-only working directory (`empty/`).
 - `projects/<uuid>/`: per-project read-only `data/` (`0750`) and writable `work/` (`2770`).
 
 ## Folders
 
-- `agents`: Claude Code and Codex, with the home and the variables of each sign-in method.
+- `agents`: the homes and variables of each sign-in method, the rules of turns, and the adapter of Claude Code.
 - `client`: keeps the connection open.
 - `connect`: the way to the server, with proxy and TLS.
 - `credentials`: pairing and the proof of identity.

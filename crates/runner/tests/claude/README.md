@@ -7,12 +7,12 @@ server in `api.rs`: no account and no model. Paths and addresses are replaced, a
 `from_docs/` is written by hand, for cases that cannot be produced without an account. Each
 page is on `code.claude.com/docs/en/` and was read on 2026-12-29.
 
-| File | From |
-|---|---|
-| `usage_limit` | `agent-sdk/typescript`: `SDKRateLimitEvent`, `SDKAssistantMessageError` |
-| `superseded` | `agent-sdk/typescript`: `supersedes` of `SDKAssistantMessage` |
-| `extra_tool` | `agent-sdk/typescript`: the init message |
-| `hook_first` | `agent-sdk/typescript`: `SDKHookStartedMessage`, `SDKHookResponseMessage` |
+| File             | From                                                                          |
+| ---------------- | ----------------------------------------------------------------------------- |
+| `usage_limit`    | `agent-sdk/typescript`: `SDKRateLimitEvent`, `SDKAssistantMessageError`       |
+| `superseded`     | `agent-sdk/typescript`: `supersedes` of `SDKAssistantMessage`                 |
+| `extra_tool`     | `agent-sdk/typescript`: the init message                                      |
+| `hook_first`     | `agent-sdk/typescript`: `SDKHookStartedMessage`, `SDKHookResponseMessage`     |
 | `console_status` | `cli-reference`: `claude auth status`; `agent-sdk/typescript`: `ApiKeySource` |
 
 No page shows what `auth status` prints for a Console login, so `console_status` is a guess

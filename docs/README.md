@@ -3,6 +3,7 @@
 Guides for people who run Data2Dash or work on it. To start developing, read the [README](../README.md).
 
 - [Install a runner](runner-install.md): the installer, the command `data2dash`, sign-in and versions.
+- [AI programs](agents.md): how the runner answers a message, what the program may do, and how to check a sign-in.
 - [Runner protocol](protocol.md): how the server and the runner talk, and how to add a request kind.
 - [Connectors](connectors.md): how to add a kind of source, and where a password may go.
 - [Pairing and identity of a runner](pairing.md): the code, the keys, the fingerprint and what they protect against.
