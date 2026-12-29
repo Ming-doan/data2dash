@@ -108,6 +108,7 @@ export const shellVi: MatchDictionary<typeof shellEn> = {
     project_runner_in_use:
       'Dự án này có nguồn dữ liệu trên runner hiện tại. Chưa thể chuyển dự án sang runner khác.',
     project_no_runner: 'Hãy gắn một runner vào dự án này trước khi thêm nguồn dữ liệu.',
+    project_runner_changed: 'Runner của dự án đã đổi. Hãy tải lại trang rồi thêm nguồn lại.',
     source_name_invalid: 'Hãy nhập tên nguồn dữ liệu có từ 1 đến 80 ký tự.',
     source_name_taken: 'Một nguồn dữ liệu khác trong dự án này đã dùng tên đó.',
     too_many_sources:

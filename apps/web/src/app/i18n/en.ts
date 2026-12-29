@@ -104,6 +104,8 @@ export const shellEn = {
     project_runner_in_use:
       'This project has sources on its runner. Moving a project to another runner is not possible yet.',
     project_no_runner: 'Attach a runner to this project before adding a source.',
+    project_runner_changed:
+      'The runner of this project changed. Reload the page and add the source again.',
     source_name_invalid: 'Enter a source name with 1 to 80 characters.',
     source_name_taken: 'Another source in this project already uses that name.',
     too_many_sources: 'You have reached the source limit for this project. Delete one first.',
