@@ -26,6 +26,8 @@ use super::{
 };
 
 const USER_AGENT: &str = "Data2Dash-Runner/0.1";
+const MAX_REQUEST_HEADERS: usize = 64;
+const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 
 const DISALLOWED_REQUEST_HEADERS: &[&str] = &[
     "host",
@@ -207,6 +209,8 @@ pub enum FetchError {
     Cancelled,
     #[error("HTTPS request failed")]
     RequestFailed,
+    #[error("HTTPS request failed; scripts connect directly and do not use HTTPS_PROXY")]
+    ProxyBypassedFailed,
 }
 
 impl From<HostError> for FetchError {
@@ -418,8 +422,18 @@ fn parse_method(raw: &str) -> Result<Method, FetchError> {
 }
 
 fn build_request_headers(raw: &[(String, String)]) -> Result<HeaderMap, FetchError> {
+    if raw.len() > MAX_REQUEST_HEADERS {
+        return Err(FetchError::InvalidRequest);
+    }
+    let mut total_bytes = 0usize;
     let mut map = HeaderMap::new();
     for (name, value) in raw {
+        total_bytes = total_bytes
+            .saturating_add(name.len())
+            .saturating_add(value.len());
+        if total_bytes > MAX_REQUEST_HEADER_BYTES {
+            return Err(FetchError::InvalidRequest);
+        }
         let lower = name.trim().to_ascii_lowercase();
         if DISALLOWED_REQUEST_HEADERS.contains(&lower.as_str()) {
             continue;
@@ -427,7 +441,8 @@ fn build_request_headers(raw: &[(String, String)]) -> Result<HeaderMap, FetchErr
         let header_name =
             HeaderName::from_bytes(lower.as_bytes()).map_err(|_| FetchError::InvalidRequest)?;
         let header_value = HeaderValue::from_str(value).map_err(|_| FetchError::InvalidRequest)?;
-        map.append(header_name, header_value);
+        map.try_append(header_name, header_value)
+            .map_err(|_| FetchError::InvalidRequest)?;
     }
     Ok(map)
 }
@@ -486,10 +501,31 @@ fn classify_reqwest_error(err: reqwest::Error) -> FetchError {
         if let Some(policy) = current.downcast_ref::<DnsPolicyError>() {
             return match policy {
                 DnsPolicyError::BlockedAddress => FetchError::BlockedAddress,
-                DnsPolicyError::LookupFailed => FetchError::RequestFailed,
+                DnsPolicyError::LookupFailed => request_failed_error(),
             };
         }
         source = current.source();
     }
-    FetchError::RequestFailed
+    request_failed_error()
+}
+
+fn request_failed_error() -> FetchError {
+    if has_proxy_env() {
+        FetchError::ProxyBypassedFailed
+    } else {
+        FetchError::RequestFailed
+    }
+}
+
+fn has_proxy_env() -> bool {
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|key| std::env::var(key).is_ok_and(|v| !v.trim().is_empty()))
 }

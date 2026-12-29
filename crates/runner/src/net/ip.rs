@@ -37,31 +37,26 @@ const BLOCKED_V4: &[Ipv4Net] = &[
     Ipv4Net::new_assert(Ipv4Addr::new(240, 0, 0, 0), 4),
 ];
 
-const BLOCKED_V6: &[Ipv6Net] = &[
-    // Deprecated IPv4-compatible IPv6 (includes ::/128 and ::1/128)
-    Ipv6Net::new_assert(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0), 96),
-    // Discard-only (RFC 6666)
-    Ipv6Net::new_assert(Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 64),
-    // NAT64 well-known prefix (RFC 6052)
-    Ipv6Net::new_assert(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96),
-    // NAT64 local-use (RFC 8215)
-    Ipv6Net::new_assert(Ipv6Addr::new(0x0064, 0xff9b, 1, 0, 0, 0, 0, 0), 48),
+/// Global unicast IPv6 allocation (`2000::/3`, RFC 4291).
+const GLOBAL_UNICAST_V6: Ipv6Net =
+    Ipv6Net::new_assert(Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0), 3);
+
+/// Reserved/special ranges carved out of `2000::/3`.
+const BLOCKED_GLOBAL_V6: &[Ipv6Net] = &[
     // Teredo (RFC 4380)
     Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 32),
     // Benchmarking (RFC 5180)
     Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 2, 0, 0, 0, 0, 0, 0), 48),
+    // Deprecated ORCHID (RFC 4843)
+    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0010, 0, 0, 0, 0, 0, 0), 28),
+    // ORCHIDv2 (RFC 7343)
+    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0020, 0, 0, 0, 0, 0, 0), 28),
     // Documentation (RFC 3849)
     Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 32),
     // 6to4 (RFC 3056)
     Ipv6Net::new_assert(Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
-    // Unique local addresses (RFC 4193)
-    Ipv6Net::new_assert(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
-    // Link-local unicast (RFC 4291)
-    Ipv6Net::new_assert(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
-    // Deprecated site-local (RFC 3879)
-    Ipv6Net::new_assert(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10),
-    // Multicast (RFC 4291)
-    Ipv6Net::new_assert(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
+    // Documentation (RFC 9637)
+    Ipv6Net::new_assert(Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20),
 ];
 
 /// Returns `true` only if `ip` is a publicly routable unicast address safe for outbound fetch.
@@ -73,7 +68,8 @@ pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_globally_routable_v4(mapped);
             }
-            !BLOCKED_V6.iter().any(|net| net.contains(&v6))
+            GLOBAL_UNICAST_V6.contains(&v6)
+                && !BLOCKED_GLOBAL_V6.iter().any(|net| net.contains(&v6))
         }
     }
 }

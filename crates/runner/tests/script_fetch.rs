@@ -54,6 +54,7 @@ fn globally_routable_ip_blocks_all_private_and_reserved_ranges() {
         "::",
         "::1",
         "::127.0.0.1",
+        "::ffff:0:127.0.0.1",
         "::ffff:127.0.0.1",
         "::ffff:10.0.0.1",
         "::ffff:169.254.169.254",
@@ -63,8 +64,12 @@ fn globally_routable_ip_blocks_all_private_and_reserved_ranges() {
         "100::1",
         "2001::1",
         "2001:2::1",
+        "2001:10::1",
+        "2001:20::1",
         "2001:db8::1",
         "2002:7f00:1::1",
+        "3fff::1",
+        "5f00::1",
         "fc00::1",
         "fd12:3456:789a::1",
         "fe80::1",
@@ -620,6 +625,68 @@ async fn enforces_request_budget_and_streaming_response_size_cap() {
         .await
         .unwrap_err();
     assert_eq!(err, FetchError::TooManyRequests);
+}
+
+#[tokio::test]
+async fn excessive_request_headers_fail_cleanly_without_panicking() {
+    let dns = Arc::new(SequenceDns::new(vec![vec![IpAddr::V4(Ipv4Addr::new(
+        93, 184, 216, 34,
+    ))]]));
+    let fetcher = SafeFetcher::for_test(dns, None, None).unwrap();
+    let approved = ApprovedHosts::parse(&["api.example.com"]).unwrap();
+    let budget = default_budget();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let cancel = CancellationToken::new();
+
+    // 40,000 headers must fail with InvalidRequest rather than panicking in HeaderMap.
+    let too_many: Vec<(String, String)> = (0..40_000)
+        .map(|i| (format!("x-h-{i}"), "val".to_owned()))
+        .collect();
+    let err = fetcher
+        .fetch(
+            FetchRequest {
+                url: "https://api.example.com/".into(),
+                method: "GET".into(),
+                headers: too_many,
+                body: None,
+            },
+            &approved,
+            &budget,
+            deadline,
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, FetchError::InvalidRequest);
+
+    // > 16 KiB header bytes within 64 headers must also fail with InvalidRequest.
+    let huge_val = "a".repeat(2048);
+    let too_big: Vec<(String, String)> = (0..10)
+        .map(|i| (format!("x-big-{i}"), huge_val.clone()))
+        .collect();
+    let err = fetcher
+        .fetch(
+            FetchRequest {
+                url: "https://api.example.com/".into(),
+                method: "GET".into(),
+                headers: too_big,
+                body: None,
+            },
+            &approved,
+            &budget,
+            deadline,
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, FetchError::InvalidRequest);
+}
+
+#[test]
+fn proxy_bypass_error_explains_direct_connection_rule() {
+    let msg = FetchError::ProxyBypassedFailed.to_string();
+    assert!(msg.contains("HTTPS_PROXY"), "{msg}");
+    assert!(msg.contains("directly"), "{msg}");
 }
 
 #[allow(dead_code)]
