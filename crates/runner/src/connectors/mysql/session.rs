@@ -206,6 +206,8 @@ pub fn map_driver_error(err: MysqlError, cancelled: bool) -> ConnectorError {
     }
 }
 
+/// The text of a server error can contain values from rows, such as the key of a duplicate entry.
+/// So only the error number is passed on, never the text.
 fn map_server_error(err: &ServerError, cancelled: bool) -> ConnectorError {
     match err.code {
         1045 | 1698 | 1251 | 1820 => {
@@ -213,7 +215,10 @@ fn map_server_error(err: &ServerError, cancelled: bool) -> ConnectorError {
         }
         1044 | 1142 | 1143 | 1227 | 1370 => ConnectorError::new(
             ConnectorErrorCode::PermissionDenied,
-            sanitize_server_message(&err.message),
+            format!(
+                "the MySQL user is missing a required permission (MySQL error {})",
+                err.code
+            ),
         ),
         1049 => ConnectorError::new(
             ConnectorErrorCode::DatabaseNotFound,
@@ -240,34 +245,40 @@ fn map_server_error(err: &ServerError, cancelled: bool) -> ConnectorError {
                 )
             }
         }
-        1064 | 1149 | 1054 | 1052 | 1140 | 1241 | 1305 | 1582 => ConnectorError::new(
-            ConnectorErrorCode::SyntaxError,
-            sanitize_server_message(&err.message),
+        1064 | 1149 => syntax_error(err.code, "the SQL syntax is not valid"),
+        1054 => syntax_error(err.code, "the query uses an unknown column"),
+        1052 => syntax_error(err.code, "a column name in the query is ambiguous"),
+        1140 => syntax_error(
+            err.code,
+            "the query mixes aggregated and plain columns without GROUP BY",
         ),
+        1241 => syntax_error(err.code, "an operand has the wrong number of columns"),
+        1305 => syntax_error(err.code, "the query uses an unknown function"),
+        1582 => syntax_error(err.code, "a function has the wrong number of parameters"),
         1040 | 1203 => ConnectorError::new(
             ConnectorErrorCode::NetworkUnreachable,
             "MySQL server rejected the connection due to connection limits",
         ),
         _ => {
             if err.state.starts_with("42") {
-                ConnectorError::new(
-                    ConnectorErrorCode::SyntaxError,
-                    sanitize_server_message(&err.message),
-                )
+                syntax_error(err.code, "the MySQL server refused the query")
             } else if err.state == "28000" {
                 ConnectorError::authentication_failed("authentication failed for MySQL server")
             } else {
                 ConnectorError::new(
                     ConnectorErrorCode::Internal,
-                    format!(
-                        "MySQL error {}: {}",
-                        err.code,
-                        sanitize_server_message(&err.message)
-                    ),
+                    format!("the MySQL server returned error {}", err.code),
                 )
             }
         }
     }
+}
+
+fn syntax_error(code: u16, reason: &str) -> ConnectorError {
+    ConnectorError::new(
+        ConnectorErrorCode::SyntaxError,
+        format!("{reason} (MySQL error {code})"),
+    )
 }
 
 fn map_io_error(err: &IoError) -> ConnectorError {
@@ -349,14 +360,5 @@ fn map_inner_driver_error(err: &DriverError) -> ConnectorError {
             "MySQL connection was closed",
         ),
         _ => ConnectorError::new(ConnectorErrorCode::Internal, "MySQL driver error occurred"),
-    }
-}
-
-fn sanitize_server_message(msg: &str) -> String {
-    let trimmed = msg.trim();
-    if trimmed.is_empty() {
-        "MySQL server returned an error".to_owned()
-    } else {
-        trimmed.to_owned()
     }
 }
