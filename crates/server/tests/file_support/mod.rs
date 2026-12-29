@@ -121,7 +121,7 @@ async fn run_runner(server: &TestServer, folder: &TestFolder, code: &PairingCode
         agents: Arc::new(agents),
         scripts: data2dash_runner::scripts::unavailable_for_context(
             &layout,
-            UserSwitch::CurrentUser,
+            data2dash_runner::launcher::UserSwitch::CurrentUser,
         ),
     });
     let network = Network {

@@ -23,10 +23,10 @@ use zeroize::Zeroizing;
 
 use self::{
     ids::{
-        AGENT_GID, AGENT_UID, PROJECT_GID_MAX, PROJECT_GID_MIN, SANDBOX_GID, SANDBOX_UID,
-        is_env_key_allowed,
+        AGENT_GID, AGENT_UID, PROJECT_GID_MAX, PROJECT_GID_MIN, SANDBOX_UID, SCRIPT_SLOTS,
+        SCRIPT_UID_MIN, is_env_key_allowed,
     },
-    spec::{EXEC_SPEC_ENV, ExecRequest, LaunchSpec, ResourceLimits, Role},
+    spec::{EXEC_SPEC_ENV, ExecRequest, FsLock, LaunchSpec, ResourceLimits, Role},
 };
 use crate::layout::DataLayout;
 
@@ -47,6 +47,8 @@ pub enum LaunchError {
     InvalidEnvKey(String),
     #[error("project GID {0} is outside {PROJECT_GID_MIN}..={PROJECT_GID_MAX}")]
     InvalidProjectGid(u32),
+    #[error("script slot {0} is outside 0..{SCRIPT_SLOTS}")]
+    InvalidScriptSlot(u8),
     #[error("cannot locate data2dash-exec helper binary")]
     MissingHelper,
     #[error("cannot start or manage child process: {0}")]
@@ -269,14 +271,20 @@ impl Launcher {
                     "/usr/local/bin:/usr/bin:/bin".to_owned(),
                 )
             }
-            Role::ScriptSandbox => (
-                SANDBOX_UID,
-                SANDBOX_GID,
-                0o077,
-                PathBuf::from("/nonexistent"),
-                PathBuf::from("/nonexistent"),
-                "/usr/local/bin:/usr/bin:/bin".to_owned(),
-            ),
+            Role::ScriptSandbox { slot } => {
+                if usize::from(*slot) >= SCRIPT_SLOTS {
+                    return Err(LaunchError::InvalidScriptSlot(*slot));
+                }
+                let uid = SCRIPT_UID_MIN + u32::from(*slot);
+                (
+                    uid,
+                    uid,
+                    0o077,
+                    PathBuf::new(),
+                    PathBuf::from("/dev/null/tmp"),
+                    "/usr/local/bin:/usr/bin:/bin".to_owned(),
+                )
+            }
         };
 
         let mut env = Vec::with_capacity(spec.env.len() + 3);
@@ -307,6 +315,15 @@ impl Launcher {
             max_file_bytes,
         } = spec.limits;
 
+        let fs_lock = match &spec.role {
+            Role::ScriptSandbox { .. } => Some(FsLock {
+                read_only: vec![spec.program.clone(), spec.cwd.clone()],
+                require_landlock: std::env::var("D2D_REQUIRE_LANDLOCK")
+                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            }),
+            _ => None,
+        };
+
         Ok(ExecRequest {
             uid,
             gid,
@@ -320,6 +337,7 @@ impl Launcher {
             max_processes,
             max_open_files,
             max_file_bytes,
+            fs_lock,
         })
     }
 }

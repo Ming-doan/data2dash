@@ -1,34 +1,34 @@
-//! Hardened Deno 2 script sandbox runner, concurrency queue, IPC dispatcher, and lifecycle cleanup.
+//! Hardened Deno 2 script sandbox runner, per-slot UID/GID pool, outer watchdogs, and lifecycle cleanup.
 
 pub mod error;
 pub mod ipc;
 pub mod query;
 pub mod rows;
+pub mod session;
 pub mod watchdog;
 
 use std::{
-    path::{Path, PathBuf},
+    collections::VecDeque,
+    path::PathBuf,
     sync::{
-        Arc,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-use base64::{Engine as _, prelude::BASE64_STANDARD};
 use bytes::Bytes;
 use data2dash_protocol::scripts::{
     DEFAULT_MAX_FETCH_REQUEST_BYTES, DEFAULT_MAX_FETCH_REQUESTS, DEFAULT_MAX_FETCH_RESPONSE_BYTES,
     DEFAULT_MAX_LOG_BYTES, DEFAULT_MAX_LOG_ENTRIES, DEFAULT_MAX_LOG_ENTRY_BYTES,
     DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RESULT_BYTES, DEFAULT_MAX_RESULT_ROWS,
     DEFAULT_SCRIPT_MEMORY_BYTES, DEFAULT_SCRIPT_WALL_TIME_SECS, MAX_SCRIPT_CODE_BYTES, RunScript,
-    RunScriptAnswer, ScriptErrorCode, ScriptEvent, ScriptLogEntry,
+    RunScriptAnswer, ScriptErrorCode, ScriptEvent,
 };
-use serde_json::{Map, Value};
 use tokio::{
     io::AsyncWriteExt,
-    sync::{Semaphore, mpsc},
-    task::JoinSet,
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
+    task::JoinHandle,
     time::{Instant, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
@@ -41,25 +41,21 @@ pub use self::{
     },
 };
 use self::{
-    ipc::{
-        BoundedLineReader, DenoFetchParams, DenoQueryParams, DenoStdoutFrame, InitLimits,
-        InitPayload, LineReadError, MAX_IPC_LINE_BYTES, MAX_UNFRAMED_STDOUT_BYTES, RunnerReply,
-        RunnerRpcError, generate_nonce, parse_log_level, parse_script_error_code, read_stderr_tail,
-    },
-    rows::{RowCollector, RowPush},
+    ipc::{InitLimits, InitPayload, generate_nonce, read_stderr_tail},
+    session::{QueuedReply, ReplyQueue, SessionFailure, SessionParams, run_session},
     watchdog::watch_process_group_rss,
 };
 use crate::{
     launcher::{
         Launcher,
+        ids::SCRIPT_SLOTS,
         spec::{LaunchSpec, ResourceLimits, Role},
     },
-    net::{ApprovedHosts, FetchBudget, FetchRequest, SafeFetcher},
+    net::{ApprovedHosts, SafeFetcher},
 };
 
 pub const DEFAULT_DENO_BIN: &str = "/usr/local/bin/deno";
 pub const DEFAULT_SANDBOX_DIR: &str = "/usr/local/share/data2dash/sandbox";
-const MAX_INFLIGHT_RPCS: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct ScriptLimits {
@@ -97,7 +93,7 @@ impl Default for ScriptLimits {
             max_log_entry_bytes: DEFAULT_MAX_LOG_ENTRY_BYTES,
             max_log_bytes: DEFAULT_MAX_LOG_BYTES,
             max_processes: 128,
-            max_concurrent: 4,
+            max_concurrent: SCRIPT_SLOTS,
             max_waiting: 8,
             rss_poll_interval: Duration::from_millis(25),
         }
@@ -108,6 +104,7 @@ impl Default for ScriptLimits {
 pub struct ScriptConfig {
     pub deno_bin: PathBuf,
     pub sandbox_dir: PathBuf,
+    pub deno_dir: PathBuf,
     pub limits: ScriptLimits,
 }
 
@@ -116,6 +113,8 @@ impl Default for ScriptConfig {
         Self {
             deno_bin: PathBuf::from(DEFAULT_DENO_BIN),
             sandbox_dir: PathBuf::from(DEFAULT_SANDBOX_DIR),
+            // Non-creatable path even under root (ENOTDIR) so Deno never writes a cache directory.
+            deno_dir: PathBuf::from("/dev/null/deno"),
             limits: ScriptLimits::default(),
         }
     }
@@ -129,6 +128,20 @@ impl Drop for WaitingGuard<'_> {
     }
 }
 
+struct SlotGuard {
+    slot: u8,
+    free: Arc<Mutex<VecDeque<u8>>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.free.lock() {
+            guard.push_back(self.slot);
+        }
+    }
+}
+
 /// Runs untrusted JavaScript/TypeScript scripts inside zero-permission Deno 2 sandboxes.
 pub struct ScriptRunner {
     launcher: Launcher,
@@ -136,6 +149,7 @@ pub struct ScriptRunner {
     fetcher: Arc<SafeFetcher>,
     queries: Arc<dyn SavedQueryExecutor>,
     slots: Arc<Semaphore>,
+    free_slots: Arc<Mutex<VecDeque<u8>>>,
     waiting: AtomicUsize,
 }
 
@@ -147,13 +161,16 @@ impl ScriptRunner {
         fetcher: Arc<SafeFetcher>,
         queries: Arc<dyn SavedQueryExecutor>,
     ) -> Self {
-        let slots = Arc::new(Semaphore::new(config.limits.max_concurrent.max(1)));
+        let count = config.limits.max_concurrent.clamp(1, SCRIPT_SLOTS);
+        let free: VecDeque<u8> = (0..count as u8).collect();
+        let slots = Arc::new(Semaphore::new(count));
         Self {
             launcher,
             config,
             fetcher,
             queries,
             slots,
+            free_slots: Arc::new(Mutex::new(free)),
             waiting: AtomicUsize::new(0),
         }
     }
@@ -179,47 +196,58 @@ impl ScriptRunner {
         }
 
         let approved = Arc::new(ApprovedHosts::parse(&req.approved_hosts)?);
-        let _permit = self.acquire_slot(&stop).await?;
-        self.run_with_permit(req, approved, events, rows_tx, stop)
+        let slot_guard = self.acquire_slot(&stop).await?;
+        self.run_with_slot(slot_guard.slot, req, approved, events, rows_tx, stop)
             .await
     }
 
-    async fn acquire_slot(
-        &self,
-        stop: &CancellationToken,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit, ScriptError> {
-        if let Ok(permit) = self.slots.clone().try_acquire_owned() {
-            return Ok(permit);
-        }
+    async fn acquire_slot(&self, stop: &CancellationToken) -> Result<SlotGuard, ScriptError> {
+        let permit = if let Ok(permit) = self.slots.clone().try_acquire_owned() {
+            permit
+        } else {
+            let max_waiting = self.config.limits.max_waiting;
+            if self
+                .waiting
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    (cur < max_waiting).then_some(cur + 1)
+                })
+                .is_err()
+            {
+                return Err(ScriptError::new(
+                    ScriptErrorCode::Busy,
+                    "too many scripts are queued or running",
+                ));
+            }
+            let _guard = WaitingGuard(&self.waiting);
 
-        let max_waiting = self.config.limits.max_waiting;
-        if self
-            .waiting
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                (cur < max_waiting).then_some(cur + 1)
-            })
-            .is_err()
-        {
-            return Err(ScriptError::new(
-                ScriptErrorCode::Busy,
-                "too many scripts are queued or running",
-            ));
-        }
-        let _guard = WaitingGuard(&self.waiting);
+            tokio::select! {
+                () = stop.cancelled() => return Err(ScriptError::new(ScriptErrorCode::Cancelled, "script cancelled")),
+                permit = self.slots.clone().acquire_owned() => permit.map_err(|_| {
+                    ScriptError::new(ScriptErrorCode::Internal, "script runner stopped")
+                })?,
+            }
+        };
 
-        tokio::select! {
-            () = stop.cancelled() => Err(ScriptError::new(ScriptErrorCode::Cancelled, "script cancelled")),
-            permit = self.slots.clone().acquire_owned() => permit.map_err(|_| {
-                ScriptError::new(ScriptErrorCode::Internal, "script runner stopped")
-            }),
-        }
+        let slot = self
+            .free_slots
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front())
+            .ok_or_else(|| ScriptError::new(ScriptErrorCode::Internal, "no sandbox slot free"))?;
+
+        Ok(SlotGuard {
+            slot,
+            free: self.free_slots.clone(),
+            _permit: permit,
+        })
     }
 
-    async fn run_with_permit(
+    async fn run_with_slot(
         &self,
+        slot: u8,
         req: RunScript,
         approved: Arc<ApprovedHosts>,
-        events: mpsc::Sender<ScriptEvent>,
+        events_tx: mpsc::Sender<ScriptEvent>,
         rows_tx: mpsc::Sender<Bytes>,
         stop: CancellationToken,
     ) -> Result<RunScriptAnswer, ScriptError> {
@@ -230,7 +258,7 @@ impl ScriptRunner {
 
         let mut handle = self
             .launcher
-            .spawn(self.build_launch_spec())
+            .spawn(self.build_launch_spec(slot))
             .map_err(|err| {
                 tracing::error!(%err, "failed to launch script sandbox");
                 ScriptError::new(ScriptErrorCode::Internal, "script sandbox failed to start")
@@ -264,23 +292,22 @@ impl ScriptRunner {
         init_line.push(b'\n');
 
         let stderr_task = tokio::spawn(read_stderr_tail(stderr));
-        let (reply_tx, mut reply_rx) = mpsc::channel::<RunnerReply>(32);
+        let (reply_tx, mut reply_rx) = mpsc::channel::<QueuedReply>(32);
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let queued_bytes_writer = queued_bytes.clone();
+        let overflow_notify = Arc::new(Notify::new());
+        let reply_queue = ReplyQueue::new(reply_tx, queued_bytes, overflow_notify.clone());
+
         let stdin_task = tokio::spawn(async move {
-            if stdin.write_all(&init_line).await.is_err() {
+            if stdin.write_all(&init_line).await.is_err() || stdin.flush().await.is_err() {
                 return;
             }
-            if stdin.flush().await.is_err() {
-                return;
-            }
-            while let Some(reply) = reply_rx.recv().await {
-                let Ok(mut line) = serde_json::to_vec(&reply) else {
-                    continue;
-                };
-                line.push(b'\n');
-                if stdin.write_all(&line).await.is_err() {
+            while let Some(item) = reply_rx.recv().await {
+                let res = stdin.write_all(&item.line).await;
+                queued_bytes_writer.fetch_sub(item.bytes, Ordering::AcqRel);
+                if res.is_err() || stdin.flush().await.is_err() {
                     break;
                 }
-                let _ = stdin.flush().await;
             }
         });
 
@@ -293,263 +320,66 @@ impl ScriptRunner {
                 async move { watch_process_group_rss(pid, max_rss_kib, poll, cancel).await },
             )
         });
-        let mut watchdog_active = watchdog_task.is_some();
 
         let rpc_cancel = stop.child_token();
-        let mut rpc_tasks = JoinSet::new();
-        let fetch_budget = FetchBudget::new(
-            limits.max_fetch_requests,
-            limits.max_redirects,
-            limits.max_fetch_response_bytes,
-            limits.max_fetch_request_bytes,
-        );
-        let fetch_count = Arc::new(AtomicU32::new(0));
-        let query_count = Arc::new(AtomicU32::new(0));
-        let mut rows = RowCollector::new(limits.max_result_rows, limits.max_result_bytes, rows_tx);
+        let aborted = Arc::new(AtomicBool::new(false));
 
-        let mut log_entries = 0usize;
-        let mut log_bytes = 0usize;
-        let mut logs_truncated = false;
-        let mut unframed_bytes = 0usize;
+        let session_res = {
+            let session_fut = run_session(SessionParams {
+                project_id: req.project_id,
+                nonce: &nonce,
+                sandbox_dir: &self.config.sandbox_dir,
+                deno_bin: &self.config.deno_bin,
+                limits,
+                started,
+                deadline,
+                approved,
+                fetcher: self.fetcher.clone(),
+                queries: self.queries.clone(),
+                stdout,
+                events_tx,
+                rows_tx,
+                reply_queue,
+                overflow_notify,
+                rpc_cancel: rpc_cancel.clone(),
+                aborted: aborted.clone(),
+            });
 
-        let mut reader = BoundedLineReader::new(stdout, MAX_IPC_LINE_BYTES);
-        let nonce_prefix = format!("{nonce} ");
-
-        enum LoopOutcome {
-            Done,
-            ScriptErr(ScriptError),
-            Eof,
-            Timeout,
-            MemoryLimit,
-            Cancelled,
-        }
-
-        let outcome = 'ipc: loop {
             tokio::select! {
-                () = stop.cancelled() => break LoopOutcome::Cancelled,
-                () = sleep_until(deadline) => break LoopOutcome::Timeout,
-                res = async {
-                    match watchdog_task.as_mut() {
-                        Some(task) => task.await,
-                        None => std::future::pending().await,
-                    }
-                }, if watchdog_active => {
-                    watchdog_active = false;
-                    if matches!(res, Ok(true)) {
-                        break LoopOutcome::MemoryLimit;
-                    }
-                }
-                Some(joined) = rpc_tasks.join_next(), if !rpc_tasks.is_empty() => {
-                    let _ = joined;
-                }
-                line_res = reader.next_line() => {
-                    match line_res {
-                        Ok(Some(line)) => {
-                            let Some(json_part) = line.strip_prefix(&nonce_prefix) else {
-                                unframed_bytes = unframed_bytes.saturating_add(line.len() + 1);
-                                if unframed_bytes > MAX_UNFRAMED_STDOUT_BYTES {
-                                    break LoopOutcome::ScriptErr(ScriptError::new(
-                                        ScriptErrorCode::RuntimeError,
-                                        "script produced excessive stdout output",
-                                    ));
-                                }
-                                continue;
-                            };
-
-                            let Ok(frame) = serde_json::from_str::<DenoStdoutFrame>(json_part) else {
-                                break LoopOutcome::ScriptErr(ScriptError::new(
-                                    ScriptErrorCode::RuntimeError,
-                                    "script emitted an invalid protocol message",
-                                ));
-                            };
-
-                            match frame {
-                                DenoStdoutFrame::Log { level, message } => {
-                                    if log_entries >= limits.max_log_entries
-                                        || log_bytes >= limits.max_log_bytes
-                                    {
-                                        logs_truncated = true;
-                                        continue;
-                                    }
-                                    let sanitized = sanitize_user_message(
-                                        &message,
-                                        &nonce,
-                                        &self.config.sandbox_dir,
-                                        &self.config.deno_bin,
-                                    );
-                                    let clipped = clip_utf8(&sanitized, limits.max_log_entry_bytes);
-                                    if log_bytes + clipped.len() > limits.max_log_bytes {
-                                        logs_truncated = true;
-                                        continue;
-                                    }
-                                    log_entries += 1;
-                                    log_bytes += clipped.len();
-                                    let entry = ScriptLogEntry {
-                                        level: parse_log_level(&level),
-                                        message: clipped,
-                                        timestamp_ms: started.elapsed().as_millis() as u64,
-                                    };
-                                    if events.send(ScriptEvent::Log(entry)).await.is_err() {
-                                        break LoopOutcome::Cancelled;
-                                    }
-                                }
-                                DenoStdoutFrame::Req { id, method, params } => {
-                                    if rpc_tasks.len() >= MAX_INFLIGHT_RPCS {
-                                        let _ = reply_tx.send(RunnerReply {
-                                            id,
-                                            result: None,
-                                            error: Some(RunnerRpcError {
-                                                code: ScriptErrorCode::TooManyRequests.as_str(),
-                                                message: "too many concurrent requests in flight".to_owned(),
-                                            }),
-                                        }).await;
-                                        continue;
-                                    }
-                                    match method.as_str() {
-                                        "fetch" => {
-                                            self.spawn_fetch_rpc(
-                                                &mut rpc_tasks,
-                                                id,
-                                                params,
-                                                approved.clone(),
-                                                fetch_budget.clone(),
-                                                fetch_count.clone(),
-                                                deadline,
-                                                rpc_cancel.clone(),
-                                                reply_tx.clone(),
-                                            );
-                                        }
-                                        "query" => {
-                                            self.spawn_query_rpc(
-                                                &mut rpc_tasks,
-                                                id,
-                                                req.project_id,
-                                                params,
-                                                query_count.clone(),
-                                                limits.max_query_calls,
-                                                rpc_cancel.clone(),
-                                                reply_tx.clone(),
-                                            );
-                                        }
-                                        _ => {
-                                            let _ = reply_tx.send(RunnerReply {
-                                                id,
-                                                result: None,
-                                                error: Some(RunnerRpcError {
-                                                    code: ScriptErrorCode::PermissionDenied.as_str(),
-                                                    message: "unsupported sandbox RPC method".to_owned(),
-                                                }),
-                                            }).await;
-                                        }
-                                    }
-                                }
-                                DenoStdoutFrame::RowChunk { rows: chunk_rows } => {
-                                    for row in chunk_rows {
-                                        match rows.push_value(row).await {
-                                            Ok(RowPush::Accepted) => {}
-                                            Ok(RowPush::Truncated) => break,
-                                            Err(err) => break 'ipc LoopOutcome::ScriptErr(err),
-                                        }
-                                    }
-                                }
-                                DenoStdoutFrame::Done { rows: inline_rows, truncated } => {
-                                    if let Some(inline_rows) = inline_rows {
-                                        for row in inline_rows {
-                                            match rows.push_value(row).await {
-                                                Ok(RowPush::Accepted) => {}
-                                                Ok(RowPush::Truncated) => break,
-                                                Err(err) => break 'ipc LoopOutcome::ScriptErr(err),
-                                            }
-                                        }
-                                    }
-                                    if truncated {
-                                        rows.mark_truncated();
-                                    }
-                                    break LoopOutcome::Done;
-                                }
-                                DenoStdoutFrame::Error { code, message, line, column } => {
-                                    let clean = sanitize_user_message(
-                                        &message,
-                                        &nonce,
-                                        &self.config.sandbox_dir,
-                                        &self.config.deno_bin,
-                                    );
-                                    let position = match (line, column) {
-                                        (Some(l), Some(c)) if l > 0 && c > 0 => {
-                                            Some(data2dash_protocol::sources::ErrorPosition {
-                                                line: l,
-                                                column: c,
-                                            })
-                                        }
-                                        _ => None,
-                                    };
-                                    break LoopOutcome::ScriptErr(
-                                        ScriptError::new(parse_script_error_code(&code), clean)
-                                            .with_position(position),
-                                    );
-                                }
-                            }
-                        }
-                        Ok(None) | Err(LineReadError::Io(_)) => break LoopOutcome::Eof,
-                        Err(LineReadError::LineTooLong) => {
-                            break LoopOutcome::ScriptErr(ScriptError::new(
-                                ScriptErrorCode::RuntimeError,
-                                "script output line exceeded maximum allowed size",
-                            ));
-                        }
-                    }
-                }
+                res = session_fut => res,
+                () = stop.cancelled() => Err(SessionFailure::Script(ScriptError::new(
+                    ScriptErrorCode::Cancelled,
+                    "script execution cancelled",
+                ))),
+                () = sleep_until(deadline) => Err(SessionFailure::Script(ScriptError::new(
+                    ScriptErrorCode::Timeout,
+                    "script execution exceeded time limit",
+                ))),
+                true = wait_watchdog(&mut watchdog_task) => Err(SessionFailure::Script(ScriptError::new(
+                    ScriptErrorCode::MemoryLimit,
+                    "script exceeded memory limit",
+                ))),
             }
         };
 
-        // Always terminate the whole process group and reap all tasks cleanly.
+        // Always abort background work and kill the entire process group before returning.
+        aborted.store(true, Ordering::Release);
         watchdog_cancel.cancel();
         rpc_cancel.cancel();
-        rpc_tasks.abort_all();
-        while rpc_tasks.join_next().await.is_some() {}
-        drop(reply_tx);
+        drop(stdin_task);
 
         let _status = handle.kill_tree().await;
-        let _ = stdin_task.await;
         let stderr_tail = stderr_task.await.unwrap_or_default();
-        let watchdog_triggered = if watchdog_active {
-            if let Some(task) = watchdog_task {
-                matches!(task.await, Ok(true))
-            } else {
-                false
-            }
+        let watchdog_triggered = if let Some(task) = watchdog_task {
+            matches!(task.await, Ok(true))
         } else {
             false
         };
 
-        match outcome {
-            LoopOutcome::Done => {
-                let (columns, row_count, result_bytes, truncated) = rows.finish().await?;
-                Ok(RunScriptAnswer {
-                    columns,
-                    row_count,
-                    result_bytes,
-                    truncated,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    fetch_count: fetch_count.load(Ordering::Relaxed),
-                    query_count: query_count.load(Ordering::Relaxed),
-                    logs_truncated,
-                })
-            }
-            LoopOutcome::ScriptErr(err) => Err(err),
-            LoopOutcome::Timeout => Err(ScriptError::new(
-                ScriptErrorCode::Timeout,
-                "script execution exceeded time limit",
-            )),
-            LoopOutcome::MemoryLimit => Err(ScriptError::new(
-                ScriptErrorCode::MemoryLimit,
-                "script exceeded memory limit",
-            )),
-            LoopOutcome::Cancelled => Err(ScriptError::new(
-                ScriptErrorCode::Cancelled,
-                "script execution cancelled",
-            )),
-            LoopOutcome::Eof => {
+        match session_res {
+            Ok(answer) => Ok(answer),
+            Err(SessionFailure::Script(err)) => Err(err),
+            Err(SessionFailure::Eof) => {
                 if watchdog_triggered || is_v8_oom(&stderr_tail) {
                     return Err(ScriptError::new(
                         ScriptErrorCode::MemoryLimit,
@@ -568,173 +398,14 @@ impl ScriptRunner {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_fetch_rpc(
-        &self,
-        rpc_tasks: &mut JoinSet<()>,
-        id: u64,
-        params: Value,
-        approved: Arc<ApprovedHosts>,
-        budget: FetchBudget,
-        fetch_count: Arc<AtomicU32>,
-        deadline: Instant,
-        cancel: CancellationToken,
-        reply_tx: mpsc::Sender<RunnerReply>,
-    ) {
-        let fetcher = self.fetcher.clone();
-        rpc_tasks.spawn(async move {
-            let reply = match serde_json::from_value::<DenoFetchParams>(params) {
-                Err(_) => RunnerReply {
-                    id,
-                    result: None,
-                    error: Some(RunnerRpcError {
-                        code: ScriptErrorCode::InvalidUrl.as_str(),
-                        message: "invalid fetch arguments".to_owned(),
-                    }),
-                },
-                Ok(parsed) => {
-                    let body = if let Some(b64) = parsed.body_b64 {
-                        match BASE64_STANDARD.decode(&b64) {
-                            Ok(bytes) => Some(bytes),
-                            Err(_) => {
-                                let _ = reply_tx
-                                    .send(RunnerReply {
-                                        id,
-                                        result: None,
-                                        error: Some(RunnerRpcError {
-                                            code: ScriptErrorCode::InvalidUrl.as_str(),
-                                            message: "invalid request body encoding".to_owned(),
-                                        }),
-                                    })
-                                    .await;
-                                return;
-                            }
-                        }
-                    } else {
-                        parsed.body.map(String::into_bytes)
-                    };
-                    let req = FetchRequest {
-                        url: parsed.url,
-                        method: parsed.method,
-                        headers: parsed.headers.into_iter().collect(),
-                        body,
-                    };
-                    fetch_count.fetch_add(1, Ordering::Relaxed);
-                    match fetcher
-                        .fetch(req, &approved, &budget, deadline, &cancel)
-                        .await
-                    {
-                        Ok(resp) => {
-                            let mut hdrs = Map::new();
-                            for (k, v) in resp.headers {
-                                hdrs.insert(k, Value::String(v));
-                            }
-                            let body_b64 = BASE64_STANDARD.encode(&resp.body);
-                            RunnerReply {
-                                id,
-                                result: Some(serde_json::json!({
-                                    "status": resp.status,
-                                    "url": resp.url,
-                                    "headers": hdrs,
-                                    "body_b64": body_b64,
-                                })),
-                                error: None,
-                            }
-                        }
-                        Err(err) => {
-                            let script_err = ScriptError::from(err);
-                            RunnerReply {
-                                id,
-                                result: None,
-                                error: Some(RunnerRpcError {
-                                    code: script_err.code.as_str(),
-                                    message: script_err.message,
-                                }),
-                            }
-                        }
-                    }
-                }
-            };
-            let _ = reply_tx.send(reply).await;
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_query_rpc(
-        &self,
-        rpc_tasks: &mut JoinSet<()>,
-        id: u64,
-        project_id: uuid::Uuid,
-        params: Value,
-        query_count: Arc<AtomicU32>,
-        max_queries: u32,
-        cancel: CancellationToken,
-        reply_tx: mpsc::Sender<RunnerReply>,
-    ) {
-        let queries = self.queries.clone();
-        rpc_tasks.spawn(async move {
-            let reply = match serde_json::from_value::<DenoQueryParams>(params) {
-                Err(_) => RunnerReply {
-                    id,
-                    result: None,
-                    error: Some(RunnerRpcError {
-                        code: ScriptErrorCode::QueryFailed.as_str(),
-                        message: "invalid query arguments".to_owned(),
-                    }),
-                },
-                Ok(parsed) => {
-                    let prev = query_count.try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                        (c < max_queries).then_some(c + 1)
-                    });
-                    if prev.is_err() {
-                        RunnerReply {
-                            id,
-                            result: None,
-                            error: Some(RunnerRpcError {
-                                code: ScriptErrorCode::TooManyRequests.as_str(),
-                                message: "query call limit exceeded".to_owned(),
-                            }),
-                        }
-                    } else {
-                        let call = QueryCall {
-                            project_id,
-                            name: parsed.name,
-                            params: parsed.params,
-                        };
-                        match queries.execute(call, cancel).await {
-                            Ok(res) => RunnerReply {
-                                id,
-                                result: Some(serde_json::json!({
-                                    "columns": res.columns,
-                                    "rows": res.rows,
-                                    "truncated": res.truncated,
-                                })),
-                                error: None,
-                            },
-                            Err(err) => RunnerReply {
-                                id,
-                                result: None,
-                                error: Some(RunnerRpcError {
-                                    code: ScriptErrorCode::QueryFailed.as_str(),
-                                    message: err.message,
-                                }),
-                            },
-                        }
-                    }
-                }
-            };
-            let _ = reply_tx.send(reply).await;
-        });
-    }
-
-    fn build_launch_spec(&self) -> LaunchSpec {
+    fn build_launch_spec(&self, slot: u8) -> LaunchSpec {
         let limits = &self.config.limits;
         let heap_mb = (limits.memory_bytes / (1024 * 1024)).max(16);
         let import_map = self.config.sandbox_dir.join("import_map.json");
         let harness = self.config.sandbox_dir.join("harness.ts");
 
         LaunchSpec {
-            role: Role::ScriptSandbox,
+            role: Role::ScriptSandbox { slot },
             program: self.config.deno_bin.clone(),
             args: vec![
                 "run".to_owned(),
@@ -761,7 +432,7 @@ impl ScriptRunner {
             env: vec![
                 (
                     "DENO_DIR".to_owned(),
-                    Zeroizing::new("/nonexistent".to_owned()),
+                    Zeroizing::new(self.config.deno_dir.display().to_string()),
                 ),
                 (
                     "DENO_NO_UPDATE_CHECK".to_owned(),
@@ -780,15 +451,13 @@ impl ScriptRunner {
     }
 }
 
-fn clip_utf8(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
-        return input.to_owned();
-    }
-    let mut end = max_bytes;
-    while !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    input[..end].to_owned()
+async fn wait_watchdog(task: &mut Option<JoinHandle<bool>>) -> bool {
+    let Some(handle) = task.as_mut() else {
+        return std::future::pending().await;
+    };
+    let triggered = matches!(handle.await, Ok(true));
+    *task = None;
+    triggered
 }
 
 fn is_v8_oom(stderr: &str) -> bool {
@@ -814,7 +483,8 @@ pub fn config_from_env() -> ScriptConfig {
     config
 }
 
-/// Helper for tests constructing `FeatureContext` without exercising scripts.
+/// Test helper for constructing `FeatureContext` without configuring a real Deno sandbox.
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn unavailable_for_context(
     layout: &crate::layout::DataLayout,
@@ -829,9 +499,4 @@ pub fn unavailable_for_context(
         fetcher,
         queries,
     ))
-}
-
-#[allow(dead_code)]
-fn _path_check(p: &Path) -> bool {
-    p.exists()
 }

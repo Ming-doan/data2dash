@@ -290,6 +290,8 @@ fn agent_and_sandbox_cannot_read_secrets_keys_or_other_projects() {
         "set -eu
          printf '{{\"runner_id\":\"00000000-0000-0000-0000-000000000001\",\"fingerprint\":\"fp\"}}' > /var/lib/data2dash/runner.json
          chmod 0600 /var/lib/data2dash/runner.json
+         printf '{{\"version\":3,\"sources\":[\"secret-leak.ts\"],\"names\":[],\"mappings\":\"AAAA\"}}' > /var/lib/data2dash/probe-map.json
+         chmod 0644 /var/lib/data2dash/probe-map.json
          /usr/local/libexec/data2dash-exec prepare-project /var/lib/data2dash {proj_a} 20000
          /usr/local/libexec/data2dash-exec prepare-project /var/lib/data2dash {proj_b} 20001
          printf 'project-a-data' > /var/lib/data2dash/projects/{proj_a}/data/marker.txt
@@ -1075,26 +1077,34 @@ fn a_folder_with_other_files_keeps_its_owner() {
     );
 }
 
-fn deno_exec_spec(args: Vec<String>) -> String {
+fn deno_exec_spec(slot: u8, args: Vec<String>) -> String {
+    let uid = 10100u32 + u32::from(slot);
     json!({
-        "uid": 10003,
-        "gid": 10003,
+        "uid": uid,
+        "gid": uid,
         "umask": 0o077,
         "program": "/usr/local/bin/deno",
         "args": args,
         "cwd": "/usr/local/share/data2dash/sandbox",
         "env": [
-            ["DENO_DIR", "/nonexistent"],
+            ["DENO_DIR", "/dev/null/deno"],
             ["DENO_NO_UPDATE_CHECK", "1"],
-            ["HOME", "/nonexistent"],
-            ["TMPDIR", "/nonexistent"],
+            ["HOME", ""],
+            ["TMPDIR", "/dev/null/tmp"],
             ["PATH", "/usr/local/bin:/usr/bin:/bin"]
         ],
         "cpu_seconds": 15,
         "memory_bytes": null,
         "max_processes": 128,
         "max_open_files": 128,
-        "max_file_bytes": 1_048_576
+        "max_file_bytes": 1_048_576,
+        "fs_lock": {
+            "read_only": [
+                "/usr/local/bin/deno",
+                "/usr/local/share/data2dash/sandbox"
+            ],
+            "require_landlock": false
+        }
     })
     .to_string()
 }
@@ -1121,21 +1131,41 @@ fn script_sandbox_inside_container_cannot_reach_secrets_or_projects() {
         "set -eu
          printf '{{\"runner_id\":\"00000000-0000-0000-0000-000000000001\",\"fingerprint\":\"fp\"}}' > /var/lib/data2dash/runner.json
          chmod 0600 /var/lib/data2dash/runner.json
+         printf '{{\"version\":3,\"sources\":[\"secret-leak.ts\"],\"names\":[],\"mappings\":\"AAAA\"}}' > /var/lib/data2dash/probe-map.json
+         chmod 0644 /var/lib/data2dash/probe-map.json
          /usr/local/libexec/data2dash-exec prepare-project /var/lib/data2dash {proj_a} 20000
          printf 'project-a-secret-data' > /var/lib/data2dash/projects/{proj_a}/data/marker.txt
-         chmod 0640 /var/lib/data2dash/projects/{proj_a}/data/marker.txt"
+         chmod 0640 /var/lib/data2dash/projects/{proj_a}/data/marker.txt
+         test -r /etc/passwd
+         stat -c '%a' /usr/local/bin/deno | grep -qx 711"
     );
     let setup_out = docker_exec(&name, &setup);
-    assert!(setup_out.status.success());
+    assert!(
+        setup_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&setup_out.stderr)
+    );
 
-    // Run as sandbox:sandbox (10003:10003) using a shell probe to check OS filesystem boundaries.
+    // Run as script-0 (10100:10100) using /bin/sh builtins to check OS + Landlock boundaries.
     let fs_probe = format!(
         "set -eu
-         id -u | grep -qx 10003
-         id -g | grep -qx 10003
-         grep -q 'NoNewPrivs:\t1' /proc/self/status
-         grep -q 'CapEff:\t0000000000000000' /proc/self/status
+         uid_ok=0
+         nnp_ok=0
+         cap_ok=0
+         while IFS= read -r line; do
+           case \"$line\" in
+             Uid:*10100*) uid_ok=1 ;;
+             NoNewPrivs:*1) nnp_ok=1 ;;
+             CapEff:*0000000000000000) cap_ok=1 ;;
+           esac
+         done < /proc/self/status
+         [ \"$uid_ok\" = 1 ] && [ \"$nnp_ok\" = 1 ] && [ \"$cap_ok\" = 1 ]
+         if ( : < /etc/passwd ) 2>/dev/null; then
+           echo 'script sandbox unexpectedly opened /etc/passwd under Landlock' >&2
+           exit 1
+         fi
          for p in \
+           /usr/local/bin/deno \
            /var/lib/data2dash/identity.json \
            /var/lib/data2dash/runner.json \
            /var/lib/data2dash/secrets/secrets.key \
@@ -1145,24 +1175,24 @@ fn script_sandbox_inside_container_cannot_reach_secrets_or_projects() {
            /var/lib/data2dash/projects/{proj_a}/work \
            /var/lib/data2dash/agent/home \
            /run/data2dash/health.sock; do
-           if test -r \"$p\"; then
+           if [ -r \"$p\" ] || ( : < \"$p\" ) 2>/dev/null; then
              echo \"script sandbox unexpectedly read $p\" >&2
              exit 1
            fi
          done
-         if touch /tmp/script-sandbox-evil 2>/dev/null; then
+         if ( : > /tmp/script-sandbox-evil ) 2>/dev/null; then
            echo 'script sandbox unexpectedly wrote /tmp' >&2
            exit 1
          fi
-         if touch /usr/local/share/data2dash/sandbox/evil 2>/dev/null; then
+         if ( : > /usr/local/share/data2dash/sandbox/evil ) 2>/dev/null; then
            echo 'script sandbox unexpectedly wrote sandbox dir' >&2
            exit 1
          fi"
     );
     let probe_out = run_as_role(
         &name,
-        10003,
-        10003,
+        10100,
+        10100,
         0o077,
         "/usr/local/share/data2dash/sandbox",
         &fs_probe,
@@ -1174,43 +1204,126 @@ fn script_sandbox_inside_container_cannot_reach_secrets_or_projects() {
         String::from_utf8_lossy(&probe_out.stderr)
     );
 
-    // Run real Deno harness.ts via data2dash-exec as 10003:10003 attempting file/import escapes.
-    let spec = deno_exec_spec(vec![
-        "run".into(),
-        "--no-code-cache".into(),
-        "--no-remote".into(),
-        "--no-npm".into(),
-        "--no-prompt".into(),
-        "--cached-only".into(),
-        "--no-config".into(),
-        "--no-lock".into(),
-        "--deny-read".into(),
-        "--deny-write".into(),
-        "--deny-net".into(),
-        "--deny-env".into(),
-        "--deny-run".into(),
-        "--deny-ffi".into(),
-        "--deny-sys".into(),
-        "--deny-import".into(),
-        "--import-map=/usr/local/share/data2dash/sandbox/import_map.json".into(),
-        "--v8-flags=--max-old-space-size=256".into(),
-        "/usr/local/share/data2dash/sandbox/harness.ts".into(),
-    ]);
+    // Cross-slot UID isolation: slot 0 (10100) cannot signal or read /proc/<pid>/environ of slot 1 (10101).
+    let slot1_spec = exec_spec_json(
+        10101,
+        10101,
+        0o077,
+        "/usr/local/share/data2dash/sandbox",
+        "read -r _hold",
+    );
+    let mut slot1_child = Command::new("docker")
+        .args([
+            "exec",
+            "-i",
+            "-e",
+            &format!("D2D_EXEC_SPEC={slot1_spec}"),
+            &name,
+            "/usr/local/libexec/data2dash-exec",
+            "run",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let _slot1_stdin = slot1_child.stdin.take().unwrap();
+
+    let mut slot1_pid = None;
+    for _ in 0..30 {
+        let out = docker_exec(
+            &name,
+            "for p in /proc/[0-9]*; do if grep -q \"^Uid:\t10101\t\" \"$p/status\" 2>/dev/null; then basename \"$p\"; break; fi; done",
+        );
+        let txt = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if let Ok(pid) = txt.parse::<u32>() {
+            slot1_pid = Some(pid);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let slot1_pid = slot1_pid.expect("slot 1 child running");
+    let cross_slot_probe = run_as_role(
+        &name,
+        10100,
+        10100,
+        0o077,
+        "/usr/local/share/data2dash/sandbox",
+        &format!(
+            "set -eu
+             if kill -TERM {slot1_pid} 2>/dev/null; then
+               echo 'slot 0 unexpectedly signaled slot 1' >&2
+               exit 1
+             fi
+             if [ -r /proc/{slot1_pid}/environ ] || ( : < /proc/{slot1_pid}/environ ) 2>/dev/null; then
+               echo 'slot 0 unexpectedly read slot 1 /proc/environ' >&2
+               exit 1
+             fi"
+        ),
+    );
+    let _ = slot1_child.kill();
+    let _ = slot1_child.wait();
+    assert!(
+        cross_slot_probe.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&cross_slot_probe.stdout),
+        String::from_utf8_lossy(&cross_slot_probe.stderr)
+    );
+
+    // Run real Deno harness.ts via data2dash-exec as 10100:10100 attempting file/import/sourceMap/0711 escapes.
+    let spec = deno_exec_spec(
+        0,
+        vec![
+            "run".into(),
+            "--no-code-cache".into(),
+            "--no-remote".into(),
+            "--no-npm".into(),
+            "--no-prompt".into(),
+            "--cached-only".into(),
+            "--no-config".into(),
+            "--no-lock".into(),
+            "--deny-read".into(),
+            "--deny-write".into(),
+            "--deny-net".into(),
+            "--deny-env".into(),
+            "--deny-run".into(),
+            "--deny-ffi".into(),
+            "--deny-sys".into(),
+            "--deny-import".into(),
+            "--import-map=/usr/local/share/data2dash/sandbox/import_map.json".into(),
+            "--v8-flags=--max-old-space-size=256".into(),
+            "/usr/local/share/data2dash/sandbox/harness.ts".into(),
+        ],
+    );
     let init = json!({
         "nonce": "deadbeef01",
         "code": format!(
             "export default async () => {{
                const errors = [];
-               for (const fn of [
-                 () => Deno.readTextFile('/var/lib/data2dash/secrets/secrets.key'),
-                 () => import('file:///var/lib/data2dash/secrets/secrets.key', {{ with: {{ type: 'bytes' }} }}),
-                 () => import('file:///var/lib/data2dash/projects/{proj_a}/data/marker.txt', {{ with: {{ type: 'text' }} }}),
-                 () => import('node:worker_threads'),
-                 () => new Worker('data:text/javascript,1', {{ type: 'module' }}),
-               ]) {{
-                 try {{ await fn(); return [{{ escaped: true }}]; }} catch (e) {{ errors.push(String(e)); }}
+               const escaped = [];
+               const checks = [
+                 ['read_deno', () => Deno.readFile('/usr/local/bin/deno')],
+                 ['read_passwd', () => Deno.readTextFile('/etc/passwd')],
+                 ['read_probe_map', () => Deno.readTextFile('/var/lib/data2dash/probe-map.json')],
+                 ['read_secrets', () => Deno.readTextFile('/var/lib/data2dash/secrets/secrets.key')],
+                 ['import_secrets', () => import('file:///var/lib/data2dash/secrets/secrets.key', {{ with: {{ type: 'bytes' }} }})],
+                 ['import_proj', () => import('file:///var/lib/data2dash/projects/{proj_a}/data/marker.txt', {{ with: {{ type: 'text' }} }})],
+                 ['node_worker', () => import('node:worker_threads')],
+                 ['node_http_internal', () => import('node:_http_client')],
+                 ['new_worker', () => new Worker('data:text/javascript,1', {{ type: 'module' }})],
+               ];
+               for (const [label, fn] of checks) {{
+                 try {{ await fn(); escaped.push(label); }} catch (e) {{ errors.push(String(e)); }}
                }}
-               return [{{ blocked: errors.length }}];
+               try {{
+                 const m = await import('data:application/javascript,export%20function%20f()%20%7B%20throw%20new%20Error(%22boom%22);%20%7D%0A//#%20sourceMappingURL=file:///var/lib/data2dash/probe-map.json');
+                 m.f();
+               }} catch (e) {{
+                 const st = String(e && e.stack || e);
+                 if (st.includes('secret-leak.ts')) escaped.push('source_map');
+                 else errors.push('source_map_blocked');
+               }}
+               return [{{ blocked: errors.length, escaped: escaped.join(',') }}];
              }};"
         ),
         "params": {},
@@ -1245,7 +1358,9 @@ fn script_sandbox_inside_container_cannot_reach_secrets_or_projects() {
         "stdout={stdout} stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(stdout.contains(r#""blocked":5"#), "{stdout}");
+    assert!(stdout.contains(r#""blocked":10,"escaped":"""#), "{stdout}");
+    let no_nonexistent = docker_exec(&name, "test ! -e /nonexistent");
+    assert!(no_nonexistent.status.success());
 }
 
 fn ws_to_transport(ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Transport {
@@ -1469,23 +1584,69 @@ export default (ctx) => {
     drop(loop_call);
     tokio::time::sleep(Duration::from_millis(400)).await;
 
-    // Verify zero sandbox processes (uid 10003 / deno) and zero files left in /tmp.
+    // Verify zero sandbox processes (uid 10100..=10103) and zero files in /tmp or /nonexistent.
     let ps_check = docker_exec(
         &name,
         "set -eu
          for p in /proc/[0-9]*; do
-           if grep -q '^Uid:\t10003\t' \"$p/status\" 2>/dev/null; then
-             echo \"leftover sandbox process $p\" >&2
-             exit 1
-           fi
+           for uid in 10100 10101 10102 10103; do
+             if grep -q \"^Uid:\t${uid}\t\" \"$p/status\" 2>/dev/null; then
+               echo \"leftover sandbox process $p\" >&2
+               exit 1
+             fi
+           done
          done
-         test -z \"$(ls -A /tmp)\"",
+         test -z \"$(ls -A /tmp)\"
+         test ! -e /nonexistent",
     );
     assert!(
         ps_check.status.success(),
         "leftover sandbox state: stderr={}",
         String::from_utf8_lossy(&ps_check.stderr)
     );
+
+    // 4. Attack > 1,000 columns and deep JSON inside container (C3/C4/I5).
+    let wide_call = peer
+        .call(
+            RunScript {
+                project_id: Uuid::now_v7(),
+                script_id: None,
+                code: "export default () => { const r = {}; for (let i = 0; i < 1001; i++) r[`c${i}`] = i; return [r]; };".into(),
+                params: serde_json::Map::new(),
+                approved_hosts: vec![],
+            },
+            Duration::from_secs(15),
+        )
+        .await
+        .unwrap();
+    let wide_err = wide_call.answer().await.unwrap_err();
+    match wide_err {
+        CallError::Failed(failure) => {
+            assert_eq!(failure.code, ScriptErrorCode::InvalidReturn.as_str());
+        }
+        other => panic!("expected InvalidReturn failure, got {other:?}"),
+    }
+
+    let deep_call = peer
+        .call(
+            RunScript {
+                project_id: Uuid::now_v7(),
+                script_id: None,
+                code: "export default () => { let v = 1; for (let i = 0; i < 70; i++) v = [v]; return [{ v }]; };".into(),
+                params: serde_json::Map::new(),
+                approved_hosts: vec![],
+            },
+            Duration::from_secs(15),
+        )
+        .await
+        .unwrap();
+    let deep_err = deep_call.answer().await.unwrap_err();
+    match deep_err {
+        CallError::Failed(failure) => {
+            assert_eq!(failure.code, ScriptErrorCode::InvalidReturn.as_str());
+        }
+        other => panic!("expected InvalidReturn failure, got {other:?}"),
+    }
 
     // Runner stays online and runs the next script cleanly.
     let health = docker_exec(&name, "/usr/local/bin/data2dash-runner health");

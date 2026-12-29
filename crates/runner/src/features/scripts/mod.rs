@@ -25,8 +25,8 @@ async fn handle_run_script(
     req: RunScript,
     incoming: &Incoming<RunScript>,
 ) -> Result<RunScriptAnswer, Failure> {
-    let (events_tx, mut events_rx) = mpsc::channel::<ScriptEvent>(64);
-    let (rows_tx, mut rows_rx) = mpsc::channel::<Bytes>(16);
+    let (events_tx, mut events_rx) = mpsc::channel::<ScriptEvent>(512);
+    let (rows_tx, mut rows_rx) = mpsc::channel::<Bytes>(4);
 
     let forward_events = async {
         while let Some(ev) = events_rx.recv().await {

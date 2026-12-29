@@ -13,7 +13,7 @@ pub const EXEC_SPEC_ENV: &str = "D2D_EXEC_SPEC";
 pub enum Role {
     Agent,
     Sandbox { project_id: Uuid, project_gid: u32 },
-    ScriptSandbox,
+    ScriptSandbox { slot: u8 },
 }
 
 /// Process resource limits enforced on child execution.
@@ -117,6 +117,14 @@ impl fmt::Debug for LaunchSpec {
     }
 }
 
+/// Kernel filesystem lock applied by `data2dash-exec` when supported by the host kernel.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsLock {
+    pub read_only: Vec<PathBuf>,
+    #[serde(default)]
+    pub require_landlock: bool,
+}
+
 /// JSON payload passed to `data2dash-exec` via `D2D_EXEC_SPEC`.
 #[derive(Serialize, Deserialize)]
 pub struct ExecRequest {
@@ -132,6 +140,8 @@ pub struct ExecRequest {
     pub max_processes: u64,
     pub max_open_files: u64,
     pub max_file_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_lock: Option<FsLock>,
 }
 
 impl fmt::Debug for ExecRequest {

@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 use super::{
     LaunchError, Launcher, UserSwitch,
-    ids::{PROJECT_GID_MIN, SANDBOX_GID, SANDBOX_UID},
+    ids::{PROJECT_GID_MIN, SCRIPT_UID_MIN},
     spec::{LaunchSpec, ResourceLimits, Role},
 };
 use crate::layout::DataLayout;
@@ -371,12 +371,12 @@ async fn cleans_the_group_after_a_normal_end() {
 }
 
 #[test]
-fn script_sandbox_role_uses_isolated_sandbox_ids_and_nonexistent_dirs() {
+fn script_sandbox_role_uses_per_slot_ids_fslock_and_noncreatable_dirs() {
     let dir = TempDir::new();
     let (_, launcher) = test_launcher(&dir);
     let req = launcher
         .build_request(LaunchSpec {
-            role: Role::ScriptSandbox,
+            role: Role::ScriptSandbox { slot: 2 },
             program: PathBuf::from("/usr/local/bin/deno"),
             args: vec!["run".into()],
             cwd: PathBuf::from("/usr/local/share/data2dash/sandbox"),
@@ -385,22 +385,39 @@ fn script_sandbox_role_uses_isolated_sandbox_ids_and_nonexistent_dirs() {
         })
         .unwrap();
 
-    assert_eq!(req.uid, SANDBOX_UID);
-    assert_eq!(req.gid, SANDBOX_GID);
+    assert_eq!(req.uid, SCRIPT_UID_MIN + 2);
+    assert_eq!(req.gid, SCRIPT_UID_MIN + 2);
     assert_eq!(req.umask, 0o077);
     assert_eq!(req.memory_bytes, None);
     assert_eq!(req.cpu_seconds, 65);
     assert_eq!(req.max_processes, 128);
     assert_eq!(req.max_open_files, 128);
     assert_eq!(req.max_file_bytes, Some(1_048_576));
-    assert!(
-        req.env
-            .iter()
-            .any(|(k, v)| k == "HOME" && v.as_str() == "/nonexistent")
+    assert_eq!(
+        req.fs_lock.as_ref().map(|f| &f.read_only),
+        Some(&vec![
+            PathBuf::from("/usr/local/bin/deno"),
+            PathBuf::from("/usr/local/share/data2dash/sandbox"),
+        ])
     );
     assert!(
         req.env
             .iter()
-            .any(|(k, v)| k == "TMPDIR" && v.as_str() == "/nonexistent")
+            .any(|(k, v)| k == "HOME" && v.as_str().is_empty())
     );
+    assert!(
+        req.env
+            .iter()
+            .any(|(k, v)| k == "TMPDIR" && v.as_str() == "/dev/null/tmp")
+    );
+
+    let bad_slot = launcher.build_request(LaunchSpec {
+        role: Role::ScriptSandbox { slot: 4 },
+        program: PathBuf::from("/usr/local/bin/deno"),
+        args: vec![],
+        cwd: PathBuf::from("/usr/local/share/data2dash/sandbox"),
+        env: vec![],
+        limits: ResourceLimits::script_sandbox(),
+    });
+    assert!(matches!(bad_slot, Err(LaunchError::InvalidScriptSlot(4))));
 }

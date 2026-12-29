@@ -18,7 +18,7 @@ use data2dash_runner::{
     net::{DnsLookup, SafeFetcher},
     scripts::{
         QueryCall, QueryResult, SavedQueryExecutor, ScriptConfig, ScriptLimits, ScriptQueryError,
-        ScriptRunner, UnavailableQueryExecutor,
+        ScriptRunner, UnavailableQueryExecutor, sanitize_user_message,
     },
 };
 use futures_util::future::BoxFuture;
@@ -107,20 +107,76 @@ fn test_limits() -> ScriptLimits {
     }
 }
 
+fn make_runner_with_sandbox(
+    dir: &TempDir,
+    sandbox: PathBuf,
+    limits: ScriptLimits,
+    fetcher: Arc<SafeFetcher>,
+    queries: Arc<dyn SavedQueryExecutor>,
+) -> ScriptRunner {
+    let layout_root = dir.0.join("runner_layout");
+    fs::create_dir_all(&layout_root).unwrap();
+    let layout = DataLayout::init(&layout_root, None).unwrap();
+    let launcher = Launcher::new(layout, UserSwitch::CurrentUser);
+    let config = ScriptConfig {
+        deno_bin: deno_bin(),
+        sandbox_dir: sandbox,
+        limits,
+        ..ScriptConfig::default()
+    };
+    ScriptRunner::new(launcher, config, fetcher, queries)
+}
+
 fn make_runner(
     dir: &TempDir,
     limits: ScriptLimits,
     fetcher: Arc<SafeFetcher>,
     queries: Arc<dyn SavedQueryExecutor>,
 ) -> ScriptRunner {
-    let layout = DataLayout::init(&dir.0, None).unwrap();
-    let launcher = Launcher::new(layout, UserSwitch::CurrentUser);
-    let config = ScriptConfig {
-        deno_bin: deno_bin(),
-        sandbox_dir: sandbox_dir(),
-        limits,
-    };
-    ScriptRunner::new(launcher, config, fetcher, queries)
+    make_runner_with_sandbox(dir, sandbox_dir(), limits, fetcher, queries)
+}
+
+fn make_hostile_sandbox(dir: &TempDir) -> PathBuf {
+    let sbox = dir.0.join("hostile_sandbox");
+    fs::create_dir_all(&sbox).unwrap();
+    fs::write(sbox.join("import_map.json"), r#"{"imports":{}}"#).unwrap();
+    fs::write(
+        sbox.join("harness.ts"),
+        r#"
+const dec = new TextDecoder();
+let buf = new Uint8Array(0);
+const chunk = new Uint8Array(65536);
+let initLine = "";
+while (true) {
+  const nl = buf.indexOf(10);
+  if (nl !== -1) {
+    initLine = dec.decode(buf.subarray(0, nl));
+    break;
+  }
+  const n = await Deno.stdin.read(chunk);
+  if (n === null) break;
+  const m = new Uint8Array(buf.length + n);
+  m.set(buf);
+  m.set(chunk.subarray(0, n), buf.length);
+  buf = m;
+}
+const init = JSON.parse(initLine);
+const mod = await import("data:application/typescript;charset=utf-8," + encodeURIComponent(init.code));
+await mod.default(init.nonce, Deno.stdin, Deno.stdout);
+"#,
+    )
+    .unwrap();
+    sbox
+}
+
+fn self_rss_kib() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest.split_whitespace().next().unwrap().parse().unwrap();
+        }
+    }
+    0
 }
 
 async fn run_once(
@@ -215,6 +271,62 @@ fn committed_bundles_match_pinned_checksums_and_import_map_blocks_all_node_built
             imports.get(bare).and_then(Value::as_str),
             Some("./blocked.js"),
             "missing {bare} in import_map.json"
+        );
+    }
+
+    // Also inspect the pinned Deno binary directly for internal node:* and ext:deno_node/* names.
+    let scan = Command::new(deno_bin())
+        .args([
+            "eval",
+            "--no-config",
+            "--no-lock",
+            "--allow-read",
+            r#"
+const bin = await Deno.readFile(Deno.args[0]);
+const ascii = new TextDecoder("latin1").decode(bin);
+const found = new Set<string>();
+for (const m of ascii.matchAll(/node:(_?[a-z][a-z0-9_]*(?:\/[a-z][a-z0-9_]*)?)/g)) {
+  let name = m[1];
+  for (const glued of ["import", "node"]) {
+    if (name.endsWith(glued) && name.length > glued.length + 1 && !name.endsWith("/" + glued)) {
+      name = name.slice(0, -glued.length);
+    }
+  }
+  if (!name.endsWith("/")) found.add(name);
+}
+for (const m of ascii.matchAll(/ext:deno_node\/([a-z0-9_/-]+)\.(?:ts|js|mjs)/g)) {
+  const name = m[1];
+  if (
+    !name.startsWith("internal/") &&
+    !name.startsWith("internal_binding/") &&
+    !name.startsWith("deps/") &&
+    !name.startsWith("_fs/") &&
+    !name.startsWith("_process/") &&
+    !name.startsWith("_util/") &&
+    !name.startsWith("0")
+  ) {
+    found.add(name);
+  }
+}
+console.log(JSON.stringify([...found].sort()));
+"#,
+        ])
+        .arg(deno_bin())
+        .output()
+        .unwrap();
+    assert!(scan.status.success());
+    let binary_modules: Vec<String> = serde_json::from_slice(&scan.stdout).unwrap();
+    assert!(binary_modules.iter().any(|m| m == "_http_proxy"));
+    for bare in binary_modules {
+        assert_eq!(
+            imports.get(&format!("node:{bare}")).and_then(Value::as_str),
+            Some("./blocked.js"),
+            "missing binary node:{bare} in import_map.json"
+        );
+        assert_eq!(
+            imports.get(&bare).and_then(Value::as_str),
+            Some("./blocked.js"),
+            "missing binary {bare} in import_map.json"
         );
     }
 }
@@ -347,6 +459,22 @@ async fn escape_list_is_completely_blocked() {
         (
             "node_http",
             "export default async () => [{ m: await import('node:http') }];",
+        ),
+        (
+            "node_http_client",
+            "export default async () => [{ m: await import('node:_http_client') }];",
+        ),
+        (
+            "node_http_incoming",
+            "export default async () => [{ m: await import('node:_http_incoming') }];",
+        ),
+        (
+            "node_http_proxy",
+            "export default async () => [{ m: await import('node:_http_proxy') }];",
+        ),
+        (
+            "node_http_proxy_static",
+            "import * as p from 'node:_http_proxy'; export default () => [{ keys: Object.keys(p) }];",
         ),
     ];
 
@@ -912,4 +1040,410 @@ async fn concurrency_queue_rejects_excess_with_busy() {
 
     assert_eq!(t1.await.unwrap().0.unwrap().row_count, 1);
     assert_eq!(t2.await.unwrap().0.unwrap().row_count, 1);
+}
+
+#[tokio::test]
+async fn source_map_url_cannot_open_readable_file_outside_sandbox() {
+    let dir = TempDir::new();
+    // Mode 0644 file outside sandbox_dir that the current user would normally be able to read.
+    let map_path = dir.0.join("secret.map.json");
+    let map_json = json!({
+        "version": 3,
+        "file": "app.js",
+        "sources": ["remapped_from_file.ts"],
+        "names": [],
+        "mappings": "AAAA;AAIA"
+    });
+    fs::write(&map_path, map_json.to_string()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&map_path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let runner = make_runner(
+        &dir,
+        test_limits(),
+        Arc::new(SafeFetcher::system().unwrap()),
+        Arc::new(UnavailableQueryExecutor),
+    );
+    let code = format!(
+        "export default () => {{\n  throw new Error('boom');\n}};\n//# sourceMappingURL=file://{}\n",
+        map_path.display()
+    );
+    let (res, _, _) = run_once(&runner, &code, vec![], Map::new(), CancellationToken::new()).await;
+    let err = res.unwrap_err();
+    assert_eq!(err.code, ScriptErrorCode::RuntimeError);
+    // Landlock prevents Deno from opening secret.map.json, so line stays 2 instead of remapping to 5.
+    assert_eq!(err.position.map(|p| p.line), Some(2), "{err:?}");
+}
+
+#[tokio::test]
+async fn hostile_harness_stopped_stdin_and_slow_browser_cannot_bypass_limits() {
+    let dir = TempDir::new();
+    let hostile_sandbox = make_hostile_sandbox(&dir);
+    let (addr, ca_pem, srv_task) = start_https_json_server("api.example.com").await;
+    let dns = Arc::new(MockDns(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
+    let fetcher = Arc::new(SafeFetcher::for_test(dns, Some(&ca_pem), Some(addr)).unwrap());
+
+    // 1. Hostile harness spams fetch RPCs, stops reading stdin, and loops: must be stopped
+    //    either by reply-queue backpressure or wall_time (2s), never hanging past deadline.
+    let limits = ScriptLimits {
+        wall_time: Duration::from_secs(2),
+        ..test_limits()
+    };
+    let runner = make_runner_with_sandbox(
+        &dir,
+        hostile_sandbox.clone(),
+        limits,
+        fetcher.clone(),
+        Arc::new(UnavailableQueryExecutor),
+    );
+    let code_stop_reading = r#"
+export default async function(nonce: string, _stdin: typeof Deno.stdin, stdout: typeof Deno.stdout) {
+  const enc = new TextEncoder();
+  for (let i = 1; i <= 100; i++) {
+    const line = `${nonce} ${JSON.stringify({ type: 'req', id: i, method: 'fetch', params: { url: 'https://api.example.com/rate' } })}\n`;
+    await stdout.write(enc.encode(line));
+  }
+  while (true) {}
+}
+"#;
+    let started = StdInstant::now();
+    let (res, _, _) = run_once(
+        &runner,
+        code_stop_reading,
+        vec!["api.example.com"],
+        Map::new(),
+        CancellationToken::new(),
+    )
+    .await;
+    let err = res.unwrap_err();
+    assert!(
+        matches!(
+            err.code,
+            ScriptErrorCode::RuntimeError | ScriptErrorCode::Timeout
+        ),
+        "unexpected {err:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(4));
+
+    // 2. Hostile harness floods log channel while allocating ArrayBuffers: outer RSS watchdog kills it.
+    let mem_limits = ScriptLimits {
+        wall_time: Duration::from_secs(10),
+        memory_bytes: 64 * 1024 * 1024,
+        ..test_limits()
+    };
+    let mem_runner = make_runner_with_sandbox(
+        &dir,
+        hostile_sandbox.clone(),
+        mem_limits,
+        fetcher.clone(),
+        Arc::new(UnavailableQueryExecutor),
+    );
+    let code_log_and_oom = r#"
+export default async function(nonce: string, _stdin: typeof Deno.stdin, stdout: typeof Deno.stdout) {
+  const enc = new TextEncoder();
+  const bufs = [];
+  for (let i = 0; i < 600; i++) {
+    const line = `${nonce} ${JSON.stringify({ type: 'log', level: 'info', message: 'flood-' + i })}\n`;
+    await stdout.write(enc.encode(line));
+  }
+  while (true) {
+    const b = new Uint8Array(8 * 1024 * 1024);
+    b.fill(1);
+    bufs.push(b);
+  }
+}
+"#;
+    let (mem_res, _, _) = run_once(
+        &mem_runner,
+        code_log_and_oom,
+        vec![],
+        Map::new(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(mem_res.unwrap_err().code, ScriptErrorCode::MemoryLimit);
+
+    // 3. Slow browser (rows_rx never drained, channel full) + script sending > 1 MiB of rows:
+    //    outer deadline / cancellation still terminates immediately.
+    let slow_limits = ScriptLimits {
+        wall_time: Duration::from_millis(900),
+        ..test_limits()
+    };
+    let slow_runner = make_runner_with_sandbox(
+        &dir,
+        hostile_sandbox,
+        slow_limits,
+        fetcher,
+        Arc::new(UnavailableQueryExecutor),
+    );
+    let (events_tx, _events_rx) = mpsc::channel(4);
+    let (rows_tx, _rows_rx_undrained) = mpsc::channel::<Bytes>(1);
+    let code_slow_browser = r#"
+export default async function(nonce: string, _stdin: typeof Deno.stdin, stdout: typeof Deno.stdout) {
+  const enc = new TextEncoder();
+  const batch = Array.from({ length: 200 }, (_, i) => ({ i, pad: 'x'.repeat(1000) }));
+  for (let b = 0; b < 20; b++) {
+    const line = `${nonce} ${JSON.stringify({ type: 'row_chunk', rows: batch })}\n`;
+    await stdout.write(enc.encode(line));
+  }
+  await new Promise(() => {});
+}
+"#;
+    let started = StdInstant::now();
+    let req = RunScript {
+        project_id: Uuid::now_v7(),
+        script_id: None,
+        code: code_slow_browser.to_owned(),
+        params: Map::new(),
+        approved_hosts: vec![],
+    };
+    let slow_err = slow_runner
+        .run(req, events_tx, rows_tx, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(slow_err.code, ScriptErrorCode::Timeout);
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn hostile_harness_dense_and_oversized_rows_bound_runner_memory() {
+    let dir = TempDir::new();
+    let hostile_sandbox = make_hostile_sandbox(&dir);
+    let runner = make_runner_with_sandbox(
+        &dir,
+        hostile_sandbox,
+        test_limits(),
+        Arc::new(SafeFetcher::system().unwrap()),
+        Arc::new(UnavailableQueryExecutor),
+    );
+
+    // 1. Oversized line (> 2 MiB) is rejected before parsing.
+    let big_line_code = r#"
+export default async function(nonce: string, _stdin: typeof Deno.stdin, stdout: typeof Deno.stdout) {
+  const enc = new TextEncoder();
+  const pad = 'a'.repeat(2_200_000);
+  await stdout.write(enc.encode(`${nonce} {"type":"log","level":"info","message":"${pad}"}\n`));
+}
+"#;
+    let (res, _, _) = run_once(
+        &runner,
+        big_line_code,
+        vec![],
+        Map::new(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(res.unwrap_err().code, ScriptErrorCode::RuntimeError);
+
+    // 2. Deeply nested JSON (depth 100) is rejected by byte pre-check before tree allocation.
+    let deep_code = r#"
+export default async function(nonce: string, _stdin: typeof Deno.stdin, stdout: typeof Deno.stdout) {
+  const enc = new TextEncoder();
+  const open = '['.repeat(100);
+  const close = ']'.repeat(100);
+  await stdout.write(enc.encode(`${nonce} {"type":"row_chunk","rows":[{"a":${open}1${close}}]}\n`));
+  await stdout.write(enc.encode(`${nonce} {"type":"done","truncated":false}\n`));
+}
+"#;
+    let (deep_res, _, _) = run_once(
+        &runner,
+        deep_code,
+        vec![],
+        Map::new(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(deep_res.unwrap_err().code, ScriptErrorCode::InvalidReturn);
+
+    // 3. Dense 1.8 MiB line of ~600,000 tiny `{}` rows stops at 10,000 without RSS blowup.
+    let rss_before_kib = self_rss_kib();
+    let dense_code = r#"
+export default async function(nonce: string, _stdin: typeof Deno.stdin, stdout: typeof Deno.stdout) {
+  const enc = new TextEncoder();
+  const items = new Array(600_000).fill('{}').join(',');
+  await stdout.write(enc.encode(`${nonce} {"type":"row_chunk","rows":[${items}]}\n`));
+  await stdout.write(enc.encode(`${nonce} {"type":"done","truncated":false}\n`));
+}
+"#;
+    let started = StdInstant::now();
+    let (dense_res, _, rows) = run_once(
+        &runner,
+        dense_code,
+        vec![],
+        Map::new(),
+        CancellationToken::new(),
+    )
+    .await;
+    let ans = dense_res.unwrap();
+    let rss_after_kib = self_rss_kib();
+    let rss_delta_mib = (rss_after_kib.saturating_sub(rss_before_kib)) as f64 / 1024.0;
+    eprintln!(
+        "C3 dense 600k-row attack: elapsed={:?} runner_rss_before={}KiB after={}KiB delta={:.2}MiB",
+        started.elapsed(),
+        rss_before_kib,
+        rss_after_kib,
+        rss_delta_mib
+    );
+    assert_eq!(ans.row_count, 10_000);
+    assert!(ans.truncated);
+    assert_eq!(rows.len(), 10_000);
+    assert!(
+        rss_delta_mib < 64.0,
+        "runner RSS grew by {rss_delta_mib:.2} MiB"
+    );
+}
+
+#[tokio::test]
+async fn hostile_harness_wide_row_and_many_cells_do_not_block_runtime() {
+    let dir = TempDir::new();
+    let hostile_sandbox = make_hostile_sandbox(&dir);
+    let runner = make_runner_with_sandbox(
+        &dir,
+        hostile_sandbox,
+        test_limits(),
+        Arc::new(SafeFetcher::system().unwrap()),
+        Arc::new(UnavailableQueryExecutor),
+    );
+
+    // 1. Single row with 150,000 keys (~1.6 MiB, < MAX_IPC_LINE_BYTES) rejected fast at column 1,001 while runtime ticks.
+    let wide_code = r#"
+export default async function(nonce: string, _stdin: typeof Deno.stdin, stdout: typeof Deno.stdout) {
+  const enc = new TextEncoder();
+  const pairs: string[] = [];
+  for (let i = 0; i < 150_000; i++) {
+    pairs.push(`"c${i}":1`);
+  }
+  await stdout.write(enc.encode(`${nonce} {"type":"row_chunk","rows":[{${pairs.join(',')}}]}\n`));
+  await stdout.write(enc.encode(`${nonce} {"type":"done","truncated":false}\n`));
+}
+"#;
+    let started = StdInstant::now();
+    let (res, _, _) = run_once(
+        &runner,
+        wide_code,
+        vec![],
+        Map::new(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(res.unwrap_err().code, ScriptErrorCode::InvalidReturn);
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    // 2. 1,001 distinct columns across 2 rows -> rejected by MAX_SCRIPT_COLUMNS (fixes I5).
+    let over_cols_code = r#"
+export default async function(nonce: string, _stdin: typeof Deno.stdin, stdout: typeof Deno.stdout) {
+  const enc = new TextEncoder();
+  const r1: Record<string, number> = {};
+  for (let i = 0; i < 600; i++) r1[`a${i}`] = i;
+  const r2: Record<string, number> = {};
+  for (let i = 0; i < 401; i++) r2[`b${i}`] = i;
+  await stdout.write(enc.encode(`${nonce} {"type":"row_chunk","rows":[${JSON.stringify(r1)},${JSON.stringify(r2)}]}\n`));
+  await stdout.write(enc.encode(`${nonce} {"type":"done","truncated":false}\n`));
+}
+"#;
+    let (cols_res, _, _) = run_once(
+        &runner,
+        over_cols_code,
+        vec![],
+        Map::new(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(cols_res.unwrap_err().code, ScriptErrorCode::InvalidReturn);
+
+    // 3. Single row with > 10,000 nested array elements -> rejected by MAX_CELLS_PER_ROW.
+    let many_cells_code = r#"
+export default async function(nonce: string, _stdin: typeof Deno.stdin, stdout: typeof Deno.stdout) {
+  const enc = new TextEncoder();
+  const arr = new Array(15_000).fill(1);
+  await stdout.write(enc.encode(`${nonce} {"type":"row_chunk","rows":[{"x":${JSON.stringify(arr)}}]}\n`));
+  await stdout.write(enc.encode(`${nonce} {"type":"done","truncated":false}\n`));
+}
+"#;
+    let (cells_res, _, _) = run_once(
+        &runner,
+        many_cells_code,
+        vec![],
+        Map::new(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(cells_res.unwrap_err().code, ScriptErrorCode::InvalidReturn);
+}
+
+#[tokio::test]
+async fn hostile_harness_header_flood_fails_cleanly_without_hanging() {
+    let dir = TempDir::new();
+    let hostile_sandbox = make_hostile_sandbox(&dir);
+    let runner = make_runner_with_sandbox(
+        &dir,
+        hostile_sandbox,
+        ScriptLimits {
+            wall_time: Duration::from_secs(10),
+            ..test_limits()
+        },
+        Arc::new(SafeFetcher::system().unwrap()),
+        Arc::new(UnavailableQueryExecutor),
+    );
+
+    let header_flood_code = r#"
+export default async function(nonce: string, stdin: typeof Deno.stdin, stdout: typeof Deno.stdout) {
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const headers: Record<string, string> = {};
+  for (let i = 0; i < 40_000; i++) {
+    headers[`x-h-${i}`] = "v";
+  }
+  const req = `${nonce} ${JSON.stringify({
+    type: "req",
+    id: 1,
+    method: "fetch",
+    params: { url: "https://api.example.com/", headers },
+  })}\n`;
+  await stdout.write(enc.encode(req));
+
+  const buf = new Uint8Array(4096);
+  const n = await stdin.read(buf);
+  const reply = JSON.parse(dec.decode(buf.subarray(0, n ?? 0)).trim());
+  const row = { code: reply.error?.code ?? "none" };
+  await stdout.write(enc.encode(`${nonce} {"type":"row_chunk","rows":[${JSON.stringify(row)}]}\n`));
+  await stdout.write(enc.encode(`${nonce} {"type":"done","truncated":false}\n`));
+}
+"#;
+    let started = StdInstant::now();
+    let (res, _, rows) = run_once(
+        &runner,
+        header_flood_code,
+        vec!["api.example.com"],
+        Map::new(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(res.unwrap().row_count, 1);
+    assert_eq!(rows, vec![json!({ "code": "invalid_url" })]);
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+#[test]
+fn error_and_log_sanitization_strips_ansi_and_data_urls() {
+    let raw = "\x1b[31mSyntaxError\x1b[39m at data:application/typescript;charset=utf-8,export%20default:3:5 with secret-nonce-123 and /usr/local/share/data2dash/sandbox/harness.ts";
+    let clean = sanitize_user_message(
+        raw,
+        "secret-nonce-123",
+        Path::new("/usr/local/share/data2dash/sandbox"),
+        Path::new("/usr/local/bin/deno"),
+    );
+    assert!(!clean.contains('\x1b'), "{clean}");
+    assert!(!clean.contains("charset=utf-8"), "{clean}");
+    assert!(!clean.contains("secret-nonce-123"), "{clean}");
+    assert!(
+        !clean.contains("/usr/local/share/data2dash/sandbox"),
+        "{clean}"
+    );
+    assert!(clean.contains("<script>:3:5"), "{clean}");
 }

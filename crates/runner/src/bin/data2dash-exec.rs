@@ -10,10 +10,10 @@ use std::{
 use data2dash_runner::{
     launcher::{
         ids::{
-            AGENT_GID, AGENT_UID, D2D_GID, D2D_UID, PROJECT_GID_MAX, PROJECT_GID_MIN, SANDBOX_GID,
-            SANDBOX_UID, is_env_key_allowed,
+            AGENT_GID, AGENT_UID, D2D_GID, D2D_UID, PROJECT_GID_MAX, PROJECT_GID_MIN, SANDBOX_UID,
+            SCRIPT_UID_MAX, SCRIPT_UID_MIN, is_env_key_allowed,
         },
-        spec::{EXEC_SPEC_ENV, ExecRequest},
+        spec::{EXEC_SPEC_ENV, ExecRequest, FsLock},
     },
     layout::{check_owned, mark},
 };
@@ -98,10 +98,13 @@ fn cmd_run(same_user: bool, foreground: bool) -> Result<(), String> {
                 }
             }
             SANDBOX_UID => {
-                if spec.gid != SANDBOX_GID
-                    && !(PROJECT_GID_MIN..=PROJECT_GID_MAX).contains(&spec.gid)
-                {
-                    return Err("invalid sandbox GID".to_owned());
+                if !(PROJECT_GID_MIN..=PROJECT_GID_MAX).contains(&spec.gid) {
+                    return Err("invalid project GID".to_owned());
+                }
+            }
+            uid if (SCRIPT_UID_MIN..=SCRIPT_UID_MAX).contains(&uid) => {
+                if spec.gid != uid {
+                    return Err("invalid script sandbox GID".to_owned());
                 }
             }
             _ => return Err("unsupported target UID".to_owned()),
@@ -142,6 +145,10 @@ fn cmd_run(same_user: bool, foreground: bool) -> Result<(), String> {
     set_dumpable_behavior(DumpableBehavior::NotDumpable)
         .map_err(|e| format!("PR_SET_DUMPABLE failed: {e}"))?;
     set_no_new_privs(true).map_err(|e| format!("PR_SET_NO_NEW_PRIVS failed: {e}"))?;
+
+    if (SCRIPT_UID_MIN..=SCRIPT_UID_MAX).contains(&spec.uid) || spec.fs_lock.is_some() {
+        apply_fs_lock(&spec)?;
+    }
 
     chdir(&spec.cwd).map_err(|e| format!("chdir {} failed: {e}", spec.cwd.display()))?;
 
@@ -217,9 +224,11 @@ fn cmd_kill(pid_str: &str, sig_str: &str) -> Result<(), String> {
     }
 
     if caller_uid == D2D_UID && (!caps.permitted.is_empty() || !caps.effective.is_empty()) {
-        let valid_target = uids
-            .iter()
-            .all(|&uid| uid == AGENT_UID || uid == SANDBOX_UID);
+        let valid_target = uids.iter().all(|&uid| {
+            uid == AGENT_UID
+                || uid == SANDBOX_UID
+                || (SCRIPT_UID_MIN..=SCRIPT_UID_MAX).contains(&uid)
+        });
         if !valid_target {
             return Err("refusing to signal process not owned by agent or sandbox".to_owned());
         }
@@ -393,4 +402,87 @@ fn open_dir_nofollow<Fd: AsFd>(parent: Fd, path: &Path) -> Result<OwnedFd, Strin
         Mode::empty(),
     )
     .map_err(|e| format!("openat {}: {e}", path.display()))
+}
+
+#[cfg(target_os = "linux")]
+fn apply_fs_lock(spec: &ExecRequest) -> Result<(), String> {
+    use std::path::PathBuf;
+
+    use landlock::{
+        ABI, Access, AccessFs, AccessNet, PathBeneath, PathFd, Ruleset, RulesetAttr,
+        RulesetCreatedAttr, RulesetStatus, path_beneath_rules,
+    };
+
+    let fs_lock = spec.fs_lock.as_ref().cloned().unwrap_or_else(|| FsLock {
+        read_only: vec![spec.program.clone(), spec.cwd.clone()],
+        require_landlock: false,
+    });
+
+    let abi = ABI::V5;
+    let own_proc = PathBuf::from(format!("/proc/{}", getpid().as_raw_nonzero().get()));
+    let runtime_ro = [
+        "/lib",
+        "/lib64",
+        "/usr/lib",
+        "/usr/lib64",
+        "/etc/ld.so.cache",
+        "/proc/meminfo",
+        "/proc/sys/kernel/osrelease",
+        "/sys/devices/system/cpu",
+        "/sys/fs/cgroup",
+        "/dev/urandom",
+        "/dev/zero",
+    ];
+
+    let mut ro_paths: Vec<PathBuf> = runtime_ro
+        .iter()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .collect();
+    if own_proc.exists() {
+        ro_paths.push(own_proc);
+    }
+    for p in &fs_lock.read_only {
+        if p.exists() {
+            ro_paths.push(p.clone());
+        }
+    }
+
+    let mut created = Ruleset::default()
+        .handle_access(AccessFs::from_all(abi))
+        .map_err(|e| format!("landlock fs handle failed: {e}"))?
+        .handle_access(AccessNet::from_all(abi))
+        .map_err(|e| format!("landlock net handle failed: {e}"))?
+        .create()
+        .map_err(|e| format!("landlock create failed: {e}"))?;
+
+    created = created
+        .add_rules(path_beneath_rules(&ro_paths, AccessFs::from_read(abi)))
+        .map_err(|e| format!("landlock ro rules failed: {e}"))?;
+
+    if Path::new("/dev/null").exists()
+        && let Ok(fd) = PathFd::new("/dev/null")
+    {
+        created = created
+            .add_rule(PathBeneath::new(
+                fd,
+                AccessFs::ReadFile | AccessFs::WriteFile,
+            ))
+            .map_err(|e| format!("landlock /dev/null rule failed: {e}"))?;
+    }
+
+    let status = created
+        .restrict_self()
+        .map_err(|e| format!("landlock restrict_self failed: {e}"))?;
+    if fs_lock.require_landlock && status.ruleset == RulesetStatus::NotEnforced {
+        return Err(
+            "Landlock is required by D2D_REQUIRE_LANDLOCK but not supported by kernel".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_fs_lock(_spec: &ExecRequest) -> Result<(), String> {
+    Ok(())
 }

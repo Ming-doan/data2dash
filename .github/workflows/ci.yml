@@ -280,6 +280,8 @@ jobs:
             test "$(id -u)" = "10001"
             test "$(id -u agent)" = "10002"
             test "$(id -u sandbox)" = "10003"
+            test "$(id -u script-0)" = "10100"
+            test "$(id -u script-3)" = "10103"
             for bin in claude codex agy; do
               if command -v "$bin" >/dev/null 2>&1; then
                 echo "unexpected AI binary: $bin" >&2
@@ -290,6 +292,8 @@ jobs:
             test -z "$setuid_files"
             grep -q "CapEff:	0000000000000000" /proc/self/status
             test -x /usr/local/bin/deno
+            test ! -r /usr/local/bin/deno
+            test "$(stat -c "%a" /usr/local/bin/deno)" = "711"
             test "$(stat -c "%u:%g:%a" /usr/local/share/data2dash/sandbox)" = "0:0:555"
             test "$(stat -c "%u:%g:%a" /usr/local/share/data2dash/sandbox/harness.ts)" = "0:0:444"
           '
