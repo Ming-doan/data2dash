@@ -131,8 +131,12 @@ ask_questions() {
     remove_questions
 }
 
+# Nothing may stop this half way: no second signal, and no message that fails because the
+# terminal is closed.
 clean_up() {
-    remove_questions || true
+    trap '' HUP INT TERM
+    set +e
+    remove_questions
     undo_new_data
 }
 

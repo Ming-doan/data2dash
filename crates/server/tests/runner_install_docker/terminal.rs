@@ -52,6 +52,18 @@ impl Terminal {
 
     /// Waits until `prompt` is visible after what was answered before. Then types `answer`.
     pub fn answer(&mut self, prompt: &str, answer: &str) {
+        self.wait_for(prompt);
+        writeln!(self.keyboard, "{answer}").unwrap();
+    }
+
+    /// Waits until `text` is visible. Then the terminal is gone, as when a connection drops.
+    pub fn close_at(mut self, text: &str) {
+        self.wait_for(text);
+        self.script.kill().unwrap();
+        self.script.wait().unwrap();
+    }
+
+    fn wait_for(&mut self, prompt: &str) {
         let deadline = Instant::now() + LIMIT;
         loop {
             if let Some(at) = self.screen[self.read_to..].find(prompt) {
@@ -64,7 +76,6 @@ impl Terminal {
                 Err(_) => panic!("{prompt:?} is not visible:\n{}", self.screen),
             }
         }
-        writeln!(self.keyboard, "{answer}").unwrap();
     }
 
     /// Waits for the end.

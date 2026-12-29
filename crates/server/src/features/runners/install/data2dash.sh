@@ -174,7 +174,8 @@ replace_container() {
     fi
     require_ours "$set_aside"
     require_ours "$set_aside-previous"
-    trap 'bring_back; exit 1' HUP INT TERM
+    # A terminal that closes can send more than one signal.
+    trap 'trap "" HUP INT TERM; bring_back; exit 1' HUP INT TERM
     if docker stop "$set_aside" >/dev/null &&
         docker rename "$set_aside" "$set_aside-previous" &&
         start_new_container && wait_until_online; then
@@ -278,9 +279,9 @@ prepare_data() {
 undo_new_data() {
     [ "$new_data" = 1 ] || return 0
     new_data=0
-    # A second Ctrl+C must not stop this half way.
-    trap '' HUP INT TERM
-    warn "Removing what this run made in $data_source..."
+    # Without a terminal, docker would stop at its first output too.
+    exec >&2
+    warn "Removing what this run made in $data_source..." || exec >/dev/null 2>&1
     for container in $(docker ps --all --quiet --filter "label=data2dash.run=$run"); do
         docker rm --force --volumes "$container" >/dev/null ||
             warn "A container is left. Remove it with: docker rm --force $container"

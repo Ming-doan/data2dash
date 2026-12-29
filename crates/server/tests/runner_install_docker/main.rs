@@ -13,6 +13,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
     process::Command,
+    time::{Duration, Instant},
 };
 
 use lab::{BAD_KEY, CODE, GOOD_KEY, Lab, docker, exists, run, text};
@@ -256,6 +257,86 @@ async fn a_move_that_fails_late_says_what_is_left() {
     assert!(shown.contains(&command), "{shown}");
     assert!(exists("volume", &volume));
     assert_eq!(lab.container_id(), container);
+}
+
+/// Moves the runner and closes the terminal when `text` is visible. Nobody sees the end then.
+async fn close_the_terminal_during_a_move(
+    lab: &Lab,
+    settings: &Command,
+    place: [&str; 2],
+    text: &str,
+    is_given_back: impl Fn() -> bool,
+) {
+    let container = lab.container_id();
+    let mut options = lab.options("new-code", "good");
+    options.extend(place.map(str::to_owned));
+    // The shell in front gets the first signal, as the login shell of a connection does. Its end
+    // is the second one, for the installer and docker.
+    let command = format!("{PIPED} -s -- {}", options.join(" "));
+    Terminal::start(settings, &command).close_at(text);
+
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while !(is_given_back() && lab.platform.is_revoked(1)) {
+        assert!(Instant::now() < deadline, "the new place is still there");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(lab.container_id(), container);
+    assert!(!lab.platform.is_revoked(0));
+    lab.wait_until_online();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Docker daemon"]
+async fn a_closed_terminal_gives_the_new_volume_back() {
+    let lab = Lab::new().await;
+    let place = ["--name", &lab.name, "--volume", &lab.name];
+    let installed = lab.install("code", "good", &place);
+    assert!(installed.status.success(), "{}", text(&installed));
+
+    let volume = format!("{}-new", lab.name);
+    close_the_terminal_during_a_move(
+        &lab,
+        &lab.installer(),
+        ["--volume", &volume],
+        "Starting the runner...",
+        || !exists("volume", &volume),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Docker daemon"]
+async fn a_closed_terminal_gives_the_new_folder_back() {
+    let lab = Lab::new().await;
+    let place = ["--name", &lab.name, "--volume", &lab.name];
+    let installed = lab.install("code", "good", &place);
+    assert!(installed.status.success(), "{}", text(&installed));
+
+    let empty = lab.folder.join("empty");
+    fs::create_dir(&empty).unwrap();
+    fs::set_permissions(&empty, fs::Permissions::from_mode(0o750)).unwrap();
+    let before = owner(&empty);
+    // The folder hides the fake Codex of the image. This proxy never answers, so the real one is
+    // not loaded, and the installer waits.
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut settings = lab.installer();
+    settings
+        .env(
+            "HTTPS_PROXY",
+            format!("http://{}", proxy.local_addr().unwrap()),
+        )
+        .env("NO_PROXY", "localhost");
+    close_the_terminal_during_a_move(
+        &lab,
+        &settings,
+        ["--data-dir", &lab.path("empty")],
+        "Installing Codex",
+        || {
+            owner(&empty) == before
+                && fs::read_dir(&empty).is_ok_and(|mut files| files.next().is_none())
+        },
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
