@@ -11,6 +11,11 @@ export type LoginMethods = components['schemas']['LoginMethods']
 export type SessionInfo = components['schemas']['Session']
 
 const PENDING_EMAIL_KEY = 'd2d.auth.pendingEmail'
+const PENDING_INVITE_KEY = 'd2d.auth.pendingInviteToken'
+const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000
+
+export type SharedProjectSummary = components['schemas']['SharedProjectSummary']
+export type DeletionPreview = components['schemas']['DeletionPreview']
 
 export interface PendingEmailState {
   email: string
@@ -225,5 +230,61 @@ export function clearPendingEmail(): void {
     window.sessionStorage.removeItem(PENDING_EMAIL_KEY)
   } catch {
     // Ignore storage errors when sessionStorage is restricted.
+  }
+}
+
+interface StoredInviteToken {
+  token: string
+  savedAt: number
+}
+
+export function savePendingInviteToken(token: string): void {
+  if (typeof window === 'undefined') return
+  const trimmed = token.trim()
+  if (!trimmed) return
+  const payload = JSON.stringify({
+    token: trimmed,
+    savedAt: Date.now(),
+  } satisfies StoredInviteToken)
+  for (const storage of [window.sessionStorage, window.localStorage]) {
+    try {
+      storage.setItem(PENDING_INVITE_KEY, payload)
+    } catch {
+      // Ignore storage errors when access is restricted.
+    }
+  }
+}
+
+export function readPendingInviteToken(): string | null {
+  if (typeof window === 'undefined') return null
+  for (const storage of [window.sessionStorage, window.localStorage]) {
+    try {
+      const raw = storage.getItem(PENDING_INVITE_KEY)
+      if (!raw) continue
+      const parsed = JSON.parse(raw) as Partial<StoredInviteToken>
+      if (
+        typeof parsed.token === 'string' &&
+        parsed.token.length > 0 &&
+        typeof parsed.savedAt === 'number' &&
+        Date.now() - parsed.savedAt < INVITE_TTL_MS
+      ) {
+        return parsed.token
+      }
+      storage.removeItem(PENDING_INVITE_KEY)
+    } catch {
+      // Ignore malformed or restricted storage.
+    }
+  }
+  return null
+}
+
+export function clearPendingInviteToken(): void {
+  if (typeof window === 'undefined') return
+  for (const storage of [window.sessionStorage, window.localStorage]) {
+    try {
+      storage.removeItem(PENDING_INVITE_KEY)
+    } catch {
+      // Ignore storage errors when access is restricted.
+    }
   }
 }

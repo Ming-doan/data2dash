@@ -32,6 +32,7 @@ All settings are environment variables.
 | `D2D_RUNNER_SOCKETS_MAX`             | no       | Open `/ws/runner` websockets in total, default `1000`                                                  |
 | `D2D_RUNNER_SOCKETS_MAX_PER_ADDRESS` | no       | Open `/ws/runner` websockets from one address, default `20`                                            |
 | `D2D_PASSWORD_HASHES_MAX`            | no       | Passwords hashed at the same time, each with 19 MiB. Default: the cores, at most `4`                   |
+| `D2D_PROJECT_MEMBERS_MAX`            | no       | Maximum members allowed in one project, including the owner, default `25`                              |
 | `D2D_LOG`                            | no       | Log levels, default `info`. Libraries never log below `info`, because they would write secrets         |
 
 The server stops at start when a required value is missing or wrong. It applies the migrations before it listens.

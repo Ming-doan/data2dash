@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name, gradient_seed, runner_id, created_at, updated_at\n         FROM projects\n         WHERE owner_id = $1\n         ORDER BY created_at DESC, id DESC",
+  "query": "SELECT id, email, role, created_at, expires_at\n         FROM project_invitations\n         WHERE project_id = $1 AND expires_at > now()\n         ORDER BY created_at DESC, id DESC",
   "describe": {
     "columns": [
       {
@@ -9,63 +9,52 @@
         "type_info": "Uuid",
         "origin": {
           "Table": {
-            "table": "projects",
+            "table": "project_invitations",
             "name": "id"
           }
         }
       },
       {
         "ordinal": 1,
-        "name": "name",
+        "name": "email",
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "projects",
-            "name": "name"
+            "table": "project_invitations",
+            "name": "email"
           }
         }
       },
       {
         "ordinal": 2,
-        "name": "gradient_seed",
+        "name": "role",
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "projects",
-            "name": "gradient_seed"
+            "table": "project_invitations",
+            "name": "role"
           }
         }
       },
       {
         "ordinal": 3,
-        "name": "runner_id",
-        "type_info": "Uuid",
-        "origin": {
-          "Table": {
-            "table": "projects",
-            "name": "runner_id"
-          }
-        }
-      },
-      {
-        "ordinal": 4,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
           "Table": {
-            "table": "projects",
+            "table": "project_invitations",
             "name": "created_at"
           }
         }
       },
       {
-        "ordinal": 5,
-        "name": "updated_at",
+        "ordinal": 4,
+        "name": "expires_at",
         "type_info": "Timestamptz",
         "origin": {
           "Table": {
-            "table": "projects",
-            "name": "updated_at"
+            "table": "project_invitations",
+            "name": "expires_at"
           }
         }
       }
@@ -79,10 +68,9 @@
       false,
       false,
       false,
-      true,
       false,
       false
     ]
   },
-  "hash": "71979fdf7da86f4f571966a75b113cb2a8af68957dc7f805f2c1679c3a4b4dc4"
+  "hash": "f0fdadee18b2f0c1b9b9271345382f624a7ae5cb8e886f46792108db8fa41a71"
 }

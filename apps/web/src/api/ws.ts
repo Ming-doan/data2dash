@@ -12,6 +12,15 @@ export type ServerWsMessage =
       tables_discovered: number
       error_code?: string
     }
+  | {
+      type: 'project_access_changed'
+      project_id: string
+      role: 'owner' | 'editor' | 'viewer' | null
+    }
+  | {
+      type: 'project_members_changed'
+      project_id: string
+    }
 
 export type ClientWsMessage = {
   type: 'ping'
@@ -114,6 +123,26 @@ export function parseServerMessage(raw: unknown): ServerWsMessage | null {
         msg.error_code = candidate.error_code
       }
       return msg
+    }
+    if (
+      candidate.type === 'project_access_changed' &&
+      typeof candidate.project_id === 'string' &&
+      (candidate.role === null ||
+        candidate.role === 'owner' ||
+        candidate.role === 'editor' ||
+        candidate.role === 'viewer')
+    ) {
+      return {
+        type: 'project_access_changed',
+        project_id: candidate.project_id,
+        role: candidate.role,
+      }
+    }
+    if (candidate.type === 'project_members_changed' && typeof candidate.project_id === 'string') {
+      return {
+        type: 'project_members_changed',
+        project_id: candidate.project_id,
+      }
     }
     return null
   } catch {

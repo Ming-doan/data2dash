@@ -18,7 +18,7 @@ use super::{
     queries,
     types::{DiscoveryStatus, SourceDiscoveryEvent},
 };
-use crate::{error::ApiError, state::AppState};
+use crate::{error::ApiError, features::projects::ProjectPermission, state::AppState};
 
 const DISCOVER_TIMEOUT: Duration = Duration::from_secs(600);
 const LIVE_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
@@ -68,7 +68,6 @@ impl Sources {
 }
 
 pub struct DiscoveryJobInput {
-    pub account_id: Uuid,
     pub project_id: Uuid,
     pub source_id: Uuid,
     pub runner_id: Uuid,
@@ -82,16 +81,21 @@ pub async fn start_discovery(
 ) -> Result<(), sqlx::Error> {
     let (job_id, cancel) = state.sources.register(input.source_id);
     queries::mark_discovery_running(&state.db, input.source_id).await?;
-    state.live.publish(
-        input.account_id,
-        &SourceDiscoveryEvent {
-            project_id: input.project_id,
-            source_id: input.source_id,
-            status: DiscoveryStatus::Running,
-            tables_discovered: 0,
-            error_code: None,
-        },
-    );
+    state
+        .live
+        .publish_project(
+            &state.db,
+            input.project_id,
+            ProjectPermission::BrowseSources,
+            &SourceDiscoveryEvent {
+                project_id: input.project_id,
+                source_id: input.source_id,
+                status: DiscoveryStatus::Running,
+                tables_discovered: 0,
+                error_code: None,
+            },
+        )
+        .await;
 
     let bg_state = state.clone();
     state.connections.spawn(async move {
@@ -126,16 +130,21 @@ async fn run_discovery(
         Ok((tables, warnings)) => {
             match queries::upsert_catalog(&state.db, input.source_id, &tables, &warnings).await {
                 Ok(true) => {
-                    state.live.publish(
-                        input.account_id,
-                        &SourceDiscoveryEvent {
-                            project_id: input.project_id,
-                            source_id: input.source_id,
-                            status: DiscoveryStatus::Succeeded,
-                            tables_discovered: tables.len() as u64,
-                            error_code: None,
-                        },
-                    );
+                    state
+                        .live
+                        .publish_project(
+                            &state.db,
+                            input.project_id,
+                            ProjectPermission::BrowseSources,
+                            &SourceDiscoveryEvent {
+                                project_id: input.project_id,
+                                source_id: input.source_id,
+                                status: DiscoveryStatus::Succeeded,
+                                tables_discovered: tables.len() as u64,
+                                error_code: None,
+                            },
+                        )
+                        .await;
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -156,16 +165,21 @@ async fn mark_failed(state: &AppState, input: &DiscoveryJobInput, code: &str, co
     if let Err(error) = queries::mark_discovery_failed(&state.db, input.source_id, code).await {
         tracing::warn!(%error, source_id = %input.source_id, "failed to record discovery failure");
     }
-    state.live.publish(
-        input.account_id,
-        &SourceDiscoveryEvent {
-            project_id: input.project_id,
-            source_id: input.source_id,
-            status: DiscoveryStatus::Failed,
-            tables_discovered: count,
-            error_code: Some(code.to_owned()),
-        },
-    );
+    state
+        .live
+        .publish_project(
+            &state.db,
+            input.project_id,
+            ProjectPermission::BrowseSources,
+            &SourceDiscoveryEvent {
+                project_id: input.project_id,
+                source_id: input.source_id,
+                status: DiscoveryStatus::Failed,
+                tables_discovered: count,
+                error_code: Some(code.to_owned()),
+            },
+        )
+        .await;
 }
 
 async fn execute_discovery(
@@ -202,16 +216,21 @@ async fn execute_discovery(
             }
             Ok(Some(Item::Event(DiscoverProgress { tables_discovered }))) => {
                 if last_live_at.elapsed() >= LIVE_PROGRESS_INTERVAL {
-                    state.live.publish(
-                        input.account_id,
-                        &SourceDiscoveryEvent {
-                            project_id: input.project_id,
-                            source_id: input.source_id,
-                            status: DiscoveryStatus::Running,
-                            tables_discovered,
-                            error_code: None,
-                        },
-                    );
+                    state
+                        .live
+                        .publish_project(
+                            &state.db,
+                            input.project_id,
+                            ProjectPermission::BrowseSources,
+                            &SourceDiscoveryEvent {
+                                project_id: input.project_id,
+                                source_id: input.source_id,
+                                status: DiscoveryStatus::Running,
+                                tables_discovered,
+                                error_code: None,
+                            },
+                        )
+                        .await;
                     last_live_at = Instant::now();
                 }
             }

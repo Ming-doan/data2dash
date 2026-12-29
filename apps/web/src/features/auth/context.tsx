@@ -15,6 +15,7 @@ import { readStoredThemeChoice } from '../../theme/storage'
 import {
   type Account,
   clearPendingEmail,
+  clearPendingInviteToken,
   fetchMe,
   logoutSession,
   type UpdateAccountInput,
@@ -140,6 +141,7 @@ export function AuthProvider(props: ParentProps) {
 
   const clearAccountAfterDelete = () => {
     clearPendingEmail()
+    clearPendingInviteToken()
     dropAccount()
     setChecked(true)
     setSessionExpired(false)
@@ -155,6 +157,7 @@ export function AuthProvider(props: ParentProps) {
       await logoutSession()
     } finally {
       clearPendingEmail()
+      clearPendingInviteToken()
       dropAccount()
       setChecked(true)
       setSessionExpired(false)

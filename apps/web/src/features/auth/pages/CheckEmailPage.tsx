@@ -1,15 +1,29 @@
-import { useSearchParams } from '@solidjs/router'
+import { useLocation, useSearchParams } from '@solidjs/router'
 import { createMemo, createSignal, Show } from 'solid-js'
 import { translateApiError } from '../../../api/errors'
 import { Button } from '../../../components'
 import { useI18n } from '../../../i18n/context'
-import { readPendingEmail, resendConfirmation } from '../api'
+import { readPendingEmail, resendConfirmation, savePendingInviteToken } from '../api'
 import { AuthAlert } from '../components/AuthAlert'
 import { AuthLayout } from '../components/AuthLayout'
+import { parseHashToken } from '../validation'
 
 export default function CheckEmailPage() {
   const { t, locale } = useI18n()
+  const location = useLocation()
   const [searchParams] = useSearchParams<{ type?: string }>()
+
+  const inviteHash = createMemo(() => {
+    const token = parseHashToken(location.hash)
+    if (token) {
+      savePendingInviteToken(token)
+      return `#token=${encodeURIComponent(token)}`
+    }
+    return ''
+  })
+  const loginHref = createMemo(() =>
+    inviteHash() ? `/login?next=${encodeURIComponent('/invite')}${inviteHash()}` : '/login',
+  )
 
   const mode = createMemo(() => (searchParams.type === 'reset' ? 'reset' : 'register'))
   const pendingEmail = createMemo(() => {
@@ -92,7 +106,7 @@ export default function CheckEmailPage() {
           </Button>
         </Show>
 
-        <Button variant="primary" fullWidth href="/login" data-testid="check-email-login-link">
+        <Button variant="primary" fullWidth href={loginHref()} data-testid="check-email-login-link">
           {t('auth.actions.backToLogin')}
         </Button>
       </div>

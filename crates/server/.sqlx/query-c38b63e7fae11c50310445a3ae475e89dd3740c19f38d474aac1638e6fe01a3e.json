@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name, gradient_seed, runner_id, created_at, updated_at\n         FROM projects\n         WHERE id = $1",
+  "query": "SELECT p.id, p.name, p.gradient_seed, p.runner_id,\n                  pm.role,\n                  owner.display_name AS owner_name,\n                  (SELECT count(*) FROM project_members m WHERE m.project_id = p.id) AS \"member_count!\",\n                  p.created_at, p.updated_at\n           FROM project_members pm\n           JOIN projects p ON p.id = pm.project_id\n           JOIN users owner ON owner.id = p.owner_id\n           WHERE pm.user_id = $1\n           ORDER BY p.created_at DESC, p.id DESC",
   "describe": {
     "columns": [
       {
@@ -49,6 +49,34 @@
       },
       {
         "ordinal": 4,
+        "name": "role",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "project_members",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "owner_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "display_name"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "member_count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -59,7 +87,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 8,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -81,8 +109,11 @@
       false,
       true,
       false,
+      true,
+      null,
+      false,
       false
     ]
   },
-  "hash": "49f5c02b62e2a30d5fd9eb2660be4e4c24940dd4cdc4f5c376242a39465efce1"
+  "hash": "c38b63e7fae11c50310445a3ae475e89dd3740c19f38d474aac1638e6fe01a3e"
 }

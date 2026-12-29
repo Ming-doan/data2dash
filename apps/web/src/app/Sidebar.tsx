@@ -53,11 +53,15 @@ export function Sidebar(props: SidebarProps) {
   const [collapsed, setCollapsed] = createSignal(readInitialCollapsed())
   const [projects, setProjects] = createSignal<Project[]>([])
 
+  let activeController: AbortController | undefined
+  onCleanup(() => activeController?.abort())
+
   createEffect(
     () => ({ userId: props.account.id, rev: projectsRevision() }),
     () => {
+      activeController?.abort()
       const controller = new AbortController()
-      onCleanup(() => controller.abort())
+      activeController = controller
       void listProjects(controller.signal)
         .then((rows) => setProjects(rows))
         .catch(() => {

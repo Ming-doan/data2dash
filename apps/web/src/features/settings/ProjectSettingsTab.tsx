@@ -2,24 +2,38 @@ import { useNavigate } from '@solidjs/router'
 import { createEffect, createSignal, Show, untrack } from 'solid-js'
 import IconTrash2 from '~icons/lucide/trash-2'
 import { ApiRequestError, translateApiError } from '../../api/errors'
-import { Button, Input, Select, showToast } from '../../components'
+import { Badge, Button, Input, Select, showToast } from '../../components'
 import { useI18n } from '../../i18n/context'
 import { AuthAlert } from '../auth/components/AuthAlert'
-import { type Project, updateProject } from '../projects/api'
+import { type Project, type ProjectRole, updateProject } from '../projects/api'
 import { DeleteProjectDialog } from '../projects/DeleteProjectDialog'
 import { notifyProjectsChanged } from '../projects/projectEvents'
+import { MembersSection } from './MembersSection'
 
 export interface ProjectSettingsTabProps {
   project: Project
+  currentUserId: string
   onProjectUpdated: (project: Project) => void
 }
 
 const MAX_NAME_CHARS = 80
 
+function roleLabel(t: ReturnType<typeof useI18n>['t'], role: ProjectRole): string {
+  switch (role) {
+    case 'owner':
+      return t('projects.roles.owner')
+    case 'editor':
+      return t('projects.roles.editor')
+    case 'viewer':
+      return t('projects.roles.viewer')
+  }
+}
+
 export function ProjectSettingsTab(props: ProjectSettingsTabProps) {
   const { t } = useI18n()
   const navigate = useNavigate()
 
+  const isOwner = () => props.project.role === 'owner'
   const [name, setName] = createSignal(untrack(() => props.project.name))
   const [nameError, setNameError] = createSignal<string | undefined>()
   const [formError, setFormError] = createSignal<string | undefined>()
@@ -37,7 +51,7 @@ export function ProjectSettingsTab(props: ProjectSettingsTabProps) {
 
   const handleSubmit = async (event: SubmitEvent) => {
     event.preventDefault()
-    if (saving()) return
+    if (!isOwner() || saving()) return
 
     setFormError(undefined)
     const trimmed = name().trim()
@@ -69,86 +83,129 @@ export function ProjectSettingsTab(props: ProjectSettingsTabProps) {
   return (
     <div class="d2d-grid border border-border" data-testid="settings-project-tab">
       <div class="p-4">
-        <h2 class="m-0 text-base font-semibold text-text">{t('settings.project.title')}</h2>
-        <p class="m-0 mt-1 text-sm text-text-muted">{t('settings.project.description')}</p>
-
-        <Show when={formError()}>
-          {(message) => (
-            <div class="mt-4 max-w-lg">
-              <AuthAlert variant="err" message={message()} />
-            </div>
-          )}
-        </Show>
-
-        <form onSubmit={(e) => void handleSubmit(e)} class="mt-4 flex max-w-lg flex-col gap-4">
-          <Input
-            id="settings-project-name"
-            label={t('settings.project.nameLabel')}
-            placeholder={t('settings.project.namePlaceholder')}
-            value={name()}
-            error={nameError()}
-            required
-            disabled={saving()}
-            onChange={(value) => {
-              setName(value)
-              if (nameError()) setNameError(undefined)
-            }}
-            data-testid="settings-project-name"
-          />
-
-          <Select
-            id="settings-project-runner"
-            label={t('settings.project.runnerLabel')}
-            placeholder={t('settings.project.runnerPlaceholder')}
-            description={t('settings.project.runnerDescription')}
-            options={[]}
-            disabled
-            data-testid="settings-project-runner"
-          />
-
-          <div class="flex items-center gap-2">
-            <Button
-              type="submit"
-              variant="primary"
-              size="sm"
-              loading={saving()}
-              data-testid="settings-project-save"
-            >
-              {saving() ? t('settings.project.saving') : t('settings.project.save')}
-            </Button>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="m-0 text-base font-semibold text-text">{t('settings.project.title')}</h2>
+            <p class="m-0 mt-1 text-sm text-text-muted">
+              {isOwner()
+                ? t('settings.project.description')
+                : t('settings.project.memberDescription')}
+            </p>
           </div>
-        </form>
-      </div>
-
-      <div class="flex flex-wrap items-center justify-between gap-4 p-4">
-        <div class="min-w-0 max-w-lg">
-          <h3 class="m-0 text-sm font-semibold text-status-err">
-            {t('settings.project.dangerTitle')}
-          </h3>
-          <p class="m-0 mt-1 text-sm text-text-muted">{t('settings.project.dangerDescription')}</p>
+          <Badge variant={isOwner() ? 'accent' : 'neutral'} data-testid="settings-project-role">
+            {roleLabel(t, props.project.role)}
+          </Badge>
         </div>
-        <Button
-          variant="danger"
-          size="sm"
-          onClick={() => setDeleting(true)}
-          leadingIcon={<IconTrash2 class="size-3.5" aria-hidden="true" />}
-          data-testid="settings-project-delete"
+
+        <Show
+          when={isOwner()}
+          fallback={
+            <dl class="mt-4 grid max-w-lg gap-3 text-sm" data-testid="settings-project-readonly">
+              <div class="flex flex-col gap-1">
+                <dt class="text-xs font-medium text-text-muted">
+                  {t('settings.project.nameLabel')}
+                </dt>
+                <dd class="m-0 font-medium text-text break-words">{props.project.name}</dd>
+              </div>
+              <div class="flex flex-col gap-1">
+                <dt class="text-xs font-medium text-text-muted">
+                  {t('settings.project.ownerLabel')}
+                </dt>
+                <dd class="m-0 text-text">
+                  {props.project.owner_name?.trim() || t('projects.unnamedOwner')}
+                </dd>
+              </div>
+            </dl>
+          }
         >
-          {t('settings.project.deleteAction')}
-        </Button>
+          <Show when={formError()}>
+            {(message) => (
+              <div class="mt-4 max-w-lg">
+                <AuthAlert variant="err" message={message()} />
+              </div>
+            )}
+          </Show>
+
+          <form onSubmit={(e) => void handleSubmit(e)} class="mt-4 flex max-w-lg flex-col gap-4">
+            <Input
+              id="settings-project-name"
+              label={t('settings.project.nameLabel')}
+              placeholder={t('settings.project.namePlaceholder')}
+              value={name()}
+              error={nameError()}
+              required
+              disabled={saving()}
+              onChange={(value) => {
+                setName(value)
+                if (nameError()) setNameError(undefined)
+              }}
+              data-testid="settings-project-name"
+            />
+
+            <Select
+              id="settings-project-runner"
+              label={t('settings.project.runnerLabel')}
+              placeholder={t('settings.project.runnerPlaceholder')}
+              description={t('settings.project.runnerDescription')}
+              options={[]}
+              disabled
+              data-testid="settings-project-runner"
+            />
+
+            <div class="flex items-center gap-2">
+              <Button
+                type="submit"
+                variant="primary"
+                size="sm"
+                loading={saving()}
+                data-testid="settings-project-save"
+              >
+                {saving() ? t('settings.project.saving') : t('settings.project.save')}
+              </Button>
+            </div>
+          </form>
+        </Show>
       </div>
 
-      <DeleteProjectDialog
-        project={deleting() ? props.project : null}
-        onOpenChange={(open) => {
-          if (!open) setDeleting(false)
-        }}
-        onDeleted={() => {
-          setDeleting(false)
-          notifyProjectsChanged()
-          navigate('/app', { replace: true })
-        }}
+      <MembersSection
+        project={props.project}
+        currentUserId={props.currentUserId}
+        onLeft={() => navigate('/app', { replace: true })}
       />
+
+      <Show when={isOwner()}>
+        <div class="flex flex-wrap items-center justify-between gap-4 p-4">
+          <div class="min-w-0 max-w-lg">
+            <h3 class="m-0 text-sm font-semibold text-status-err">
+              {t('settings.project.dangerTitle')}
+            </h3>
+            <p class="m-0 mt-1 text-sm text-text-muted">
+              {t('settings.project.dangerDescription')}
+            </p>
+          </div>
+          <Button
+            variant="danger"
+            size="sm"
+            onClick={() => setDeleting(true)}
+            leadingIcon={<IconTrash2 class="size-3.5" aria-hidden="true" />}
+            data-testid="settings-project-delete"
+          >
+            {t('settings.project.deleteAction')}
+          </Button>
+        </div>
+
+        <DeleteProjectDialog
+          project={deleting() ? props.project : null}
+          onOpenChange={(open) => {
+            if (!open) setDeleting(false)
+          }}
+          onDeleted={() => {
+            setDeleting(false)
+            notifyProjectsChanged()
+            navigate('/app', { replace: true })
+          }}
+        />
+      </Show>
     </div>
   )
 }

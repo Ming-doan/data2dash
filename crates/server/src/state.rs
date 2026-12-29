@@ -9,6 +9,7 @@ use crate::{
     features::{
         accounts::Accounts,
         live::Hub,
+        members::MemberLimits,
         runners::{PairedRunners, Runners},
         sources::Sources,
     },
@@ -35,6 +36,7 @@ pub struct AppState {
     pub runners: Runners,
     pub sources: Sources,
     pub accounts: Accounts,
+    pub member_limits: MemberLimits,
     pub mailer: Mailer,
 }
 
@@ -56,6 +58,7 @@ impl AppState {
             sources: Sources::default(),
             app_sockets_per_account: Limit::new(config.app_sockets_max_per_account),
             accounts: Accounts::new(config.password_hashes_max),
+            member_limits: MemberLimits::new(),
             mailer: Mailer::new(&config.mail),
             config: Arc::new(config),
             shutdown: CancellationToken::new(),
