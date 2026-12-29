@@ -2019,3 +2019,205 @@ async fn oversized_and_large_rows_stay_under_100_mib_and_tls_cancel_stops_query(
         "TLS cancel did not stop query in pg_stat_activity within 2s"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn cut_ends_the_query_in_the_database() {
+    let pg = PgContainer::start("postgres:19-alpine", None).await;
+    let admin = pg.admin_client().await;
+    let connector = PostgresConnector::new();
+    let cfg = json!({
+        "host": "127.0.0.1",
+        "port": pg.port,
+        "database": "analytics",
+        "username": "postgres",
+        "tls_mode": "disable",
+    });
+    let secrets = SecretMap::from_pairs([("password", pg.admin_password.as_str())]);
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &cfg,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let marker = "d2d_pg_cut_ends_marker";
+    let req = QueryRequest {
+        sql: format!(
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 500000000) SELECT n, '{marker}' FROM r"
+        ),
+        params: Vec::new(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
+    };
+    let mut sink = CollectSink::new(ResultLimits {
+        max_rows: 5,
+        ..ResultLimits::default()
+    });
+    connector.query(&ctx, &req, &mut sink).await.unwrap();
+    assert_eq!(sink.row_count(), 5);
+    assert_eq!(sink.cut(), Some(CutReason::Rows));
+
+    let pattern = format!("%{marker}%");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut gone = false;
+    while Instant::now() < deadline {
+        let active: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1",
+                &[&pattern],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if active == 0 {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(gone, "cut query stayed active in pg_stat_activity");
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn lost_client_ends_the_query_within_2_s() {
+    let pg = PgContainer::start("postgres:19-alpine", None).await;
+    let admin = pg.admin_client().await;
+    let cfg = json!({
+        "host": "127.0.0.1",
+        "port": pg.port,
+        "database": "analytics",
+        "username": "postgres",
+        "tls_mode": "disable",
+    });
+    let secrets = SecretMap::from_pairs([("password", pg.admin_password.as_str())]);
+
+    // 1. Dropping the connector.query future stops the query immediately.
+    let connector = PostgresConnector::new();
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &cfg,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let marker1 = "d2d_pg_drop_fut_marker";
+    let pat1 = format!("%{marker1}%");
+    let req1 = QueryRequest {
+        sql: format!(
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 500000000) SELECT count(*), '{marker1}' FROM r"
+        ),
+        params: Vec::new(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
+    };
+    let mut sink = CollectSink::new(ResultLimits::default());
+    {
+        let fut = connector.query(&ctx, &req1, &mut sink);
+        tokio::pin!(fut);
+        tokio::select! {
+            _ = &mut fut => panic!("slow query finished unexpectedly"),
+            _ = async {
+                for _ in 0..100 {
+                    let active: i64 = admin
+                        .query_one(
+                            "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1",
+                            &[&pat1],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    if active > 0 { break; }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => {}
+        }
+    }
+    let t_drop = Instant::now();
+    let mut gone1 = false;
+    while t_drop.elapsed() < Duration::from_secs(2) {
+        let active: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1",
+                &[&pat1],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if active == 0 {
+            gone1 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(gone1, "dropped query future stayed active past 2s");
+
+    // 2. Dropping the raw connection without any cancel packet still stops the query within 2s
+    // via client_connection_check_interval = '1s'.
+    let pg_cfg = PostgresConfig::parse(&cfg).unwrap();
+    let mut raw_conn = data2dash_runner::connectors::postgres::tls::connect(
+        &pg_cfg,
+        pg.admin_password.as_str(),
+        &CancellationToken::new(),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    let marker2 = "d2d_pg_lost_client_marker";
+    let pat2 = format!("%{marker2}%");
+    let query_handle = tokio::spawn(async move {
+        let tx = data2dash_runner::connectors::postgres::tls::begin_read_only_tx(
+            &mut raw_conn.client,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        let _ = tx
+            .query_one(
+                &format!(
+                    "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 500000000) SELECT count(*), '{marker2}' FROM r"
+                ),
+                &[],
+            )
+            .await;
+    });
+    for _ in 0..100 {
+        let active: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1",
+                &[&pat2],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if active > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    query_handle.abort();
+    let _ = query_handle.await;
+
+    let t_lost = Instant::now();
+    let mut gone2 = false;
+    while t_lost.elapsed() < Duration::from_secs(2) {
+        let active: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1",
+                &[&pat2],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if active == 0 {
+            gone2 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        gone2,
+        "lost PostgreSQL client query stayed active past 2s despite client_connection_check_interval"
+    );
+}

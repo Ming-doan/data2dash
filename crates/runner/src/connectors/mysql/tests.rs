@@ -836,3 +836,19 @@ async fn connector_refuses_local_infile_packet_from_malicious_server() {
     assert!(!saw_file_leak.load(std::sync::atomic::Ordering::SeqCst));
     server.await.unwrap();
 }
+
+#[test]
+fn packet_too_large_maps_to_row_too_large() {
+    let io_pkt = MysqlError::Io(IoError::Io(std::io::Error::other(
+        "Packet is larger than max_allowed_packet",
+    )));
+    assert_eq!(
+        map_driver_error(io_pkt, false).code,
+        ConnectorErrorCode::RowTooLarge
+    );
+    let drv_pkt = MysqlError::Driver(DriverError::PacketTooLarge);
+    assert_eq!(
+        map_driver_error(drv_pkt, false).code,
+        ConnectorErrorCode::RowTooLarge
+    );
+}

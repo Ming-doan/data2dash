@@ -386,6 +386,9 @@ pub async fn run_query(
     let mut conn = tls::connect(&cfg, password, &ctx.cancel, connect_budget).await?;
     let cancel_handle = conn.cancel_handle.clone();
     let rejected = Arc::clone(&conn.rejected);
+    let mut drop_guard = CancelOnDrop {
+        handle: Some(cancel_handle.clone()),
+    };
 
     let run = async {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -447,37 +450,56 @@ pub async fn run_query(
             }
         }
 
-        if stopped {
-            cancel_handle.clone().cancel().await;
-            drop(portal);
-            drop(db_tx);
-        } else {
+        if !stopped {
             drop(portal);
             let _ = db_tx.rollback().await;
         }
-        Ok(())
+        Ok::<bool, ConnectorError>(stopped)
     };
 
-    let result = tokio::select! {
+    let outcome = tokio::select! {
         res = run => res,
-        () = ctx.cancel.cancelled() => {
-            cancel_handle.cancel().await;
-            Err(ConnectorError::cancelled())
-        }
-        () = tokio::time::sleep_until(deadline) => {
-            cancel_handle.cancel().await;
-            Err(ConnectorError::new(
-                ConnectorErrorCode::QueryTimeout,
-                "PostgreSQL query exceeded timeout",
-            ))
-        }
+        () = ctx.cancel.cancelled() => Err(ConnectorError::cancelled()),
+        () = tokio::time::sleep_until(deadline) => Err(ConnectorError::new(
+            ConnectorErrorCode::QueryTimeout,
+            "PostgreSQL query exceeded timeout",
+        )),
     };
-    if let Err(ref err) = result
-        && err.code == ConnectorErrorCode::RowTooLarge
-    {
-        conn.cancel_handle.clone().cancel().await;
+
+    drop_guard.disarm();
+    match outcome {
+        Ok(false) => Ok(()),
+        Ok(true) => {
+            cancel_handle.cancel().await;
+            drop(conn);
+            Ok(())
+        }
+        Err(err) => {
+            cancel_handle.cancel().await;
+            drop(conn);
+            Err(err)
+        }
     }
-    result
+}
+
+struct CancelOnDrop {
+    handle: Option<tls::PgCancelHandle>,
+}
+
+impl CancelOnDrop {
+    fn disarm(&mut self) {
+        self.handle = None;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(handle.cancel());
+        }
+    }
 }
 
 async fn prepare_checked_query(

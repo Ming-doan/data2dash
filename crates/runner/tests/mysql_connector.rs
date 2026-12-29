@@ -147,6 +147,10 @@ impl Drop for MysqlContainer {
 
 impl MysqlContainer {
     async fn start(image: &str) -> Self {
+        Self::start_with_args(image, &[]).await
+    }
+
+    async fn start_with_args(image: &str, extra_args: &[&str]) -> Self {
         let tag = image.replace([':', '/', '.'], "-");
         let name = format!("d2d-mysql-{tag}-{}", Uuid::now_v7().simple());
         let port = pick_test_port();
@@ -182,6 +186,7 @@ impl MysqlContainer {
         if is_mariadb {
             cmd.arg("--ssl=ON");
         }
+        cmd.args(extra_args);
 
         let out = cmd.output().expect("docker run must execute");
         assert!(
@@ -1357,5 +1362,230 @@ async fn mysql_and_mariadb_connector_suite_across_versions() {
 
     for image in images {
         verify_image(image).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon (MySQL 9.7)"]
+async fn a_60_mb_row_is_refused() {
+    let start_kb: u64 = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(0);
+    let c = MysqlContainer::start_with_args("mysql:9.7", &["--max-allowed-packet=134217728"]).await;
+    c.seed().await;
+    let config = tls_config(&c, "d2d_ro", Some("analytics"));
+    let secrets = SecretMap::from_pairs([("password", "testpass1")]);
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &config,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let connector = MysqlConnector::new();
+    let mut sink = CollectSink::new(ResultLimits::default());
+    let err = connector
+        .query(
+            &ctx,
+            &QueryRequest {
+                sql: "SELECT REPEAT('x', 60000000)".to_owned(),
+                params: Vec::new(),
+                timeout: DEFAULT_QUERY_TIMEOUT,
+            },
+            &mut sink,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ConnectorErrorCode::RowTooLarge, "{err:?}");
+    let peak_kb: u64 = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(0);
+    let delta_kib = peak_kb.saturating_sub(start_kb);
+    println!(
+        "mysql_60mb: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB",
+        start_kb as f64 / 1024.0,
+        peak_kb as f64 / 1024.0,
+        delta_kib as f64 / 1024.0
+    );
+    assert!(delta_kib < 100 * 1024, "delta too high: {delta_kib} KiB");
+}
+
+async fn wait_mysql_process(root: &mut Conn, pat: &str) -> bool {
+    for _ in 0..100 {
+        let ids: Vec<u64> = root
+            .exec(
+                "SELECT ID FROM information_schema.PROCESSLIST WHERE ID != CONNECTION_ID() AND INFO LIKE ?",
+                (pat,),
+            )
+            .await
+            .unwrap();
+        if !ids.is_empty() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+async fn wait_mysql_gone(root: &mut Conn, pat: &str, deadline: Instant) -> bool {
+    while Instant::now() < deadline {
+        let ids: Vec<u64> = root
+            .exec(
+                "SELECT ID FROM information_schema.PROCESSLIST WHERE ID != CONNECTION_ID() AND INFO LIKE ?",
+                (pat,),
+            )
+            .await
+            .unwrap();
+        if ids.is_empty() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon (MySQL 9.7 and MariaDB 12.3)"]
+async fn cancel_leaves_no_process() {
+    let images_env = std::env::var("D2D_MYSQL_TEST_IMAGES").ok();
+    let images: Vec<&str> = match images_env.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => raw.split(',').map(str::trim).collect(),
+        _ => vec!["mysql:9.7", "mariadb:12.3"],
+    };
+
+    for image in images {
+        let c = MysqlContainer::start(image).await;
+        c.seed().await;
+        let config = tls_config(&c, "d2d_ro", Some("analytics"));
+        let secrets = SecretMap::from_pairs([("password", "testpass1")]);
+        let connector = MysqlConnector::new();
+        let mut root = c.root_conn().await;
+
+        // 1. Explicit cancel leaves no process in information_schema.processlist.
+        let marker_cancel = "d2d_mysql_cancel_proc";
+        let pat_cancel = format!("%{marker_cancel}%");
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let ctx_cancel = ConnectorContext {
+            project_id: Uuid::now_v7(),
+            source_id: None,
+            config: &config,
+            secrets: &secrets,
+            project_dir: None,
+            cancel,
+        };
+        let req_cancel = QueryRequest {
+            sql: format!(
+                "WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM d WHERE n < 10) SELECT COUNT(*), '{marker_cancel}' FROM d a, d b, d c, d d1, d e, d f, d g, d h, d i"
+            ),
+            params: Vec::new(),
+            timeout: DEFAULT_QUERY_TIMEOUT,
+        };
+        let mut sink_cancel = CollectSink::new(ResultLimits::default());
+        let q_fut = connector.query(&ctx_cancel, &req_cancel, &mut sink_cancel);
+        let mon_fut = async {
+            assert!(
+                wait_mysql_process(&mut root, &pat_cancel).await,
+                "{image}: cancel query never appeared in PROCESSLIST"
+            );
+            let t0 = Instant::now();
+            cancel_trigger.cancel();
+            t0
+        };
+        let (res, t0) = tokio::join!(q_fut, mon_fut);
+        assert_eq!(res.unwrap_err().code, ConnectorErrorCode::Cancelled);
+        assert!(
+            wait_mysql_gone(&mut root, &pat_cancel, t0 + Duration::from_secs(2)).await,
+            "{image}: cancelled query still in PROCESSLIST after 2s"
+        );
+
+        // 2. Dropping the query future leaves no process in information_schema.processlist.
+        let marker_drop = "d2d_mysql_drop_proc";
+        let pat_drop = format!("%{marker_drop}%");
+        let ctx_drop = ConnectorContext {
+            project_id: Uuid::now_v7(),
+            source_id: None,
+            config: &config,
+            secrets: &secrets,
+            project_dir: None,
+            cancel: CancellationToken::new(),
+        };
+        let req_drop = QueryRequest {
+            sql: format!(
+                "WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM d WHERE n < 10) SELECT COUNT(*), '{marker_drop}' FROM d a, d b, d c, d d1, d e, d f, d g, d h, d i"
+            ),
+            params: Vec::new(),
+            timeout: DEFAULT_QUERY_TIMEOUT,
+        };
+        let mut sink_drop = CollectSink::new(ResultLimits::default());
+        {
+            let fut = connector.query(&ctx_drop, &req_drop, &mut sink_drop);
+            tokio::pin!(fut);
+            tokio::select! {
+                res = &mut fut => panic!("{image}: drop target query ended early: {res:?}"),
+                () = async {
+                    assert!(
+                        wait_mysql_process(&mut root, &pat_drop).await,
+                        "{image}: drop query never appeared in PROCESSLIST"
+                    );
+                } => {}
+            }
+        }
+        assert!(
+            wait_mysql_gone(
+                &mut root,
+                &pat_drop,
+                Instant::now() + Duration::from_secs(2)
+            )
+            .await,
+            "{image}: dropped future query still in PROCESSLIST after 2s"
+        );
+
+        // 3. Cutting a query by row limit leaves no process in information_schema.processlist.
+        let marker_cut = "d2d_mysql_cut_proc";
+        let pat_cut = format!("%{marker_cut}%");
+        let ctx_cut = ConnectorContext {
+            project_id: Uuid::now_v7(),
+            source_id: None,
+            config: &config,
+            secrets: &secrets,
+            project_dir: None,
+            cancel: CancellationToken::new(),
+        };
+        let req_cut = QueryRequest {
+            sql: format!(
+                "WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM d WHERE n < 10) SELECT a.n, '{marker_cut}' FROM d a, d b, d c, d d1, d e, d f, d g, d h, d i"
+            ),
+            params: Vec::new(),
+            timeout: DEFAULT_QUERY_TIMEOUT,
+        };
+        let mut sink_cut = CollectSink::new(ResultLimits {
+            max_rows: 5,
+            ..ResultLimits::default()
+        });
+        connector
+            .query(&ctx_cut, &req_cut, &mut sink_cut)
+            .await
+            .unwrap();
+        assert_eq!(sink_cut.row_count(), 5);
+        assert!(
+            wait_mysql_gone(&mut root, &pat_cut, Instant::now() + Duration::from_secs(2)).await,
+            "{image}: cut query still in PROCESSLIST after 2s"
+        );
+
+        let _ = root.disconnect().await;
     }
 }

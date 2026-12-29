@@ -345,12 +345,16 @@ pub async fn connect(
     }
 }
 
-/// Starts a read-only transaction and enforces `statement_timeout` and
-/// `standard_conforming_strings = on` for parity with `sqlguard`.
+/// Starts a read-only transaction and enforces `statement_timeout`, `standard_conforming_strings`,
+/// and `TimeZone = 'UTC'`. Sets `client_connection_check_interval = '1s'` before `BEGIN` when
+/// supported by the server so dropped clients stop running queries promptly.
 pub async fn begin_read_only_tx<'a>(
     client: &'a mut Client,
     timeout: Duration,
 ) -> Result<Transaction<'a>, ConnectorError> {
+    let _ = client
+        .batch_execute("SET client_connection_check_interval = '1s'")
+        .await;
     let tx = client
         .build_transaction()
         .read_only(true)

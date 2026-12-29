@@ -256,13 +256,38 @@ fn row_digest<'a>(columns: impl Iterator<Item = &'a PreviewColumn>) -> String {
     format!("SHA2(CONCAT_WS(',', {}), 256)", digests.join(", "))
 }
 
+struct KillOnDrop {
+    opts: Option<Opts>,
+    connection_id: u32,
+}
+
+impl KillOnDrop {
+    fn disarm(&mut self) {
+        self.opts = None;
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(opts) = self.opts.take() {
+            let id = self.connection_id;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    super::session::kill_query(opts, id).await;
+                });
+            }
+        }
+    }
+}
+
 pub async fn execute_query(
-    conn: &mut Conn,
+    mut conn: Conn,
     req: &QueryRequest,
     info: &SessionInfo,
     sink: &mut dyn ResultSink,
     cancel: &CancellationToken,
     kill_opts: Opts,
+    deadline: tokio::time::Instant,
 ) -> Result<(), ConnectorError> {
     let checked = data2dash_sqlguard::check(&req.sql, Dialect::MySql).map_err(map_guard_error)?;
     let mysql_params: Vec<Value> = req
@@ -271,7 +296,12 @@ pub async fn execute_query(
         .map(param_to_mysql)
         .collect::<Result<Vec<_>, _>>()?;
 
-    run_with_cancel(kill_opts.clone(), info.connection_id, cancel, async {
+    let mut drop_guard = KillOnDrop {
+        opts: Some(kill_opts.clone()),
+        connection_id: info.connection_id,
+    };
+
+    let run = async {
         conn.query_drop("START TRANSACTION READ ONLY")
             .await
             .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
@@ -315,16 +345,42 @@ pub async fn execute_query(
             sink.columns(Vec::new()).await?;
         }
 
-        if stopped {
-            // Stop any huge unconsumed result set on the server rather than draining it.
-            super::session::kill_query(kill_opts, info.connection_id).await;
-        } else {
-            let _ = conn.query_drop("ROLLBACK").await;
-        }
+        Ok::<bool, ConnectorError>(stopped)
+    };
 
-        Ok(())
-    })
-    .await
+    let outcome = tokio::select! {
+        res = run => res,
+        () = cancel.cancelled() => Err(ConnectorError::cancelled()),
+        () = tokio::time::sleep_until(deadline) => Err(ConnectorError::new(
+            ConnectorErrorCode::QueryTimeout,
+            "query exceeded execution time limit",
+        )),
+    };
+
+    match outcome {
+        Ok(false) => {
+            drop_guard.disarm();
+            let _ = conn.query_drop("ROLLBACK").await;
+            let _ = conn.disconnect().await;
+            Ok(())
+        }
+        Ok(true) => {
+            drop_guard.disarm();
+            super::session::kill_query(kill_opts, info.connection_id).await;
+            drop(conn);
+            Ok(())
+        }
+        Err(err) => {
+            drop_guard.disarm();
+            super::session::kill_query(kill_opts, info.connection_id).await;
+            drop(conn);
+            if cancel.is_cancelled() {
+                Err(ConnectorError::cancelled())
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 fn map_guard_error(err: GuardError) -> ConnectorError {

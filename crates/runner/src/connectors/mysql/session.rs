@@ -306,6 +306,12 @@ fn map_io_error(err: &IoError) -> ConnectorError {
         IoError::Io(io_err) => {
             let msg = io_err.to_string();
             let lower = msg.to_ascii_lowercase();
+            if lower.contains("packet is larger than max_allowed_packet") {
+                return ConnectorError::new(
+                    ConnectorErrorCode::RowTooLarge,
+                    "MySQL row exceeds the 32 MiB packet limit",
+                );
+            }
             if lower.contains("tls")
                 || lower.contains("ssl")
                 || lower.contains("certificate")
@@ -370,6 +376,10 @@ fn map_inner_driver_error(err: &DriverError) -> ConnectorError {
         DriverError::ReadOnlyTransNotSupported => ConnectorError::new(
             ConnectorErrorCode::Unsupported,
             "server does not support read-only transactions",
+        ),
+        DriverError::PacketTooLarge => ConnectorError::new(
+            ConnectorErrorCode::RowTooLarge,
+            "MySQL row exceeds the 32 MiB packet limit",
         ),
         DriverError::ConnectionClosed | DriverError::PoolDisconnected => ConnectorError::new(
             ConnectorErrorCode::NetworkUnreachable,

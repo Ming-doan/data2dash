@@ -177,11 +177,10 @@ impl Connector for MysqlConnector {
             let timeout = req
                 .clamped_timeout()
                 .min(Duration::from_secs(cfg.query_timeout_secs));
+            let deadline = tokio::time::Instant::now() + timeout;
 
-            let (mut conn, info) = open_readonly_session(opts, timeout, &ctx.cancel).await?;
-            execute_query(&mut conn, req, &info, sink, &ctx.cancel, kill_opts).await?;
-            let _ = conn.disconnect().await;
-            Ok(())
+            let (conn, info) = open_readonly_session(opts, timeout, &ctx.cancel).await?;
+            execute_query(conn, req, &info, sink, &ctx.cancel, kill_opts, deadline).await
         })
     }
 }
