@@ -71,8 +71,9 @@ build_bundle "csv" "${csv_spec}"
 build_bundle "date" "${date_spec}"
 build_bundle "stats" "${stats_spec}"
 
-# Regenerate import_map.json blocking every Node built-in module in this Deno version.
-"${deno_bin}" eval --no-config --no-lock '
+# Regenerate import_map.json blocking every Node built-in module in this Deno binary
+# (both public builtinModules and internal node:* / ext:deno_node modules).
+"${deno_bin}" eval --no-config --no-lock --allow-read="${deno_bin}","${sandbox_dir}" --allow-write="${sandbox_dir}" '
 import { builtinModules } from "node:module";
 
 const imports: Record<string, string> = {
@@ -82,18 +83,51 @@ const imports: Record<string, string> = {
   stats: "./libs/lib_stats.mjs",
 };
 
-const sorted = [...builtinModules].sort();
-for (const mod of sorted) {
-  const bare = mod.startsWith("node:") ? mod.slice(5) : mod;
+const names = new Set<string>();
+for (const mod of builtinModules) {
+  names.add(mod.startsWith("node:") ? mod.slice(5) : mod);
+}
+
+const bin = await Deno.readFile(Deno.args[0]);
+const ascii = new TextDecoder("latin1").decode(bin);
+
+for (const match of ascii.matchAll(/node:(_?[a-z][a-z0-9_]*(?:\/[a-z][a-z0-9_]*)?)/g)) {
+  let name = match[1];
+  for (const glued of ["import", "node"]) {
+    if (name.endsWith(glued) && name.length > glued.length + 1 && !name.endsWith("/" + glued)) {
+      name = name.slice(0, -glued.length);
+    }
+  }
+  if (!name.endsWith("/")) {
+    names.add(name);
+  }
+}
+
+for (const match of ascii.matchAll(/ext:deno_node\/([a-z0-9_/-]+)\.(?:ts|js|mjs)/g)) {
+  const name = match[1];
+  if (
+    !name.startsWith("internal/") &&
+    !name.startsWith("internal_binding/") &&
+    !name.startsWith("deps/") &&
+    !name.startsWith("_fs/") &&
+    !name.startsWith("_process/") &&
+    !name.startsWith("_util/") &&
+    !name.startsWith("0")
+  ) {
+    names.add(name);
+  }
+}
+
+for (const bare of [...names].sort()) {
   imports["node:" + bare] = "./blocked.js";
   imports[bare] = "./blocked.js";
 }
 
 await Deno.writeTextFile(
-  Deno.args[0],
+  Deno.args[1],
   JSON.stringify({ imports }, null, 2) + "\n",
 );
-' "${sandbox_dir}/import_map.json"
+' "${deno_bin}" "${sandbox_dir}/import_map.json"
 
 (
   cd "${script_dir}"

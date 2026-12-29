@@ -171,8 +171,13 @@ function encodeBase64(bytes: Uint8Array): string {
   return btoaFn(bin)
 }
 
+function stripAnsi(text: string): string {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: strip terminal color sequences from Deno errors
+  return text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+}
+
 function sanitizeMessage(text: string, nonce: string): string {
-  let out = text.replace(/data:application\/typescript[^:)\s]*/g, '<script>')
+  let out = stripAnsi(text).replace(/data:application\/typescript[^\s)>\]]*/g, '<script>')
   out = out.replace(/file:\/\/\/[^\s:)]+/g, '<sandbox>')
   if (nonce.length > 0 && out.includes(nonce)) {
     out = out.split(nonce).join('[redacted]')
@@ -222,6 +227,9 @@ function classifyError(err: unknown): string {
   return 'runtime_error'
 }
 
+// Defense-in-depth global lockdown. OS user isolation, Landlock, --deny-*, and runner
+// validation are the security boundary; data: WebAssembly modules and shared memory inside V8
+// remain bounded by process/memory limits.
 function lockDownGlobals(
   logFn: (level: 'debug' | 'info' | 'warn' | 'error', args: unknown[]) => void,
   ctx: Record<string, unknown>,
@@ -255,6 +263,19 @@ function lockDownGlobals(
     } catch {
       // Some non-configurable host properties cannot be redefined.
     }
+  }
+
+  try {
+    if (typeof navigator !== 'undefined' && navigator && 'gpu' in navigator) {
+      objectDefineProperty(navigator, 'gpu', {
+        value: undefined,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      })
+    }
+  } catch {
+    // Ignore if navigator.gpu is non-configurable.
   }
 
   const sandboxConsole = objectFreeze({
