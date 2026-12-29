@@ -15,7 +15,8 @@ use data2dash_protocol::{
 };
 use data2dash_runner::{
     connectors::{
-        Connector, ConnectorContext, PreviewRequest, QueryParam, SecretMap, TableRef,
+        CollectSink, Connector, ConnectorContext, DEFAULT_QUERY_TIMEOUT, PreviewRequest,
+        QueryParam, QueryRequest, ResultLimits, SecretMap, TableRef,
         conformance::{
             ConformanceFixture, assert_query_error_never_leaks_row_value, run_conformance_suite,
         },
@@ -348,4 +349,71 @@ async fn only_a_ready_file_of_the_project_and_of_the_right_kind_makes_a_source()
         .unwrap();
     runner.files.clean_up(u64::MAX);
     csv.check_project(&config, Some(&project), None).unwrap();
+}
+
+#[tokio::test]
+async fn duckdb_types_follow_exact_json_table() {
+    let runner = Runner::new();
+    let project_id = Uuid::now_v7();
+    let file = runner.imported(project_id, "orders.csv", ORDERS).await;
+    let project = runner.dir(project_id);
+    let config = json!({ "file_id": file });
+    let secrets = SecretMap::empty();
+    let csv = runner.connector("csv");
+    let ctx = context(&config, &secrets, &project);
+
+    let mut sink = CollectSink::new(ResultLimits::default());
+    csv.query(
+        &ctx,
+        &QueryRequest {
+            sql: "SELECT
+                TIMESTAMPTZ '2026-01-31 13:05:00+07' AS tz,
+                'infinity'::DATE AS inf_d,
+                '-infinity'::DATE AS ninf_d,
+                '290000-01-01'::DATE AS far_d,
+                '24:00:00'::TIME AS t24,
+                '\\xDE\\xAD'::BLOB AS raw_b,
+                [1, 2, NULL] AS arr_int,
+                ['a, b', 'c'] AS arr_txt,
+                {'a': 1, 'b': 'x\"y'} AS st,
+                TIMESTAMP '2026-01-31 13:05:00.5' AS ts_half,
+                '12:00:00+05:30'::TIMETZ AS ttz,
+                '10101'::BIT AS bits,
+                CAST('NaN' AS DOUBLE) AS nan_v,
+                0.1::FLOAT AS flt4
+            FROM orders LIMIT 1"
+                .to_owned(),
+            params: Vec::new(),
+            timeout: DEFAULT_QUERY_TIMEOUT,
+        },
+        &mut sink,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(sink.rows.len(), 1);
+    let json_cells: Vec<Value> = sink.rows[0].iter().map(|c| c.to_wire_json()).collect();
+    assert_eq!(json_cells[0], json!("2026-01-31T06:05:00Z"), "TIMESTAMPTZ");
+    assert_eq!(json_cells[1], json!("infinity"), "infinity DATE");
+    assert_eq!(json_cells[2], json!("-infinity"), "-infinity DATE");
+    assert_eq!(json_cells[3], json!("290000-01-01"), "year 290000 DATE");
+    assert_eq!(json_cells[4], json!("24:00:00"), "24:00:00 TIME");
+    assert_eq!(json_cells[5], json!("3q0="), "BLOB base64");
+    assert_eq!(json_cells[6], json!(["1", "2", null]), "list int with null");
+    assert_eq!(json_cells[7], json!(["a, b", "c"]), "list text with comma");
+    let parsed_struct: Value = serde_json::from_str(json_cells[8].as_str().unwrap()).unwrap();
+    assert_eq!(parsed_struct, json!({ "a": 1, "b": "x\"y" }), "STRUCT json");
+    assert_eq!(
+        json_cells[9],
+        json!("2026-01-31T13:05:00.5"),
+        "TIMESTAMP no trailing zeros"
+    );
+    assert_eq!(
+        json_cells[10],
+        json!("12:00:00+05:30"),
+        "TIMETZ preserves zone"
+    );
+    assert_eq!(json_cells[11], json!("10101"), "BIT as text");
+    assert_eq!(json_cells[12], json!("NaN"), "NaN float");
+    assert_eq!(json_cells[13], json!(0.1), "FLOAT4 0.1");
 }

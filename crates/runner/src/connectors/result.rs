@@ -309,6 +309,8 @@ pub fn cell_from_duckdb_str(canonical_type: CanonicalType, text: String) -> Cell
         CanonicalType::Time => return CellValue::Time(text),
         CanonicalType::Timestamp => return CellValue::Timestamp(text),
         CanonicalType::TimestampTz => return CellValue::TimestampTz(text),
+        CanonicalType::Json => return CellValue::JsonRaw(text),
+        CanonicalType::Binary => BASE64_STANDARD.decode(&text).map(CellValue::Bytes).ok(),
         _ => None,
     }
     .unwrap_or(CellValue::Text(text))
@@ -412,6 +414,7 @@ impl<'de> Visitor<'de> for RowVisitor<'_> {
             let Some(cell) = seq.next_element_seed(CellSeed {
                 canonical_type: col.canonical_type,
                 text_typed: self.text_typed,
+                depth: 0,
             })?
             else {
                 return Err(de::Error::custom("row has fewer cells than columns"));
@@ -439,6 +442,7 @@ impl<'de> DeserializeSeed<'de> for RejectExtraCell {
 struct CellSeed {
     canonical_type: CanonicalType,
     text_typed: bool,
+    depth: u8,
 }
 
 impl<'de> DeserializeSeed<'de> for CellSeed {
@@ -498,6 +502,26 @@ impl<'de> Visitor<'de> for CellSeed {
         } else {
             Ok(CellValue::Text(v))
         }
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        if self.depth == 0 && self.canonical_type != CanonicalType::Array {
+            return Err(de::Error::custom(
+                "unexpected JSON array for non-array column",
+            ));
+        }
+        if self.depth >= 32 {
+            return Err(de::Error::custom("nested array exceeds depth limit"));
+        }
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(CellSeed {
+            canonical_type: CanonicalType::Array,
+            text_typed: false,
+            depth: self.depth + 1,
+        })? {
+            items.push(item);
+        }
+        Ok(CellValue::Array(items))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
