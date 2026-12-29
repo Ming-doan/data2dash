@@ -9,7 +9,9 @@ use std::{
 use data2dash_runner::{
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
-    connectors::{ConnectorRegistry, file, source_secrets::SourceSecrets},
+    connectors::{
+        ConnectorRegistry, file, postgres::PostgresConnector, source_secrets::SourceSecrets,
+    },
     credentials::StoredCredentials,
     features::{self, FeatureContext},
     files::{Files, store},
@@ -122,6 +124,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     files.recover();
     clean_up_every_hour(Arc::clone(&files));
     let mut connectors = ConnectorRegistry::new();
+    connectors.register(Arc::new(PostgresConnector::new()));
     for connector in file::connectors(&files) {
         connectors.register(connector);
     }
