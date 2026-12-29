@@ -29,10 +29,10 @@ SELECT
     c.relkind::text AS relkind,
     CASE
         WHEN c.relkind = 'p' AND c.reltuples < 0 THEN (
-            SELECT SUM(GREATEST(ch.reltuples, 0))::bigint
-            FROM pg_inherits inh
-            JOIN pg_class ch ON ch.oid = inh.inhrelid
-            WHERE inh.inhparent = c.oid
+            SELECT SUM(ch.reltuples)::bigint
+            FROM pg_partition_tree(c.oid) part
+            JOIN pg_class ch ON ch.oid = part.relid
+            WHERE part.isleaf AND ch.reltuples >= 0
         )
         WHEN c.reltuples >= 0 THEN c.reltuples::bigint
         ELSE NULL
@@ -172,7 +172,18 @@ WHERE con.contype = 'f'
       has_table_privilege(current_user, fc.oid, 'SELECT')
       OR has_any_column_privilege(current_user, fc.oid, 'SELECT')
   )
-GROUP BY con.conrelid, con.conname, tn.nspname, tc.relname
+  AND has_schema_privilege(current_user, tn.oid, 'USAGE')
+GROUP BY con.conrelid, con.confrelid, con.conname, tn.nspname, tc.relname
+HAVING bool_and(
+    (
+        has_table_privilege(current_user, con.conrelid, 'SELECT')
+        OR has_column_privilege(current_user, con.conrelid, u.from_att, 'SELECT')
+    )
+    AND (
+        has_table_privilege(current_user, con.confrelid, 'SELECT')
+        OR has_column_privilege(current_user, con.confrelid, u.to_att, 'SELECT')
+    )
+)
 ORDER BY con.conrelid, con.conname
 ";
 

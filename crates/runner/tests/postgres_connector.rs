@@ -13,7 +13,8 @@ use data2dash_protocol::sources::{
 };
 use data2dash_runner::connectors::{
     CellValue, Connector, ConnectorContext, DiscoverSink, PageCursor, PreviewRequest, QueryLimits,
-    QueryParam, QueryRequest, SecretMap, TableRef, TruncationReason, check_fields,
+    QueryParam, QueryRequest, SecretMap, SortDirection, SortSpec, TableRef, TruncationReason,
+    check_fields,
     conformance::{BadCredentials, ConformanceFixture, run_conformance_suite},
     postgres::{
         PostgresConfig, PostgresConnector, READ_ONLY_ROLE_SQL,
@@ -173,6 +174,22 @@ fn local_host_rule_and_tls_validation() {
         "tls_mode": "require",
     });
     assert!(pg.static_warnings(&with_tls).is_empty());
+}
+
+#[test]
+fn read_only_role_sql_matches_the_web_snippet() {
+    let web = include_str!("../../../apps/web/src/features/sources/postgresSetup.ts");
+    let (_, list) = web
+        .split_once("POSTGRES_READ_ONLY_ROLE_SQL = [")
+        .expect("web snippet");
+    let lines: Vec<&str> = list
+        .lines()
+        .map(str::trim)
+        .take_while(|line| !line.starts_with(']'))
+        .filter(|line| !line.is_empty())
+        .map(|line| line.trim_end_matches(',').trim_matches(['\'', '"']))
+        .collect();
+    assert_eq!(lines.join("\n"), READ_ONLY_ROLE_SQL);
 }
 
 #[tokio::test]
@@ -595,6 +612,28 @@ async fn seed_standard_schema(admin: &tokio_postgres::Client) {
             );
             INSERT INTO col_priv_tbl VALUES (1, 'visible', 'hidden');
 
+            CREATE TABLE col_unselectable_tbl (id INT PRIMARY KEY, title TEXT);
+            CREATE TABLE region_tbl (
+                country INT,
+                code INT,
+                title TEXT NOT NULL,
+                PRIMARY KEY (country, code)
+            );
+            CREATE TABLE fk_hidden_from (
+                id INT PRIMARY KEY,
+                country INT,
+                code INT,
+                note TEXT,
+                CONSTRAINT fk_hidden_from_region
+                    FOREIGN KEY (country, code) REFERENCES region_tbl (country, code),
+                CONSTRAINT fk_hidden_from_customer
+                    FOREIGN KEY (id) REFERENCES customers (id)
+            );
+            CREATE TABLE fk_hidden_to (
+                id INT PRIMARY KEY,
+                secret_id INT REFERENCES col_unselectable_tbl (id)
+            );
+
             INSERT INTO customers VALUES (1, 'Alice', 'alice@example.com'), (2, 'Binh', 'binh@example.com');
             INSERT INTO orders VALUES
                 (1, 1, 'ok', 100.50),
@@ -604,9 +643,22 @@ async fn seed_standard_schema(admin: &tokio_postgres::Client) {
             INSERT INTO big_items SELECT g, 'item-' || g FROM generate_series(1, 10050) AS g;
             ANALYZE;
 
+            CREATE TABLE part_never_analyzed (id INT) PARTITION BY RANGE (id);
+            CREATE TABLE part_never_analyzed_1 PARTITION OF part_never_analyzed
+                FOR VALUES FROM (1) TO (10);
+            CREATE TABLE part_nested (id INT) PARTITION BY RANGE (id);
+            CREATE TABLE part_nested_1 PARTITION OF part_nested
+                FOR VALUES FROM (1) TO (10) PARTITION BY RANGE (id);
+            CREATE TABLE part_nested_1_1 PARTITION OF part_nested_1 FOR VALUES FROM (1) TO (10);
+            INSERT INTO part_nested VALUES (1), (2), (3);
+            ANALYZE part_nested_1_1;
+
             {ro_sql}
             REVOKE SELECT ON col_priv_tbl FROM data2dash_reader;
             GRANT SELECT (id, public_note) ON col_priv_tbl TO data2dash_reader;
+            REVOKE SELECT ON fk_hidden_from, col_unselectable_tbl FROM data2dash_reader;
+            GRANT SELECT (note) ON fk_hidden_from TO data2dash_reader;
+            GRANT SELECT (title) ON col_unselectable_tbl TO data2dash_reader;
             "
         ))
         .await
@@ -736,6 +788,18 @@ async fn run_full_suite_for_image(image: &str, expected_major_prefix: &str) {
     let part_child = sink.tables.iter().find(|t| t.name == "part_child").unwrap();
     assert_eq!(part_child.foreign_keys.len(), 1);
     assert_eq!(part_child.foreign_keys[0].to_table, "part_parent");
+
+    let find_table = |name: &str| sink.tables.iter().find(|t| t.name == name).unwrap();
+    assert_eq!(find_table("part_never_analyzed").row_estimate, None);
+    assert_eq!(find_table("part_nested").row_estimate, Some(3));
+
+    // Foreign keys with a hidden column on either side are left out.
+    let fk_hidden_from = find_table("fk_hidden_from");
+    assert_eq!(fk_hidden_from.columns.len(), 1);
+    assert!(fk_hidden_from.foreign_keys.is_empty());
+    let fk_hidden_to = find_table("fk_hidden_to");
+    assert_eq!(fk_hidden_to.columns.len(), 2);
+    assert!(fk_hidden_to.foreign_keys.is_empty());
 
     // I5: INCLUDE columns on primary key are not reported as PK columns.
     let pk_inc = sink
@@ -1381,7 +1445,7 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
         sql: "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 200000000) SELECT count(*) FROM r".to_owned(),
         params: Vec::new(),
         limits: QueryLimits {
-            timeout: Duration::from_millis(150),
+            timeout: Duration::from_secs(1),
             ..QueryLimits::default()
         },
     };
@@ -1495,4 +1559,138 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
     assert!(!rendered.contains("ultra-secret-leak-check"));
     assert!(!rendered.contains(&unreachable_port.to_string()));
     assert!(!rendered.contains("127.0.0.1"));
+}
+
+async fn verify_errors_and_sorting_on_image(image: &str) {
+    let pg = PgContainer::start(image, None).await;
+    let admin = pg.admin_client().await;
+    admin
+        .batch_execute(
+            "
+            CREATE TABLE people (email TEXT NOT NULL);
+            INSERT INTO people VALUES ('alice@example.com');
+            CREATE VIEW broken_view AS SELECT email::int AS n FROM people;
+
+            CREATE TABLE sortable (id INT PRIMARY KEY, price MONEY, span INTERVAL, r INT4RANGE);
+            INSERT INTO sortable VALUES
+                (1, 100, '100 days', '[100,101)'),
+                (2, 9, '9 days', '[9,10)'),
+                (3, 20, '20 days', '[20,21)');
+            CREATE TABLE span_key (span INTERVAL PRIMARY KEY);
+            INSERT INTO span_key VALUES ('100 days'), ('9 days'), ('20 days');
+            ",
+        )
+        .await
+        .unwrap();
+
+    let connector = PostgresConnector::new();
+    let cfg = json!({
+        "host": "127.0.0.1",
+        "port": pg.port,
+        "database": "analytics",
+        "username": "postgres",
+        "tls_mode": "disable",
+    });
+    let secrets = SecretMap::from_pairs([("password", pg.admin_password.as_str())]);
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &cfg,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+
+    for (sql, code) in [
+        (
+            "SELECT email::int FROM people",
+            ConnectorErrorCode::SyntaxError,
+        ),
+        (
+            "SELECT email::date FROM people",
+            ConnectorErrorCode::SyntaxError,
+        ),
+        (
+            "SELECT email::json FROM people",
+            ConnectorErrorCode::SyntaxError,
+        ),
+        // Class 42 at run time quotes the value as well.
+        (
+            "SELECT split_part(email, '@', 1)::regclass FROM people",
+            ConnectorErrorCode::TableNotFound,
+        ),
+        (
+            "SELECT split_part(email, '@', 1)::regtype FROM people",
+            ConnectorErrorCode::SyntaxError,
+        ),
+    ] {
+        let req = QueryRequest {
+            sql: sql.to_owned(),
+            params: Vec::new(),
+            limits: QueryLimits::default(),
+        };
+        let (tx, _rx) = mpsc::channel(4);
+        let err = connector.query(&ctx, &req, tx).await.unwrap_err();
+        assert_eq!(err.code, code, "{sql}: {err:?}");
+        assert!(!format!("{err:?}").contains("alice"), "{sql}: {err:?}");
+    }
+
+    let preview = async |table: &str, sort: Vec<SortSpec>| {
+        connector
+            .preview_page(
+                &ctx,
+                &PreviewRequest {
+                    table: TableRef {
+                        database_name: "analytics".to_owned(),
+                        schema_name: "public".to_owned(),
+                        name: table.to_owned(),
+                    },
+                    page_size: 10,
+                    cursor: None,
+                    sort,
+                },
+            )
+            .await
+    };
+
+    let err = preview("broken_view", Vec::new()).await.unwrap_err();
+    assert_eq!(err.code, ConnectorErrorCode::SyntaxError);
+    assert!(!format!("{err:?}").contains("alice"), "{err:?}");
+
+    for column in ["price", "span", "r"] {
+        for (direction, expected) in [
+            (SortDirection::Asc, [2, 3, 1]),
+            (SortDirection::Desc, [1, 3, 2]),
+        ] {
+            let page = preview(
+                "sortable",
+                vec![SortSpec {
+                    column: column.to_owned(),
+                    direction,
+                }],
+            )
+            .await
+            .unwrap();
+            let ids: Vec<_> = page.rows.iter().map(|r| r[0].to_wire_json()).collect();
+            assert_eq!(
+                ids,
+                expected.map(|id: i32| json!(id.to_string())),
+                "{column} {direction:?}"
+            );
+        }
+    }
+
+    let page = preview("span_key", Vec::new()).await.unwrap();
+    let spans: Vec<_> = page.rows.iter().map(|r| r[0].to_wire_json()).collect();
+    assert_eq!(
+        spans,
+        [json!("9 days"), json!("20 days"), json!("100 days")]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn errors_hide_row_values_and_preview_sorts_by_native_order_on_postgres_14_and_19() {
+    verify_errors_and_sorting_on_image("postgres:14-alpine").await;
+    verify_errors_and_sorting_on_image("postgres:19-alpine").await;
 }

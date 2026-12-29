@@ -9,7 +9,7 @@ use tokio_postgres::{Statement, Transaction, types::ToSql};
 
 use super::{
     PostgresConfig, require_password,
-    tls::{self, DEFAULT_CONNECT_TIMEOUT, map_driver_error_with_sql},
+    tls::{self, DEFAULT_CONNECT_TIMEOUT, map_driver_error, map_execute_error, map_prepare_error},
     types::{
         BoundParam, canonical_type_for, decode_row_cells, estimate_cell_bytes,
         is_directly_decodable,
@@ -70,10 +70,10 @@ pub async fn preview_page(
                         current_database(),
                         CASE
                             WHEN c.relkind = 'p' AND c.reltuples < 0 THEN (
-                                SELECT SUM(GREATEST(ch.reltuples, 0))::bigint
-                                FROM pg_inherits inh
-                                JOIN pg_class ch ON ch.oid = inh.inhrelid
-                                WHERE inh.inhparent = c.oid
+                                SELECT SUM(ch.reltuples)::bigint
+                                FROM pg_partition_tree(c.oid) part
+                                JOIN pg_class ch ON ch.oid = part.relid
+                                WHERE part.isleaf AND ch.reltuples >= 0
                             )
                             WHEN c.reltuples >= 0 THEN c.reltuples::bigint
                             ELSE NULL
@@ -86,7 +86,7 @@ pub async fn preview_page(
                 &[&req.table.schema_name, &req.table.name],
             )
             .await
-            .map_err(|err| map_driver_error_with_sql(&err, None))?;
+            .map_err(|err| map_driver_error(&err))?;
 
         let Some(meta_row) = meta_row else {
             return Err(ConnectorError::new(
@@ -123,7 +123,7 @@ pub async fn preview_page(
                 &[&table_oid],
             )
             .await
-            .map_err(|err| map_driver_error_with_sql(&err, None))?;
+            .map_err(|err| map_driver_error(&err))?;
 
         if col_rows.is_empty() {
             return Err(ConnectorError::new(
@@ -159,9 +159,11 @@ pub async fn preview_page(
                 &[&table_oid],
             )
             .await
-            .map_err(|err| map_driver_error_with_sql(&err, None))?;
+            .map_err(|err| map_driver_error(&err))?;
 
         let pk_cols: Vec<String> = pk_rows.iter().map(|r| r.get(0)).collect();
+        // `t.` sorts by the table column. A bare name would mean the output column, which can be the
+        // `::text` form of it.
         let order_clause = if !req.sort.is_empty() {
             let mut parts: Vec<String> = req
                 .sort
@@ -171,19 +173,19 @@ pub async fn preview_page(
                         SortDirection::Asc => "ASC",
                         SortDirection::Desc => "DESC",
                     };
-                    format!("{} {dir}", quote_ident(&s.column))
+                    format!("t.{} {dir}", quote_ident(&s.column))
                 })
                 .collect();
             for pk_col in &pk_cols {
                 if !req.sort.iter().any(|s| &s.column == pk_col) {
-                    parts.push(format!("{} ASC", quote_ident(pk_col)));
+                    parts.push(format!("t.{} ASC", quote_ident(pk_col)));
                 }
             }
             format!(" ORDER BY {}", parts.join(", "))
         } else if !pk_cols.is_empty() {
             let parts: Vec<String> = pk_cols
                 .iter()
-                .map(|c| format!("{} ASC", quote_ident(c)))
+                .map(|c| format!("t.{} ASC", quote_ident(c)))
                 .collect();
             format!(" ORDER BY {}", parts.join(", "))
         } else {
@@ -200,7 +202,7 @@ pub async fn preview_page(
         let probe_stmt = tx
             .prepare(&probe_sql)
             .await
-            .map_err(|err| map_driver_error_with_sql(&err, Some(&probe_sql)))?;
+            .map_err(|err| map_prepare_error(&err, &probe_sql))?;
 
         let original_cols: Vec<ResultColumn> = probe_stmt
             .columns()
@@ -236,16 +238,20 @@ pub async fn preview_page(
             .map_err(|_| ConnectorError::invalid_config("preview offset is out of range"))?;
 
         let page_sql = format!(
-            "SELECT {} FROM {}.{}{order_clause} LIMIT $1 OFFSET $2",
+            "SELECT {} FROM {}.{} AS t{order_clause} LIMIT $1 OFFSET $2",
             select_exprs.join(", "),
             quote_ident(&req.table.schema_name),
             quote_ident(&req.table.name)
         );
 
-        let raw_rows = tx
-            .query(&page_sql, &[&fetch_limit, &offset_i64])
+        let page_stmt = tx
+            .prepare(&page_sql)
             .await
-            .map_err(|err| map_driver_error_with_sql(&err, Some(&page_sql)))?;
+            .map_err(|err| map_prepare_error(&err, &page_sql))?;
+        let raw_rows = tx
+            .query(&page_stmt, &[&fetch_limit, &offset_i64])
+            .await
+            .map_err(|err| map_execute_error(&err, &page_sql))?;
 
         let has_more_rows = raw_rows.len() > page_size as usize;
         let mut rows = Vec::with_capacity(raw_rows.len().min(page_size as usize));
@@ -348,7 +354,7 @@ pub async fn run_query(
         let portal = db_tx
             .bind(&stmt, &bound_refs)
             .await
-            .map_err(|err| map_driver_error_with_sql(&err, Some(&checked_sql)))?;
+            .map_err(|err| map_execute_error(&err, &checked_sql))?;
 
         let mut row_count = 0u64;
         let mut bytes_sent = 0u64;
@@ -369,7 +375,7 @@ pub async fn run_query(
             let batch = db_tx
                 .query_portal(&portal, ask_i32)
                 .await
-                .map_err(|err| map_driver_error_with_sql(&err, Some(&checked_sql)))?;
+                .map_err(|err| map_execute_error(&err, &checked_sql))?;
 
             if batch.is_empty() {
                 break;
@@ -415,7 +421,7 @@ pub async fn run_query(
                     let probe = db_tx
                         .query_portal(&portal, 1)
                         .await
-                        .map_err(|err| map_driver_error_with_sql(&err, Some(&checked_sql)))?;
+                        .map_err(|err| map_execute_error(&err, &checked_sql))?;
                     if !probe.is_empty() {
                         truncated = Some(TruncationReason::RowLimit);
                     }
@@ -478,7 +484,7 @@ async fn prepare_checked_query(
     let stmt = db_tx
         .prepare(checked_sql)
         .await
-        .map_err(|err| map_driver_error_with_sql(&err, Some(checked_sql)))?;
+        .map_err(|err| map_prepare_error(&err, checked_sql))?;
 
     let cols: Vec<ResultColumn> = stmt
         .columns()
@@ -523,7 +529,7 @@ async fn prepare_checked_query(
     let wrapped_stmt = db_tx
         .prepare(&wrapped_sql)
         .await
-        .map_err(|err| map_driver_error_with_sql(&err, Some(checked_sql)))?;
+        .map_err(|err| map_prepare_error(&err, checked_sql))?;
 
     Ok((wrapped_stmt, cols))
 }

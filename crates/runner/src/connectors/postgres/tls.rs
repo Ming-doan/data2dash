@@ -375,10 +375,26 @@ pub fn map_connect_error(err: &tokio_postgres::Error) -> ConnectorError {
 
 /// Maps any `tokio_postgres::Error` during a session/query to a safe [`ConnectorError`].
 pub fn map_driver_error(err: &tokio_postgres::Error) -> ConnectorError {
-    map_driver_error_with_sql(err, None)
+    map_error(err, None, false)
 }
 
-pub fn map_driver_error_with_sql(err: &tokio_postgres::Error, sql: Option<&str>) -> ConnectorError {
+/// Maps an error of the prepare step and keeps the server's own text for class `42`. PostgreSQL
+/// only analyses the statement there and reads no rows, so that text cannot contain a row value.
+pub fn map_prepare_error(err: &tokio_postgres::Error, sql: &str) -> ConnectorError {
+    map_error(err, Some(sql), true)
+}
+
+/// Maps an error raised while a statement runs. The server's text is never passed on, because it
+/// can quote row values, even for class `42` (`email::regclass`).
+pub fn map_execute_error(err: &tokio_postgres::Error, sql: &str) -> ConnectorError {
+    map_error(err, Some(sql), false)
+}
+
+fn map_error(
+    err: &tokio_postgres::Error,
+    sql: Option<&str>,
+    keep_server_text: bool,
+) -> ConnectorError {
     if let Some(db_err) = err.as_db_error() {
         let state = db_err.code().code();
         let position = sql.and_then(|text| {
@@ -389,7 +405,7 @@ pub fn map_driver_error_with_sql(err: &tokio_postgres::Error, sql: Option<&str>)
             char_offset_to_position(text, pos)
         });
 
-        let query_msg = sql.map(|_| sanitize_db_message(db_err.message()));
+        let query_msg = keep_server_text.then(|| sanitize_db_message(db_err.message()));
         let mut mapped = match state {
             "28P01" | "28000" => {
                 ConnectorError::authentication_failed("authentication failed for PostgreSQL source")
@@ -423,7 +439,10 @@ pub fn map_driver_error_with_sql(err: &tokio_postgres::Error, sql: Option<&str>)
                 ConnectorErrorCode::NetworkUnreachable,
                 "PostgreSQL server rejected connection due to connection limit",
             ),
-            s if s.starts_with("42") || s.starts_with("22") => ConnectorError::new(
+            s if s.starts_with("22") => {
+                ConnectorError::new(ConnectorErrorCode::SyntaxError, data_error_text(s))
+            }
+            s if s.starts_with("42") => ConnectorError::new(
                 ConnectorErrorCode::SyntaxError,
                 query_msg.unwrap_or_else(|| "SQL error reported by PostgreSQL".to_owned()),
             ),
@@ -473,6 +492,17 @@ pub fn map_driver_error_with_sql(err: &tokio_postgres::Error, sql: Option<&str>)
         ConnectorErrorCode::Internal,
         "unexpected PostgreSQL driver error",
     )
+}
+
+/// Fixed texts for class `22`, whose server messages often quote the offending value.
+fn data_error_text(state: &str) -> &'static str {
+    match state {
+        "22012" => "division by zero",
+        "22003" => "numeric value out of range",
+        "22008" => "date or time value out of range",
+        "22P02" | "22007" | "22018" => "invalid input value for the data type",
+        _ => "a value is not valid for this operation",
+    }
 }
 
 fn sanitize_db_message(raw: &str) -> String {
