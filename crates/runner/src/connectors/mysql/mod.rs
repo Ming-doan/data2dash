@@ -16,7 +16,6 @@ use data2dash_protocol::sources::{
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
 use self::{
     config::{MysqlConfig, descriptor_fields},
@@ -27,7 +26,7 @@ use self::{
 };
 use super::{
     Connector, ConnectorContext, ConnectorError, DEFAULT_QUERY_TIMEOUT, DiscoverSink, PreviewPage,
-    PreviewRequest, QueryChunk, QueryRequest, QuerySummary,
+    PreviewRequest, QueryRequest, ResultSink,
 };
 
 /// Ready-to-run SQL text shown to users for creating a read-only MySQL/MariaDB login.
@@ -168,22 +167,21 @@ impl Connector for MysqlConnector {
         &'a self,
         ctx: &'a ConnectorContext<'a>,
         req: &'a QueryRequest,
-        tx: mpsc::Sender<QueryChunk>,
-    ) -> BoxFuture<'a, Result<QuerySummary, ConnectorError>> {
+        sink: &'a mut dyn ResultSink,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>> {
         Box::pin(async move {
             let cfg = MysqlConfig::parse(ctx.config)?;
             let password = load_password(ctx)?;
             let opts = cfg.build_opts(&password)?;
             let kill_opts = opts.clone();
             let timeout = req
-                .limits
                 .clamped_timeout()
                 .min(Duration::from_secs(cfg.query_timeout_secs));
 
             let (mut conn, info) = open_readonly_session(opts, timeout, &ctx.cancel).await?;
-            let summary = execute_query(&mut conn, req, &info, tx, &ctx.cancel, kill_opts).await?;
+            execute_query(&mut conn, req, &info, sink, &ctx.cancel, kill_opts).await?;
             let _ = conn.disconnect().await;
-            Ok(summary)
+            Ok(())
         })
     }
 }

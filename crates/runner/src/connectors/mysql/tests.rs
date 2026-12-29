@@ -24,8 +24,8 @@ use super::{
     warnings::{PrivilegeFindings, inspect_grant_line, mysql_like_match},
 };
 use crate::connectors::{
-    CellValue, Connector, ConnectorContext, QueryLimits, QueryParam, QueryRequest, SecretMap,
-    check_fields,
+    CellValue, CollectSink, Connector, ConnectorContext, DEFAULT_QUERY_TIMEOUT, QueryParam,
+    QueryRequest, ResultLimits, SecretMap, check_fields,
 };
 
 fn test_ca_pem() -> String {
@@ -817,11 +817,11 @@ async fn connector_refuses_local_infile_packet_from_malicious_server() {
     let req = QueryRequest {
         sql: "SELECT 1".to_owned(),
         params: Vec::new(),
-        limits: QueryLimits::default(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
-    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let mut sink = CollectSink::new(ResultLimits::default());
     let err = connector
-        .query(&ctx, &req, tx)
+        .query(&ctx, &req, &mut sink)
         .await
         .expect_err("LOCAL INFILE must be refused");
     assert_eq!(err.code, ConnectorErrorCode::PermissionDenied);

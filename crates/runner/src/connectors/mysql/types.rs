@@ -4,7 +4,7 @@ use mysql_async::{
     consts::{ColumnFlags, ColumnType},
 };
 
-use crate::connectors::{CellValue, ConnectorError, QueryParam, ResultColumn};
+use crate::connectors::{CellValue, ConnectorError, QueryColumn, QueryParam, ResultColumn};
 
 const BINARY_CHARSET_ID: u16 = 63;
 
@@ -183,6 +183,30 @@ pub fn result_column_from_mysql(col: &Column) -> ResultColumn {
         name: col.name_str().into_owned(),
         data_type: result_column_type_name(col),
         canonical_type: result_column_canonical_type(col),
+    }
+}
+
+#[must_use]
+pub fn query_column_from_mysql(col: &Column) -> QueryColumn {
+    let canonical_type = result_column_canonical_type(col);
+    let (precision, scale) = match col.column_type() {
+        ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL => {
+            let scale = u32::from(col.decimals());
+            let total = col.column_length();
+            let precision = total
+                .checked_sub(1)
+                .and_then(|p| if scale > 0 { p.checked_sub(1) } else { Some(p) })
+                .filter(|&p| p > 0);
+            (precision, Some(scale))
+        }
+        _ => (None, None),
+    };
+    QueryColumn {
+        name: col.name_str().into_owned(),
+        data_type: result_column_type_name(col),
+        canonical_type,
+        precision,
+        scale,
     }
 }
 
@@ -397,26 +421,10 @@ pub fn param_to_mysql(param: &QueryParam) -> Result<Value, ConnectorError> {
             }
             Ok(Value::Double(*f))
         }
-        QueryParam::Text(s) => Ok(Value::Bytes(s.as_bytes().to_vec())),
+        QueryParam::Decimal(s) | QueryParam::Text(s) | QueryParam::Timestamp(s) => {
+            Ok(Value::Bytes(s.as_bytes().to_vec()))
+        }
+        QueryParam::Date(d) => Ok(Value::Bytes(d.to_string().into_bytes())),
         QueryParam::Bytes(b) => Ok(Value::Bytes(b.clone())),
-    }
-}
-
-#[must_use]
-pub fn estimate_cell_bytes(cell: &CellValue) -> usize {
-    match cell {
-        CellValue::Null => 4,
-        CellValue::Boolean(_) => 5,
-        CellValue::Int64(_) | CellValue::Uint64(_) | CellValue::Float64(_) => 16,
-        CellValue::Uuid(_) => 36,
-        CellValue::Decimal(s)
-        | CellValue::Text(s)
-        | CellValue::Date(s)
-        | CellValue::Time(s)
-        | CellValue::Timestamp(s)
-        | CellValue::TimestampTz(s)
-        | CellValue::JsonRaw(s) => s.len(),
-        CellValue::Bytes(b) => b.len(),
-        CellValue::Json(v) => v.to_string().len(),
     }
 }

@@ -558,6 +558,24 @@ impl ToSql for BoundParam<'_> {
                 Type::TEXT | Type::VARCHAR | Type::UNKNOWN => f.to_string().to_sql(ty, out),
                 _ => Err("float parameter is incompatible with PostgreSQL column type".into()),
             },
+            QueryParam::Decimal(s) => match *ty {
+                Type::NUMERIC => encode_numeric_from_str(s.trim(), out),
+                Type::TEXT | Type::VARCHAR | Type::UNKNOWN => s.to_sql(ty, out),
+                _ => Err("decimal parameter is incompatible with PostgreSQL column type".into()),
+            },
+            QueryParam::Date(d) => match *ty {
+                Type::DATE => d.to_sql(ty, out),
+                Type::TEXT | Type::VARCHAR | Type::UNKNOWN => d.to_string().to_sql(ty, out),
+                _ => Err("date parameter is incompatible with PostgreSQL column type".into()),
+            },
+            QueryParam::Timestamp(s) => match *ty {
+                Type::TIMESTAMPTZ => OffsetDateTime::parse(s.trim(), &Rfc3339)?.to_sql(ty, out),
+                Type::TIMESTAMP => {
+                    PrimitiveDateTime::parse(s.trim(), &Iso8601::DATE_TIME)?.to_sql(ty, out)
+                }
+                Type::TEXT | Type::VARCHAR | Type::UNKNOWN => s.to_sql(ty, out),
+                _ => Err("timestamp parameter is incompatible with PostgreSQL column type".into()),
+            },
             QueryParam::Text(s) => match *ty {
                 Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
                     s.to_sql(ty, out)
@@ -717,24 +735,4 @@ fn encode_numeric_from_str(
         out.extend_from_slice(&d.to_be_bytes());
     }
     Ok(IsNull::No)
-}
-
-#[must_use]
-pub fn estimate_cell_bytes(cell: &CellValue) -> usize {
-    match cell {
-        CellValue::Null => 4,
-        CellValue::Boolean(_) => 5,
-        CellValue::Int64(_) | CellValue::Uint64(_) => 22,
-        CellValue::Float64(_) => 24,
-        CellValue::Decimal(s)
-        | CellValue::Text(s)
-        | CellValue::Date(s)
-        | CellValue::Time(s)
-        | CellValue::Timestamp(s)
-        | CellValue::TimestampTz(s)
-        | CellValue::JsonRaw(s) => s.len() + 2,
-        CellValue::Uuid(_) => 38,
-        CellValue::Json(v) => serde_json::to_string(v).map(|s| s.len()).unwrap_or(16),
-        CellValue::Bytes(b) => b.len().div_ceil(3) * 4 + 2,
-    }
 }

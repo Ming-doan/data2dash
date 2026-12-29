@@ -23,9 +23,9 @@ use data2dash_protocol::{
 };
 use data2dash_runner::{
     connectors::{
-        CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, PreviewRequest,
-        QueryLimits, QueryParam, QueryRequest, SecretMap, SortDirection, SortSpec, TableRef,
-        TruncationReason,
+        CellValue, CollectSink as QueryCollectSink, Connector, ConnectorContext, ConnectorError,
+        CutReason, DEFAULT_QUERY_TIMEOUT, DiscoverSink, PreviewRequest, QueryParam, QueryRequest,
+        ResultLimits, SecretMap, SortDirection, SortSpec, TableRef,
         conformance::{ConformanceFixture, run_conformance_suite},
         sqlite::{SqliteConnector, import_dir::list_import_files},
     },
@@ -712,7 +712,7 @@ async fn query_timeout_is_respected_and_damaged_files_keep_runner_running() {
     let good_ctx = ctx(project_id, None, &good_cfg, &secrets);
     assert!(h.connector.test_connection(&good_ctx).await.unwrap().ok);
 
-    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let mut sink = QueryCollectSink::new(ResultLimits::default());
     let err = h
         .connector
         .query(
@@ -720,13 +720,9 @@ async fn query_timeout_is_respected_and_damaged_files_keep_runner_running() {
             &QueryRequest {
                 sql: "WITH RECURSIVE spin(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM spin) SELECT count(*) FROM spin".to_owned(),
                 params: Vec::new(),
-                limits: QueryLimits {
-                    timeout: Duration::from_millis(200),
-                    max_rows: 100,
-                    max_bytes: 1024 * 1024,
-                },
+                timeout: Duration::from_millis(200),
             },
-            tx,
+            &mut sink,
         )
         .await
         .unwrap_err();
@@ -820,22 +816,20 @@ async fn executes_all_sqlguard_reference_queries_including_json_arrows() {
             continue;
         }
         count += 1;
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        let summary = h
-            .connector
+        let mut sink = QueryCollectSink::new(ResultLimits::default());
+        h.connector
             .query(
                 &c,
                 &QueryRequest {
                     sql: sql.clone(),
                     params: Vec::new(),
-                    limits: QueryLimits::default(),
+                    timeout: DEFAULT_QUERY_TIMEOUT,
                 },
-                tx,
+                &mut sink,
             )
             .await
             .unwrap_or_else(|err| panic!("sqlguard query #{count} failed (`{sql}`): {err:?}"));
-        while rx.recv().await.is_some() {}
-        assert!(summary.bytes_sent < 64 * 1024 * 1024);
+        assert!(sink.bytes_sent() < 64 * 1024 * 1024);
     }
     assert!(count >= 100, "expected >= 100 queries, ran {count}");
 }
@@ -919,23 +913,21 @@ async fn discovers_healthy_tables_and_fts5_while_skipping_broken_objects_and_rtr
         assert_eq!(page.rows.len(), 1);
     }
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    let q = h
-        .connector
+    let mut q_sink = QueryCollectSink::new(ResultLimits::default());
+    h.connector
         .query(
             &c,
             &QueryRequest {
                 sql: "SELECT title, body FROM docs".to_owned(),
                 params: Vec::new(),
-                limits: QueryLimits::default(),
+                timeout: DEFAULT_QUERY_TIMEOUT,
             },
-            tx,
+            &mut q_sink,
         )
         .await
         .unwrap();
-    assert_eq!(q.row_count, 1);
-    let chunk = rx.recv().await.unwrap();
-    assert_eq!(chunk.rows[0][0], CellValue::Text("Manual".to_owned()));
+    assert_eq!(q_sink.row_count(), 1);
+    assert_eq!(q_sink.rows[0][0], CellValue::Text("Manual".to_owned()));
 }
 
 #[tokio::test]
@@ -1187,38 +1179,56 @@ async fn queries_2000_dense_empty_columns_stay_bounded_for_one_and_four_jobs() {
             .join(", ");
         conn.execute_batch(&format!(
             "CREATE TABLE wide ({col_defs});
-             WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 1000)
+             WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 4000)
              INSERT INTO wide(c0) SELECT '' FROM r;"
         ))
         .unwrap();
     }
-    let wide_sql = "SELECT * FROM wide".to_owned();
+    let thousand_cols = (0..1000)
+        .map(|i| format!("c{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let wide_sql = format!("SELECT {thousand_cols} FROM wide");
 
     let cfg = json!({ "path": "dense.sqlite" });
     let secrets = SecretMap::empty();
     let c = ctx(project_id, None, &cfg, &secrets);
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-    let summary = h
+    let mut too_many = QueryCollectSink::new(ResultLimits::default());
+    let err = h
         .connector
+        .query(
+            &c,
+            &QueryRequest {
+                sql: "SELECT * FROM wide".to_owned(),
+                params: Vec::new(),
+                timeout: DEFAULT_QUERY_TIMEOUT,
+            },
+            &mut too_many,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ConnectorErrorCode::TooManyColumns);
+
+    let mut sink = QueryCollectSink::new(ResultLimits {
+        max_bytes: 2_000_000,
+        ..ResultLimits::default()
+    });
+    h.connector
         .query(
             &c,
             &QueryRequest {
                 sql: wide_sql.clone(),
                 params: Vec::new(),
-                limits: QueryLimits::default(),
+                timeout: DEFAULT_QUERY_TIMEOUT,
             },
-            tx,
+            &mut sink,
         )
         .await
         .unwrap();
-    while rx.recv().await.is_some() {}
-    assert_eq!(
-        summary.truncated,
-        Some(data2dash_runner::connectors::TruncationReason::ByteLimit)
-    );
+    assert_eq!(sink.cut(), Some(CutReason::Bytes));
     let hwm_one = read_vm_hwm_kib();
-    eprintln!("runner VmHWM after 1 dense 2000-col query: {hwm_one} KiB");
+    eprintln!("runner VmHWM after 1 dense 1000-col query: {hwm_one} KiB");
 
     let mut handles = Vec::new();
     for _ in 0..4 {
@@ -1228,32 +1238,31 @@ async fn queries_2000_dense_empty_columns_stay_bounded_for_one_and_four_jobs() {
             let cfg = json!({ "path": "dense.sqlite" });
             let secrets = SecretMap::empty();
             let c = ctx(project_id, None, &cfg, &secrets);
-            let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-            let summary = h_clone
+            let mut sink = QueryCollectSink::new(ResultLimits {
+                max_bytes: 2_000_000,
+                ..ResultLimits::default()
+            });
+            h_clone
                 .connector
                 .query(
                     &c,
                     &QueryRequest {
                         sql: sql_clone,
                         params: Vec::new(),
-                        limits: QueryLimits::default(),
+                        timeout: DEFAULT_QUERY_TIMEOUT,
                     },
-                    tx,
+                    &mut sink,
                 )
                 .await
                 .unwrap();
-            while rx.recv().await.is_some() {}
-            assert_eq!(
-                summary.truncated,
-                Some(data2dash_runner::connectors::TruncationReason::ByteLimit)
-            );
+            assert_eq!(sink.cut(), Some(CutReason::Bytes));
         }));
     }
     for jh in handles {
         jh.await.unwrap();
     }
     let hwm_four = read_vm_hwm_kib();
-    eprintln!("runner VmHWM after 4 concurrent dense 2000-col queries: {hwm_four} KiB");
+    eprintln!("runner VmHWM after 4 concurrent dense 1000-col queries: {hwm_four} KiB");
 }
 
 fn read_vm_hwm_kib() -> u64 {
@@ -1276,8 +1285,8 @@ async fn a_view_that_makes_huge_texts_ends_with_a_clear_error() {
     let many: Vec<String> = (0..40)
         .map(|i| format!("printf('%.*c', 15000000, 'a') AS c{i}"))
         .collect();
-    // One 16 MB text in 2,000 columns, which SQLite holds once. A copy of each is 32 GB.
-    let shared: Vec<String> = (0..2000).map(|i| format!("m AS c{i}")).collect();
+    // One 16 MB text in 1,000 columns, which SQLite holds once. A copy of each is 16 GB.
+    let shared: Vec<String> = (0..1000).map(|i| format!("m AS c{i}")).collect();
     Connection::open(harness.import_dir.join("bombs.sqlite"))
         .unwrap()
         .execute_batch(&format!(
@@ -1296,21 +1305,22 @@ async fn a_view_that_makes_huge_texts_ends_with_a_clear_error() {
         let request = QueryRequest {
             sql: sql.to_owned(),
             params: Vec::new(),
-            limits: QueryLimits::default(),
+            timeout: DEFAULT_QUERY_TIMEOUT,
         };
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let context = &context;
         let connector = &harness.connector;
         async move {
-            let drain = async { while rx.recv().await.is_some() {} };
-            tokio::join!(connector.query(context, &request, tx), drain).0
+            let mut sink = QueryCollectSink::new(ResultLimits::default());
+            connector
+                .query(context, &request, &mut sink)
+                .await
+                .map(|()| sink)
         }
     };
 
     let error = query("SELECT * FROM many").await.unwrap_err();
     assert_eq!(error.message, "the query exceeded the memory limit");
 
-    let summary = query("SELECT * FROM shared").await.unwrap();
-    assert_eq!(summary.row_count, 0);
-    assert_eq!(summary.truncated, Some(TruncationReason::ByteLimit));
+    let sink = query("SELECT * FROM shared").await.unwrap();
+    assert_eq!(sink.row_count(), 0);
 }

@@ -1,7 +1,7 @@
 //! Sources made from an uploaded file. `csv`, `excel` and `parquet` differ only in the files that
 //! they take. Every read of the data happens in the worker.
 
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 use data2dash_protocol::{
     files::{FileErrorCode, FileFormat},
@@ -10,18 +10,18 @@ use data2dash_protocol::{
         ConnectorErrorCode, DiscoverSummary, DiscoveredColumn, DiscoveredTable, FieldGroup,
         FieldKind, FieldSpec, SourceWarning, SqlDialect, TableKind, TestSourceAnswer,
     },
-    worker::{Cut, ImportedTable, Job, Param, Reply, Rows, TableFile},
+    worker::{ImportedTable, Job, Param, Reply, Rows, TableFile},
 };
 use data2dash_sqlguard::Dialect;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::{
-    CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, MAX_PREVIEW_OFFSET,
-    PageCursor, PreviewPage, PreviewRequest, QueryChunk, QueryParam, QueryRequest, QuerySummary,
-    ResultColumn, SortDirection, TableRef, TruncationReason,
+    CellValue, Connector, ConnectorContext, ConnectorError, DEFAULT_QUERY_MAX_BYTES,
+    DEFAULT_QUERY_MAX_ROWS, DiscoverSink, Flow, MAX_PREVIEW_OFFSET, PageCursor, PreviewPage,
+    PreviewRequest, QueryColumn, QueryParam, QueryRequest, ResultColumn, ResultSink, SortDirection,
+    TableRef,
 };
 use crate::{
     files::{Files, store},
@@ -30,7 +30,6 @@ use crate::{
 };
 
 const PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-const CHUNK_ROWS: usize = 500;
 
 #[derive(Clone, Copy)]
 pub enum FileKind {
@@ -201,6 +200,19 @@ fn columns(rows: &Rows) -> Vec<ResultColumn> {
         .collect()
 }
 
+fn query_columns(rows: &Rows) -> Vec<QueryColumn> {
+    rows.columns
+        .iter()
+        .map(|column| QueryColumn {
+            name: column.name.clone(),
+            data_type: column.data_type.clone(),
+            canonical_type: column.canonical_type,
+            precision: None,
+            scale: None,
+        })
+        .collect()
+}
+
 /// The worker answers with text. A value that does not parse stays text.
 fn cell(canonical_type: CanonicalType, text: Option<String>) -> CellValue {
     let Some(text) = text else {
@@ -238,7 +250,10 @@ fn param(param: &QueryParam) -> Param {
         QueryParam::Boolean(value) => Param::Boolean(*value),
         QueryParam::Int64(value) => Param::Int64(*value),
         QueryParam::Float64(value) => Param::Float64(*value),
-        QueryParam::Text(value) => Param::Text(value.clone()),
+        QueryParam::Decimal(value) | QueryParam::Text(value) | QueryParam::Timestamp(value) => {
+            Param::Text(value.clone())
+        }
+        QueryParam::Date(value) => Param::Text(value.to_string()),
         QueryParam::Bytes(value) => Param::Bytes(value.clone()),
     }
 }
@@ -406,10 +421,9 @@ impl Connector for FileConnector {
         &'a self,
         ctx: &'a ConnectorContext<'a>,
         req: &'a QueryRequest,
-        tx: mpsc::Sender<QueryChunk>,
-    ) -> BoxFuture<'a, Result<QuerySummary, ConnectorError>> {
+        sink: &'a mut dyn ResultSink,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>> {
         Box::pin(async move {
-            let started = Instant::now();
             let sql = data2dash_sqlguard::check(&req.sql, Dialect::DuckDb).map_err(|error| {
                 ConnectorError::read_only_violation("only queries that read are allowed")
                     .with_hint(error.message_key)
@@ -419,36 +433,21 @@ impl Connector for FileConnector {
                 tables: ready.files,
                 sql: sql.sql().to_owned(),
                 params: req.params.iter().map(param).collect(),
-                max_rows: req.limits.max_rows,
-                max_bytes: req.limits.max_bytes,
+                max_rows: DEFAULT_QUERY_MAX_ROWS as usize + 1,
+                max_bytes: DEFAULT_QUERY_MAX_BYTES as usize,
             };
             let rows = self
-                .run(ctx, ready.project, job, req.limits.clamped_timeout())
+                .run(ctx, ready.project, job, req.clamped_timeout())
                 .await?;
-            let columns = columns(&rows);
-            let summary = QuerySummary {
-                row_count: rows.rows.len() as u64,
-                bytes_sent: rows.bytes,
-                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                truncated: rows.cut.map(|cut| match cut {
-                    Cut::Rows => TruncationReason::RowLimit,
-                    Cut::Bytes => TruncationReason::ByteLimit,
-                }),
-            };
-            let mut cells = cells(&columns, rows.rows);
-            let mut first = Some(columns);
-            // The first chunk carries the columns, also when there is no row.
-            while first.is_some() || !cells.is_empty() {
-                let rest = cells.split_off(cells.len().min(CHUNK_ROWS));
-                let chunk = QueryChunk {
-                    columns: first.take(),
-                    rows: std::mem::replace(&mut cells, rest),
-                };
-                tx.send(chunk)
-                    .await
-                    .map_err(|_| ConnectorError::cancelled())?;
+            let cols = query_columns(&rows);
+            let result_cols = columns(&rows);
+            sink.columns(cols).await?;
+            for row in cells(&result_cols, rows.rows) {
+                if sink.row(row).await? == Flow::Stop {
+                    break;
+                }
             }
-            Ok(summary)
+            Ok(())
         })
     }
 }

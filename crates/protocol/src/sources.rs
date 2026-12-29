@@ -251,6 +251,10 @@ pub enum ConnectorErrorCode {
     PathNotAllowed,
     InvalidCatalog,
     CatalogTooLarge,
+    RowTooLarge,
+    ResultTooLarge,
+    TooManyColumns,
+    ValueError,
     Unsupported,
     Internal,
 }
@@ -276,6 +280,10 @@ impl ConnectorErrorCode {
             Self::PathNotAllowed => "path_not_allowed",
             Self::InvalidCatalog => "invalid_catalog",
             Self::CatalogTooLarge => "catalog_too_large",
+            Self::RowTooLarge => "row_too_large",
+            Self::ResultTooLarge => "result_too_large",
+            Self::TooManyColumns => "too_many_columns",
+            Self::ValueError => "value_error",
             Self::Unsupported => "unsupported",
             Self::Internal => "internal",
         }

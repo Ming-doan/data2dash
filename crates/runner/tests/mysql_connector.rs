@@ -23,9 +23,9 @@ use data2dash_protocol::{
 use data2dash_runner::{
     agents::{Agents, Chats, TurnLimits},
     connectors::{
-        CellValue, Connector, ConnectorContext, ConnectorError, ConnectorRegistry, DiscoverSink,
-        PreviewRequest, QueryChunk, QueryLimits, QueryParam, QueryRequest, SecretMap,
-        SortDirection, SortSpec, TableRef,
+        CellValue, CollectSink, Connector, ConnectorContext, ConnectorError, ConnectorRegistry,
+        DEFAULT_QUERY_TIMEOUT, DiscoverSink, PreviewRequest, QueryParam, QueryRequest,
+        ResultLimits, SecretMap, SortDirection, SortSpec, TableRef,
         conformance::{BadCredentials, ConformanceFixture, run_conformance_suite},
         mysql::{
             MysqlConnector,
@@ -603,23 +603,22 @@ async fn verify_image(image: &str) {
         project_dir: None,
         cancel: CancellationToken::new(),
     };
-    let (tx, mut rx) = mpsc::channel(8);
-    let q_summary = connector
+    let mut q_sink = CollectSink::new(ResultLimits::default());
+    connector
         .query(
             &ctx_ro,
             &QueryRequest {
                 sql: "SELECT u64_val, dec_val, zero_date, zero_dt, bit_val, bit64_val, json_val, enum_val, set_val, year_val, time_over_24, neg_time, utf8_text, utf8_bin_text, bin_val, blob_val FROM analytics.special_types".to_owned(),
                 params: Vec::new(),
-                limits: QueryLimits::default(),
+                timeout: DEFAULT_QUERY_TIMEOUT,
             },
-            tx,
+            &mut q_sink,
         )
         .await
         .unwrap();
-    assert_eq!(q_summary.row_count, 1);
-    let chunk = rx.recv().await.unwrap();
-    let cols = chunk.columns.unwrap();
-    let row = &chunk.rows[0];
+    assert_eq!(q_sink.row_count(), 1);
+    let cols = &q_sink.columns;
+    let row = &q_sink.rows[0];
     assert_eq!(cols[0].canonical_type, CanonicalType::Uint64);
     assert_eq!(row[0], CellValue::Uint64(u64::MAX));
     assert_eq!(row[0].to_wire_json(), json!("18446744073709551615"));
@@ -836,19 +835,16 @@ async fn verify_image(image: &str) {
     let _ = ro_session.disconnect().await;
 
     // 7. Verify execution time limit (max_execution_time on MySQL, max_statement_time on MariaDB)
-    let (tx_to, _rx_to) = mpsc::channel(4);
+    let mut to_sink = CollectSink::new(ResultLimits::default());
     let timeout_err = connector
         .query(
             &ctx_ro,
             &QueryRequest {
                 sql: fixture.slow_query_sql.clone(),
                 params: Vec::new(),
-                limits: QueryLimits {
-                    timeout: Duration::from_millis(200),
-                    ..QueryLimits::default()
-                },
+                timeout: Duration::from_millis(200),
             },
-            tx_to,
+            &mut to_sink,
         )
         .await
         .expect_err("slow query must hit timeout");
@@ -870,28 +866,28 @@ async fn verify_image(image: &str) {
         project_dir: None,
         cancel: cancel_one,
     };
-    let (tx_c, _rx_c) = mpsc::channel(4);
-    let (tx_ok, mut rx_ok) = mpsc::channel(4);
+    let mut c_sink = CollectSink::new(ResultLimits::default());
+    let mut ok_sink = CollectSink::new(ResultLimits::default());
 
     let req_cancel = QueryRequest {
         sql: fixture.slow_query_sql.clone(),
         params: Vec::new(),
-        limits: QueryLimits::default(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
     let req_ok = QueryRequest {
         sql: "SELECT COUNT(*) FROM analytics.orders".to_owned(),
         params: Vec::new(),
-        limits: QueryLimits::default(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
 
     let (res_cancel, res_ok) = tokio::join!(
-        connector.query(&ctx_cancelled, &req_cancel, tx_c),
-        connector.query(&ctx_ro, &req_ok, tx_ok)
+        connector.query(&ctx_cancelled, &req_cancel, &mut c_sink),
+        connector.query(&ctx_ro, &req_ok, &mut ok_sink)
     );
     assert_eq!(res_cancel.unwrap_err().code, ConnectorErrorCode::Cancelled);
-    assert_eq!(res_ok.unwrap().row_count, 1);
-    let ok_chunk = rx_ok.recv().await.unwrap();
-    assert_eq!(ok_chunk.rows[0][0], CellValue::Int64(5));
+    res_ok.unwrap();
+    assert_eq!(ok_sink.row_count(), 1);
+    assert_eq!(ok_sink.rows[0][0], CellValue::Int64(5));
 
     // Confirm no stray long query remains running on the server
     let mut admin = c.root_conn().await;
@@ -993,21 +989,14 @@ async fn run_query(
     ctx: &ConnectorContext<'_>,
     sql: &str,
 ) -> Result<Vec<Vec<CellValue>>, ConnectorError> {
-    let (tx, mut rx) = mpsc::channel::<QueryChunk>(8);
+    let mut sink = CollectSink::new(ResultLimits::default());
     let request = QueryRequest {
         sql: sql.to_owned(),
         params: Vec::new(),
-        limits: QueryLimits::default(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
-    let collect = async {
-        let mut rows = Vec::new();
-        while let Some(chunk) = rx.recv().await {
-            rows.extend(chunk.rows);
-        }
-        rows
-    };
-    let (result, rows) = tokio::join!(connector.query(ctx, &request, tx), collect);
-    result.map(|_| rows)
+    connector.query(ctx, &request, &mut sink).await?;
+    Ok(sink.rows)
 }
 
 async fn verify_errors_hide_row_values(

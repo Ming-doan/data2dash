@@ -12,14 +12,13 @@ use data2dash_protocol::{
 };
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    Connector, ConnectorContext, ConnectorError, DiscoverSink, MAX_PREVIEW_OFFSET,
-    MAX_PREVIEW_PAGE_SIZE, PageCursor, PreviewRequest, QueryLimits, QueryParam, QueryRequest,
-    SecretMap, TableRef, check_fields,
+    CollectSink, Connector, ConnectorContext, ConnectorError, CutReason, DEFAULT_QUERY_TIMEOUT,
+    DiscoverSink, MAX_PREVIEW_OFFSET, MAX_PREVIEW_PAGE_SIZE, OverLimit, PageCursor, PreviewRequest,
+    QueryParam, QueryRequest, ResultLimits, SecretMap, TableRef, check_fields, write_row,
 };
 use crate::projects::ProjectDir;
 
@@ -99,6 +98,11 @@ pub async fn run_conformance_suite(connector: &dyn Connector, fixture: &Conforma
     preview_page_paginates_without_duplicates_and_respects_page_size(connector, fixture).await;
     preview_page_caps_offset_at_10000(connector, fixture).await;
     query_executes_readonly_and_respects_row_limit(connector, fixture).await;
+    query_is_complete_at_exactly_the_row_limit(connector, fixture).await;
+    query_is_cut_one_row_later(connector, fixture).await;
+    query_fails_over_the_limit_when_asked(connector, fixture).await;
+    first_row_over_the_byte_limit_is_an_error(connector, fixture).await;
+    columns_come_once_even_without_rows(connector, fixture).await;
     query_binds_parameters_safely(connector, fixture).await;
     query_rejects_write_attempt(connector, fixture).await;
     query_cancellation_stops_promptly(connector, fixture).await;
@@ -334,22 +338,171 @@ async fn query_executes_readonly_and_respects_row_limit(
     let req = QueryRequest {
         sql: fixture.readonly_select_sql.clone(),
         params: Vec::new(),
-        limits: QueryLimits {
-            max_rows: 2,
-            ..QueryLimits::default()
-        },
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
-    let (tx, mut rx) = mpsc::channel(16);
-    let summary = connector
-        .query(&ctx, &req, tx)
+    let mut sink = CollectSink::new(ResultLimits {
+        max_rows: 2,
+        ..ResultLimits::default()
+    });
+    connector
+        .query(&ctx, &req, &mut sink)
         .await
         .expect("readonly query succeeds");
-    let mut rows = 0usize;
-    while let Some(chunk) = rx.recv().await {
-        rows += chunk.rows.len();
-    }
-    assert!(rows <= 2);
-    assert!(summary.row_count <= 2);
+    assert!(sink.rows.len() <= 2);
+    assert!(sink.row_count() <= 2);
+    assert_eq!(sink.columns_calls, 1);
+}
+
+async fn total_readonly_rows(
+    connector: &dyn Connector,
+    fixture: &ConformanceFixture,
+) -> CollectSink {
+    let ctx = fixture.valid_context();
+    let req = QueryRequest {
+        sql: fixture.readonly_select_sql.clone(),
+        params: Vec::new(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
+    };
+    let mut sink = CollectSink::new(ResultLimits::default());
+    connector
+        .query(&ctx, &req, &mut sink)
+        .await
+        .expect("readonly query succeeds");
+    assert!(
+        sink.rows.len() >= 2,
+        "conformance fixture readonly_select_sql must return at least 2 rows"
+    );
+    assert_eq!(sink.cut(), None);
+    sink
+}
+
+async fn query_is_complete_at_exactly_the_row_limit(
+    connector: &dyn Connector,
+    fixture: &ConformanceFixture,
+) {
+    let full = total_readonly_rows(connector, fixture).await;
+    let total = full.row_count();
+    let ctx = fixture.valid_context();
+    let req = QueryRequest {
+        sql: fixture.readonly_select_sql.clone(),
+        params: Vec::new(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
+    };
+    let mut sink = CollectSink::new(ResultLimits {
+        max_rows: total,
+        max_bytes: u64::MAX,
+        over: OverLimit::Cut,
+    });
+    connector
+        .query(&ctx, &req, &mut sink)
+        .await
+        .expect("exact row limit succeeds");
+    assert_eq!(sink.row_count(), total);
+    assert_eq!(sink.cut(), None);
+}
+
+async fn query_is_cut_one_row_later(connector: &dyn Connector, fixture: &ConformanceFixture) {
+    let full = total_readonly_rows(connector, fixture).await;
+    let total = full.row_count();
+    let ctx = fixture.valid_context();
+    let req = QueryRequest {
+        sql: fixture.readonly_select_sql.clone(),
+        params: Vec::new(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
+    };
+    let mut sink = CollectSink::new(ResultLimits {
+        max_rows: total - 1,
+        max_bytes: u64::MAX,
+        over: OverLimit::Cut,
+    });
+    connector
+        .query(&ctx, &req, &mut sink)
+        .await
+        .expect("cut row limit succeeds");
+    assert_eq!(sink.row_count(), total - 1);
+    assert_eq!(sink.cut(), Some(CutReason::Rows));
+}
+
+async fn query_fails_over_the_limit_when_asked(
+    connector: &dyn Connector,
+    fixture: &ConformanceFixture,
+) {
+    let full = total_readonly_rows(connector, fixture).await;
+    let total = full.row_count();
+    let ctx = fixture.valid_context();
+    let req = QueryRequest {
+        sql: fixture.readonly_select_sql.clone(),
+        params: Vec::new(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
+    };
+
+    let mut row_sink = CollectSink::new(ResultLimits {
+        max_rows: total - 1,
+        max_bytes: u64::MAX,
+        over: OverLimit::Fail,
+    });
+    let err = connector
+        .query(&ctx, &req, &mut row_sink)
+        .await
+        .expect_err("OverLimit::Fail must fail on excess rows");
+    assert_eq!(err.code, ConnectorErrorCode::ResultTooLarge);
+
+    let mut line = Vec::new();
+    write_row(&full.rows[0], &mut line, usize::MAX).unwrap();
+    let mut byte_sink = CollectSink::new(ResultLimits {
+        max_rows: u64::MAX,
+        max_bytes: line.len() as u64,
+        over: OverLimit::Fail,
+    });
+    let err = connector
+        .query(&ctx, &req, &mut byte_sink)
+        .await
+        .expect_err("OverLimit::Fail must fail on excess bytes");
+    assert_eq!(err.code, ConnectorErrorCode::ResultTooLarge);
+}
+
+async fn first_row_over_the_byte_limit_is_an_error(
+    connector: &dyn Connector,
+    fixture: &ConformanceFixture,
+) {
+    let ctx = fixture.valid_context();
+    let req = QueryRequest {
+        sql: fixture.readonly_select_sql.clone(),
+        params: Vec::new(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
+    };
+    let mut sink = CollectSink::new(ResultLimits {
+        max_rows: 100,
+        max_bytes: 1,
+        over: OverLimit::Cut,
+    });
+    let err = connector
+        .query(&ctx, &req, &mut sink)
+        .await
+        .expect_err("first row over byte limit must fail with RowTooLarge");
+    assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
+}
+
+async fn columns_come_once_even_without_rows(
+    connector: &dyn Connector,
+    fixture: &ConformanceFixture,
+) {
+    let ctx = fixture.valid_context();
+    let base = fixture.readonly_select_sql.trim().trim_end_matches(';');
+    let req = QueryRequest {
+        sql: format!("SELECT * FROM ({base}) AS _d2d_empty WHERE 1 = 0"),
+        params: Vec::new(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
+    };
+    let mut sink = CollectSink::new(ResultLimits::default());
+    connector
+        .query(&ctx, &req, &mut sink)
+        .await
+        .expect("zero-row query succeeds");
+    assert_eq!(sink.columns_calls, 1);
+    assert!(!sink.columns.is_empty());
+    assert!(sink.rows.is_empty());
+    assert_eq!(sink.cut(), None);
 }
 
 async fn query_binds_parameters_safely(connector: &dyn Connector, fixture: &ConformanceFixture) {
@@ -357,19 +510,15 @@ async fn query_binds_parameters_safely(connector: &dyn Connector, fixture: &Conf
     let req = QueryRequest {
         sql: fixture.parameterized_sql.clone(),
         params: fixture.parameterized_params.clone(),
-        limits: QueryLimits::default(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
-    let (tx, mut rx) = mpsc::channel(16);
-    let summary = connector
-        .query(&ctx, &req, tx)
+    let mut sink = CollectSink::new(ResultLimits::default());
+    connector
+        .query(&ctx, &req, &mut sink)
         .await
         .expect("parameterized query succeeds");
-    let mut rows = 0usize;
-    while let Some(chunk) = rx.recv().await {
-        rows += chunk.rows.len();
-    }
-    assert!(rows >= fixture.expected_parameterized_min_rows);
-    assert_eq!(summary.row_count, rows as u64);
+    assert!(sink.rows.len() >= fixture.expected_parameterized_min_rows);
+    assert_eq!(sink.row_count(), sink.rows.len() as u64);
 }
 
 async fn query_rejects_write_attempt(connector: &dyn Connector, fixture: &ConformanceFixture) {
@@ -377,11 +526,11 @@ async fn query_rejects_write_attempt(connector: &dyn Connector, fixture: &Confor
     let req = QueryRequest {
         sql: fixture.write_attempt_sql.clone(),
         params: Vec::new(),
-        limits: QueryLimits::default(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
-    let (tx, _rx) = mpsc::channel(16);
+    let mut sink = CollectSink::new(ResultLimits::default());
     let err = connector
-        .query(&ctx, &req, tx)
+        .query(&ctx, &req, &mut sink)
         .await
         .expect_err("write query must be rejected");
     assert_eq!(err.code, ConnectorErrorCode::ReadOnlyViolation);
@@ -402,12 +551,15 @@ async fn query_cancellation_stops_promptly(
     let req = QueryRequest {
         sql: fixture.slow_query_sql.clone(),
         params: Vec::new(),
-        limits: QueryLimits::default(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
-    let (tx, _rx) = mpsc::channel(16);
-    let result = tokio::time::timeout(Duration::from_secs(2), connector.query(&ctx, &req, tx))
-        .await
-        .expect("cancelled query must return promptly");
+    let mut sink = CollectSink::new(ResultLimits::default());
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        connector.query(&ctx, &req, &mut sink),
+    )
+    .await
+    .expect("cancelled query must return promptly");
     let err = result.expect_err("cancelled query returns Cancelled");
     assert_eq!(err.code, ConnectorErrorCode::Cancelled);
 }

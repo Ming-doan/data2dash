@@ -373,6 +373,10 @@ pub enum ConnectorErrorCodeDto {
     PathNotAllowed,
     InvalidCatalog,
     CatalogTooLarge,
+    RowTooLarge,
+    ResultTooLarge,
+    TooManyColumns,
+    ValueError,
     Unsupported,
     Internal,
 }
@@ -397,6 +401,10 @@ impl From<ConnectorErrorCode> for ConnectorErrorCodeDto {
             ConnectorErrorCode::PathNotAllowed => Self::PathNotAllowed,
             ConnectorErrorCode::InvalidCatalog => Self::InvalidCatalog,
             ConnectorErrorCode::CatalogTooLarge => Self::CatalogTooLarge,
+            ConnectorErrorCode::RowTooLarge => Self::RowTooLarge,
+            ConnectorErrorCode::ResultTooLarge => Self::ResultTooLarge,
+            ConnectorErrorCode::TooManyColumns => Self::TooManyColumns,
+            ConnectorErrorCode::ValueError => Self::ValueError,
             ConnectorErrorCode::Unsupported => Self::Unsupported,
             ConnectorErrorCode::Internal => Self::Internal,
         }

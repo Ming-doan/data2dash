@@ -17,19 +17,18 @@ use data2dash_protocol::{
         DiscoverSummary, ErrorPosition, FieldGroup, FieldKind, FieldSpec, FieldValidation,
         SourceWarning, SqlDialect, TestSourceAnswer, WarningCode, WarningSeverity,
     },
-    worker::{Cut, Job, Param, Reply, SqliteCell, SqliteError, SqliteErrorKind},
+    worker::{Job, Param, Reply, SqliteCell, SqliteError, SqliteErrorKind},
 };
 use data2dash_sqlguard::{Dialect, ErrorCode as GuardErrorCode, GuardError};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use self::import_dir::{resolve_import_path, validate_relative_path};
 use super::{
-    CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, MAX_PREVIEW_OFFSET,
-    PageCursor, PreviewPage, PreviewRequest, QueryChunk, QueryParam, QueryRequest, QuerySummary,
-    ResultColumn, SortDirection, TruncationReason,
+    CellValue, Connector, ConnectorContext, ConnectorError, DEFAULT_QUERY_MAX_BYTES,
+    DEFAULT_QUERY_MAX_ROWS, DiscoverSink, Flow, MAX_PREVIEW_OFFSET, PageCursor, PreviewPage,
+    PreviewRequest, QueryColumn, QueryParam, QueryRequest, ResultColumn, ResultSink, SortDirection,
 };
 use crate::{
     files::{Files, store},
@@ -40,7 +39,6 @@ use crate::{
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCOVER_TIMEOUT: Duration = Duration::from_secs(120);
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
-const CHUNK_ROWS: usize = 500;
 
 pub struct SqliteConnector {
     files: Arc<Files>,
@@ -298,7 +296,10 @@ fn param_to_worker(param: &QueryParam) -> Param {
         QueryParam::Boolean(b) => Param::Boolean(*b),
         QueryParam::Int64(n) => Param::Int64(*n),
         QueryParam::Float64(f) => Param::Float64(*f),
-        QueryParam::Text(s) => Param::Text(s.clone()),
+        QueryParam::Decimal(s) | QueryParam::Text(s) | QueryParam::Timestamp(s) => {
+            Param::Text(s.clone())
+        }
+        QueryParam::Date(d) => Param::Text(d.to_string()),
         QueryParam::Bytes(b) => Param::Bytes(b.clone()),
     }
 }
@@ -569,10 +570,9 @@ impl Connector for SqliteConnector {
         &'a self,
         ctx: &'a ConnectorContext<'a>,
         req: &'a QueryRequest,
-        tx: mpsc::Sender<QueryChunk>,
-    ) -> BoxFuture<'a, Result<QuerySummary, ConnectorError>> {
+        sink: &'a mut dyn ResultSink,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>> {
         Box::pin(async move {
-            let started = Instant::now();
             let checked =
                 data2dash_sqlguard::check(&req.sql, Dialect::Sqlite).map_err(map_guard_error)?;
 
@@ -583,60 +583,42 @@ impl Connector for SqliteConnector {
                 .or(ensured.as_ref())
                 .ok_or_else(|| internal("project directory is unavailable"))?;
 
-            let timeout = req.limits.clamped_timeout();
+            let timeout = req.clamped_timeout();
             let job = Job::SqliteQuery {
                 path: target.path,
                 sidecars: target.sidecars,
                 expected_id: target.expected_id,
                 sql: checked.sql().to_owned(),
                 params: req.params.iter().map(param_to_worker).collect(),
-                max_rows: req.limits.max_rows,
-                max_bytes: req.limits.max_bytes,
+                max_rows: DEFAULT_QUERY_MAX_ROWS as usize + 1,
+                max_bytes: DEFAULT_QUERY_MAX_BYTES as usize,
                 timeout_ms: timeout_ms(timeout),
             };
             let Reply::SqliteRows(result) = self.run_job(ctx, project, job, timeout).await? else {
                 return Err(internal("unexpected reply from SQLite worker"));
             };
 
-            let columns: Vec<ResultColumn> = result
+            let columns: Vec<QueryColumn> = result
                 .columns
                 .into_iter()
-                .map(|col| ResultColumn {
+                .map(|col| QueryColumn {
                     name: col.name,
                     data_type: col.data_type,
                     canonical_type: col.canonical_type,
+                    precision: None,
+                    scale: None,
                 })
                 .collect();
-            let row_count = result.rows.len() as u64;
-            let mut cells: Vec<Vec<CellValue>> = result
-                .rows
-                .into_iter()
-                .map(|row| row.into_iter().map(cell_from_sqlite).collect())
-                .collect();
+            sink.columns(columns).await?;
 
-            let summary = QuerySummary {
-                row_count,
-                bytes_sent: result.bytes,
-                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                truncated: result.cut.map(|cut| match cut {
-                    Cut::Rows => TruncationReason::RowLimit,
-                    Cut::Bytes => TruncationReason::ByteLimit,
-                }),
-            };
-
-            let mut first = Some(columns);
-            while first.is_some() || !cells.is_empty() {
-                let rest = cells.split_off(cells.len().min(CHUNK_ROWS));
-                let chunk = QueryChunk {
-                    columns: first.take(),
-                    rows: std::mem::replace(&mut cells, rest),
-                };
-                tx.send(chunk)
-                    .await
-                    .map_err(|_| ConnectorError::cancelled())?;
+            for row in result.rows {
+                let cells: Vec<CellValue> = row.into_iter().map(cell_from_sqlite).collect();
+                if sink.row(cells).await? == Flow::Stop {
+                    break;
+                }
             }
 
-            Ok(summary)
+            Ok(())
         })
     }
 }

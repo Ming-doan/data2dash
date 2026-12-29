@@ -8,6 +8,7 @@ pub mod memory;
 pub mod mysql;
 pub mod postgres;
 pub mod registry;
+pub mod result;
 pub mod source_secrets;
 pub mod sqlite;
 
@@ -25,20 +26,23 @@ use data2dash_protocol::{
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub use self::registry::ConnectorRegistry;
+pub use self::result::{
+    CollectSink, CutReason, Flow, OverLimit, QueryColumn, ResultLimits, ResultSink, RowBudget,
+    write_row,
+};
 use crate::projects::ProjectDir;
 
 pub const MAX_PREVIEW_PAGE_SIZE: u32 = 100;
 pub const MAX_PREVIEW_OFFSET: u64 = 10_000;
 pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_QUERY_TIMEOUT: Duration = Duration::from_secs(300);
-pub const DEFAULT_QUERY_MAX_ROWS: usize = 10_000;
-pub const DEFAULT_QUERY_MAX_BYTES: usize = 10 * 1024 * 1024;
+pub const DEFAULT_QUERY_MAX_ROWS: u64 = 10_000;
+pub const DEFAULT_QUERY_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Decrypted source secrets held in zeroized memory and always redacted from debug/display output.
 #[derive(Clone, Default, Deserialize)]
@@ -204,60 +208,25 @@ pub enum QueryParam {
     Boolean(bool),
     Int64(i64),
     Float64(f64),
+    Decimal(String),
     Text(String),
+    Date(time::Date),
+    Timestamp(String),
     Bytes(Vec<u8>),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct QueryLimits {
-    pub timeout: Duration,
-    pub max_rows: usize,
-    pub max_bytes: usize,
-}
-
-impl Default for QueryLimits {
-    fn default() -> Self {
-        Self {
-            timeout: DEFAULT_QUERY_TIMEOUT,
-            max_rows: DEFAULT_QUERY_MAX_ROWS,
-            max_bytes: DEFAULT_QUERY_MAX_BYTES,
-        }
-    }
-}
-
-impl QueryLimits {
-    #[must_use]
-    pub fn clamped_timeout(&self) -> Duration {
-        self.timeout.min(MAX_QUERY_TIMEOUT)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueryRequest {
     pub sql: String,
     pub params: Vec<QueryParam>,
-    pub limits: QueryLimits,
+    pub timeout: Duration,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct QueryChunk {
-    pub columns: Option<Vec<ResultColumn>>,
-    pub rows: Vec<Vec<CellValue>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TruncationReason {
-    RowLimit,
-    ByteLimit,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QuerySummary {
-    pub row_count: u64,
-    pub bytes_sent: u64,
-    pub elapsed_ms: u64,
-    pub truncated: Option<TruncationReason>,
+impl QueryRequest {
+    #[must_use]
+    pub fn clamped_timeout(&self) -> Duration {
+        self.timeout.min(MAX_QUERY_TIMEOUT)
+    }
 }
 
 /// Safe connector error that never echoes secrets, tokens, or row values.
@@ -433,6 +402,6 @@ pub trait Connector: Send + Sync + 'static {
         &'a self,
         ctx: &'a ConnectorContext<'a>,
         req: &'a QueryRequest,
-        tx: mpsc::Sender<QueryChunk>,
-    ) -> BoxFuture<'a, Result<QuerySummary, ConnectorError>>;
+        sink: &'a mut dyn ResultSink,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>>;
 }

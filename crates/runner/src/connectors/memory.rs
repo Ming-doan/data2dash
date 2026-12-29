@@ -10,12 +10,11 @@ use data2dash_protocol::sources::{
 };
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use tokio::sync::mpsc;
 
 use super::{
-    CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, MAX_PREVIEW_OFFSET,
-    PageCursor, PreviewPage, PreviewRequest, QueryChunk, QueryParam, QueryRequest, QuerySummary,
-    ResultColumn, TruncationReason,
+    CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow, MAX_PREVIEW_OFFSET,
+    PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam, QueryRequest, ResultColumn,
+    ResultSink,
 };
 
 /// In-memory connector used exclusively for tests and the shared conformance suite.
@@ -539,8 +538,8 @@ impl Connector for MemoryConnector {
         &'a self,
         ctx: &'a ConnectorContext<'a>,
         req: &'a QueryRequest,
-        tx: mpsc::Sender<QueryChunk>,
-    ) -> BoxFuture<'a, Result<QuerySummary, ConnectorError>> {
+        sink: &'a mut dyn ResultSink,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>> {
         Box::pin(async move {
             self.validate_config(ctx.config)?;
             self.check_credentials(ctx)?;
@@ -566,45 +565,47 @@ impl Connector for MemoryConnector {
             }
 
             let columns = vec![
-                ResultColumn {
+                QueryColumn {
                     name: "id".to_owned(),
                     data_type: "bigint".to_owned(),
                     canonical_type: CanonicalType::Int64,
+                    precision: None,
+                    scale: None,
                 },
-                ResultColumn {
+                QueryColumn {
                     name: "param".to_owned(),
                     data_type: "text".to_owned(),
                     canonical_type: CanonicalType::Text,
+                    precision: None,
+                    scale: None,
                 },
             ];
+            sink.columns(columns).await?;
+
+            if normalized.contains("WHERE 1 = 0") {
+                return Ok(());
+            }
+
             let param_text = match req.params.first() {
-                Some(QueryParam::Text(text)) => text.clone(),
+                Some(
+                    QueryParam::Text(text)
+                    | QueryParam::Decimal(text)
+                    | QueryParam::Timestamp(text),
+                ) => text.clone(),
                 Some(QueryParam::Int64(n)) => n.to_string(),
+                Some(QueryParam::Date(d)) => d.to_string(),
                 _ => "default".to_owned(),
             };
-            let max_rows = req.limits.max_rows.min(10);
-            let rows: Vec<Vec<CellValue>> = (0..max_rows)
-                .map(|i| {
-                    vec![
-                        CellValue::Int64((i + 1) as i64),
-                        CellValue::Text(param_text.clone()),
-                    ]
-                })
-                .collect();
-            let truncated = (max_rows < 10).then_some(TruncationReason::RowLimit);
-            let row_count = rows.len() as u64;
-            let _ = tx
-                .send(QueryChunk {
-                    columns: Some(columns),
-                    rows,
-                })
-                .await;
-            Ok(QuerySummary {
-                row_count,
-                bytes_sent: row_count * 16,
-                elapsed_ms: 1,
-                truncated,
-            })
+            for i in 0..10 {
+                let row = vec![
+                    CellValue::Int64((i + 1) as i64),
+                    CellValue::Text(param_text.clone()),
+                ];
+                if sink.row(row).await? == Flow::Stop {
+                    break;
+                }
+            }
+            Ok(())
         })
     }
 }

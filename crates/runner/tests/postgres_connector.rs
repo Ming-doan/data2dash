@@ -13,9 +13,9 @@ use data2dash_protocol::sources::{
     CanonicalType, ConnectorErrorCode, SqlDialect, TableKind, WarningCode,
 };
 use data2dash_runner::connectors::{
-    CellValue, Connector, ConnectorContext, DiscoverSink, PageCursor, PreviewRequest, QueryLimits,
-    QueryParam, QueryRequest, SecretMap, SortDirection, SortSpec, TableRef, TruncationReason,
-    check_fields,
+    CellValue, CollectSink, Connector, ConnectorContext, CutReason, DEFAULT_QUERY_TIMEOUT,
+    DiscoverSink, PageCursor, PreviewRequest, QueryParam, QueryRequest, ResultLimits, SecretMap,
+    SortDirection, SortSpec, TableRef, check_fields,
     conformance::{BadCredentials, ConformanceFixture, run_conformance_suite},
     postgres::{
         PostgresConfig, PostgresConnector, READ_ONLY_ROLE_SQL,
@@ -26,7 +26,6 @@ use data2dash_runner::connectors::{
 use futures_util::future::BoxFuture;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, SanType};
 use serde_json::json;
-use tokio::sync::mpsc;
 use tokio_postgres::{Config as PgClientConfig, NoTls, config::SslMode};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -297,15 +296,12 @@ async fn silent_tcp_server_respects_query_timeout_and_test_connection_cancel() {
     let req = QueryRequest {
         sql: "SELECT 1".to_owned(),
         params: Vec::new(),
-        limits: QueryLimits {
-            timeout: Duration::from_millis(300),
-            ..QueryLimits::default()
-        },
+        timeout: Duration::from_millis(300),
     };
-    let (tx, _rx) = mpsc::channel(4);
+    let mut sink = CollectSink::new(ResultLimits::default());
     let err = tokio::time::timeout(
         Duration::from_secs(2),
-        connector.query(&ctx_query, &req, tx),
+        connector.query(&ctx_query, &req, &mut sink),
     )
     .await
     .expect("query against silent TCP server must not hang past timeout")
@@ -989,14 +985,13 @@ async fn verify_types_on_image(image: &str) {
     let req = QueryRequest {
         sql: "SELECT num_precise, num_nan, num_pinf, num_ninf, big_pos, big_neg, ts_tz, ts_inf, js, jsb, js_huge, jsb_precise, jsb_inf, jsb_null, arr_jsb, d_far, d_bc, tstz_far, tstz_bc, t_24, ttz_24, iv, arr_big, arr_num, arr_2d, arr_empty, uid, raw_bytes, mood, dom_val, null_col, rng, comp FROM all_types".to_owned(),
         params: Vec::new(),
-        limits: QueryLimits::default(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
-    let (tx, mut rx) = mpsc::channel(8);
-    let summary = connector.query(&ctx, &req, tx).await.unwrap();
-    assert_eq!(summary.row_count, 1);
+    let mut q_sink = CollectSink::new(ResultLimits::default());
+    connector.query(&ctx, &req, &mut q_sink).await.unwrap();
+    assert_eq!(q_sink.row_count(), 1);
 
-    let chunk = rx.recv().await.unwrap();
-    let row = &chunk.rows[0];
+    let row = &q_sink.rows[0];
     assert_eq!(
         row[0].to_wire_json(),
         json!("1234567890123456789012345678901234567890.12345678901234567890")
@@ -1324,64 +1319,62 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
     let req_stream = QueryRequest {
         sql: "SELECT g FROM generate_series(1, 100000000) AS g".to_owned(),
         params: Vec::new(),
-        limits: QueryLimits {
-            max_rows: 25,
-            ..QueryLimits::default()
-        },
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
-    let (tx, mut rx) = mpsc::channel(8);
-    let summary = connector.query(&ctx_stream, &req_stream, tx).await.unwrap();
-    assert_eq!(summary.row_count, 25);
-    assert!(summary.truncated.is_some());
-    let chunk = rx.recv().await.unwrap();
-    assert_eq!(chunk.rows.len(), 25);
+    let mut stream_sink = CollectSink::new(ResultLimits {
+        max_rows: 25,
+        ..ResultLimits::default()
+    });
+    connector
+        .query(&ctx_stream, &req_stream, &mut stream_sink)
+        .await
+        .unwrap();
+    assert_eq!(stream_sink.row_count(), 25);
+    assert_eq!(stream_sink.cut(), Some(CutReason::Rows));
+    assert_eq!(stream_sink.rows.len(), 25);
 
     // 1b. ByteLimit truncation and runtime SQL error position mapping.
     let req_bytes = QueryRequest {
         sql: "SELECT repeat('x', 40) FROM generate_series(1, 10)".to_owned(),
         params: Vec::new(),
-        limits: QueryLimits {
-            max_bytes: 90,
-            ..QueryLimits::default()
-        },
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
-    let (tx_b, _rx_b) = mpsc::channel(8);
-    let byte_summary = connector
-        .query(&ctx_stream, &req_bytes, tx_b)
+    let mut byte_sink = CollectSink::new(ResultLimits {
+        max_bytes: 90,
+        ..ResultLimits::default()
+    });
+    connector
+        .query(&ctx_stream, &req_bytes, &mut byte_sink)
         .await
         .unwrap();
-    assert_eq!(byte_summary.truncated, Some(TruncationReason::ByteLimit));
-    assert!(byte_summary.row_count >= 1 && byte_summary.row_count < 10);
+    assert_eq!(byte_sink.cut(), Some(CutReason::Bytes));
+    assert!(byte_sink.row_count() >= 1 && byte_sink.row_count() < 10);
 
-    // Minor 1: Even the very first row must be stopped if it exceeds max_bytes.
+    // Minor 1: Even the very first row exceeding max_bytes fails with RowTooLarge.
     let req_first_huge = QueryRequest {
         sql: "SELECT repeat('x', 2000)".to_owned(),
         params: Vec::new(),
-        limits: QueryLimits {
-            max_bytes: 1000,
-            ..QueryLimits::default()
-        },
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
-    let (tx_fh, _rx_fh) = mpsc::channel(4);
-    let first_huge_summary = connector
-        .query(&ctx_stream, &req_first_huge, tx_fh)
+    let mut first_huge_sink = CollectSink::new(ResultLimits {
+        max_bytes: 1000,
+        ..ResultLimits::default()
+    });
+    let first_huge_err = connector
+        .query(&ctx_stream, &req_first_huge, &mut first_huge_sink)
         .await
-        .unwrap();
-    assert_eq!(first_huge_summary.row_count, 0);
-    assert_eq!(
-        first_huge_summary.truncated,
-        Some(TruncationReason::ByteLimit)
-    );
+        .unwrap_err();
+    assert_eq!(first_huge_err.code, ConnectorErrorCode::RowTooLarge);
 
     // Minor 4: Undefined column and division by zero map cleanly to SyntaxError with useful detail.
     let req_bad_col = QueryRequest {
         sql: "SELECT nope FROM items".to_owned(),
         params: Vec::new(),
-        limits: QueryLimits::default(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
-    let (tx_bc, _rx_bc) = mpsc::channel(4);
+    let mut bc_sink = CollectSink::new(ResultLimits::default());
     let col_err = connector
-        .query(&ctx_stream, &req_bad_col, tx_bc)
+        .query(&ctx_stream, &req_bad_col, &mut bc_sink)
         .await
         .unwrap_err();
     assert_eq!(col_err.code, ConnectorErrorCode::SyntaxError);
@@ -1390,11 +1383,11 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
     let req_div_zero = QueryRequest {
         sql: "SELECT 1 / 0".to_owned(),
         params: Vec::new(),
-        limits: QueryLimits::default(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
-    let (tx_dz, _rx_dz) = mpsc::channel(4);
+    let mut dz_sink = CollectSink::new(ResultLimits::default());
     let dz_err = connector
-        .query(&ctx_stream, &req_div_zero, tx_dz)
+        .query(&ctx_stream, &req_div_zero, &mut dz_sink)
         .await
         .unwrap_err();
     assert_eq!(dz_err.code, ConnectorErrorCode::SyntaxError);
@@ -1403,11 +1396,11 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
     let req_missing = QueryRequest {
         sql: "SELECT 1\nFROM does_not_exist_tbl".to_owned(),
         params: Vec::new(),
-        limits: QueryLimits::default(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
-    let (tx_m, _rx_m) = mpsc::channel(8);
+    let mut m_sink = CollectSink::new(ResultLimits::default());
     let tbl_err = connector
-        .query(&ctx_stream, &req_missing, tx_m)
+        .query(&ctx_stream, &req_missing, &mut m_sink)
         .await
         .unwrap_err();
     assert_eq!(tbl_err.code, ConnectorErrorCode::TableNotFound);
@@ -1445,14 +1438,11 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
     let req_timeout = QueryRequest {
         sql: "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 200000000) SELECT count(*) FROM r".to_owned(),
         params: Vec::new(),
-        limits: QueryLimits {
-            timeout: Duration::from_secs(1),
-            ..QueryLimits::default()
-        },
+        timeout: Duration::from_secs(1),
     };
-    let (tx, _rx) = mpsc::channel(8);
+    let mut to_sink = CollectSink::new(ResultLimits::default());
     let err = connector
-        .query(&ctx_stream, &req_timeout, tx)
+        .query(&ctx_stream, &req_timeout, &mut to_sink)
         .await
         .unwrap_err();
     assert_eq!(err.code, ConnectorErrorCode::QueryTimeout);
@@ -1474,13 +1464,13 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
             "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 500000000) SELECT count(*), '{marker}' FROM r"
         ),
         params: Vec::new(),
-        limits: QueryLimits::default(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
     };
-    let (tx, _rx) = mpsc::channel(8);
+    let mut cancel_sink = CollectSink::new(ResultLimits::default());
     let query_fut = async {
         tokio::time::timeout(
             Duration::from_secs(6),
-            connector.query(&ctx_cancel, &req_cancel, tx),
+            connector.query(&ctx_cancel, &req_cancel, &mut cancel_sink),
         )
         .await
     };
@@ -1657,10 +1647,10 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
         let req = QueryRequest {
             sql: sql.to_owned(),
             params: Vec::new(),
-            limits: QueryLimits::default(),
+            timeout: DEFAULT_QUERY_TIMEOUT,
         };
-        let (tx, _rx) = mpsc::channel(4);
-        let err = connector.query(&ctx, &req, tx).await.unwrap_err();
+        let mut sink = CollectSink::new(ResultLimits::default());
+        let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
         assert_eq!(err.code, code, "{sql}: {err:?}");
         assert!(!format!("{err:?}").contains("alice"), "{sql}: {err:?}");
     }

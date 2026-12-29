@@ -1,23 +1,21 @@
-use std::{collections::HashSet, time::Instant};
+use std::collections::HashSet;
 
 use data2dash_protocol::sources::{ConnectorErrorCode, ErrorPosition};
 use data2dash_sqlguard::{Dialect, ErrorCode as GuardErrorCode, GuardError};
 use futures_util::TryStreamExt;
 use mysql_async::{Conn, Opts, Params, Row, Value, prelude::Queryable};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::{
     config::MysqlConfig,
     session::{SessionInfo, map_driver_error, run_with_cancel},
-    types::{cell_from_mysql, estimate_cell_bytes, param_to_mysql, result_column_from_mysql},
+    types::{cell_from_mysql, param_to_mysql, query_column_from_mysql, result_column_from_mysql},
 };
 use crate::connectors::{
-    CellValue, ConnectorError, MAX_PREVIEW_OFFSET, PageCursor, PreviewPage, PreviewRequest,
-    QueryChunk, QueryRequest, QuerySummary, SortDirection, SortSpec, TruncationReason,
+    CellValue, ConnectorError, Flow, MAX_PREVIEW_OFFSET, PageCursor, PreviewPage, PreviewRequest,
+    QueryRequest, ResultSink, SortDirection, SortSpec,
 };
 
-const STREAM_BATCH_SIZE: usize = 64;
 /// The server compares only the first `max_sort_length` bytes of a text, 1024 by default.
 const MAX_FULLY_SORTED_CHARS: u64 = 255;
 
@@ -262,18 +260,16 @@ pub async fn execute_query(
     conn: &mut Conn,
     req: &QueryRequest,
     info: &SessionInfo,
-    tx: mpsc::Sender<QueryChunk>,
+    sink: &mut dyn ResultSink,
     cancel: &CancellationToken,
     kill_opts: Opts,
-) -> Result<QuerySummary, ConnectorError> {
+) -> Result<(), ConnectorError> {
     let checked = data2dash_sqlguard::check(&req.sql, Dialect::MySql).map_err(map_guard_error)?;
     let mysql_params: Vec<Value> = req
         .params
         .iter()
         .map(param_to_mysql)
         .collect::<Result<Vec<_>, _>>()?;
-
-    let started = Instant::now();
 
     run_with_cancel(kill_opts.clone(), info.connection_id, cancel, async {
         conn.query_drop("START TRANSACTION READ ONLY")
@@ -285,9 +281,7 @@ pub async fn execute_query(
             .await
             .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
 
-        let mut row_count = 0u64;
-        let mut bytes_sent = 0u64;
-        let mut truncated = None;
+        let mut stopped = false;
 
         if let Some(mut stream) = result
             .stream_and_drop::<Row>()
@@ -297,77 +291,38 @@ pub async fn execute_query(
             let columns: Vec<_> = stream
                 .columns_ref()
                 .iter()
-                .map(result_column_from_mysql)
+                .map(query_column_from_mysql)
                 .collect();
-            let mut pending_columns = Some(columns);
-            let mut batch: Vec<Vec<CellValue>> = Vec::with_capacity(STREAM_BATCH_SIZE);
+            sink.columns(columns).await?;
 
             while let Some(row) = stream
                 .try_next()
                 .await
                 .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?
             {
-                if row_count as usize >= req.limits.max_rows {
-                    truncated = Some(TruncationReason::RowLimit);
-                    break;
-                }
-
                 let raw_cols = row.columns();
                 let values = row.unwrap();
                 let mut cells = Vec::with_capacity(values.len());
-                let mut row_bytes = 0usize;
                 for (col, val) in raw_cols.iter().zip(values) {
-                    let cell = cell_from_mysql(col, val)?;
-                    row_bytes += estimate_cell_bytes(&cell);
-                    cells.push(cell);
+                    cells.push(cell_from_mysql(col, val)?);
                 }
-
-                if bytes_sent.saturating_add(row_bytes as u64) > req.limits.max_bytes as u64
-                    && row_count > 0
-                {
-                    truncated = Some(TruncationReason::ByteLimit);
+                if sink.row(cells).await? == Flow::Stop {
+                    stopped = true;
                     break;
                 }
-
-                bytes_sent = bytes_sent.saturating_add(row_bytes as u64);
-                row_count += 1;
-                batch.push(cells);
-
-                if batch.len() >= STREAM_BATCH_SIZE {
-                    let chunk = QueryChunk {
-                        columns: pending_columns.take(),
-                        rows: std::mem::take(&mut batch),
-                    };
-                    if tx.send(chunk).await.is_err() {
-                        return Err(ConnectorError::cancelled());
-                    }
-                }
             }
-
-            if pending_columns.is_some() || !batch.is_empty() {
-                let chunk = QueryChunk {
-                    columns: pending_columns.take(),
-                    rows: batch,
-                };
-                if tx.send(chunk).await.is_err() {
-                    return Err(ConnectorError::cancelled());
-                }
-            }
+        } else {
+            sink.columns(Vec::new()).await?;
         }
 
-        if truncated.is_some() {
+        if stopped {
             // Stop any huge unconsumed result set on the server rather than draining it.
             super::session::kill_query(kill_opts, info.connection_id).await;
         } else {
             let _ = conn.query_drop("ROLLBACK").await;
         }
 
-        Ok(QuerySummary {
-            row_count,
-            bytes_sent,
-            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            truncated,
-        })
+        Ok(())
     })
     .await
 }
