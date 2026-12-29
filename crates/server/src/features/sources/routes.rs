@@ -195,8 +195,13 @@ pub(super) async fn list_connectors(
     user: CurrentUser,
     Path(project_id): Path<Uuid>,
 ) -> Result<Json<Vec<ConnectorDescriptorDto>>, ApiError> {
-    let access =
-        require_project_access(&state.db, user.id, project_id, ProjectPermission::View).await?;
+    let access = require_project_access(
+        &state.db,
+        user.id,
+        project_id,
+        ProjectPermission::ManageSources,
+    )
+    .await?;
     let runner_id = require_project_runner(&state, access.project_id, access.owner_id).await?;
     let call = state
         .runners
@@ -267,8 +272,13 @@ pub(super) async fn list_sources(
     user: CurrentUser,
     Path(project_id): Path<Uuid>,
 ) -> Result<Json<Vec<Source>>, ApiError> {
-    let access =
-        require_project_access(&state.db, user.id, project_id, ProjectPermission::View).await?;
+    let access = require_project_access(
+        &state.db,
+        user.id,
+        project_id,
+        ProjectPermission::BrowseSources,
+    )
+    .await?;
     let rows = queries::list_sources(&state.db, access.project_id).await?;
     Ok(Json(rows.into_iter().map(Source::from).collect()))
 }
@@ -312,7 +322,6 @@ pub(super) async fn create_source(
     check_config(&state, runner_id, check).await?;
 
     let new = NewSource {
-        account_id: access.owner_id,
         project_id: access.project_id,
         runner_id,
         name,
@@ -325,7 +334,6 @@ pub(super) async fn create_source(
 }
 
 struct NewSource {
-    account_id: Uuid,
     project_id: Uuid,
     runner_id: Uuid,
     name: String,
@@ -376,7 +384,6 @@ async fn store_new_source(state: AppState, new: NewSource) -> Result<Source, Api
     let _ = discovery::start_discovery(
         &state,
         DiscoveryJobInput {
-            account_id: new.account_id,
             project_id: new.project_id,
             source_id: row.id,
             runner_id: row.runner_id,
@@ -404,8 +411,13 @@ pub(super) async fn get_source(
     user: CurrentUser,
     Path((project_id, source_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Source>, ApiError> {
-    let access =
-        require_project_access(&state.db, user.id, project_id, ProjectPermission::View).await?;
+    let access = require_project_access(
+        &state.db,
+        user.id,
+        project_id,
+        ProjectPermission::BrowseSources,
+    )
+    .await?;
     let row = queries::find_source(&state.db, access.project_id, source_id)
         .await?
         .ok_or_else(not_found)?;
@@ -657,7 +669,6 @@ pub(super) async fn refresh_source(
     discovery::start_discovery(
         &state,
         DiscoveryJobInput {
-            account_id: access.owner_id,
             project_id: access.project_id,
             source_id: source.id,
             runner_id: source.runner_id,
@@ -688,8 +699,13 @@ pub(super) async fn list_schemas(
     user: CurrentUser,
     Path((project_id, source_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Vec<CatalogSchema>>, ApiError> {
-    let access =
-        require_project_access(&state.db, user.id, project_id, ProjectPermission::View).await?;
+    let access = require_project_access(
+        &state.db,
+        user.id,
+        project_id,
+        ProjectPermission::BrowseSources,
+    )
+    .await?;
     let _source = queries::find_source(&state.db, access.project_id, source_id)
         .await?
         .ok_or_else(not_found)?;
@@ -717,8 +733,13 @@ pub(super) async fn list_tables(
     Path((project_id, source_id)): Path<(Uuid, Uuid)>,
     query: Result<Query<ListTablesQuery>, QueryRejection>,
 ) -> Result<Json<Vec<CatalogTable>>, ApiError> {
-    let access =
-        require_project_access(&state.db, user.id, project_id, ProjectPermission::View).await?;
+    let access = require_project_access(
+        &state.db,
+        user.id,
+        project_id,
+        ProjectPermission::BrowseSources,
+    )
+    .await?;
     let _source = queries::find_source(&state.db, access.project_id, source_id)
         .await?
         .ok_or_else(not_found)?;
@@ -758,8 +779,13 @@ pub(super) async fn list_columns(
     user: CurrentUser,
     Path((project_id, source_id, table_id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<Json<Vec<CatalogColumn>>, ApiError> {
-    let access =
-        require_project_access(&state.db, user.id, project_id, ProjectPermission::View).await?;
+    let access = require_project_access(
+        &state.db,
+        user.id,
+        project_id,
+        ProjectPermission::BrowseSources,
+    )
+    .await?;
     let _source = queries::find_source(&state.db, access.project_id, source_id)
         .await?
         .ok_or_else(not_found)?;
@@ -792,7 +818,7 @@ pub(super) async fn update_table_description(
         &state.db,
         user.id,
         project_id,
-        ProjectPermission::ManageSources,
+        ProjectPermission::EditDescriptions,
     )
     .await?;
     let _source = queries::find_source(&state.db, access.project_id, source_id)
@@ -828,7 +854,7 @@ pub(super) async fn update_column_description(
         &state.db,
         user.id,
         project_id,
-        ProjectPermission::ManageSources,
+        ProjectPermission::EditDescriptions,
     )
     .await?;
     let _source = queries::find_source(&state.db, access.project_id, source_id)

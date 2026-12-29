@@ -9,7 +9,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
-    access::{ProjectPermission, require_project_access},
+    access::{ProjectAccessChangedEvent, ProjectPermission, ProjectRole, require_project_access},
     queries::{self, ProjectRow},
     words,
 };
@@ -30,6 +30,10 @@ pub struct Project {
     gradient_seed: String,
     #[schema(required)]
     runner_id: Option<Uuid>,
+    role: ProjectRole,
+    #[schema(required)]
+    owner_name: Option<String>,
+    member_count: i64,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
@@ -43,6 +47,9 @@ impl From<ProjectRow> for Project {
             name: row.name,
             gradient_seed: row.gradient_seed,
             runner_id: row.runner_id,
+            role: ProjectRole::from_db(&row.role).unwrap_or(ProjectRole::Viewer),
+            owner_name: row.owner_name,
+            member_count: row.member_count,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -154,8 +161,9 @@ pub(super) async fn get_project(
     user: CurrentUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Project>, ApiError> {
-    let access = require_project_access(&state.db, user.id, id, ProjectPermission::View).await?;
-    let row = queries::find(&state.db, access.project_id)
+    let access =
+        require_project_access(&state.db, user.id, id, ProjectPermission::ViewProject).await?;
+    let row = queries::find_for_user(&state.db, access.project_id, user.id)
         .await?
         .ok_or_else(not_found)?;
     Ok(Json(Project::from(row)))
@@ -175,15 +183,16 @@ pub(super) async fn update_project(
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateProject>,
 ) -> Result<Json<Project>, ApiError> {
-    let access = require_project_access(&state.db, user.id, id, ProjectPermission::Manage).await?;
+    let access =
+        require_project_access(&state.db, user.id, id, ProjectPermission::ManageProject).await?;
     let name = body.name.as_deref().map(validate_name).transpose()?;
     if matches!(body.runner_id, Some(Some(_))) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "runner_not_found"));
     }
     let row = if name.is_none() && body.runner_id.is_none() {
-        queries::find(&state.db, access.project_id).await?
+        queries::find_for_user(&state.db, access.project_id, user.id).await?
     } else {
-        queries::update(&state.db, access.project_id, name, body.runner_id).await?
+        queries::update(&state.db, access.project_id, user.id, name, body.runner_id).await?
     }
     .ok_or_else(not_found)?;
     Ok(Json(Project::from(row)))
@@ -203,11 +212,21 @@ pub(super) async fn delete_project(
     Path(id): Path<Uuid>,
     Json(body): Json<DeleteProject>,
 ) -> Result<StatusCode, ApiError> {
-    let access = require_project_access(&state.db, user.id, id, ProjectPermission::Delete).await?;
-    if let Some(deletions) =
+    let access =
+        require_project_access(&state.db, user.id, id, ProjectPermission::DeleteProject).await?;
+    if let Some(deleted) =
         queries::delete_with_name(&state.db, access.project_id, &body.confirm_name).await?
     {
-        for deletion in deletions {
+        for member_id in deleted.member_user_ids {
+            state.live.publish(
+                member_id,
+                &ProjectAccessChangedEvent {
+                    project_id: access.project_id,
+                    role: None,
+                },
+            );
+        }
+        for deletion in deleted.deletions {
             state.sources.cancel(deletion.source_id);
             let bg_state = state.clone();
             state.connections.spawn(async move {

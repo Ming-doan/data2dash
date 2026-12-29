@@ -17,6 +17,7 @@ const DEFAULT_RUNNER_SOCKETS_MAX_PER_ADDRESS: usize = 20;
 const DEFAULT_APP_SOCKETS_MAX_PER_ACCOUNT: usize = 20;
 /// Each hash takes 19 MiB, and a few cores are enough for many logins a second.
 const DEFAULT_PASSWORD_HASHES_MAX: usize = 4;
+const DEFAULT_PROJECT_MEMBERS_MAX: usize = 25;
 
 /// Settings from the environment. No `Debug`, because the database URL holds a password.
 #[derive(Clone)]
@@ -38,6 +39,8 @@ pub struct Config {
     pub app_sockets_max_per_account: usize,
     /// Passwords that are hashed at the same time.
     pub password_hashes_max: usize,
+    /// Maximum members allowed in one project, including its owner.
+    pub project_members_max: usize,
     pub mail: MailConfig,
     pub signup: Signup,
     /// The apps at Google and GitHub for login.
@@ -83,6 +86,7 @@ impl Config {
                 DEFAULT_APP_SOCKETS_MAX_PER_ACCOUNT,
             )?,
             password_hashes_max: limit("D2D_PASSWORD_HASHES_MAX", default_password_hashes())?,
+            project_members_max: limit("D2D_PROJECT_MEMBERS_MAX", DEFAULT_PROJECT_MEMBERS_MAX)?,
             mail: MailConfig::read(optional)?,
             signup: Signup::read(optional)?,
             oauth: OauthClients::read(optional)?,
@@ -168,6 +172,7 @@ mod tests {
         assert_eq!(config.app_sockets_max_per_address, 100);
         assert_eq!(config.app_sockets_max_per_account, 20);
         assert!((1..=4).contains(&config.password_hashes_max));
+        assert_eq!(config.project_members_max, 25);
         assert_eq!(config.mail.port, 587);
         assert!(!config.signup.allows("ada@example.com"));
     }
@@ -256,6 +261,7 @@ mod tests {
             ("D2D_RUNNER_SOCKETS_MAX", "-1"),
             ("D2D_APP_SOCKETS_MAX_PER_ACCOUNT", "0"),
             ("D2D_PASSWORD_HASHES_MAX", "0"),
+            ("D2D_PROJECT_MEMBERS_MAX", "0"),
             ("D2D_SMTP_FROM", "nobody"),
             ("D2D_SMTP_TLS", "ssl"),
             ("D2D_SMTP_PORT", "mail"),
