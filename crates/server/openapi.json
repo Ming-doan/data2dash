@@ -2068,6 +2068,98 @@
         }
       }
     },
+    "/api/v1/projects/{project_id}/sources/{source_id}/selection": {
+      "get": {
+        "summary": "Lists the schemas and tables that the user can choose from.",
+        "operationId": "get_selection",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelectionChoices"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Lists only the chosen tables, now and after every refresh.",
+        "operationId": "put_selection",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSelection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/{project_id}/sources/{source_id}/tables": {
       "get": {
         "summary": "Lists discovered tables for a source with optional schema filter, search, and pagination.",
@@ -3146,6 +3238,28 @@
           }
         ]
       },
+      "ConnectionUrlSpecDto": {
+        "type": "object",
+        "required": [
+          "schemes",
+          "field"
+        ],
+        "properties": {
+          "field": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A field that takes such a URL. The browser fills the other fields from it and does not\nsend it."
+          },
+          "schemes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "ConnectorCategoryDto": {
         "type": "string",
         "enum": [
@@ -3167,11 +3281,24 @@
           "supports_preview",
           "supports_query",
           "fields",
-          "presets"
+          "presets",
+          "connection_url",
+          "file_input",
+          "read_only_sql"
         ],
         "properties": {
           "category": {
             "$ref": "#/components/schemas/ConnectorCategoryDto"
+          },
+          "connection_url": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConnectionUrlSpecDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "description_key": {
             "type": "string"
@@ -3195,6 +3322,16 @@
               "$ref": "#/components/schemas/FieldSpecDto"
             }
           },
+          "file_input": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FileInputSpecDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "hierarchy": {
             "$ref": "#/components/schemas/CatalogHierarchyDto"
           },
@@ -3206,6 +3343,12 @@
             "items": {
               "$ref": "#/components/schemas/ConnectorPresetDto"
             }
+          },
+          "read_only_sql": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "supports_preview": {
             "type": "boolean"
@@ -3716,6 +3859,34 @@
           "parquet",
           "sqlite"
         ]
+      },
+      "FileInputSpecDto": {
+        "type": "object",
+        "required": [
+          "extensions",
+          "tables",
+          "import_field"
+        ],
+        "properties": {
+          "extensions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Endings of the file names, without the dot."
+          },
+          "import_field": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A field that takes a path in the import folder of the runner, instead of an upload."
+          },
+          "tables": {
+            "type": "boolean",
+            "description": "The upload is previewed and converted into tables before a source can use it."
+          }
+        }
       },
       "FileState": {
         "type": "object",
@@ -4575,6 +4746,73 @@
           }
         }
       },
+      "SelectionChoices": {
+        "type": "object",
+        "description": "Every listed table of a source, in one short answer.",
+        "required": [
+          "schemas",
+          "tables"
+        ],
+        "properties": {
+          "schemas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SelectionSchema"
+            }
+          },
+          "tables": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SelectionTable"
+            }
+          }
+        }
+      },
+      "SelectionSchema": {
+        "type": "object",
+        "required": [
+          "id",
+          "database_name",
+          "schema_name"
+        ],
+        "properties": {
+          "database_name": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "schema_name": {
+            "type": "string"
+          }
+        }
+      },
+      "SelectionTable": {
+        "type": "object",
+        "required": [
+          "id",
+          "schema_id",
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "schema_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
       "Session": {
         "type": "object",
         "required": [
@@ -5066,6 +5304,27 @@
             ],
             "format": "uuid",
             "description": "Runner attachment. Send `null` to detach."
+          }
+        }
+      },
+      "UpdateSelection": {
+        "type": "object",
+        "properties": {
+          "schema_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Schemas to list with all their tables, also the ones that are added later."
+          },
+          "table_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Tables to list from the other schemas."
           }
         }
       },

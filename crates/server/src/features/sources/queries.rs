@@ -7,6 +7,8 @@ use sqlx::{PgConnection, PgExecutor, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::selection::TableSelection;
+
 pub const MAX_SOURCES_PER_PROJECT: i64 = 50;
 
 pub struct SourceRow {
@@ -435,20 +437,34 @@ pub async fn upsert_catalog(
     warnings: &[SourceWarning],
 ) -> Result<bool, sqlx::Error> {
     let mut tx = db.begin().await?;
-    let exists = sqlx::query_scalar!(
-        r#"SELECT EXISTS (SELECT FROM sources WHERE id = $1) AS "exists!""#,
+    // The lock keeps the user's choice of tables from changing until the catalog is written.
+    let Some(source) = sqlx::query!(
+        "SELECT table_selection FROM sources WHERE id = $1 FOR UPDATE",
         source_id
     )
-    .fetch_one(&mut *tx)
-    .await?;
-    if !exists {
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
         return Ok(false);
-    }
+    };
+    let selection: Option<TableSelection> = source
+        .table_selection
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    let tables: Vec<&DiscoveredTable> = tables
+        .iter()
+        .filter(|table| {
+            selection
+                .as_ref()
+                .is_none_or(|chosen| chosen.includes(table))
+        })
+        .collect();
 
     // 1. Schemas
     let mut unique_schemas: Vec<(&str, &str)> = Vec::new();
     let mut seen_schemas: HashSet<(&str, &str)> = HashSet::new();
-    for table in tables {
+    for table in &tables {
         let key = (table.database_name.as_str(), table.schema_name.as_str());
         if seen_schemas.insert(key) {
             unique_schemas.push(key);
@@ -577,7 +593,7 @@ pub async fn upsert_catalog(
     }
 
     let mut all_cols: Vec<ColRow<'_>> = Vec::with_capacity(total_columns);
-    for table in tables {
+    for table in &tables {
         let sid = schema_ids
             .get(&(table.database_name.clone(), table.schema_name.clone()))
             .copied()
@@ -676,7 +692,7 @@ pub async fn upsert_catalog(
     .await?;
 
     let mut fk_records = Vec::new();
-    for table in tables {
+    for table in &tables {
         if table.foreign_keys.is_empty() {
             continue;
         }

@@ -13,10 +13,7 @@ use data2dash_runner::{
     },
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
-    connectors::{
-        ConnectorRegistry, file, mysql::MysqlConnector, postgres::PostgresConnector,
-        source_secrets::SourceSecrets, sqlite::SqliteConnector,
-    },
+    connectors::{built_in, source_secrets::SourceSecrets},
     credentials::StoredCredentials,
     features::{self, FeatureContext},
     files::{Files, store},
@@ -138,14 +135,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let files = Arc::new(Files::new(layout, Arc::clone(&projects), worker));
     files.recover();
     clean_up_every_hour(Arc::clone(&files));
-    let mut connectors = ConnectorRegistry::new();
-    connectors.register(Arc::new(MysqlConnector::new()));
-    connectors.register(Arc::new(PostgresConnector::new()));
-    connectors.register(Arc::new(SqliteConnector::new(Arc::clone(&files))));
-    for connector in file::connectors(&files) {
-        connectors.register(connector);
-    }
-    let connectors = Arc::new(connectors);
+    let connectors = Arc::new(built_in(&files));
 
     let (status_tx, status_rx) = watch::channel(Status::Connecting);
     let _health_server = health_socket

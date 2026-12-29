@@ -130,6 +130,35 @@ fn descriptor_is_valid(connector: &dyn Connector) {
         );
     }
     secrets_are_bound_to_a_destination(&desc);
+    form_parts_name_declared_fields(&desc);
+}
+
+/// The browser builds its form from these parts, so they must name fields that exist.
+fn form_parts_name_declared_fields(desc: &ConnectorDescriptor) {
+    let declared = |key: &String| desc.fields.iter().any(|field| field.key == *key);
+    if let Some(key) = desc
+        .connection_url
+        .as_ref()
+        .and_then(|url| url.field.as_ref())
+    {
+        assert!(declared(key), "the URL field {key} is not declared");
+    }
+    let takes_a_file = desc
+        .fields
+        .iter()
+        .any(|field| field.kind == FieldKind::FilePath);
+    assert_eq!(
+        takes_a_file,
+        desc.file_input.is_some(),
+        "a connector with a file field, and only it, says which files it takes"
+    );
+    if let Some(key) = desc
+        .file_input
+        .as_ref()
+        .and_then(|file| file.import_field.as_ref())
+    {
+        assert!(declared(key), "the import field {key} is not declared");
+    }
 }
 
 fn secrets_are_bound_to_a_destination(desc: &ConnectorDescriptor) {
