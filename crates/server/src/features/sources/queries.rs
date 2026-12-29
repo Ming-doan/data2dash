@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use data2dash_protocol::sources::{DiscoveredTable, SourceWarning};
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -281,6 +281,44 @@ pub async fn delete_source_and_enqueue_secret(
 
     tx.commit().await?;
     Ok(Some(row))
+}
+
+/// A password that a runner holds, or may still hold.
+pub struct HeldSecret {
+    pub runner_id: Uuid,
+    pub source_id: Uuid,
+}
+
+/// Stops new sources on the runners of the account until the transaction ends.
+pub async fn lock_runners(tx: &mut PgConnection, account_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query!(
+        "SELECT id FROM runners WHERE account_id = $1 FOR UPDATE",
+        account_id
+    )
+    .fetch_all(tx)
+    .await?;
+    Ok(())
+}
+
+/// The passwords on the runners of the account: of its sources, and those queued for deletion.
+pub async fn held_secrets(
+    db: impl PgExecutor<'_>,
+    account_id: Uuid,
+) -> Result<Vec<HeldSecret>, sqlx::Error> {
+    sqlx::query_as!(
+        HeldSecret,
+        r#"SELECT held.runner_id AS "runner_id!", held.source_id AS "source_id!"
+           FROM (
+               SELECT runner_id, id AS source_id FROM sources
+               UNION
+               SELECT runner_id, source_id FROM pending_secret_deletions
+           ) AS held
+           JOIN runners ON runners.id = held.runner_id
+           WHERE runners.account_id = $1"#,
+        account_id
+    )
+    .fetch_all(db)
+    .await
 }
 
 pub async fn list_pending_deletions(

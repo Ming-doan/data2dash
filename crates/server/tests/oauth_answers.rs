@@ -39,7 +39,7 @@ async fn an_answer_up_to_the_limit_is_read(db: PgPool) {
 
         let page = page_with(&db, provider, endpoint, fault).await;
 
-        assert_eq!(page, "/", "{provider} {endpoint}");
+        assert_eq!(page, "/app", "{provider} {endpoint}");
     }
 }
 

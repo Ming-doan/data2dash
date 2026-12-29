@@ -1288,3 +1288,148 @@ async fn a_new_start_of_the_server_ends_old_discoveries(db: PgPool) {
     let failed = wait_discovery(&setup.user, setup.project_id, source_id, "failed").await;
     assert_eq!(failed["discovery_error_code"], "discovery_interrupted");
 }
+
+/// Deletes the account of `user`, which needs no password.
+async fn delete_account(user: &UserClient) -> StatusCode {
+    let (_, account) = user.req(Method::GET, "/api/v1/auth/me", None).await;
+    let body = json!({ "confirm_email": account["email"] });
+    let (status, _) = user
+        .req(Method::DELETE, "/api/v1/auth/account", Some(body))
+        .await;
+    status
+}
+
+/// Whether the preview says that a password stays on a runner.
+async fn warns_of_offline_secrets(user: &UserClient) -> bool {
+    let (status, body) = user.req(Method::GET, "/api/v1/auth/account", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["offline_secrets"].as_bool().unwrap()
+}
+
+/// Creates a source and waits until its password is on the runner.
+async fn stored_source(setup: &Setup) -> Uuid {
+    let (status, body) = setup.create().await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    wait_discovery(&setup.user, setup.project_id, id, "succeeded").await;
+    id
+}
+
+/// Stores passwords as a real runner does, and finds no tables.
+fn storing(secrets: Arc<SourceSecrets>) -> Handlers {
+    quiet().on(move |put: PutSourceSecret, _| {
+        store(&secrets, &put);
+        async { Ok::<_, Failure>(PutSourceSecretAnswer {}) }
+    })
+}
+
+/// Also deletes them.
+fn keeping(secrets: Arc<SourceSecrets>) -> Handlers {
+    let deleting = secrets.clone();
+    storing(secrets).on(move |delete: DeleteSourceSecret, _| {
+        let deleted = deleting.delete(delete.source_id).unwrap();
+        async move { Ok::<_, Failure>(DeleteSourceSecretAnswer { deleted }) }
+    })
+}
+
+#[sqlx::test]
+async fn deleting_an_account_deletes_the_passwords_on_its_online_runner(db: PgPool) {
+    let setup = Setup::new(&db, |context| keeping(context.source_secrets)).await;
+    let kept = stored_source(&setup).await;
+    // A source that is gone already, whose password still waits to be deleted.
+    let (status, body) = setup
+        .user
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{}/sources", setup.project_id),
+            Some(json!({
+                "name": "Queued",
+                "kind": "memory",
+                "config": {},
+                "sealed_secret": seal_secret(&setup.runner.keys, setup.project_id, &json!({}), "pw"),
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let queued: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query(
+        "INSERT INTO pending_secret_deletions (id, runner_id, source_id) VALUES ($1, $2, $3)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(setup.runner_id)
+    .bind(queued)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM sources WHERE id = $1")
+        .bind(queued)
+        .execute(&db)
+        .await
+        .unwrap();
+    let secrets = setup.runner.secrets.clone();
+    assert!(secrets.get("source", &kept.to_string()).unwrap().is_some());
+    assert!(
+        secrets
+            .get("source", &queued.to_string())
+            .unwrap()
+            .is_some()
+    );
+    assert!(!warns_of_offline_secrets(&setup.user).await);
+
+    assert_eq!(delete_account(&setup.user).await, StatusCode::NO_CONTENT);
+
+    // Done before the answer.
+    assert!(secrets.list_ids("source").unwrap().is_empty());
+}
+
+#[sqlx::test]
+async fn deleting_an_account_says_that_an_offline_runner_keeps_its_passwords(db: PgPool) {
+    let setup = Setup::new(&db, |context| keeping(context.source_secrets)).await;
+    let id = stored_source(&setup).await;
+    let Setup {
+        server,
+        folder: _folder,
+        runner,
+        runner_id,
+        user,
+        ..
+    } = setup;
+    let secrets = runner.secrets.clone();
+    drop(runner);
+    let gone = async {
+        while server.state.runners.get(runner_id).is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(PATIENCE, gone).await.expect("the runner is gone");
+
+    assert!(warns_of_offline_secrets(&user).await);
+    assert_eq!(delete_account(&user).await, StatusCode::NO_CONTENT);
+    assert_eq!(count(&db, "users").await, 0);
+    assert!(secrets.get("source", &id.to_string()).unwrap().is_some());
+}
+
+#[sqlx::test]
+async fn a_runner_that_does_not_answer_does_not_hold_up_the_deletion(db: PgPool) {
+    let asked = Arc::new(Notify::new());
+    let at_runner = asked.clone();
+    let setup = Setup::new(&db, |context| {
+        storing(context.source_secrets).on(move |_: DeleteSourceSecret, _| {
+            at_runner.notify_one();
+            std::future::pending::<Result<DeleteSourceSecretAnswer, Failure>>()
+        })
+    })
+    .await;
+    stored_source(&setup).await;
+
+    let status = timeout(PATIENCE, delete_account(&setup.user))
+        .await
+        .expect("the deletion does not wait for the runner");
+
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    timeout(Duration::ZERO, asked.notified())
+        .await
+        .expect("the runner was asked");
+    assert_eq!(count(&db, "users").await, 0);
+    assert!(setup.server.state.runners.get(setup.runner_id).is_none());
+}

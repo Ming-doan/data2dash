@@ -38,6 +38,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/auth/account": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What to tell the user before the account is deleted. */
+        get: operations["deletion_preview"];
+        put?: never;
+        post?: never;
+        /** Permanently deletes the logged-in account and all of its data. */
+        delete: operations["delete_account"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/forgot-password": {
         parameters: {
             query?: never;
@@ -154,7 +172,8 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /** Updates the logged-in user's display name, language, or theme. */
+        patch: operations["update_me"];
         trace?: never;
     };
     "/api/v1/auth/oauth/{provider}/start": {
@@ -698,9 +717,12 @@ export interface components {
             version: string;
         };
         Account: {
+            display_name: string | null;
             email: string;
             /** Format: uuid */
             id: string;
+            language: components["schemas"]["LanguagePreference"] | null;
+            theme: components["schemas"]["ThemePreference"] | null;
         };
         /** @description Where the browser has to go next. */
         Authorize: {
@@ -864,9 +886,23 @@ export interface components {
          * @enum {string}
          */
         DateOrder: "dmy" | "mdy";
+        DeleteAccount: {
+            /** @description Must match the account's email address. */
+            confirm_email: string;
+            /**
+             * @description Required when the account has a password. One without has to have logged in within the
+             *     last 10 minutes.
+             */
+            password?: string | null;
+        };
         DeleteProject: {
             /** @description Must match the project's current name. */
             confirm_name: string;
+        };
+        /** @description What deleting the account cannot remove. */
+        DeletionPreview: {
+            /** @description A runner that is not connected holds passwords of sources. */
+            offline_secrets: boolean;
         };
         DiscoveryAccepted: {
             /** Format: uuid */
@@ -957,8 +993,10 @@ export interface components {
             created_at: string;
             provider: components["schemas"]["Provider"];
         };
+        /** @enum {string} */
+        LanguagePreference: "en" | "vi";
         LinkRequest: {
-            /** @description The path of the web app to open afterwards, also after a failure. Default `/`. */
+            /** @description The path of the web app to open afterwards, also after a failure. Default `/app`. */
             next?: string | null;
             /** @description Needed when the account has a password. */
             password?: string | null;
@@ -1137,7 +1175,7 @@ export interface components {
         /** @enum {string} */
         SqlDialectDto: "postgresql" | "mysql" | "sqlite" | "duckdb";
         StartLogin: {
-            /** @description The path of the web app to open after the login. Default `/`. */
+            /** @description The path of the web app to open after the login. Default `/app`. */
             next?: string | null;
         };
         /** @description One table as the user wants it. */
@@ -1186,6 +1224,8 @@ export interface components {
         };
         /** @enum {string} */
         TextEncoding: "utf8" | "utf16_le" | "utf16_be" | "windows1258";
+        /** @enum {string} */
+        ThemePreference: "system" | "light" | "dark";
         /** @description The token from a link in an email, and the new password. */
         TokenAndPassword: {
             password: string;
@@ -1194,6 +1234,14 @@ export interface components {
         UnlinkRequest: {
             /** @description Needed when the account has a password. */
             password?: string | null;
+        };
+        UpdateAccount: {
+            /** @description 1 to 80 characters after trimming. Send `null` or an empty string to clear. */
+            display_name?: string | null;
+            language?: components["schemas"]["LanguagePreference"] | null;
+            /** @description Save `language` and `theme` only where the account has no choice yet. */
+            only_if_unset?: boolean;
+            theme?: components["schemas"]["ThemePreference"] | null;
         };
         UpdateDescription: {
             /** @description Up to 2,000 characters after trimming. Send `null` or empty string to clear. */
@@ -1267,6 +1315,62 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["About"];
+                };
+            };
+        };
+    };
+    deletion_preview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeletionPreview"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    delete_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeleteAccount"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
                 };
             };
         };
@@ -1455,6 +1559,37 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Account"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    update_me: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateAccount"];
+            };
+        };
         responses: {
             200: {
                 headers: {

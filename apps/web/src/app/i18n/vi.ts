@@ -5,9 +5,24 @@ export const shellVi: MatchDictionary<typeof shellEn> = {
   shell: {
     brand: 'Data2Dash',
     back: 'Quay lại',
+    preferenceNotSaved: 'Chưa lưu vào tài khoản. Lựa chọn đã lưu sẽ trở lại khi tải lại trang.',
     nav: {
       label: 'Điều hướng chính',
       home: 'Trang chủ',
+    },
+    sidebar: {
+      label: 'Điều hướng không gian làm việc',
+      navLabel: 'Điều hướng thanh bên',
+      collapse: 'Thu gọn thanh bên',
+      expand: 'Mở rộng thanh bên',
+      projectSwitcher: 'Chuyển dự án',
+      allProjects: 'Tất cả dự án',
+      dashboards: 'Bảng điều khiển',
+      sources: 'Nguồn dữ liệu',
+      sourcesDisabled: 'Chọn dự án để xem nguồn dữ liệu',
+      accountMenu: 'Menu tài khoản',
+      settings: 'Cài đặt',
+      logout: 'Đăng xuất',
     },
     theme: {
       label: 'Giao diện',
@@ -81,6 +96,8 @@ export const shellVi: MatchDictionary<typeof shellEn> = {
     project_name_mismatch: 'Tên vừa nhập không khớp với tên dự án.',
     runner_not_found: 'Không tìm thấy runner này.',
     too_many_projects: 'Bạn đã đạt giới hạn dự án. Hãy xóa bớt một dự án trước.',
+    display_name_invalid: 'Hãy nhập tên hiển thị có từ 1 đến 80 ký tự.',
+    account_email_mismatch: 'Địa chỉ email vừa nhập không khớp với tài khoản của bạn.',
     project_no_runner: 'Hãy gắn một runner vào dự án này trước khi thêm nguồn dữ liệu.',
     source_name_invalid: 'Hãy nhập tên nguồn dữ liệu có từ 1 đến 80 ký tự.',
     source_name_taken: 'Một nguồn dữ liệu khác trong dự án này đã dùng tên đó.',

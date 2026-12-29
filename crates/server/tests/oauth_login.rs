@@ -47,7 +47,7 @@ async fn registers_on(db: PgPool, public_url: &str, session_cookie: &str, flow_c
         assert_eq!(callback.as_str().split('?').next().unwrap(), expected);
 
         let arrival = oauth::arrive(&api, &callback, &[&trip.cookie]).await;
-        assert_eq!(arrival.location.as_str(), format!("{public_url}/"));
+        assert_eq!(arrival.location.as_str(), format!("{public_url}/app"));
         assert!(arrival.session().starts_with(session_cookie));
         let me = api.get("/api/v1/auth/me", arrival.session()).await;
         assert_eq!(support::json(me).await["email"], email);
@@ -170,7 +170,7 @@ async fn an_account_with_a_password_is_linked_only_after_its_owner_logs_in(db: P
         );
         let body = json!({ "password": PASSWORD });
         let added = link(&api, &fake, provider, &person, &session, body).await;
-        assert_eq!(added.page(), "/");
+        assert_eq!(added.page(), "/app");
 
         let after = login(&api, &fake, provider, &person).await;
         let account = account_id(&api, &session).await;
@@ -192,7 +192,7 @@ async fn an_account_without_a_password_links_after_a_login_at_its_provider(db: P
     let session = login(&api, &fake, "google", &at_google).await;
     let session = session.session();
     let added = link(&api, &fake, "github", &at_github, session, json!({})).await;
-    assert_eq!(added.page(), "/");
+    assert_eq!(added.page(), "/app");
 
     let after = login(&api, &fake, "github", &at_github).await;
     let account = account_id(&api, session).await;
@@ -226,7 +226,7 @@ async fn a_provider_confirms_an_address_that_a_stranger_registered(db: PgPool) {
 
     let arrival = login(&api, &fake, "google", &Person::new(&email)).await;
 
-    assert_eq!(arrival.page(), "/");
+    assert_eq!(arrival.page(), "/app");
     assert_eq!(password_and_confirmation(&db, &email).await, (None, true));
     assert_eq!(count(&db, "users").await, 1);
     // The link that was sent before is of no use any more.

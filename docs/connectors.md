@@ -53,7 +53,7 @@ Code in the runner reads passwords only with `SourceSecrets::load`, which makes 
 
 ## Deleting a password
 
-When a source is deleted, the server queues the deletion of its password in the same transaction. The queue is worked off at once, or when the runner connects again.
+When a source is deleted, the server queues the deletion of its password in the same transaction. The queue is worked off at once, or when the runner connects again. Deleting an account removes the queue, so [only connected runners are asked](pairing.md#passwords-after-you-delete-your-account).
 
 When the answer to a new password is missing, it is not known whether the runner has stored it. The server then deletes the new source in the same way. The runner remembers the IDs of deleted sources and refuses a password that arrives late.
 

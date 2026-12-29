@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use super::{
     queries::{self, NewSession},
+    settings::{LanguagePreference, ThemePreference},
     token,
 };
 use crate::{config::Config, error::ApiError, state::AppState};
@@ -38,6 +39,9 @@ const USER_AGENT_CHARACTERS: usize = 200;
 pub struct CurrentUser {
     pub id: Uuid,
     pub email: String,
+    pub display_name: Option<String>,
+    pub language: Option<LanguagePreference>,
+    pub theme: Option<ThemePreference>,
     pub session_id: Uuid,
 }
 
@@ -66,6 +70,12 @@ impl FromRequestParts<AppState> for CurrentUser {
         let user = Self {
             id: session.user_id,
             email: session.email,
+            display_name: session.display_name,
+            language: session
+                .language
+                .as_deref()
+                .and_then(LanguagePreference::from_db),
+            theme: session.theme.as_deref().and_then(ThemePreference::from_db),
             session_id: session.id,
         };
         parts.extensions.insert(user.clone());

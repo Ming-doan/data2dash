@@ -39,15 +39,18 @@ export const projectsEn = {
     },
     detail: {
       back: 'All projects',
+      settings: 'Settings',
       loading: 'Loading project...',
       loadError: 'Could not load project: {{ reason }}',
       sourcesTitle: 'Sources and dashboards',
       sourcesBody: 'Connectors, queries, and dashboards will appear here.',
     },
-    settingsStub: {
-      title: 'Settings',
-      description: 'Account, runner, and project settings will appear here.',
-      back: 'Back to projects',
+    sources: {
+      title: 'Sources',
+      subtitle: 'Manage data connections for {{ name }}.',
+      emptyTitle: 'No sources yet',
+      emptyDescription: 'Database and file connectors will be added in Milestone 2.',
+      projectSettings: 'Project settings',
     },
   },
 } as const

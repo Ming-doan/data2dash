@@ -47,7 +47,7 @@ Restart the server. `GET /api/v1/auth/providers` lists the providers that are on
 
 ## Changes of login methods
 
-Adding and removing a provider needs more than an open session:
+Adding and removing a provider, and deleting the account, need more than an open session:
 
 - With a password: the person types it.
 - Without one: the person logged in during the last 10 minutes.
