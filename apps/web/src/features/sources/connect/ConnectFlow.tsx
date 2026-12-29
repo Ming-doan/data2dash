@@ -165,7 +165,7 @@ export function ConnectFlow(props: {
         const ready = prepared
         if (!ready) return
         void attempt(async () => {
-          await saved.save(name().trim(), ready)
+          if (await saved.save(name().trim(), ready)) setExcluded(new Set<string>())
           setStep(TABLES)
         })
       }

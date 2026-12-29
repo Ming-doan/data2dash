@@ -391,6 +391,62 @@ describe('the tables', () => {
   })
 })
 
+describe('the chosen tables after a step back', () => {
+  const schema = { id: 'schema-0', database_name: 'shop', schema_name: 'public' }
+  const tables = ['orders', 'users'].map((name) => ({
+    id: `table-${name}`,
+    schema_id: schema.id,
+    name,
+    kind: 'table',
+  }))
+  const count = () => find('table-count')?.textContent ?? ''
+
+  async function clearOne() {
+    server.answers[`GET sources/${SOURCE_ID}/selection`] = () => json({ schemas: [schema], tables })
+    await fillPostgres()
+    await next()
+    await until(() => find('test-ok'))
+    await next()
+    await until(() => find('table-chooser'))
+    type(byLabel('Search schemas and tables'), 'users')
+    await click(() => button('Clear all shown'))
+    expect(count()).toContain('1 of 2')
+  }
+
+  async function forward(steps: number) {
+    for (let step = 0; step < steps; step++) {
+      await next()
+      await until(() => find(step === steps - 1 ? 'table-chooser' : 'test-ok'))
+    }
+  }
+
+  it('are all chosen again when other settings are saved', async () => {
+    await clearOne()
+    await back()
+    await back()
+    type(input('host'), 'other.example.com')
+    type(input('password'), PASSWORD)
+
+    await forward(2)
+
+    await until(() => count().includes('2 of 2'))
+  })
+
+  it('stay as they were when nothing changed', async () => {
+    await clearOne()
+    await back()
+    await forward(1)
+    expect(count()).toContain('1 of 2')
+
+    // The password has to be typed again, which changes nothing about the database.
+    await back()
+    await back()
+    type(input('password'), PASSWORD)
+    await forward(2)
+    await until(() => count().includes('1 of 2'))
+  })
+})
+
 describe('the sources page', () => {
   const path = `/projects/${PROJECT_ID}/sources`
 
