@@ -12,7 +12,7 @@ use data2dash_runner::{
     },
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
-    connectors::{ConnectorRegistry, source_secrets::SourceSecrets},
+    connectors::{ConnectorRegistry, postgres::PostgresConnector, source_secrets::SourceSecrets},
     credentials::StoredCredentials,
     features::{self, FeatureContext},
     health::{HealthServer, HealthState, check_health},
@@ -128,7 +128,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .map_or(UserSwitch::CurrentUser, UserSwitch::Helper);
     let agents = Arc::new(open_agents(&layout, switch)?);
     let projects = Arc::new(ProjectRegistry::open(&layout, helper)?);
-    let connectors = Arc::new(ConnectorRegistry::new());
+    let mut registry = ConnectorRegistry::new();
+    registry.register(Arc::new(PostgresConnector::new()));
+    let connectors = Arc::new(registry);
 
     let (status_tx, status_rx) = watch::channel(Status::Connecting);
     let _health_server = health_socket

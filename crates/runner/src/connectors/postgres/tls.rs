@@ -1,0 +1,573 @@
+//! TLS verification, local-host enforcement, connection setup, and safe error mapping.
+//!
+//! # Local-host rule
+//!
+//! A host is considered local **only** if:
+//! 1. Syntactically, after trimming whitespace, stripping optional `[...]` IPv6 brackets, and
+//!    stripping a trailing `.`, it is either an IP literal where [`IpAddr::is_loopback`] is true
+//!    (`127.0.0.0/8` or `::1`), or the exact case-insensitive domain `"localhost"`.
+//! 2. At connection time, every IP address returned by DNS/host lookup for that host is also a
+//!    loopback address (`127.0.0.0/8` or `::1`), and the TCP connection is pinned directly to the
+//!    verified loopback IP address via `hostaddr`.
+//!
+//! Any host that does not satisfy both rules is non-local, must use TLS (`SslMode::Require`), and
+//! verifies both the certificate chain and server hostname with `rustls`.
+
+use std::{io, net::IpAddr, sync::Arc, time::Duration};
+
+use data2dash_protocol::sources::{ConnectorErrorCode, ErrorPosition};
+use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs};
+use rustls_pki_types::{CertificateDer, pem::PemObject};
+use tokio::task::JoinHandle;
+use tokio_postgres::{CancelToken, Client, Config, NoTls, Transaction, config::SslMode};
+use tokio_postgres_rustls::MakeRustlsConnect;
+use tokio_util::sync::CancellationToken;
+
+use super::{PostgresConfig, TlsMode};
+use crate::connectors::ConnectorError;
+
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Returns `true` only for explicit loopback IP literals (`127.0.0.0/8`, `::1`) or `"localhost"`.
+#[must_use]
+pub fn is_syntactically_local_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    let normalized = unbracketed.strip_suffix('.').unwrap_or(unbracketed);
+    normalized.eq_ignore_ascii_case("localhost")
+}
+
+/// Parses one or more PEM X.509 certificates into a `RootCertStore`.
+pub fn parse_ca_certs(pem: &str) -> Result<RootCertStore, ConnectorError> {
+    let mut store = RootCertStore::empty();
+    let mut count = 0usize;
+    for item in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+        let cert = item.map_err(|_| {
+            ConnectorError::invalid_config("ca_cert is not a valid PEM certificate")
+        })?;
+        store.add(cert).map_err(|_| {
+            ConnectorError::invalid_config("ca_cert contains an unusable X.509 certificate")
+        })?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(ConnectorError::invalid_config(
+            "ca_cert does not contain any PEM certificates",
+        ));
+    }
+    Ok(store)
+}
+
+fn build_client_config(ca_cert: Option<&str>) -> Result<ClientConfig, ConnectorError> {
+    let roots = match ca_cert {
+        Some(pem) => parse_ca_certs(pem)?,
+        None => {
+            let mut roots = RootCertStore::empty();
+            let native = rustls_native_certs::load_native_certs();
+            roots.add_parsable_certificates(native.certs);
+            if roots.is_empty() {
+                return Err(ConnectorError::new(
+                    ConnectorErrorCode::TlsError,
+                    "no trusted system CA certificates available",
+                ));
+            }
+            roots
+        }
+    };
+
+    Ok(
+        ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("aws-lc supports default TLS versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
+/// Resolves `host:port`, rejecting non-loopback results when `require_loopback` is true.
+pub async fn resolve_host(
+    host: &str,
+    port: u16,
+    require_loopback: bool,
+) -> Result<Vec<IpAddr>, ConnectorError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if require_loopback && !ip.is_loopback() {
+            return Err(ConnectorError::new(
+                ConnectorErrorCode::TlsError,
+                "TLS is required for non-local hosts",
+            ));
+        }
+        return Ok(vec![ip]);
+    }
+
+    let addrs = tokio::net::lookup_host((host, port)).await.map_err(|_| {
+        ConnectorError::new(
+            ConnectorErrorCode::DnsFailed,
+            "DNS resolution failed for database host",
+        )
+    })?;
+
+    let mut ips = Vec::new();
+    for addr in addrs {
+        let ip = addr.ip();
+        if require_loopback && !ip.is_loopback() {
+            return Err(ConnectorError::new(
+                ConnectorErrorCode::TlsError,
+                "host resolves to a non-local address and cannot disable TLS",
+            ));
+        }
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+
+    if ips.is_empty() {
+        return Err(ConnectorError::new(
+            ConnectorErrorCode::DnsFailed,
+            "DNS resolution returned no addresses for database host",
+        ));
+    }
+
+    Ok(ips)
+}
+
+#[derive(Clone)]
+pub struct PgCancelHandle {
+    token: CancelToken,
+    tls: Option<MakeRustlsConnect>,
+}
+
+impl PgCancelHandle {
+    pub async fn cancel(self) {
+        let fut = async {
+            match self.tls {
+                Some(tls) => {
+                    let _ = self.token.cancel_query(tls).await;
+                }
+                None => {
+                    let _ = self.token.cancel_query(NoTls).await;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(CANCEL_TIMEOUT, fut).await;
+    }
+}
+
+pub struct PostgresConnection {
+    pub client: Client,
+    pub cancel_handle: PgCancelHandle,
+    conn_task: JoinHandle<()>,
+}
+
+impl Drop for PostgresConnection {
+    fn drop(&mut self) {
+        self.conn_task.abort();
+    }
+}
+
+pub async fn connect(
+    cfg: &PostgresConfig,
+    password: &str,
+    cancel: &CancellationToken,
+    timeout: Duration,
+) -> Result<PostgresConnection, ConnectorError> {
+    if cancel.is_cancelled() {
+        return Err(ConnectorError::cancelled());
+    }
+
+    let require_loopback = cfg.tls_mode == TlsMode::Disable;
+    if require_loopback && !is_syntactically_local_host(&cfg.host) {
+        return Err(ConnectorError::new(
+            ConnectorErrorCode::TlsError,
+            "TLS is required for non-local hosts",
+        ));
+    }
+
+    let effective_timeout = timeout.max(Duration::from_millis(1));
+    let deadline = tokio::time::Instant::now() + effective_timeout;
+
+    let resolved_ips = tokio::select! {
+        res = resolve_host(&cfg.host, cfg.port, require_loopback) => res?,
+        () = cancel.cancelled() => return Err(ConnectorError::cancelled()),
+        () = tokio::time::sleep_until(deadline) => {
+            return Err(ConnectorError::new(
+                ConnectorErrorCode::NetworkUnreachable,
+                "timed out resolving PostgreSQL host",
+            ));
+        }
+    };
+
+    let mut pg_cfg = Config::new();
+    pg_cfg
+        .user(&cfg.username)
+        .password(password)
+        .dbname(&cfg.database)
+        .host(&cfg.host)
+        .port(cfg.port)
+        .application_name("data2dash")
+        .connect_timeout(effective_timeout);
+
+    // Pin connection directly to verified resolved IP(s) so there is no second DNS lookup.
+    if resolved_ips.len() == 1 {
+        pg_cfg.hostaddr(resolved_ips[0]);
+    } else {
+        let mut multi_cfg = Config::new();
+        multi_cfg
+            .user(&cfg.username)
+            .password(password)
+            .dbname(&cfg.database)
+            .application_name("data2dash")
+            .connect_timeout(effective_timeout);
+        for ip in resolved_ips {
+            multi_cfg.host(&cfg.host);
+            multi_cfg.hostaddr(ip);
+            multi_cfg.port(cfg.port);
+        }
+        pg_cfg = multi_cfg;
+    }
+
+    match cfg.tls_mode {
+        TlsMode::Require => {
+            pg_cfg.ssl_mode(SslMode::Require);
+            let tls_cfg = build_client_config(cfg.ca_cert.as_deref())?;
+            let tls = MakeRustlsConnect::new(tls_cfg);
+            let connect_fut = pg_cfg.connect(tls.clone());
+            let (client, connection) = tokio::select! {
+                res = connect_fut => res.map_err(|err| map_connect_error(&err))?,
+                () = cancel.cancelled() => return Err(ConnectorError::cancelled()),
+                () = tokio::time::sleep_until(deadline) => {
+                    return Err(ConnectorError::new(
+                        ConnectorErrorCode::NetworkUnreachable,
+                        "timed out connecting to PostgreSQL server",
+                    ));
+                }
+            };
+            let cancel_handle = PgCancelHandle {
+                token: client.cancel_token(),
+                tls: Some(tls),
+            };
+            let conn_task = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            Ok(PostgresConnection {
+                client,
+                cancel_handle,
+                conn_task,
+            })
+        }
+        TlsMode::Disable => {
+            pg_cfg.ssl_mode(SslMode::Disable);
+            let connect_fut = pg_cfg.connect(NoTls);
+            let (client, connection) = tokio::select! {
+                res = connect_fut => res.map_err(|err| map_connect_error(&err))?,
+                () = cancel.cancelled() => return Err(ConnectorError::cancelled()),
+                () = tokio::time::sleep_until(deadline) => {
+                    return Err(ConnectorError::new(
+                        ConnectorErrorCode::NetworkUnreachable,
+                        "timed out connecting to PostgreSQL server",
+                    ));
+                }
+            };
+            let cancel_handle = PgCancelHandle {
+                token: client.cancel_token(),
+                tls: None,
+            };
+            let conn_task = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            Ok(PostgresConnection {
+                client,
+                cancel_handle,
+                conn_task,
+            })
+        }
+    }
+}
+
+/// Starts a read-only transaction and enforces `statement_timeout` and
+/// `standard_conforming_strings = on` for parity with `sqlguard`.
+pub async fn begin_read_only_tx<'a>(
+    client: &'a mut Client,
+    timeout: Duration,
+) -> Result<Transaction<'a>, ConnectorError> {
+    let tx = client
+        .build_transaction()
+        .read_only(true)
+        .start()
+        .await
+        .map_err(|err| map_driver_error(&err))?;
+
+    let timeout_ms = timeout.as_millis().clamp(1, 300_000);
+    let setup_sql = format!(
+        "SET LOCAL statement_timeout = {timeout_ms}; SET LOCAL standard_conforming_strings = on;"
+    );
+    tx.batch_execute(&setup_sql)
+        .await
+        .map_err(|err| map_driver_error(&err))?;
+
+    let enc_row = tx
+        .query_one("SHOW client_encoding", &[])
+        .await
+        .map_err(|err| map_driver_error(&err))?;
+    let encoding: &str = enc_row.get(0);
+    if !encoding.eq_ignore_ascii_case("UTF8") && !encoding.eq_ignore_ascii_case("UNICODE") {
+        return Err(ConnectorError::new(
+            ConnectorErrorCode::Unsupported,
+            "PostgreSQL connection must use UTF8 client encoding",
+        ));
+    }
+
+    Ok(tx)
+}
+
+/// Maps connection-phase errors so socket/handshake timeouts report `NetworkUnreachable` rather
+/// than `QueryTimeout`, and never exposes credentials or addresses.
+pub fn map_connect_error(err: &tokio_postgres::Error) -> ConnectorError {
+    if let Some(db_err) = err.as_db_error() {
+        return match db_err.code().code() {
+            "28P01" | "28000" => {
+                ConnectorError::authentication_failed("authentication failed for PostgreSQL source")
+            }
+            "3D000" => ConnectorError::new(
+                ConnectorErrorCode::DatabaseNotFound,
+                "PostgreSQL database does not exist",
+            ),
+            "42501" => ConnectorError::new(
+                ConnectorErrorCode::PermissionDenied,
+                "permission denied by PostgreSQL",
+            ),
+            "53300" => ConnectorError::new(
+                ConnectorErrorCode::NetworkUnreachable,
+                "PostgreSQL server rejected connection due to connection limit",
+            ),
+            _ => ConnectorError::new(
+                ConnectorErrorCode::NetworkUnreachable,
+                "could not open PostgreSQL session",
+            ),
+        };
+    }
+
+    if has_tls_source(err) || err.to_string() == "error performing TLS handshake" {
+        return ConnectorError::new(
+            ConnectorErrorCode::TlsError,
+            "TLS handshake or certificate verification failed",
+        );
+    }
+
+    if err.to_string() == "authentication error" {
+        return ConnectorError::authentication_failed(
+            "authentication failed for PostgreSQL source",
+        );
+    }
+
+    ConnectorError::new(
+        ConnectorErrorCode::NetworkUnreachable,
+        "could not connect to PostgreSQL server",
+    )
+}
+
+/// Maps any `tokio_postgres::Error` during a session/query to a safe [`ConnectorError`].
+pub fn map_driver_error(err: &tokio_postgres::Error) -> ConnectorError {
+    map_error(err, None, false)
+}
+
+/// Maps an error of the prepare step and keeps the server's own text for class `42`. PostgreSQL
+/// only analyses the statement there and reads no rows, so that text cannot contain a row value.
+pub fn map_prepare_error(err: &tokio_postgres::Error, sql: &str) -> ConnectorError {
+    map_error(err, Some(sql), true)
+}
+
+/// Maps an error raised while a statement runs. The server's text is never passed on, because it
+/// can quote row values, even for class `42` (`email::regclass`).
+pub fn map_execute_error(err: &tokio_postgres::Error, sql: &str) -> ConnectorError {
+    map_error(err, Some(sql), false)
+}
+
+fn map_error(
+    err: &tokio_postgres::Error,
+    sql: Option<&str>,
+    keep_server_text: bool,
+) -> ConnectorError {
+    if let Some(db_err) = err.as_db_error() {
+        let state = db_err.code().code();
+        let position = sql.and_then(|text| {
+            let pos = match db_err.position() {
+                Some(tokio_postgres::error::ErrorPosition::Original(char_pos)) => *char_pos,
+                _ => return None,
+            };
+            char_offset_to_position(text, pos)
+        });
+
+        let query_msg = keep_server_text.then(|| sanitize_db_message(db_err.message()));
+        let mut mapped = match state {
+            "28P01" | "28000" => {
+                ConnectorError::authentication_failed("authentication failed for PostgreSQL source")
+            }
+            "3D000" => ConnectorError::new(
+                ConnectorErrorCode::DatabaseNotFound,
+                "PostgreSQL database does not exist",
+            ),
+            "42P01" | "3F000" => ConnectorError::new(
+                ConnectorErrorCode::TableNotFound,
+                query_msg.unwrap_or_else(|| "requested schema or table does not exist".to_owned()),
+            ),
+            "42501" => ConnectorError::new(
+                ConnectorErrorCode::PermissionDenied,
+                "permission denied by PostgreSQL",
+            ),
+            "25006" => ConnectorError::read_only_violation(
+                "PostgreSQL refused write inside read-only transaction",
+            ),
+            "57014" => {
+                if db_err.message().contains("statement timeout") {
+                    ConnectorError::new(
+                        ConnectorErrorCode::QueryTimeout,
+                        "PostgreSQL query exceeded statement timeout",
+                    )
+                } else {
+                    ConnectorError::cancelled()
+                }
+            }
+            "53300" => ConnectorError::new(
+                ConnectorErrorCode::NetworkUnreachable,
+                "PostgreSQL server rejected connection due to connection limit",
+            ),
+            s if s.starts_with("22") => {
+                ConnectorError::new(ConnectorErrorCode::SyntaxError, data_error_text(s))
+            }
+            s if s.starts_with("42") => ConnectorError::new(
+                ConnectorErrorCode::SyntaxError,
+                query_msg.unwrap_or_else(|| "SQL error reported by PostgreSQL".to_owned()),
+            ),
+            s if s.starts_with("08") => ConnectorError::new(
+                ConnectorErrorCode::NetworkUnreachable,
+                "PostgreSQL connection error",
+            ),
+            _ => ConnectorError::new(ConnectorErrorCode::Internal, "PostgreSQL query failed"),
+        };
+
+        if let Some(pos) = position {
+            mapped = mapped.with_position(pos);
+        }
+        return mapped;
+    }
+
+    if has_tls_source(err) || err.to_string() == "error performing TLS handshake" {
+        return ConnectorError::new(
+            ConnectorErrorCode::TlsError,
+            "TLS handshake or certificate verification failed",
+        );
+    }
+
+    let summary = err.to_string();
+    if summary == "authentication error" {
+        return ConnectorError::authentication_failed(
+            "authentication failed for PostgreSQL source",
+        );
+    }
+    if summary == "timeout waiting for server" || is_timeout_io(err) {
+        return ConnectorError::new(
+            ConnectorErrorCode::QueryTimeout,
+            "timed out communicating with PostgreSQL server",
+        );
+    }
+    if err.is_closed()
+        || summary == "error connecting to server"
+        || summary == "error communicating with the server"
+    {
+        return ConnectorError::new(
+            ConnectorErrorCode::NetworkUnreachable,
+            "could not connect to PostgreSQL server",
+        );
+    }
+
+    ConnectorError::new(
+        ConnectorErrorCode::Internal,
+        "unexpected PostgreSQL driver error",
+    )
+}
+
+/// Fixed texts for class `22`, whose server messages often quote the offending value.
+fn data_error_text(state: &str) -> &'static str {
+    match state {
+        "22012" => "division by zero",
+        "22003" => "numeric value out of range",
+        "22008" => "date or time value out of range",
+        "22P02" | "22007" | "22018" => "invalid input value for the data type",
+        _ => "a value is not valid for this operation",
+    }
+}
+
+fn sanitize_db_message(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(300)
+        .collect();
+    if cleaned.trim().is_empty() {
+        "SQL error reported by PostgreSQL".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn has_tls_source(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = err.source();
+    while let Some(cause) = current {
+        if cause.is::<rustls::Error>() {
+            return true;
+        }
+        if let Some(io_err) = cause.downcast_ref::<io::Error>()
+            && io_err
+                .get_ref()
+                .is_some_and(|inner| inner.is::<rustls::Error>())
+        {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
+fn is_timeout_io(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = err.source();
+    while let Some(cause) = current {
+        if let Some(io_err) = cause.downcast_ref::<io::Error>()
+            && io_err.kind() == io::ErrorKind::TimedOut
+        {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
+/// Converts a PostgreSQL 1-based character offset into 1-based `(line, column)`.
+#[must_use]
+pub fn char_offset_to_position(sql: &str, char_offset_1based: u32) -> Option<ErrorPosition> {
+    if char_offset_1based == 0 {
+        return None;
+    }
+    let target = (char_offset_1based - 1) as usize;
+    let mut line: u32 = 1;
+    let mut col: u32 = 1;
+    for (idx, ch) in sql.chars().enumerate() {
+        if idx == target {
+            return Some(ErrorPosition { line, column: col });
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    Some(ErrorPosition { line, column: col })
+}

@@ -26,6 +26,7 @@ base64.workspace = true
 bytes.workspace = true
 chacha20poly1305.workspace = true
 data2dash-protocol = { path = "../protocol" }
+data2dash-sqlguard = { path = "../sqlguard" }
 fastrand.workspace = true
 ed25519-dalek.workspace = true
 futures-util.workspace = true
@@ -36,12 +37,15 @@ reqwest.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 time = { workspace = true, features = ["parsing"] }
 tokio = { workspace = true, features = ["io-util", "process"] }
+tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite = { workspace = true, default-features = false, features = ["handshake"] }
 tokio-util = { workspace = true, features = ["codec"] }
@@ -57,4 +61,5 @@ rustix.workspace = true
 
 [dev-dependencies]
 data2dash-runner = { path = ".", features = ["test-support"] }
+rcgen.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util"] }
