@@ -407,10 +407,11 @@ async fn the_tool_server_does_not_see_the_key() {
     assert!(!seen.contains(KEY), "{seen}");
 }
 
-/// Writes down what the program prints, while it runs as the adapter starts it.
+/// Writes down what the program prints, as the adapter starts it. It passes the text on only at
+/// the end, because the adapter can stop the program at any line.
 const RECORD: &str = r#"case $1 in
--p) "$real" "$@" | tee "$0.turn" ;;
-auth) "$real" "$@" | tee "$0.status" ;;
+-p) "$real" "$@" > "$0.turn"; cat "$0.turn" ;;
+auth) "$real" "$@" > "$0.status"; cat "$0.status" ;;
 *) exec "$real" "$@" ;;
 esac"#;
 
