@@ -1,7 +1,7 @@
 use std::{
     fs::{self, Permissions},
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
@@ -288,4 +288,84 @@ fn debug_formatting_never_contains_secret_env_values() {
     let dbg = format!("{spec:?}");
     assert!(dbg.contains("ANTHROPIC_API_KEY"));
     assert!(!dbg.contains("sk-ant-very-secret"));
+}
+
+fn shell(layout: &DataLayout, script: String) -> LaunchSpec {
+    let mut limits = ResourceLimits::sandbox_default();
+    limits.max_processes = 4096;
+    LaunchSpec {
+        role: Role::Agent,
+        program: PathBuf::from("/bin/sh"),
+        args: vec!["-c".into(), script],
+        cwd: layout.agent_tmp_dir(),
+        env: vec![],
+        limits,
+    }
+}
+
+/// A dead process can stay as a zombie until its new parent collects it.
+fn assert_gone(pid_file: &Path) {
+    let pid = fs::read_to_string(pid_file).unwrap();
+    let stat = PathBuf::from("/proc").join(pid.trim()).join("stat");
+    let started = Instant::now();
+    loop {
+        match fs::read_to_string(&stat) {
+            Ok(line) if !line.rsplit_once(") ").unwrap().1.starts_with('Z') => {
+                assert!(
+                    started.elapsed() < Duration::from_secs(1),
+                    "process {pid} lives"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => return,
+        }
+    }
+}
+
+#[tokio::test]
+async fn kills_a_child_that_ignores_term_after_the_leader_ended() {
+    let dir = TempDir::new();
+    let (layout, launcher) = test_launcher(&dir);
+    let pid_file = dir.0.join("agent/tmp/stubborn.pid");
+    let script = format!(
+        "trap 'exit 0' TERM; (trap '' TERM; exec sleep 30) >/dev/null 2>&1 & echo $! > {}; wait",
+        pid_file.display()
+    );
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        trigger.cancel();
+    });
+    let started = Instant::now();
+
+    let out = launcher
+        .run_output(shell(&layout, script), cancel)
+        .await
+        .unwrap();
+
+    assert!(out.cancelled);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_gone(&pid_file);
+}
+
+#[tokio::test]
+async fn cleans_the_group_after_a_normal_end() {
+    let dir = TempDir::new();
+    let (layout, launcher) = test_launcher(&dir);
+    let pid_file = dir.0.join("agent/tmp/left.pid");
+    let script = format!(
+        "sleep 30 >/dev/null 2>&1 & echo $! > {}",
+        pid_file.display()
+    );
+    let started = Instant::now();
+
+    let out = launcher
+        .run_output(shell(&layout, script), CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert!(out.status.unwrap().success());
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_gone(&pid_file);
 }

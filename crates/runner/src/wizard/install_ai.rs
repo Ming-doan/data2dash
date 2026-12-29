@@ -27,8 +27,9 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(20);
 /// The longest pause in a download. There is no limit for all of it, because lines can be slow.
 const READ_LIMIT: Duration = Duration::from_secs(60);
 const WRITE_LIMIT: Duration = Duration::from_secs(300);
+const VERSION_LIMIT: Duration = Duration::from_secs(30);
 
-pub(super) struct Installer<'a> {
+pub struct Installer<'a> {
     layout: &'a DataLayout,
     launcher: &'a Launcher,
     http: reqwest::Client,
@@ -58,10 +59,7 @@ impl<'a> Installer<'a> {
         };
         let version = match version {
             Some(version) => version.to_owned(),
-            None => {
-                let answer = self.get(&format!("{CLAUDE_RELEASES}/latest")).await?;
-                String::from_utf8_lossy(&answer).trim().to_owned()
-            }
+            None => self.latest_claude().await?,
         };
         if !is_version(&version) {
             return Err("the download server gave no version of Claude Code".to_owned());
@@ -78,6 +76,46 @@ impl<'a> Installer<'a> {
             .await?;
         self.write_program(AgentKind::Claude, r#"cat > "$new""#, &program)
             .await
+    }
+
+    /// Installs the newest Claude Code, unless it is there already. Returns a new version.
+    pub async fn update_claude(&self) -> Result<Option<String>, String> {
+        let latest = self.latest_claude().await?;
+        let changed = self.bring_claude_to(&latest).await?;
+        Ok(changed.then_some(latest))
+    }
+
+    async fn latest_claude(&self) -> Result<String, String> {
+        let answer = self.get(&format!("{CLAUDE_RELEASES}/latest")).await?;
+        Ok(String::from_utf8_lossy(&answer).trim().to_owned())
+    }
+
+    /// Whether it had to install.
+    async fn bring_claude_to(&self, version: &str) -> Result<bool, String> {
+        if self.installed_claude().await.as_deref() == Some(version) {
+            return Ok(false);
+        }
+        self.install_claude(Some(version)).await?;
+        Ok(true)
+    }
+
+    async fn installed_claude(&self) -> Option<String> {
+        let spec = LaunchSpec {
+            role: Role::Agent,
+            program: self.layout.agent_bin_dir().join(AgentKind::Claude.as_str()),
+            args: vec!["--version".to_owned()],
+            cwd: self.layout.agent_empty_dir(),
+            env: Vec::new(),
+            limits: ResourceLimits {
+                wall_time: VERSION_LIMIT,
+                ..ResourceLimits::ai_program()
+            },
+        };
+        let stop = CancellationToken::new();
+        let output = self.launcher.run_output(spec, stop).await.ok()?;
+        output.status.filter(|status| status.success())?;
+        let printed = String::from_utf8(output.stdout).ok()?;
+        printed.split_whitespace().next().map(str::to_owned)
     }
 
     pub async fn install_codex(&self) -> Result<(), String> {
@@ -270,6 +308,27 @@ mod tests {
         let file = file.unwrap();
         assert_eq!(file.len(), 326_460_080);
         assert_eq!(file.permissions().mode() & 0o777, 0o700);
+    }
+
+    #[tokio::test]
+    async fn the_installed_version_is_not_loaded_again() {
+        let folder = std::env::temp_dir().join(format!("d2d-version-test-{}", Uuid::now_v7()));
+        let layout = DataLayout::init(&folder, None).unwrap();
+        let launcher = Launcher::new(layout.clone(), UserSwitch::CurrentUser);
+        let installer = Installer::new(&layout, &launcher).unwrap();
+        installer
+            .write_program(
+                AgentKind::Claude,
+                r#"cat > "$new""#,
+                b"#!/bin/sh\necho '2.1.355 (Claude Code)'\n",
+            )
+            .await
+            .unwrap();
+
+        let installed = installer.bring_claude_to("2.1.355").await;
+        fs::remove_dir_all(&folder).unwrap();
+
+        assert_eq!(installed, Ok(false));
     }
 
     #[test]

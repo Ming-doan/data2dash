@@ -20,6 +20,7 @@ use data2dash_protocol::{
     sources::secret_aad,
 };
 use data2dash_runner::{
+    agents::{Agents, Chats, TurnLimits},
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
     connectors::{ConnectorRegistry, memory::MemoryConnector, source_secrets::SourceSecrets},
@@ -126,6 +127,7 @@ async fn source_secrets_never_appear_in_server_database_or_logs(db: PgPool) {
         source_secrets: Arc::new(SourceSecrets::new(secrets)),
         projects,
         connectors: Arc::new(registry),
+        agents: agents(&layout),
     });
     let client = Client {
         timing: FAST,
@@ -354,4 +356,11 @@ async fn source_secrets_never_appear_in_server_database_or_logs(db: PgPool) {
         );
         assert!(!logs.contains(needle), "secret leaked into logs: {needle}");
     }
+}
+
+/// No AI program: these tests are about data sources.
+fn agents(layout: &DataLayout) -> Arc<Agents> {
+    let chats = Chats::open(layout).unwrap();
+    let limits = TurnLimits::default();
+    Arc::new(Agents::new(layout.clone(), chats, limits, Vec::new()))
 }

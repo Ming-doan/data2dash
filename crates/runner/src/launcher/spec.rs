@@ -51,6 +51,19 @@ impl ResourceLimits {
         }
     }
 
+    /// For an AI program.
+    #[must_use]
+    pub const fn ai_program() -> Self {
+        Self {
+            // It reserves far more address space than it uses.
+            memory_bytes: None,
+            // It counts the threads of all turns and checks together, and each program starts
+            // about one for each CPU.
+            max_processes: 1024,
+            ..Self::agent_default()
+        }
+    }
+
     /// For a short script of our own that prepares files. Without separate users, as in tests,
     /// the limit of processes counts everything that the developer runs.
     #[must_use]

@@ -47,6 +47,7 @@ pub const ROUTES: &[(&str, &str, RouteAccess)] = &[
     ("PATCH", "/api/v1/runners/{id}", LoggedIn),
     ("DELETE", "/api/v1/runners/{id}", LoggedIn),
     ("POST", "/api/v1/runners/{id}/pairing-code", LoggedIn),
+    ("GET", "/api/v1/runners/{id}/agent", LoggedIn),
     ("GET", "/api/v1/projects", LoggedIn),
     ("POST", "/api/v1/projects", LoggedIn),
     ("GET", "/api/v1/projects/{id}", Project(ViewProject)),

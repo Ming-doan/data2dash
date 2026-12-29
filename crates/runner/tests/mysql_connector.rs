@@ -21,6 +21,7 @@ use data2dash_protocol::{
     transport::Transport,
 };
 use data2dash_runner::{
+    agents::{Agents, Chats, TurnLimits},
     connectors::{
         CellValue, Connector, ConnectorContext, ConnectorError, ConnectorRegistry, DiscoverSink,
         PreviewRequest, QueryChunk, QueryLimits, QueryParam, QueryRequest, SecretMap,
@@ -1162,6 +1163,13 @@ async fn verify_runner_protocol_end_to_end(config: &Value, password: &str) {
         source_secrets: Arc::new(SourceSecrets::new(secrets)),
         projects,
         connectors: Arc::new(registry),
+        // No AI program: this test is about data sources.
+        agents: Arc::new(Agents::new(
+            layout.clone(),
+            Chats::open(&layout).unwrap(),
+            TurnLimits::default(),
+            Vec::new(),
+        )),
     }));
 
     let (a_tx, mut b_rx) = mpsc::channel(16);

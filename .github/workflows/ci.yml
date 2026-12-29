@@ -141,6 +141,13 @@ jobs:
         with:
           cache-key: integration
 
+      # The real Claude Code of the minimum version, for the tests of the runner.
+      - name: Cache test programs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/test-programs
+          key: claude-code-2.1.355-${{ runner.arch }}
+
       - name: Install just
         uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
