@@ -98,6 +98,16 @@ async function answer(request: Request): Promise<Response> {
       return server.listFails
         ? json({ code: 'internal', message: 'Internal Server Error' }, 500)
         : json(server.runners)
+    case 'GET /api/v1/runners/{id}/agent':
+      return json({
+        agent: 'claude',
+        state: 'ready',
+        version: '2.1.355',
+        minimum_version: '2.1.355',
+        login_method: 'claude-plan',
+        login_ends_at: '2027-02-20T12:00:00Z',
+        ends_soon: false,
+      })
     case 'GET /api/v1/runners/install-guide':
       return json({
         server_url: ORIGIN,
@@ -170,7 +180,7 @@ function open(path: string) {
 
 const find = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`)
 
-/** The page is built again when the account arrives, so a click before that is lost. */
+/** The projects page, with the account loaded. */
 async function openProjects() {
   open('/app')
   await until(() => find('topbar-account'))
@@ -388,6 +398,25 @@ describe('Runner settings', () => {
     await until(() => find('runner-status')?.textContent === 'Offline')
   }
 
+  it.each([
+    ['fails', async () => json({ code: 'internal' }, 500)],
+    ['does not answer', () => new Promise<Response>(() => {})],
+  ])('does not say connected when the read after the pairing step %s', async (_case, broken) => {
+    await pairingStep()
+    server.runners = [runner()]
+    Socket.current?.runnerStatus(runner().id, 'online')
+    await until(() => find('runner-status')?.textContent === 'Connected')
+
+    globalThis.fetch = vi.fn(broken) as typeof fetch
+    Socket.current?.runnerStatus(runner().id, 'offline')
+    await until(() => find('runner-status')?.textContent === 'Offline')
+    await settle()
+    flush()
+
+    expect(find('guide-connected')).toBeNull()
+    expect(find('guide-paired')).not.toBeNull()
+  })
+
   it('does not tell to start the runner while its first sign-in runs', async () => {
     await pairingStep()
 
@@ -564,6 +593,8 @@ describe('Runner settings', () => {
     flush()
 
     expect(find('runner-banner')).toBeNull()
-    expect(server.calls.some((call) => call.path === '/api/v1/runners')).toBe(false)
+    expect(find('login-ends-banner')).toBeNull()
+    // The member has no runner, so no runner is asked about its sign-in.
+    expect(server.calls.some((call) => call.path.endsWith('/agent'))).toBe(false)
   })
 })
