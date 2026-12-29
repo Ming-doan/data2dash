@@ -180,9 +180,11 @@ jobs:
           tags: data2dash-runner:isolation-test
           cache-from: type=gha,scope=runner-amd64
 
+      - name: Set isolation runner image env
+        if: matrix.group == 'docker-isolation'
+        run: echo "D2D_TEST_RUNNER_IMAGE=data2dash-runner:isolation-test" >> "$GITHUB_ENV"
+
       - name: Run integration tests
-        env:
-          D2D_TEST_RUNNER_IMAGE: ${{ matrix.group == 'docker-isolation' && 'data2dash-runner:isolation-test' || '' }}
         run: .github/scripts/integration-tests.sh run "${{ matrix.group }}"
 
   e2e:
