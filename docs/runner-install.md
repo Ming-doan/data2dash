@@ -83,7 +83,7 @@ Project data lives in `/var/lib/data2dash`, service configuration in `/etc/data2
 
 ### Systemd hardening and omitted options
 
-`data2dash-runner.service` enables `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes` (with `1770 root:data2dash-agent` isolated inside the unit's mount namespace), `PrivateDevices=yes`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectKernelLogs=yes`, `ProtectControlGroups=yes`, `ProtectClock=yes`, `ProtectHostname=yes`, `RestrictNamespaces=yes`, `RestrictRealtime=yes`, `LockPersonality=yes`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, `SystemCallArchitectures=native`, and `SystemCallFilter=@system-service` excluding `@mount @reboot @swap @module @raw-io @clock @cpu-emulation @obsolete @debug`.
+`data2dash-runner.service` enables `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes` (with `1770 root:data2dash-agent` isolated inside the unit's mount namespace), `PrivateDevices=yes`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectKernelLogs=yes`, `ProtectControlGroups=yes`, `ProtectClock=yes`, `ProtectHostname=yes`, `RestrictNamespaces=yes`, `RestrictRealtime=yes`, `LockPersonality=yes`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, `SystemCallArchitectures=native`, and `SystemCallFilter=@system-service @pkey landlock_create_ruleset landlock_add_rule landlock_restrict_self` (for Deno/V8 memory protection keys and Landlock) excluding `@mount @reboot @swap @module @raw-io @clock @cpu-emulation @obsolete @debug`.
 
 These hardening options are intentionally left out:
 

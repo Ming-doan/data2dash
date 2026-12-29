@@ -976,7 +976,7 @@ export default async (ctx) => {
         assert_eq!(ans.row_count, 1);
         assert_eq!(
             serde_json::from_slice::<Value>(ndjson.trim_ascii()).unwrap(),
-            json!({ "score": 15.0, "escaped": false })
+            json!({ "score": 15, "escaped": false })
         );
 
         let bomb_call = peer
