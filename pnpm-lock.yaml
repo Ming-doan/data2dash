@@ -200,6 +200,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@hpke/core':
+        specifier: 1.10.1
+        version: 1.10.1
       '@kobalte/core':
         specifier: ^2.1.2
         version: 2.1.2(@solidjs/web@2.0.6(solid-js@2.0.6))(solid-js@2.0.6)
@@ -380,6 +383,14 @@ packages:
 
   '@floating-ui/utils@0.2.13':
     resolution: {integrity: sha512-5dSoJ3TQsGLtUbvINWs/cpQv8VIzMF7s3axJYsYdhE7D8CFVwT60c3RTEuXZVCmwlIp36dqaeBQ5mvy4c0A2jg==}
+
+  '@hpke/common@1.13.0':
+    resolution: {integrity: sha512-PqaJR89RWJQmt/WOGuBLrcrtXtEMbWu91XIbxDjKDTDgKvqvhlxOzQ9BAf9a0Q+yqqbTtQ0pK6KUyVi2WMehbA==}
+    engines: {node: '>=16.0.0'}
+
+  '@hpke/core@1.10.1':
+    resolution: {integrity: sha512-VZOk0rHC4vPsbW/fIRz7Q2IviSl0+9dRhP9yi/PmkKVKjj4vZDs1ufkN47twBFLZmiw37YFtTqBrxKAI7dlOrg==}
+    engines: {node: '>=16.0.0'}
 
   '@iconify-json/lucide@1.2.169':
     resolution: {integrity: sha512-GnhLzCgHttslo1V6BpHHDVh12jlEoG0xkpSxrCjMU4k3iJBBeWrOudNNgc6xmfDZ3NDc8LSy2kOrsGmwNgI9TQ==}
@@ -1851,6 +1862,12 @@ snapshots:
       '@floating-ui/utils': 0.2.13
 
   '@floating-ui/utils@0.2.13': {}
+
+  '@hpke/common@1.13.0': {}
+
+  '@hpke/core@1.10.1':
+    dependencies:
+      '@hpke/common': 1.13.0
 
   '@iconify-json/lucide@1.2.169':
     dependencies:

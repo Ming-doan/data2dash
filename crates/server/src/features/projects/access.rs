@@ -9,6 +9,7 @@ use crate::error::ApiError;
 pub enum ProjectPermission {
     View,
     Manage,
+    ManageSources,
     Delete,
 }
 
@@ -21,9 +22,10 @@ impl ProjectRole {
     pub const fn allows(self, permission: ProjectPermission) -> bool {
         match self {
             Self::Owner => match permission {
-                ProjectPermission::View | ProjectPermission::Manage | ProjectPermission::Delete => {
-                    true
-                }
+                ProjectPermission::View
+                | ProjectPermission::Manage
+                | ProjectPermission::ManageSources
+                | ProjectPermission::Delete => true,
             },
         }
     }
@@ -62,6 +64,7 @@ mod tests {
     fn owner_has_every_permission() {
         assert!(ProjectRole::Owner.allows(ProjectPermission::View));
         assert!(ProjectRole::Owner.allows(ProjectPermission::Manage));
+        assert!(ProjectRole::Owner.allows(ProjectPermission::ManageSources));
         assert!(ProjectRole::Owner.allows(ProjectPermission::Delete));
     }
 }

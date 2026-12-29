@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO catalog_foreign_keys (\n                 id, source_id, from_table_id, constraint_name,\n                 from_columns, to_database, to_schema, to_table, to_columns\n             )\n             SELECT\n                 r.id,\n                 $1,\n                 r.from_table_id,\n                 r.constraint_name,\n                 ARRAY(SELECT jsonb_array_elements_text(r.from_columns)),\n                 r.to_database,\n                 r.to_schema,\n                 r.to_table,\n                 ARRAY(SELECT jsonb_array_elements_text(r.to_columns))\n             FROM jsonb_to_recordset($2::jsonb) AS r(\n                 id uuid,\n                 from_table_id uuid,\n                 constraint_name text,\n                 from_columns jsonb,\n                 to_database text,\n                 to_schema text,\n                 to_table text,\n                 to_columns jsonb\n             )\n             ON CONFLICT (from_table_id, constraint_name) DO UPDATE SET\n                 from_columns = EXCLUDED.from_columns,\n                 to_database = EXCLUDED.to_database,\n                 to_schema = EXCLUDED.to_schema,\n                 to_table = EXCLUDED.to_table,\n                 to_columns = EXCLUDED.to_columns",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c9872407a93e882eee2875681697a537b3f27766fcbc2315964b96cc791cb4e5"
+}

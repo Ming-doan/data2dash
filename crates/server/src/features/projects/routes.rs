@@ -204,7 +204,22 @@ pub(super) async fn delete_project(
     Json(body): Json<DeleteProject>,
 ) -> Result<StatusCode, ApiError> {
     let access = require_project_access(&state.db, user.id, id, ProjectPermission::Delete).await?;
-    if queries::delete_with_name(&state.db, access.project_id, &body.confirm_name).await? {
+    if let Some(deletions) =
+        queries::delete_with_name(&state.db, access.project_id, &body.confirm_name).await?
+    {
+        for deletion in deletions {
+            state.sources.cancel(deletion.source_id);
+            let bg_state = state.clone();
+            state.connections.spawn(async move {
+                crate::features::sources::flush_one_deletion(
+                    &bg_state,
+                    deletion.id,
+                    deletion.runner_id,
+                    deletion.source_id,
+                )
+                .await;
+            });
+        }
         return Ok(StatusCode::NO_CONTENT);
     }
     if queries::exists(&state.db, access.project_id).await? {

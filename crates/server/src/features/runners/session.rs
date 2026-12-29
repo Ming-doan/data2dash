@@ -68,7 +68,14 @@ pub async fn run(mut transport: Transport, address: ClientIp, state: &AppState) 
     // The proof was checked before the server knew this connection. A revoke in between could
     // not end it, so the runner is checked again now.
     match seen().await {
-        Ok(true) => {}
+        Ok(true) => {
+            state
+                .connections
+                .spawn(crate::features::sources::flush_pending_deletions(
+                    state.clone(),
+                    runner_id,
+                ));
+        }
         Ok(false) => peer.close(revoked()),
         Err(_) => peer.close(CloseReason::new(CloseReason::FAILED, "cannot check")),
     }

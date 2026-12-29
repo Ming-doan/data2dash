@@ -1,12 +1,14 @@
 //! What the server and the runner say to each other over `/ws/runner`, and the engine that both
 //! use for it. `docs/protocol.md` describes the contract.
 
+pub mod catalog;
 pub mod handshake;
 pub mod identity;
 pub mod limits;
 pub mod message;
 pub mod peer;
 pub mod request;
+pub mod sources;
 pub mod transport;
 pub mod version;
 

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sources\n         SET discovery_status = 'running',\n             discovery_error_code = NULL,\n             updated_at = now()\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "615cfefe5c23e9ee0d84c727f534498c61ae051d33867fdc53c6a58d6409602b"
+}
