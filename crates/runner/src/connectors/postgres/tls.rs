@@ -306,9 +306,7 @@ pub async fn connect(
                 addr,
                 tls: Some((tls_cfg, cfg.host.clone())),
             };
-            let conn_task = tokio::spawn(async move {
-                let _ = connection.await;
-            });
+            let conn_task = spawn_connection_driver(connection);
             Ok(PostgresConnection {
                 client,
                 cancel_handle,
@@ -336,9 +334,7 @@ pub async fn connect(
                 addr,
                 tls: None,
             };
-            let conn_task = tokio::spawn(async move {
-                let _ = connection.await;
-            });
+            let conn_task = spawn_connection_driver(connection);
             Ok(PostgresConnection {
                 client,
                 cancel_handle,
@@ -347,6 +343,24 @@ pub async fn connect(
             })
         }
     }
+}
+
+fn spawn_connection_driver<S, T>(mut connection: tokio_postgres::Connection<S, T>) -> JoinHandle<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let _ = futures_util::future::poll_fn(|cx| {
+            while let Some(msg) = std::task::ready!(connection.poll_message(cx)) {
+                if msg.is_err() {
+                    return std::task::Poll::Ready(());
+                }
+            }
+            std::task::Poll::Ready(())
+        })
+        .await;
+    })
 }
 
 /// Starts a read-only transaction and enforces `statement_timeout`, `standard_conforming_strings`,
@@ -370,7 +384,8 @@ pub async fn begin_read_only_tx<'a>(
     let setup_sql = format!(
         "SET LOCAL statement_timeout = {timeout_ms}; \
          SET LOCAL standard_conforming_strings = on; \
-         SET LOCAL TimeZone = 'UTC';"
+         SET LOCAL TimeZone = 'UTC'; \
+         SET LOCAL client_min_messages = error;"
     );
     tx.batch_execute(&setup_sql)
         .await
@@ -728,5 +743,119 @@ mod tests {
         let adjusted = adjust_char_position(bad_char_in_wrapped, Some(shift)).unwrap();
         let pos = char_offset_to_position(user_sql, adjusted).unwrap();
         assert_eq!(pos, ErrorPosition { line: 3, column: 5 });
+    }
+
+    #[tokio::test]
+    async fn server_notices_never_reach_logs() {
+        use std::sync::Mutex;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct SharedLogs(Arc<Mutex<Vec<u8>>>);
+
+        impl io::Write for SharedLogs {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> MakeWriter<'a> for SharedLogs {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        fn pg_msg(tag: u8, body: &[u8]) -> Vec<u8> {
+            let len = (body.len() + 4) as u32;
+            let mut out = Vec::with_capacity(1 + body.len() + 4);
+            out.push(tag);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        let logs = SharedLogs::default();
+        let _ = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .try_init();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut len_buf = [0u8; 4];
+            sock.read_exact(&mut len_buf).await.unwrap();
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut rest = vec![0u8; len - 4];
+            sock.read_exact(&mut rest).await.unwrap();
+
+            // AuthOk + BackendKeyData + ReadyForQuery
+            sock.write_all(&pg_msg(b'R', &0i32.to_be_bytes()))
+                .await
+                .unwrap();
+            let mut key = Vec::new();
+            key.extend_from_slice(&1i32.to_be_bytes());
+            key.extend_from_slice(&2i32.to_be_bytes());
+            sock.write_all(&pg_msg(b'K', &key)).await.unwrap();
+            sock.write_all(&pg_msg(b'Z', b"I")).await.unwrap();
+
+            // Read first query (`Q`), respond with NoticeResponse containing secret + CommandComplete + ReadyForQuery.
+            let mut tag = [0u8; 1];
+            if sock.read_exact(&mut tag).await.is_ok() {
+                sock.read_exact(&mut len_buf).await.unwrap();
+                let qlen = u32::from_be_bytes(len_buf) as usize;
+                let mut qrest = vec![0u8; qlen - 4];
+                sock.read_exact(&mut qrest).await.unwrap();
+
+                let mut notice = Vec::new();
+                notice.extend_from_slice(b"SNOTICE\0");
+                notice.extend_from_slice(b"C00000\0");
+                notice.extend_from_slice(b"MSECRET-NOTICE-TEXT\0");
+                notice.push(0);
+                sock.write_all(&pg_msg(b'N', &notice)).await.unwrap();
+                sock.write_all(&pg_msg(b'C', b"SELECT 0\0")).await.unwrap();
+                sock.write_all(&pg_msg(b'Z', b"I")).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let cfg = PostgresConfig {
+            host: "127.0.0.1".to_owned(),
+            port: addr.port(),
+            database: "postgres".to_owned(),
+            username: "ro".to_owned(),
+            tls_mode: TlsMode::Disable,
+            ca_cert: None,
+        };
+        let conn = connect(
+            &cfg,
+            "secret",
+            &CancellationToken::new(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let _ = conn.client.batch_execute("SELECT 1").await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(conn);
+        let _ = server.await;
+
+        let captured = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+        assert!(
+            !captured.contains("SECRET-NOTICE-TEXT"),
+            "server notice leaked into logs: {captured}"
+        );
     }
 }
