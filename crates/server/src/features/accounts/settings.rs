@@ -3,6 +3,7 @@
 use axum::{Extension, Json, extract::State, http::StatusCode};
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
+use uuid::Uuid;
 
 use super::{
     CurrentUser, address,
@@ -13,7 +14,13 @@ use super::{
 };
 use crate::{
     error::{ApiError, ErrorBody},
-    features::sources,
+    features::{
+        members,
+        projects::{
+            self, ProjectAccessChangedEvent, ProjectMembersChangedEvent, ProjectPermission,
+        },
+        sources,
+    },
     http::client_ip::ClientIp,
     state::AppState,
 };
@@ -101,11 +108,21 @@ pub struct DeleteAccount {
     password: Option<String>,
 }
 
+/// A shared project owned by the account that will be deleted with it.
+#[derive(Serialize, ToSchema)]
+pub struct SharedProjectSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub member_count: i64,
+}
+
 /// What deleting the account cannot remove.
 #[derive(Serialize, ToSchema)]
 pub struct DeletionPreview {
     /// A runner that is not connected holds passwords of sources.
     offline_secrets: bool,
+    /// Shared projects owned by this account that will be deleted with it.
+    shared_projects: Vec<SharedProjectSummary>,
 }
 
 /// Updates the logged-in user's display name, language, or theme.
@@ -175,7 +192,19 @@ pub(super) async fn deletion_preview(
     let offline_secrets = secrets
         .iter()
         .any(|secret| state.runners.get(secret.runner_id).is_none());
-    Ok(Json(DeletionPreview { offline_secrets }))
+    let shared_projects = projects::list_shared_owned_projects(&state.db, user.id)
+        .await?
+        .into_iter()
+        .map(|row| SharedProjectSummary {
+            id: row.id,
+            name: row.name,
+            member_count: row.member_count,
+        })
+        .collect();
+    Ok(Json(DeletionPreview {
+        offline_secrets,
+        shared_projects,
+    }))
 }
 
 /// Permanently deletes the logged-in account and all of its data.
@@ -204,19 +233,43 @@ pub(super) async fn delete_account(
     let connections = state.connections.clone();
     let task_state = state.clone();
     let user_id = user.id;
+    let user_email = user.email;
     let deleted = connections
         .spawn(async move {
             let mut tx = task_state.db.begin().await?;
             let ended = queries::delete_sessions(&mut *tx, user_id, None).await?;
+            let member_projects = members::member_project_ids(&mut *tx, user_id).await?;
+            let cascade_targets = members::owned_project_members(&mut *tx, user_id).await?;
             // Read before the rows go by cascade.
             sources::lock_runners(&mut tx, user_id).await?;
             let secrets = sources::held_secrets(&mut *tx, user_id).await?;
+            members::scrub_deleted_user_events(&mut tx, user_id, &user_email).await?;
             let removed = queries::delete_user(&mut *tx, user_id, stored_hash.as_deref()).await?;
             if !removed {
                 return Ok::<_, sqlx::Error>(false);
             }
             tx.commit().await?;
 
+            for target in cascade_targets {
+                task_state.live.publish(
+                    target.user_id,
+                    &ProjectAccessChangedEvent {
+                        project_id: target.project_id,
+                        role: None,
+                    },
+                );
+            }
+            for project_id in member_projects {
+                task_state
+                    .live
+                    .publish_project(
+                        &task_state.db,
+                        project_id,
+                        ProjectPermission::ViewProject,
+                        &ProjectMembersChangedEvent { project_id },
+                    )
+                    .await;
+            }
             sources::delete_secrets_of_account(&task_state, secrets).await;
             task_state.runners.disconnect_account(user_id);
             // Last, so that the browser which asked keeps its socket until it has the answer.

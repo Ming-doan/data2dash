@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE project_member_events\n         SET target_email = NULL\n         WHERE target_user_id = $1 OR target_email = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b1f8ed8343ad69aa52f7099f282bdcab46e1f4b47da0d6b5f55ce5cb25bf4cae"
+}

@@ -7,6 +7,7 @@ pub mod folder;
 pub mod mail;
 pub mod oauth;
 pub mod provider;
+pub mod routes;
 
 use std::net::SocketAddr;
 

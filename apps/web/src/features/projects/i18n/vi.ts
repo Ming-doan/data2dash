@@ -20,6 +20,22 @@ export const projectsVi: MatchDictionary<typeof projectsEn> = {
     cardMenu: 'Tác vụ cho dự án {{ name }}',
     open: 'Mở',
     delete: 'Xóa',
+    ownerLabel: 'Chủ sở hữu: {{ name }}',
+    unnamedOwner: 'Chủ dự án',
+    roles: {
+      owner: 'Chủ sở hữu',
+      editor: 'Người chỉnh sửa',
+      viewer: 'Người xem',
+    },
+    invite: {
+      title: 'Lời mời tham gia dự án',
+      guestSubtitle: 'Đăng nhập hoặc tạo tài khoản bằng địa chỉ email được mời để tham gia.',
+      joining: 'Đang chấp nhận lời mời...',
+      signedInAs: 'Đang đăng nhập với {{ email }}.',
+      switchAccount: 'Đăng xuất và đổi tài khoản',
+      missingTitle: 'Liên kết lời mời không hợp lệ',
+      missingBody: 'Liên kết lời mời này bị thiếu mã hoặc không đầy đủ.',
+    },
     createDialog: {
       title: 'Tạo dự án mới',
       description: 'Đặt tên cho dự án và chọn runner khi có sẵn.',
