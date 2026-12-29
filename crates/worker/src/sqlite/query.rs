@@ -2,19 +2,23 @@
 
 use std::{collections::HashSet, path::Path, time::Duration};
 
-use data2dash_protocol::worker::{
-    ColumnInfo, Cut, Param, SqliteError, SqliteErrorKind, SqliteRows,
+use data2dash_protocol::{
+    keyset::{Condition, KeyValue, NullOrder, OrderTerm, decode_marker, encode_marker},
+    preview::SOURCE_VALUE_BYTES,
+    worker::{ColumnInfo, Cut, Param, SqliteError, SqliteErrorKind, SqliteRows},
 };
-use rusqlite::{Connection, Statement, params_from_iter};
+use rusqlite::{
+    Connection, Statement, params_from_iter,
+    types::{Value, ValueRef},
+};
 
 use super::{
     discover::{list_tables, load_row_estimates},
     open::{OpenMode, with_opened},
     sqlite_error,
     types::{
-        ErrorStage, PREVIEW_MAX_CELL_BYTES, PREVIEW_TEXT_TRUNCATE_BYTES, canonical_type, copy_row,
-        format_declared_type, map_sqlite_error, param_to_sqlite, quote_ident, shorten_preview_cell,
-        wire_header_json_bytes,
+        ErrorStage, canonical_type, copy_row, format_declared_type, map_sqlite_error,
+        param_to_sqlite, quote_ident, wire_header_json_bytes,
     },
 };
 
@@ -29,6 +33,7 @@ pub fn preview_page(
     offset: u64,
     limit: u32,
     sort: &[(String, bool)],
+    after: Option<&str>,
     memory_bytes: u64,
     timeout: Duration,
 ) -> Result<SqliteRows, SqliteError> {
@@ -38,7 +43,7 @@ pub fn preview_page(
         memory_bytes,
         timeout,
         OpenMode::Discover,
-        |opened| read_page(&opened.conn, table_name, offset, limit, sort),
+        |opened| read_page(&opened.conn, table_name, offset, limit, sort, after),
     )
 }
 
@@ -48,6 +53,7 @@ fn read_page(
     offset: u64,
     limit: u32,
     sort: &[(String, bool)],
+    after: Option<&str>,
 ) -> Result<SqliteRows, SqliteError> {
     let mut table_warnings = Vec::new();
     let tables = list_tables(conn, &mut table_warnings)?;
@@ -85,45 +91,66 @@ fn read_page(
         sort_sql_cols.push((found.sql_name.clone(), *desc));
     }
 
-    let tiebreakers = find_tiebreakers(
+    let tiebreak = find_tiebreakers(
         conn,
         &entry.name,
         &entry.table_type,
         entry.without_rowid,
         &col_info,
-        &sort_sql_cols,
     )?;
 
-    let mut order_parts: Vec<String> = sort_sql_cols
+    let rowid_alias = (entry.table_type == "table" && !entry.without_rowid)
+        .then(|| rowid_column(&col_info))
+        .flatten();
+    let expression = |sql_name: &str| format!("_t.{}", quote_ident(sql_name));
+    let mut order: Vec<OrderTerm> = sort_sql_cols
         .iter()
-        .map(|(sql_col, desc)| {
-            let dir = if *desc { "DESC" } else { "ASC" };
-            format!("_t.{} {dir}", quote_ident(sql_col))
+        .map(|(sql_col, desc)| OrderTerm {
+            column: sql_col.clone(),
+            descending: *desc,
+            nullable: rowid_alias != Some(sql_col.as_str())
+                && !col_info.iter().any(|c| c.sql_name == *sql_col && c.notnull),
         })
         .collect();
-    order_parts.extend(tiebreakers);
+    let mut expressions: Vec<String> = order.iter().map(|t| expression(&t.column)).collect();
+    let mut order_parts: Vec<String> = order
+        .iter()
+        .zip(&expressions)
+        .map(|(term, expr)| format!("{expr} {}", direction(term.descending)))
+        .collect();
 
-    let order_clause = if order_parts.is_empty() {
-        String::new()
-    } else {
-        format!(" ORDER BY {}", order_parts.join(", "))
+    let keyed = match tiebreak {
+        Tiebreak::Rowid(alias) => {
+            order.push(OrderTerm {
+                column: alias.to_owned(),
+                descending: false,
+                nullable: false,
+            });
+            expressions.push(format!("_t.{alias}"));
+            order_parts.push(format!("_t.{alias} ASC"));
+            true
+        }
+        Tiebreak::Key(columns) => {
+            for column in columns {
+                if order.iter().any(|term| term.column == column) {
+                    continue;
+                }
+                let expr = expression(&column);
+                order_parts.push(format!("{expr} ASC"));
+                expressions.push(expr);
+                order.push(OrderTerm {
+                    column,
+                    descending: false,
+                    nullable: false,
+                });
+            }
+            true
+        }
+        Tiebreak::Digest(parts) => {
+            order_parts.extend(parts);
+            false
+        }
     };
-
-    let select_exprs: Vec<String> = col_info
-        .iter()
-        .map(|col| {
-            let q = quote_ident(&col.sql_name);
-            format!(
-                "CASE \
-                 WHEN typeof(_t.{q}) = 'blob' AND length(_t.{q}) > {PREVIEW_MAX_CELL_BYTES} \
-                 THEN '[blob, ' || length(_t.{q}) || ' bytes]' \
-                 WHEN typeof(_t.{q}) = 'text' AND octet_length(_t.{q}) > {PREVIEW_MAX_CELL_BYTES} \
-                 THEN substr(_t.{q}, 1, {PREVIEW_TEXT_TRUNCATE_BYTES}) || '… [' || octet_length(_t.{q}) || ' bytes]' \
-                 ELSE _t.{q} \
-                 END"
-            )
-        })
-        .collect();
 
     let limit_i64 = i64::from(limit).saturating_add(1);
     let offset_i64 = i64::try_from(offset).map_err(|_| {
@@ -132,9 +159,51 @@ fn read_page(
             "preview offset out of range",
         )
     })?;
+    let mut params = vec![Value::Integer(limit_i64), Value::Integer(offset_i64)];
+    let where_clause = match after {
+        None => String::new(),
+        Some(token) => format!(
+            " WHERE {}",
+            keyed
+                .then(|| decode_marker(token, &order))
+                .flatten()
+                .and_then(|values| after_condition(&expressions, &order, &values, &mut params))
+                .ok_or_else(|| sqlite_error(
+                    SqliteErrorKind::InvalidConfig,
+                    "invalid page cursor"
+                ))?
+        ),
+    };
+
+    let order_clause = if order_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ORDER BY {}", order_parts.join(", "))
+    };
+
+    // A long value is read only far enough to see that its cell has to be cut.
+    let mut select_exprs: Vec<String> = col_info
+        .iter()
+        .map(|col| {
+            let q = quote_ident(&col.sql_name);
+            format!(
+                "CASE \
+                 WHEN typeof(_t.{q}) = 'blob' AND length(_t.{q}) > {SOURCE_VALUE_BYTES} \
+                 THEN substr(_t.{q}, 1, {SOURCE_VALUE_BYTES}) \
+                 WHEN typeof(_t.{q}) = 'text' AND octet_length(_t.{q}) > {SOURCE_VALUE_BYTES} \
+                 THEN CAST(substr(CAST(_t.{q} AS BLOB), 1, {SOURCE_VALUE_BYTES}) AS TEXT) \
+                 ELSE _t.{q} \
+                 END"
+            )
+        })
+        .collect();
+    let width = col_info.len();
+    if keyed {
+        select_exprs.extend(expressions.iter().cloned());
+    }
 
     let sql = format!(
-        "SELECT {} FROM {} AS _t{order_clause} LIMIT ?1 OFFSET ?2",
+        "SELECT {} FROM {} AS _t{where_clause}{order_clause} LIMIT ?1 OFFSET ?2",
         select_exprs.join(", "),
         quote_ident(&entry.name)
     );
@@ -154,12 +223,13 @@ fn read_page(
     let reply_cap = MAX_REPLY_JSON_BYTES.saturating_sub(wire_header_json_bytes(&columns));
 
     let mut rows_cursor = stmt
-        .query([limit_i64, offset_i64])
+        .query(params_from_iter(params))
         .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
 
     let mut rows = Vec::new();
     let mut bytes = 0;
     let mut has_more = false;
+    let mut last_key = Vec::new();
     let max_rows = limit as usize;
 
     while let Some(row) = rows_cursor
@@ -171,14 +241,26 @@ fn read_page(
             break;
         }
         let budget = PAGE_BYTES.min(reply_cap) - bytes;
-        let Some((cells, row_bytes)) = copy_row(row, columns.len(), budget, shorten_preview_cell)
+        let Some((cells, row_bytes)) = copy_row(row, width, budget, std::convert::identity)
             .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?
         else {
+            if rows.is_empty() {
+                return Err(sqlite_error(
+                    SqliteErrorKind::TooLarge,
+                    "a row is too large for a page",
+                ));
+            }
             has_more = true;
             break;
         };
         bytes += row_bytes;
         rows.push(cells);
+        if keyed {
+            last_key = (width..width + order.len())
+                .map(|index| row.get_ref(index).map(key_value))
+                .collect::<rusqlite::Result<_>>()
+                .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
+        }
     }
 
     Ok(SqliteRows {
@@ -188,7 +270,62 @@ fn read_page(
         cut: None,
         has_more,
         row_estimate,
+        marker: (keyed && has_more).then(|| encode_marker(&order, last_key)),
     })
+}
+
+fn direction(descending: bool) -> &'static str {
+    if descending { "DESC" } else { "ASC" }
+}
+
+fn key_value(value: ValueRef<'_>) -> KeyValue {
+    match value {
+        ValueRef::Null => KeyValue::Null,
+        ValueRef::Integer(n) => KeyValue::Int(n),
+        ValueRef::Real(f) => KeyValue::Real(f.to_string()),
+        ValueRef::Text(bytes) => KeyValue::raw_text(bytes),
+        ValueRef::Blob(bytes) => KeyValue::bytes(bytes),
+    }
+}
+
+/// The condition for the rows after a marker, with its values added to `params`.
+fn after_condition(
+    columns: &[String],
+    order: &[OrderTerm],
+    values: &[KeyValue],
+    params: &mut Vec<Value>,
+) -> Option<String> {
+    let bound: Vec<(Value, bool)> = values
+        .iter()
+        .map(|value| {
+            Some(match value {
+                KeyValue::Null => (Value::Null, false),
+                KeyValue::Int(n) => (Value::Integer(*n), false),
+                KeyValue::Uint(n) => (Value::Integer(i64::try_from(*n).ok()?), false),
+                KeyValue::Real(text) => (Value::Real(text.parse().ok()?), false),
+                KeyValue::Text(text) => (Value::Text(text.clone()), false),
+                KeyValue::Bytes(encoded) => (Value::Blob(KeyValue::decode_bytes(encoded)?), false),
+                KeyValue::RawText(encoded) => (Value::Blob(KeyValue::decode_bytes(encoded)?), true),
+            })
+        })
+        .collect::<Option<_>>()?;
+    let condition = Condition {
+        columns,
+        order,
+        values,
+        nulls: NullOrder::First,
+        row_values: true,
+    };
+    Some(condition.sql(|index| {
+        let (value, as_text) = &bound[index];
+        params.push(value.clone());
+        let number = params.len();
+        if *as_text {
+            format!("CAST(?{number} AS TEXT)")
+        } else {
+            format!("?{number}")
+        }
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -273,6 +410,7 @@ fn run_query(
         cut,
         has_more: cut.is_some(),
         row_estimate: None,
+        marker: None,
     })
 }
 
@@ -355,14 +493,30 @@ fn load_preview_columns(
     Ok(cols)
 }
 
+/// What orders the rows that the chosen sort leaves equal.
+enum Tiebreak {
+    /// Columns that tell all rows apart, so that a page can go on after the row before it.
+    Rowid(&'static str),
+    Key(Vec<String>),
+    /// Nothing tells rows apart. Pages go by offset.
+    Digest(Vec<String>),
+}
+
+/// The column that is the rowid under another name: the only key column, of type `INTEGER`.
+fn rowid_column(columns: &[PreviewCol]) -> Option<&str> {
+    let mut keys = columns.iter().filter(|c| c.pk_pos > 0);
+    let key = keys.next()?;
+    (keys.next().is_none() && key.data_type.eq_ignore_ascii_case("INTEGER"))
+        .then_some(key.sql_name.as_str())
+}
+
 fn find_tiebreakers(
     conn: &Connection,
     table_name: &str,
     table_type: &str,
     without_rowid: bool,
     columns: &[PreviewCol],
-    sort: &[(String, bool)],
-) -> Result<Vec<String>, SqliteError> {
+) -> Result<Tiebreak, SqliteError> {
     // 1. Standard rowid table: an unshadowed rowid alias is guaranteed unique and non-null.
     if table_type == "table" && !without_rowid {
         let col_lower: HashSet<String> = columns
@@ -371,7 +525,7 @@ fn find_tiebreakers(
             .collect();
         for alias in ["_rowid_", "rowid", "oid"] {
             if !col_lower.contains(alias) {
-                return Ok(vec![format!("_t.{alias} ASC")]);
+                return Ok(Tiebreak::Rowid(alias));
             }
         }
     }
@@ -385,19 +539,16 @@ fn find_tiebreakers(
             .collect();
         pk_cols.sort_by_key(|(pos, _)| *pos);
         if !pk_cols.is_empty() && (without_rowid || pk_cols.iter().all(|(_, c)| c.notnull)) {
-            return Ok(pk_cols
-                .into_iter()
-                .filter(|(_, c)| !sort.iter().any(|(s, _)| s == &c.sql_name))
-                .map(|(_, c)| format!("_t.{} ASC", quote_ident(&c.sql_name)))
-                .collect());
+            return Ok(Tiebreak::Key(
+                pk_cols
+                    .into_iter()
+                    .map(|(_, c)| c.sql_name.clone())
+                    .collect(),
+            ));
         }
 
         if let Some(unique_cols) = find_unique_non_null_index(conn, table_name, columns)? {
-            return Ok(unique_cols
-                .into_iter()
-                .filter(|sql_name| !sort.iter().any(|(s, _)| s == sql_name))
-                .map(|sql_name| format!("_t.{} ASC", quote_ident(&sql_name)))
-                .collect());
+            return Ok(Tiebreak::Key(unique_cols));
         }
     }
 
@@ -405,7 +556,7 @@ fn find_tiebreakers(
     // Use one deterministic expression digest across all columns (including the sorted column so
     // collation ties like NOCASE or mixed int/real values are broken) without hitting the
     // ORDER BY term limit on wide tables/views.
-    Ok(single_row_digest_tiebreaker(columns))
+    Ok(Tiebreak::Digest(single_row_digest_tiebreaker(columns)))
 }
 
 fn single_row_digest_tiebreaker(columns: &[PreviewCol]) -> Vec<String> {

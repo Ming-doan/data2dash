@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod files;
+pub mod preview;
 pub mod sources;
 
 use std::sync::Arc;
@@ -31,5 +32,6 @@ pub fn handlers(context: FeatureContext) -> Handlers {
     Handlers::new()
         .merge(sources::handlers(&context))
         .merge(files::handlers(&context))
+        .merge(preview::handlers(&context))
         .merge(agents::handlers(&context))
 }

@@ -49,6 +49,7 @@ pub fn run(request: &JobRequest) -> Reply {
             offset,
             limit,
             sort,
+            after,
             timeout_ms,
             ..
         } => {
@@ -61,6 +62,7 @@ pub fn run(request: &JobRequest) -> Reply {
                     *offset,
                     *limit,
                     sort,
+                    after.as_deref(),
                     request.memory_bytes,
                     timeout,
                 ),
@@ -136,6 +138,7 @@ fn dispatch(request: &JobRequest) -> Result<Reply> {
             let limits = rows::Limits {
                 rows: *max_rows,
                 bytes: *max_bytes,
+                cell_bytes: usize::MAX,
             };
             rows::query(&connection, tables, sql, params, limits).map(Reply::Rows)
         }

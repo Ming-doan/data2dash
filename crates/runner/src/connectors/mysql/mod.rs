@@ -1,5 +1,6 @@
 pub mod config;
 pub mod discover;
+mod paging;
 pub mod query;
 pub mod session;
 pub mod types;

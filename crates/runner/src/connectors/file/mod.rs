@@ -242,6 +242,31 @@ fn cells(columns: &[ResultColumn], rows: Vec<Vec<Option<String>>>) -> Vec<Vec<Ce
         .collect()
 }
 
+/// The worker writes bytes as hex. A page shows them like the bytes of every other source.
+fn binary_from_hex(columns: &[ResultColumn], rows: &mut [Vec<CellValue>]) {
+    for row in rows {
+        for (cell, column) in row.iter_mut().zip(columns) {
+            if column.canonical_type == CanonicalType::Binary
+                && let CellValue::Text(hex) = cell
+                && let Some(bytes) = from_hex(hex)
+            {
+                *cell = CellValue::Bytes(bytes);
+            }
+        }
+    }
+}
+
+fn from_hex(hex: &str) -> Option<Vec<u8>> {
+    let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    pairs
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect()
+}
+
 fn param(param: &QueryParam) -> Param {
     match param {
         QueryParam::Null => Param::Null,
@@ -409,8 +434,10 @@ impl Connector for FileConnector {
             let next = offset + rows.rows.len() as u64;
             let more = next < table.row_count && !rows.rows.is_empty();
             let columns = columns(&rows);
+            let mut page_cells = cells(&columns, rows.rows);
+            binary_from_hex(&columns, &mut page_cells);
             Ok(PreviewPage {
-                rows: cells(&columns, rows.rows),
+                rows: page_cells,
                 columns,
                 next_cursor: (more && next <= MAX_PREVIEW_OFFSET)
                     .then_some(PageCursor::Offset(next)),

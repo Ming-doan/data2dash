@@ -510,9 +510,12 @@ impl Connector for SqliteConnector {
                     "requested table was not found",
                 ));
             }
-            let offset = match &req.cursor {
-                None => 0,
-                Some(PageCursor::Offset(offset)) if *offset <= MAX_PREVIEW_OFFSET => *offset,
+            let (offset, after) = match &req.cursor {
+                None => (0, None),
+                Some(PageCursor::Offset(offset)) if *offset <= MAX_PREVIEW_OFFSET => {
+                    (*offset, None)
+                }
+                Some(PageCursor::Keyset(token)) => (0, Some(token.clone())),
                 Some(_) => return Err(ConnectorError::invalid_config("invalid page cursor")),
             };
             let page_size = req.clamped_page_size();
@@ -538,6 +541,7 @@ impl Connector for SqliteConnector {
                 offset,
                 limit: page_size,
                 sort,
+                after,
                 timeout_ms: timeout_ms(PAGE_TIMEOUT),
             };
             let Reply::SqliteRows(rows) = self.run_job(ctx, project, job, PAGE_TIMEOUT).await?
@@ -560,8 +564,11 @@ impl Connector for SqliteConnector {
                 .map(|row| row.into_iter().map(cell_from_sqlite).collect())
                 .collect();
             let next_offset = offset + decoded_rows.len() as u64;
-            let next_cursor = (rows.has_more && next_offset <= MAX_PREVIEW_OFFSET)
-                .then_some(PageCursor::Offset(next_offset));
+            let next_cursor = match rows.marker {
+                Some(marker) => Some(PageCursor::Keyset(marker)),
+                None => (rows.has_more && next_offset <= MAX_PREVIEW_OFFSET)
+                    .then_some(PageCursor::Offset(next_offset)),
+            };
 
             Ok(PreviewPage {
                 columns,

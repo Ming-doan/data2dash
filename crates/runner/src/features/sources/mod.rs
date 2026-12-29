@@ -79,18 +79,21 @@ async fn handle_list_import_files(
         .map_err(config_failure)
 }
 
-fn find_connector(context: &FeatureContext, kind: &str) -> Result<Arc<dyn Connector>, Failure> {
+pub(super) fn find_connector(
+    context: &FeatureContext,
+    kind: &str,
+) -> Result<Arc<dyn Connector>, Failure> {
     context
         .connectors
         .get(kind)
         .ok_or_else(|| Failure::new("connector_not_found", "unknown connector kind"))
 }
 
-fn config_failure(error: ConnectorError) -> Failure {
+pub(super) fn config_failure(error: ConnectorError) -> Failure {
     Failure::new("source_config_invalid", error.message)
 }
 
-fn secret_failure(error: SourceSecretError) -> Failure {
+pub(super) fn secret_failure(error: SourceSecretError) -> Failure {
     let code = match &error {
         SourceSecretError::OtherUse => "source_secret_required",
         SourceSecretError::Deleted => "source_deleted",

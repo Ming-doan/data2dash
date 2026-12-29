@@ -93,6 +93,9 @@ pub enum Job {
         offset: u64,
         limit: u32,
         sort: Vec<(String, bool)>,
+        /// The marker of [`crate::keyset`] after which the page starts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
         timeout_ms: u64,
     },
     /// Runs a checked read-only SQL query against a SQLite file.
@@ -187,6 +190,9 @@ pub struct SqliteRows {
     pub cut: Option<Cut>,
     pub has_more: bool,
     pub row_estimate: Option<u64>,
+    /// The marker of the last row of a page that goes on by key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -8,7 +8,9 @@ use tokio::sync::mpsc;
 use tokio_postgres::{Statement, Transaction, types::ToSql};
 
 use super::{
-    PostgresConfig, require_password,
+    PostgresConfig,
+    paging::{self, Keyset},
+    require_password,
     tls::{self, DEFAULT_CONNECT_TIMEOUT, map_driver_error, map_execute_error, map_prepare_error},
     types::{
         BoundParam, canonical_type_for, decode_row_cells, estimate_cell_bytes,
@@ -93,7 +95,7 @@ pub async fn preview_page(
     let password = require_password(ctx)?;
 
     let offset = match &req.cursor {
-        None => 0u64,
+        None | Some(PageCursor::Keyset(_)) => 0u64,
         Some(PageCursor::Offset(o)) => {
             if *o > MAX_PREVIEW_OFFSET {
                 return Err(ConnectorError::invalid_config(
@@ -101,11 +103,6 @@ pub async fn preview_page(
                 ));
             }
             *o
-        }
-        Some(PageCursor::Keyset(_)) => {
-            return Err(ConnectorError::invalid_config(
-                "keyset cursor is not supported by PostgreSQL preview",
-            ));
         }
     };
     let page_size = req.clamped_page_size();
@@ -119,10 +116,14 @@ pub async fn preview_page(
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let tx = tls::begin_read_only_tx(&mut conn.client, remaining).await?;
         // Each page is a scan of its own. Scans of a large table start where another one is, so
-        // pages would repeat and skip rows.
-        tx.batch_execute("SET LOCAL synchronize_seqscans = off")
-            .await
-            .map_err(|err| map_driver_error(&err))?;
+        // pages would repeat and skip rows. The keys of a page marker are read and written as text,
+        // which has to keep every digit.
+        tx.batch_execute(
+            "SET LOCAL synchronize_seqscans = off; SET LOCAL extra_float_digits = 1; \
+             SET LOCAL DateStyle = 'ISO'",
+        )
+        .await
+        .map_err(|err| map_driver_error(&err))?;
 
         let meta_row = tx
             .query_opt(
@@ -170,7 +171,14 @@ pub async fn preview_page(
         // of columns.
         let col_rows = tx
             .query(
-                "SELECT a.attname, format_type(a.atttypid, a.atttypmod)
+                "SELECT a.attname, format_type(a.atttypid, a.atttypmod),
+                        a.attnotnull AND NOT EXISTS (
+                            SELECT FROM pg_constraint n
+                            WHERE n.conrelid = $1
+                              AND n.contype = 'n'
+                              AND n.conkey = ARRAY[a.attnum]
+                              AND NOT n.convalidated
+                        )
                  FROM pg_attribute a
                  WHERE a.attrelid = $1
                    AND a.attnum > 0
@@ -202,9 +210,20 @@ pub async fn preview_page(
         }
 
         let key_cols = find_row_key(&tx, table_oid).await?;
+        let columns: Vec<paging::Column> = col_rows
+            .iter()
+            .map(|r| paging::Column {
+                name: r.get(0),
+                data_type: r.get(1),
+                not_null: r.get(2),
+            })
+            .collect();
+        let keyset = Keyset::new(&req.sort, &key_cols, &columns);
         // `t.` sorts by the table column. A bare name would mean the output column, which can be the
         // `::text` form of it.
-        let order_clause = if !req.sort.is_empty() {
+        let order_clause = if let Some(keyset) = &keyset {
+            keyset.order_clause(quote_ident)
+        } else if !req.sort.is_empty() {
             let mut parts: Vec<String> = req
                 .sort
                 .iter()
@@ -217,21 +236,8 @@ pub async fn preview_page(
                 })
                 .collect();
             // Rows with equal sort values have no fixed order, so pages would repeat and skip rows.
-            // The key decides between them, or else a digest of the whole row.
-            if key_cols.is_empty() {
-                parts.push(row_digest(&col_names));
-            }
-            for key_col in &key_cols {
-                if !req.sort.iter().any(|s| &s.column == key_col) {
-                    parts.push(format!("t.{} ASC", quote_ident(key_col)));
-                }
-            }
-            format!(" ORDER BY {}", parts.join(", "))
-        } else if !key_cols.is_empty() {
-            let parts: Vec<String> = key_cols
-                .iter()
-                .map(|c| format!("t.{} ASC", quote_ident(c)))
-                .collect();
+            // Without a key, a digest of the whole row decides between them.
+            parts.push(row_digest(&col_names));
             format!(" ORDER BY {}", parts.join(", "))
         } else {
             // Parallel workers return rows in the order they finish. With an order it does not
@@ -240,6 +246,14 @@ pub async fn preview_page(
                 .await
                 .map_err(|err| map_driver_error(&err))?;
             String::new()
+        };
+        // Limit and offset are the first two parameters.
+        let (where_clause, key_params) = match (&req.cursor, &keyset) {
+            (Some(cursor @ PageCursor::Keyset(_)), Some(keyset)) => {
+                keyset.after(cursor, 3, quote_ident)?
+            }
+            (Some(PageCursor::Keyset(_)), None) => return Err(paging::invalid_cursor()),
+            _ => (String::new(), Vec::new()),
         };
 
         let probe_cols: Vec<String> = col_names.iter().map(|c| quote_ident(c)).collect();
@@ -270,25 +284,25 @@ pub async fn preview_page(
             })
             .collect();
 
-        let select_exprs: Vec<String> = probe_stmt
+        let width = original_cols.len();
+        let mut select_exprs: Vec<String> = probe_stmt
             .columns()
             .iter()
             .map(|c| {
-                let quoted = quote_ident(c.name());
-                if is_directly_decodable(c.type_()) {
-                    quoted
-                } else {
-                    format!("{quoted}::text")
-                }
+                let column = format!("t.{}", quote_ident(c.name()));
+                paging::short_expr(c.type_(), &column).unwrap_or(column)
             })
             .collect();
+        if let Some(keyset) = &keyset {
+            select_exprs.extend(keyset.key_exprs(quote_ident));
+        }
 
         let fetch_limit = i64::from(page_size) + 1;
         let offset_i64 = i64::try_from(offset)
             .map_err(|_| ConnectorError::invalid_config("preview offset is out of range"))?;
 
         let page_sql = format!(
-            "SELECT {} FROM {}.{} AS t{order_clause} LIMIT $1 OFFSET $2",
+            "SELECT {} FROM {}.{} AS t{where_clause}{order_clause} LIMIT $1 OFFSET $2",
             select_exprs.join(", "),
             quote_ident(&req.table.schema_name),
             quote_ident(&req.table.name)
@@ -298,18 +312,36 @@ pub async fn preview_page(
             .prepare(&page_sql)
             .await
             .map_err(|err| map_prepare_error(&err, &page_sql))?;
-        let raw_rows = tx
-            .query(&page_stmt, &[&fetch_limit, &offset_i64])
-            .await
-            .map_err(|err| map_execute_error(&err, &page_sql))?;
+        let mut params: Vec<&(dyn ToSql + Sync)> = vec![&fetch_limit, &offset_i64];
+        params.extend(key_params.iter().map(|p| p as &(dyn ToSql + Sync)));
+        let raw_rows = tx.query(&page_stmt, &params).await.map_err(|err| {
+            // A value of a marker that does not fit its column is an error of the marker.
+            if !key_params.is_empty()
+                && err.code().is_some_and(|code| code.code().starts_with("22"))
+            {
+                paging::invalid_cursor()
+            } else {
+                map_execute_error(&err, &page_sql)
+            }
+        })?;
 
         let has_more_rows = raw_rows.len() > page_size as usize;
         let mut rows = Vec::with_capacity(raw_rows.len().min(page_size as usize));
         let mut total_bytes = 0usize;
         let mut stopped_by_bytes = false;
 
+        let mut last_key = Vec::new();
+
         for row in raw_rows.into_iter().take(page_size as usize) {
-            let cells = decode_row_cells(&row)?;
+            let mut cells = decode_row_cells(&row)?;
+            let key: Vec<Option<String>> = cells
+                .split_off(width)
+                .into_iter()
+                .map(|cell| match cell {
+                    CellValue::Text(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
             let row_bytes: usize = cells.iter().map(estimate_cell_bytes).sum();
             if total_bytes.saturating_add(row_bytes) > DEFAULT_QUERY_MAX_BYTES {
                 if rows.is_empty() {
@@ -322,12 +354,20 @@ pub async fn preview_page(
             }
             total_bytes = total_bytes.saturating_add(row_bytes);
             rows.push(cells);
+            last_key = key;
         }
 
-        let next_offset = offset + rows.len() as u64;
-        let next_cursor = ((has_more_rows || stopped_by_bytes)
-            && next_offset <= MAX_PREVIEW_OFFSET)
-            .then_some(PageCursor::Offset(next_offset));
+        let more = has_more_rows || stopped_by_bytes;
+        let next_cursor = match &keyset {
+            Some(keyset) => {
+                (more && last_key.len() == keyset.len()).then(|| keyset.marker(last_key))
+            }
+            None => {
+                let next_offset = offset + rows.len() as u64;
+                (more && next_offset <= MAX_PREVIEW_OFFSET)
+                    .then_some(PageCursor::Offset(next_offset))
+            }
+        };
 
         let _ = tx.rollback().await;
 

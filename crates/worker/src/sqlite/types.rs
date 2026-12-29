@@ -8,8 +8,6 @@ use rusqlite::{ErrorCode, Row, types::Value, types::ValueRef};
 
 use super::sqlite_error;
 
-pub const PREVIEW_MAX_CELL_BYTES: usize = 4096;
-pub const PREVIEW_TEXT_TRUNCATE_BYTES: usize = 1024;
 /// The brackets and the comma of a row in JSON.
 const ROW_JSON_BYTES: usize = 3;
 
@@ -181,26 +179,6 @@ fn quoted_json_str_len(s: &str) -> usize {
         }
     }
     s.len() + extra
-}
-
-/// Shortens oversized preview cells so a single large blob or text value never bloats or fails
-/// a preview page. Large blobs are sent only as size and type.
-#[must_use]
-pub fn shorten_preview_cell(cell: SqliteCell) -> SqliteCell {
-    match cell {
-        SqliteCell::Bytes(b) if b.len() > PREVIEW_MAX_CELL_BYTES => {
-            SqliteCell::Text(format!("[blob, {} bytes]", b.len()))
-        }
-        SqliteCell::Text(s) if s.len() > PREVIEW_MAX_CELL_BYTES => {
-            let total = s.len();
-            let mut end = PREVIEW_TEXT_TRUNCATE_BYTES.min(total);
-            while end > 0 && !s.is_char_boundary(end) {
-                end -= 1;
-            }
-            SqliteCell::Text(format!("{}… [{total} bytes]", &s[..end]))
-        }
-        other => other,
-    }
 }
 
 /// Maps `rusqlite::Error` safely. Row values can appear in runtime step errors, so `ErrorStage::Step`

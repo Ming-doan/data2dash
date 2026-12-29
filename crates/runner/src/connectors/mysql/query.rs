@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     config::MysqlConfig,
+    paging::{self, Keyset},
     session::{SessionInfo, map_driver_error, run_with_cancel},
     types::{cell_from_mysql, estimate_cell_bytes, param_to_mysql, result_column_from_mysql},
 };
@@ -16,6 +17,9 @@ use crate::connectors::{
     CellValue, ConnectorError, MAX_PREVIEW_OFFSET, PageCursor, PreviewPage, PreviewRequest,
     QueryChunk, QueryRequest, QuerySummary, SortDirection, SortSpec, TruncationReason,
 };
+
+/// Name, key, type, length, whether NULL may be in it, and digits after the point of a column.
+type ColumnRow = (String, String, String, Option<u64>, String, Option<u32>);
 
 const STREAM_BATCH_SIZE: usize = 64;
 /// The server compares only the first `max_sort_length` bytes of a text, 1024 by default.
@@ -30,7 +34,7 @@ pub async fn execute_preview(
     kill_opts: Opts,
 ) -> Result<PreviewPage, ConnectorError> {
     let offset = match &req.cursor {
-        None => 0u64,
+        None | Some(PageCursor::Keyset(_)) => 0u64,
         Some(PageCursor::Offset(o)) => {
             if *o > MAX_PREVIEW_OFFSET {
                 return Err(ConnectorError::invalid_config(
@@ -38,11 +42,6 @@ pub async fn execute_preview(
                 ));
             }
             *o
-        }
-        Some(PageCursor::Keyset(_)) => {
-            return Err(ConnectorError::invalid_config(
-                "keyset cursor is not supported by the MySQL connector",
-            ));
         }
     };
 
@@ -112,9 +111,10 @@ async fn preview_inside_tx(
         ));
     };
 
-    let column_rows: Vec<(String, String, String, Option<u64>)> = conn
+    let column_rows: Vec<ColumnRow> = conn
         .exec(
-            "SELECT COLUMN_NAME, COLUMN_KEY, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH
+            "SELECT COLUMN_NAME, COLUMN_KEY, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, IS_NULLABLE,
+                    NUMERIC_SCALE
              FROM information_schema.COLUMNS
              WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
              ORDER BY ORDINAL_POSITION",
@@ -124,14 +124,26 @@ async fn preview_inside_tx(
         .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
 
     let columns: Vec<PreviewColumn> = column_rows
-        .into_iter()
-        .map(|(name, key, data_type, max_chars)| PreviewColumn {
-            name,
+        .iter()
+        .map(|(name, key, data_type, max_chars, _, _)| PreviewColumn {
+            name: name.clone(),
             // MySQL also reports a unique index without NULL as `PRI` when there is no primary key.
             is_key: key == "PRI",
             is_float: data_type.eq_ignore_ascii_case("float"),
-            max_chars,
+            max_chars: *max_chars,
         })
+        .collect();
+    let typed: Vec<paging::Column> = column_rows
+        .into_iter()
+        .map(
+            |(name, _, data_type, max_chars, nullable, scale)| paging::Column {
+                name,
+                data_type: data_type.to_ascii_lowercase(),
+                max_chars,
+                nullable: nullable == "YES",
+                scale: scale.unwrap_or(0),
+            },
+        )
         .collect();
     let valid_columns: HashSet<&str> = columns.iter().map(|c| c.name.as_str()).collect();
     let mut order_clauses = Vec::new();
@@ -145,10 +157,21 @@ async fn preview_inside_tx(
             SortDirection::Asc => "ASC",
             SortDirection::Desc => "DESC",
         };
-        order_clauses.push(format!("{} {dir}", quote_ident(&spec.column)));
+        order_clauses.push(format!("t.{} {dir}", quote_ident(&spec.column)));
     }
 
-    order_clauses.extend(tiebreakers(&columns, &req.sort));
+    let key =
+        paging::find_row_key(conn, db_name, table_name, &typed, || cancel.is_cancelled()).await?;
+    let keyset = Keyset::new(&req.sort, &key, &typed);
+    match &keyset {
+        Some(keyset) => order_clauses = keyset.order_clauses(),
+        None => order_clauses.extend(tiebreakers(&columns, &req.sort)),
+    }
+    let (where_sql, mut params) = match (&req.cursor, &keyset) {
+        (Some(PageCursor::Keyset(token)), Some(keyset)) => keyset.after(token)?,
+        (Some(PageCursor::Keyset(_)), None) => return Err(paging::invalid_cursor()),
+        _ => (String::new(), Vec::new()),
+    };
 
     let order_sql = if order_clauses.is_empty() {
         String::new()
@@ -156,32 +179,61 @@ async fn preview_inside_tx(
         format!(" ORDER BY {}", order_clauses.join(", "))
     };
 
+    let table = format!("{}.{}", quote_ident(db_name), quote_ident(table_name));
+    // The types of the table itself. A shortened value can come back with another type.
+    let shown = conn
+        .prep(format!("SELECT * FROM {table} LIMIT 0"))
+        .await
+        .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?
+        .columns()
+        .to_vec();
+    let position = |name: &str| shown.iter().position(|column| column.name_str() == name);
+    let key_positions: Option<Vec<usize>> = keyset
+        .as_ref()
+        .and_then(|keyset| keyset.column_names().map(position).collect());
+    let select_exprs: Vec<String> = shown
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let name = column.name_str();
+            let is_key = key_positions
+                .as_ref()
+                .is_some_and(|positions| positions.contains(&index));
+            typed
+                .iter()
+                .find(|c| c.name == name)
+                .filter(|_| !is_key)
+                .map_or_else(
+                    || format!("t.{}", quote_ident(&name)),
+                    |c| c.select_expr(&name),
+                )
+        })
+        .collect();
+
     let fetch_limit = u64::from(page_size) + 1;
     let sql = format!(
-        "SELECT * FROM {}.{}{order_sql} LIMIT ? OFFSET ?",
-        quote_ident(db_name),
-        quote_ident(table_name)
+        "SELECT {} FROM {table} AS t{where_sql}{order_sql} LIMIT ? OFFSET ?",
+        select_exprs.join(", ")
     );
+    params.push(Value::UInt(fetch_limit));
+    params.push(Value::UInt(offset));
 
     let result = conn
-        .exec_iter(&sql, (fetch_limit, offset))
+        .exec_iter(&sql, Params::Positional(params))
         .await
         .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
 
     let mut columns = Vec::new();
     let mut rows: Vec<Vec<CellValue>> = Vec::new();
     let mut has_more = false;
+    let mut last_key = Vec::new();
 
     if let Some(mut stream) = result
         .stream_and_drop::<Row>()
         .await
         .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?
     {
-        columns = stream
-            .columns_ref()
-            .iter()
-            .map(result_column_from_mysql)
-            .collect();
+        columns = shown.iter().map(result_column_from_mysql).collect();
 
         while let Some(row) = stream
             .try_next()
@@ -192,19 +244,26 @@ async fn preview_inside_tx(
                 has_more = true;
                 break;
             }
-            let raw_cols = row.columns();
             let values = row.unwrap();
+            if let Some(positions) = &key_positions {
+                last_key = positions.iter().map(|&i| values[i].clone()).collect();
+            }
             let mut cells = Vec::with_capacity(values.len());
-            for (col, val) in raw_cols.iter().zip(values) {
+            for (col, val) in shown.iter().zip(values) {
                 cells.push(cell_from_mysql(col, val)?);
             }
             rows.push(cells);
         }
     }
 
-    let next_offset = offset.saturating_add(rows.len() as u64);
-    let next_cursor =
-        (has_more && next_offset <= MAX_PREVIEW_OFFSET).then_some(PageCursor::Offset(next_offset));
+    let next_cursor = match &keyset {
+        Some(keyset) => has_more.then(|| keyset.marker(&last_key)).flatten(),
+        None => {
+            let next_offset = offset.saturating_add(rows.len() as u64);
+            (has_more && next_offset <= MAX_PREVIEW_OFFSET)
+                .then_some(PageCursor::Offset(next_offset))
+        }
+    };
 
     Ok(PreviewPage {
         columns,
@@ -238,7 +297,7 @@ fn tiebreakers(columns: &[PreviewColumn], sort: &[SortSpec]) -> Vec<String> {
     }
     key.into_iter()
         .filter(|c| !sort.iter().any(|spec| spec.column == c.name))
-        .map(|c| format!("{} ASC", quote_ident(&c.name)))
+        .map(|c| format!("t.{} ASC", quote_ident(&c.name)))
         .collect()
 }
 
@@ -247,7 +306,7 @@ fn tiebreakers(columns: &[PreviewColumn], sort: &[SortSpec]) -> Vec<String> {
 fn row_digest<'a>(columns: impl Iterator<Item = &'a PreviewColumn>) -> String {
     let digests: Vec<String> = columns
         .map(|column| {
-            let mut value = quote_ident(&column.name);
+            let mut value = format!("t.{}", quote_ident(&column.name));
             if column.is_float {
                 // The text of a FLOAT is rounded, the text of a DOUBLE is not.
                 value.push_str(" + 0e0");
@@ -386,6 +445,6 @@ fn map_guard_error(err: GuardError) -> ConnectorError {
     ConnectorError::new(code, err.detail).with_position(pos)
 }
 
-fn quote_ident(name: &str) -> String {
+pub(super) fn quote_ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }

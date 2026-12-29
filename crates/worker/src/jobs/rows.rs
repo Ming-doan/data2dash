@@ -2,6 +2,7 @@
 
 use data2dash_protocol::{
     files::FileErrorCode,
+    preview::SOURCE_VALUE_BYTES,
     sources::CanonicalType,
     worker::{ColumnInfo, Cut, Param, Rows, TableFile},
 };
@@ -24,6 +25,8 @@ use crate::{
 pub struct Limits {
     pub rows: usize,
     pub bytes: usize,
+    /// A longer value is shortened. Only a page does that.
+    pub cell_bytes: usize,
 }
 
 /// A page is at most this large.
@@ -55,6 +58,7 @@ pub fn page(
     let limits = Limits {
         rows: limit as usize,
         bytes: PAGE_BYTES,
+        cell_bytes: SOURCE_VALUE_BYTES,
     };
     execute(connection, &sql, Vec::new(), limits)
 }
@@ -130,7 +134,11 @@ fn execute(connection: &Connection, sql: &str, params: Vec<Value>, limits: Limit
                 .iter()
                 .zip(&formatters)
                 .map(|(column, formatter)| {
-                    (!column.is_null(row)).then(|| formatter.value(row).to_string())
+                    (!column.is_null(row)).then(|| {
+                        let mut value = formatter.value(row).to_string();
+                        value.truncate(value.floor_char_boundary(limits.cell_bytes));
+                        value
+                    })
                 })
                 .collect();
             // Each value costs some bytes in the answer, also when it is empty.
