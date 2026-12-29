@@ -136,11 +136,10 @@ async fn preview_inside_tx(
         order_clauses.push(format!("{} {dir}", quote_ident(&spec.column)));
     }
 
-    if order_clauses.is_empty() {
-        for (name, key) in &column_rows {
-            if key == "PRI" {
-                order_clauses.push(format!("{} ASC", quote_ident(name)));
-            }
+    // Rows with equal sort values have no fixed order, so pages need the key as a tiebreaker.
+    for (name, key) in &column_rows {
+        if key == "PRI" && !req.sort.iter().any(|spec| spec.column == *name) {
+            order_clauses.push(format!("{} ASC", quote_ident(name)));
         }
     }
 
