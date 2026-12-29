@@ -61,7 +61,11 @@ test.beforeAll(async ({ browser }) => {
   mkdirSync(join(folder, 'import'))
   writeDatabase(join(folder, 'import/shop.sqlite'))
 
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+  // Colours that are still changing after a switch of the theme would fail the contrast check.
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 800 },
+    reducedMotion: 'reduce',
+  })
   await context.grantPermissions(['clipboard-read', 'clipboard-write'])
   page = await context.newPage()
   await signIn(page, server.url)
