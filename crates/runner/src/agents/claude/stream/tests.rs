@@ -71,7 +71,7 @@ const KEY: AuthMethod = AuthMethod::AnthropicApiKey;
 fn reads_each_recording() {
     let ready = "ready 2.1.355";
     let hello = ["text 0 Hello ", "text 0 there."];
-    let table: [Case; 9] = [
+    let table: [Case; 12] = [
         (
             "text",
             recorded!("text"),
@@ -120,6 +120,33 @@ fn reads_each_recording() {
                 "text 2 there.",
                 "done 20 6",
             ],
+            None,
+        ),
+        (
+            "broken_start",
+            recorded!("broken_start"),
+            &[],
+            vec![ready, "text 0 Hello there.", "done 20 6"],
+            None,
+        ),
+        (
+            "error_in_block",
+            recorded!("error_in_block"),
+            &[],
+            vec![
+                ready,
+                "text 0 Hello ",
+                "removed 0",
+                "text 1 Hello there.",
+                "done 20 6",
+            ],
+            None,
+        ),
+        (
+            "no_stream",
+            recorded!("no_stream"),
+            &[],
+            vec![ready, "text 0 Hello there.", "done 10 5"],
             None,
         ),
         (
@@ -233,6 +260,55 @@ fn a_tool_that_is_not_ours_must_not_work() {
     let (_, error) = play(&worked, KEY, TOOLS);
 
     assert_eq!(error, Some(AgentError::ToolsNotAllowed));
+}
+
+#[test]
+fn a_long_answer_without_a_stream_comes_in_pieces() {
+    let start = recorded!("text").lines().next().unwrap();
+    let mut parser = Parser::new(KEY, &[]);
+    parser.line(start.as_bytes()).unwrap();
+    // Two bytes each, after one of one byte, so that a cut at the limit would split one.
+    let long = format!("a{}", "ä".repeat(MAX_PIECE_BYTES));
+    let line = serde_json::json!({ "type": "assistant", "uuid": "u1",
+        "message": { "content": [{ "type": "text", "text": long }] } });
+
+    let steps = parser.line(line.to_string().as_bytes()).unwrap();
+
+    assert_eq!(steps.len(), 3);
+    let mut joined = String::new();
+    for step in steps {
+        let Step::Event(AgentEvent::Progress(TurnEvent::Text { block, text })) = step else {
+            panic!("not text: {step:?}");
+        };
+        assert_eq!(block, 0);
+        assert!(text.len() <= MAX_PIECE_BYTES);
+        joined += &text;
+    }
+    assert_eq!(joined, long);
+}
+
+#[test]
+fn a_tool_that_works_before_the_start_or_in_a_subagent_ends_the_turn() {
+    let start = recorded!("text").lines().next().unwrap();
+    for (before, parent) in [(true, None), (false, Some("toolu_1"))] {
+        let mut parser = Parser::new(KEY, &[]);
+        if !before {
+            parser.line(start.as_bytes()).unwrap();
+        }
+        let result = |is_error: bool| {
+            serde_json::json!({ "type": "user", "parent_tool_use_id": parent,
+                "message": { "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_2", "is_error": is_error }
+                ] } })
+            .to_string()
+        };
+
+        assert_eq!(parser.line(result(true).as_bytes()), Ok(Vec::new()));
+        assert_eq!(
+            parser.line(result(false).as_bytes()),
+            Err(AgentError::ToolsNotAllowed)
+        );
+    }
 }
 
 #[test]

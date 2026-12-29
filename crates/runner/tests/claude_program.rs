@@ -195,6 +195,17 @@ fn session(events: &[AgentEvent]) -> SessionId {
     }
 }
 
+/// The text of the answer as it arrived.
+fn text(events: &[AgentEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::Progress(TurnEvent::Text { text, .. }) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Whether each tool call succeeded.
 fn finished(events: &[AgentEvent]) -> Vec<bool> {
     events
@@ -286,6 +297,8 @@ async fn continues_a_session_in_a_new_process() {
 
     result.unwrap();
     assert_eq!(self::session(&events), session);
+    // The first answer does not come again.
+    assert_eq!(text(&events), "Hello there.");
     assert!(api.received().iter().any(|it| it.contains("4711")));
 }
 
@@ -492,6 +505,9 @@ async fn recordings() -> Vec<Recording> {
         record_turn("tool_call", call(QUERY), with_tools).await,
         record_turn("bash_refused", call("Bash"), with_tools).await,
         record_turn("cut_stream", Answer::Cut, plain).await,
+        record_turn("broken_start", Answer::BrokenStart, plain).await,
+        record_turn("error_in_block", Answer::ErrorInBlock, plain).await,
+        record_turn("no_stream", Answer::NoStream, plain).await,
         record_turn("no_login", Answer::Text, |runner, turn| {
             turn.login = runner.login(AuthMethod::ClaudePlan);
         })

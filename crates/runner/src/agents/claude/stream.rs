@@ -17,6 +17,10 @@ use crate::{
 /// A larger tool input is left out of its event.
 const MAX_INPUT_BYTES: usize = 32 * 1024;
 
+/// A longer text goes into more than one event. Escaped as JSON, a piece still fits into one
+/// message of the protocol.
+const MAX_PIECE_BYTES: usize = 32 * 1024;
+
 #[derive(Debug, PartialEq)]
 pub enum Step {
     Event(AgentEvent),
@@ -108,7 +112,10 @@ struct Message {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Content {
-    Text,
+    Text {
+        #[serde(default)]
+        text: String,
+    },
     TextDelta {
         text: String,
     },
@@ -196,6 +203,11 @@ impl Parser {
         match line {
             Line::System(system) => self.system(system, &mut steps)?,
             Line::Result(outcome) => self.result(&outcome, &mut steps)?,
+            // Only the main program may work, and only after its tools are proven.
+            Line::User {
+                message,
+                parent_tool_use_id,
+            } if !self.ready || parent_tool_use_id.is_some() => refuse_working_tools(message)?,
             // Before the tools are proven, nothing is passed on.
             _ if !self.ready => {}
             Line::StreamEvent {
@@ -224,10 +236,7 @@ impl Parser {
                     None => self.assistant(message, uuid, &mut steps),
                 }
             }
-            Line::User {
-                message,
-                parent_tool_use_id: None,
-            } => self.tool_results(message, &mut steps)?,
+            Line::User { message, .. } => self.tool_results(message, &mut steps)?,
             Line::RateLimitEvent { rate_limit_info } if rate_limit_info.status == "rejected" => {
                 self.resets_at = rate_limit_info.resets_at;
             }
@@ -280,10 +289,10 @@ impl Parser {
             ApiEvent::MessageStart => self.blocks.clear(),
             ApiEvent::ContentBlockStart {
                 index,
-                content_block: Content::Text,
+                content_block: Content::Text { .. },
             } => {
-                self.blocks.insert(index, self.next_block);
-                self.next_block += 1;
+                let block = self.new_block();
+                self.blocks.insert(index, block);
             }
             ApiEvent::ContentBlockDelta {
                 index,
@@ -313,13 +322,26 @@ impl Parser {
         remove(blocks, steps);
     }
 
-    /// The program sends one such message for each finished block. The text was sent already.
+    fn new_block(&mut self) -> u32 {
+        let block = self.next_block;
+        self.next_block += 1;
+        block
+    }
+
+    /// The program sends one such message for each finished block, after its text was streamed.
+    /// When no block waits, the program got the answer without a stream, and the text is only
+    /// here.
     fn assistant(&mut self, message: Message, uuid: String, steps: &mut Vec<Step>) {
         for content in contents(message) {
             match content {
-                Content::Text => {
-                    let blocks = std::mem::take(&mut self.unnamed);
-                    self.named.insert(uuid.clone(), blocks);
+                Content::Text { text } => {
+                    let mut blocks = std::mem::take(&mut self.unnamed);
+                    if blocks.is_empty() && !text.is_empty() {
+                        let block = self.new_block();
+                        whole_text(block, &text, steps);
+                        blocks.push(block);
+                    }
+                    self.named.entry(uuid.clone()).or_default().extend(blocks);
                 }
                 Content::ToolUse { id, name, input } => {
                     let tool = self.plain_name(&name);
@@ -429,6 +451,27 @@ fn uses(method: AuthMethod, api_key_source: &str) -> bool {
 
 fn contents(message: Message) -> Vec<Content> {
     serde_json::from_value(message.content).unwrap_or_default()
+}
+
+fn refuse_working_tools(message: Message) -> Result<(), AgentError> {
+    let worked = contents(message).iter().any(|content| {
+        matches!(content, Content::ToolResult { is_error, .. } if !is_error.unwrap_or(false))
+    });
+    if worked {
+        return Err(AgentError::ToolsNotAllowed);
+    }
+    Ok(())
+}
+
+fn whole_text(block: u32, mut text: &str, steps: &mut Vec<Step>) {
+    while !text.is_empty() {
+        let (piece, rest) = text.split_at(text.floor_char_boundary(MAX_PIECE_BYTES));
+        steps.push(progress(TurnEvent::Text {
+            block,
+            text: piece.to_owned(),
+        }));
+        text = rest;
+    }
 }
 
 fn progress(event: TurnEvent) -> Step {

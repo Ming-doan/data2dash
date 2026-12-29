@@ -25,6 +25,12 @@ pub enum Answer {
     Tools(Vec<(&'static str, Value)>),
     /// The first stream breaks off in its second block.
     Cut,
+    /// The first stream breaks off before its first block.
+    BrokenStart,
+    /// The first stream reports an error inside its first block.
+    ErrorInBlock,
+    /// A request for a stream gets a 404.
+    NoStream,
     Error(u16),
 }
 
@@ -81,8 +87,18 @@ async fn serve(
             json!({ "type": "error", "error": { "type": kind, "message": "fixed answer" } });
         json_response(code, &error)
     } else {
-        let number = count.fetch_add(1, Ordering::Relaxed) + 1;
-        events(&answer, number, &serde_json::from_str(&body).unwrap())
+        let request: Value = serde_json::from_str(&body).unwrap();
+        if request["stream"] != true {
+            json_response(200, &whole_message(&request))
+        } else if matches!(answer, Answer::NoStream) {
+            let error = json!({ "type": "error", "error": {
+                "type": "not_found_error", "message": "fixed answer",
+            }});
+            json_response(404, &error)
+        } else {
+            let number = count.fetch_add(1, Ordering::Relaxed) + 1;
+            events(&answer, number, &request)
+        }
     };
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.shutdown().await;
@@ -122,6 +138,16 @@ fn json_response(code: u16, body: &Value) -> String {
     )
 }
 
+/// The answer to a request without a stream.
+fn whole_message(request: &Value) -> Value {
+    json!({
+        "id": "msg_whole", "type": "message", "role": "assistant", "model": request["model"],
+        "content": [{ "type": "text", "text": "Hello there." }],
+        "stop_reason": "end_turn", "stop_sequence": null,
+        "usage": { "input_tokens": 10, "output_tokens": 5 },
+    })
+}
+
 /// One stream of server-sent events. It ends with the connection, so a broken one is only shorter.
 fn events(answer: &Answer, count: u32, request: &Value) -> String {
     let mut out = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
@@ -139,6 +165,9 @@ fn events(answer: &Answer, count: u32, request: &Value) -> String {
             "stop_sequence": null, "usage": usage,
         }}),
     );
+    if matches!(answer, Answer::BrokenStart) {
+        return out;
+    }
     let answered = request["messages"]
         .as_array()
         .and_then(|messages| {
@@ -183,6 +212,12 @@ fn events(answer: &Answer, count: u32, request: &Value) -> String {
                 stop(index, &mut event);
             }
             "tool_use"
+        }
+        Answer::ErrorInBlock if count == 1 => {
+            text(0, &["Hello "], &mut event);
+            let error = json!({ "type": "overloaded_error", "message": "fixed answer" });
+            event("error", json!({ "error": error }));
+            return out;
         }
         Answer::Cut if count == 1 => {
             text(0, &["Hello "], &mut event);
