@@ -9,6 +9,7 @@ pub mod mysql;
 pub mod postgres;
 pub mod registry;
 pub mod source_secrets;
+pub mod sqlite;
 
 use std::{collections::BTreeMap, fmt, time::Duration};
 

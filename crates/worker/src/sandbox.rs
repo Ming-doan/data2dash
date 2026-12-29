@@ -17,6 +17,15 @@ pub(crate) fn inputs(job: &Job) -> Vec<&Path> {
         Job::Preview(source) | Job::Import { source, .. } => vec![&source.input],
         Job::Page { table, .. } => vec![&table.path],
         Job::Query { tables, .. } => tables.iter().map(|table| table.path.as_path()).collect(),
+        Job::SqliteTest { path, sidecars, .. }
+        | Job::SqliteDiscover { path, sidecars, .. }
+        | Job::SqlitePage { path, sidecars, .. }
+        | Job::SqliteQuery { path, sidecars, .. } => {
+            let mut files = Vec::with_capacity(1 + sidecars.len());
+            files.push(path.as_path());
+            files.extend(sidecars.iter().map(std::path::PathBuf::as_path));
+            files
+        }
     }
 }
 

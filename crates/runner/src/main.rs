@@ -15,7 +15,7 @@ use data2dash_runner::{
     connect::{Network, ProxySettings, ServerAddress, Trust},
     connectors::{
         ConnectorRegistry, file, mysql::MysqlConnector, postgres::PostgresConnector,
-        source_secrets::SourceSecrets,
+        source_secrets::SourceSecrets, sqlite::SqliteConnector,
     },
     credentials::StoredCredentials,
     features::{self, FeatureContext},
@@ -141,6 +141,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let mut connectors = ConnectorRegistry::new();
     connectors.register(Arc::new(MysqlConnector::new()));
     connectors.register(Arc::new(PostgresConnector::new()));
+    connectors.register(Arc::new(SqliteConnector::new(Arc::clone(&files))));
     for connector in file::connectors(&files) {
         connectors.register(connector);
     }

@@ -41,7 +41,7 @@ pub fn open(connection: &Connection, source: &Source, work: &std::path::Path) ->
     match source.format {
         FileFormat::Csv | FileFormat::Tsv => csv_file::open(connection, source, work),
         FileFormat::Excel => xlsx::open(&source.input),
-        FileFormat::Parquet => Err(FileErrorCode::UnsupportedFormat.into()),
+        FileFormat::Parquet | FileFormat::Sqlite => Err(FileErrorCode::UnsupportedFormat.into()),
     }
 }
 

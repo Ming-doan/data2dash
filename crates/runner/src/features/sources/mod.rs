@@ -9,6 +9,7 @@ use super::FeatureContext;
 use crate::connectors::{
     Connector, ConnectorContext, ConnectorError, DiscoverSink, SecretMap, check_fields,
     source_secrets::{SecretBinding, SourceSecretError, read_sealed},
+    sqlite::import_dir::list_import_files,
 };
 use bytes::Bytes;
 use data2dash_protocol::{
@@ -17,8 +18,8 @@ use data2dash_protocol::{
     sources::{
         CheckSourceConfig, CheckSourceConfigAnswer, ConnectorDescriptor, DeleteSourceSecret,
         DeleteSourceSecretAnswer, DiscoverProgress, DiscoverSource, DiscoverSummary,
-        DiscoveredTable, ListConnectors, PutSourceSecret, PutSourceSecretAnswer, SealedSecret,
-        TestSource, TestSourceAnswer, secret_aad,
+        DiscoveredTable, ListConnectors, ListImportFiles, ListImportFilesAnswer, PutSourceSecret,
+        PutSourceSecretAnswer, SealedSecret, TestSource, TestSourceAnswer, secret_aad,
     },
 };
 use futures_util::future::BoxFuture;
@@ -28,6 +29,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 pub fn handlers(context: &FeatureContext) -> Handlers {
     let list_ctx = context.clone();
+    let import_ctx = context.clone();
     let check_ctx = context.clone();
     let test_ctx = context.clone();
     let put_ctx = context.clone();
@@ -38,6 +40,10 @@ pub fn handlers(context: &FeatureContext) -> Handlers {
         .on(move |_: ListConnectors, _| {
             let ctx = list_ctx.clone();
             async move { Ok::<Vec<ConnectorDescriptor>, Failure>(ctx.connectors.descriptors()) }
+        })
+        .on(move |_: ListImportFiles, _| {
+            let ctx = import_ctx.clone();
+            async move { handle_list_import_files(&ctx).await }
         })
         .on(move |req: CheckSourceConfig, _| {
             let ctx = check_ctx.clone();
@@ -61,6 +67,16 @@ pub fn handlers(context: &FeatureContext) -> Handlers {
                 async move { handle_discover(&ctx, req, &incoming).await }
             },
         )
+}
+
+async fn handle_list_import_files(
+    context: &FeatureContext,
+) -> Result<ListImportFilesAnswer, Failure> {
+    let dir = context.files.import_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || list_import_files(&dir))
+        .await
+        .map_err(|_| Failure::new(Failure::INTERNAL, "failed to list /data/import"))?
+        .map_err(config_failure)
 }
 
 fn find_connector(context: &FeatureContext, kind: &str) -> Result<Arc<dyn Connector>, Failure> {

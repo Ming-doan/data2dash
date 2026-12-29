@@ -34,7 +34,7 @@ const PROGRAM: &str = "data2dash-worker";
 const DUCKDB_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
 /// The address space of the whole worker.
 const PROCESS_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-const MAX_REPLY_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_REPLY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Previews and imports at the same time.
 const HEAVY_JOBS: usize = 2;
@@ -143,8 +143,12 @@ impl Worker {
         cancel: &CancellationToken,
     ) -> Result<Reply, WorkerError> {
         let slots = match job {
-            Job::Preview(_) | Job::Import { .. } => &self.heavy,
-            Job::Page { .. } | Job::Query { .. } => &self.light,
+            Job::Preview(_) | Job::Import { .. } | Job::SqliteDiscover { .. } => &self.heavy,
+            Job::Page { .. }
+            | Job::Query { .. }
+            | Job::SqliteTest { .. }
+            | Job::SqlitePage { .. }
+            | Job::SqliteQuery { .. } => &self.light,
         };
         let _slot = tokio::select! {
             slot = slots.acquire() => slot.map_err(|_| WorkerError::Cancelled)?,

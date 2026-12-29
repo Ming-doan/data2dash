@@ -1,0 +1,427 @@
+//! Read-only preview pagination and bounded query execution for SQLite.
+
+use std::{collections::HashSet, path::Path, time::Duration};
+
+use data2dash_protocol::worker::{
+    ColumnInfo, Cut, Param, SqliteError, SqliteErrorKind, SqliteRows,
+};
+use rusqlite::{Connection, Statement, params_from_iter};
+
+use super::{
+    discover::{list_tables, load_row_estimates},
+    open::{OpenMode, inspect_and_open},
+    sqlite_error,
+    types::{
+        ErrorStage, canonical_type, cell_from_value, estimate_cell_bytes, format_declared_type,
+        map_sqlite_error, param_to_sqlite, quote_ident,
+    },
+};
+
+const PAGE_BYTES: usize = 8 * 1024 * 1024;
+
+pub fn preview_page(
+    path: &Path,
+    table_name: &str,
+    offset: u64,
+    limit: u32,
+    sort: &[(String, bool)],
+    memory_bytes: u64,
+    timeout: Duration,
+) -> Result<SqliteRows, SqliteError> {
+    let opened = inspect_and_open(path, memory_bytes, timeout, OpenMode::Discover)?;
+    let conn = &opened.conn;
+
+    let tables = list_tables(conn)?;
+    let Some(entry) = tables.into_iter().find(|t| t.name == table_name) else {
+        return Err(sqlite_error(
+            SqliteErrorKind::TableNotFound,
+            "the requested table was not found",
+        ));
+    };
+
+    let row_estimates = load_row_estimates(conn)?;
+    let row_estimate = row_estimates
+        .get(&entry.name)
+        .and_then(|&v| u64::try_from(v).ok());
+
+    let col_info = load_preview_columns(conn, &entry.name)?;
+    if col_info.is_empty() {
+        return Err(sqlite_error(
+            SqliteErrorKind::TableNotFound,
+            "the requested table has no selectable columns",
+        ));
+    }
+
+    let valid_cols: HashSet<&str> = col_info.iter().map(|c| c.name.as_str()).collect();
+    for (col, _) in sort {
+        if !valid_cols.contains(col.as_str()) {
+            return Err(sqlite_error(
+                SqliteErrorKind::InvalidConfig,
+                "preview sort references an unknown column",
+            ));
+        }
+    }
+
+    let tiebreakers = find_tiebreakers(
+        conn,
+        &entry.name,
+        &entry.table_type,
+        entry.without_rowid,
+        &col_info,
+        sort,
+    )?;
+
+    let mut order_parts: Vec<String> = sort
+        .iter()
+        .map(|(col, desc)| {
+            let dir = if *desc { "DESC" } else { "ASC" };
+            format!("_t.{} {dir}", quote_ident(col))
+        })
+        .collect();
+    order_parts.extend(tiebreakers);
+
+    let order_clause = if order_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ORDER BY {}", order_parts.join(", "))
+    };
+
+    let limit_i64 = i64::from(limit).saturating_add(1);
+    let offset_i64 = i64::try_from(offset).map_err(|_| {
+        sqlite_error(
+            SqliteErrorKind::InvalidConfig,
+            "preview offset out of range",
+        )
+    })?;
+
+    let sql = format!(
+        "SELECT _t.* FROM {} AS _t{order_clause} LIMIT ?1 OFFSET ?2",
+        quote_ident(&entry.name)
+    );
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_error(&err, ErrorStage::Prepare))?;
+
+    let columns: Vec<ColumnInfo> = col_info
+        .iter()
+        .map(|c| ColumnInfo {
+            name: c.name.clone(),
+            data_type: c.data_type.clone(),
+            canonical_type: c.canonical_type,
+        })
+        .collect();
+
+    let mut rows_cursor = stmt
+        .query([limit_i64, offset_i64])
+        .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
+
+    let mut rows = Vec::new();
+    let mut bytes = 0u64;
+    let mut has_more = false;
+    let max_rows = limit as usize;
+
+    while let Some(row) = rows_cursor
+        .next()
+        .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?
+    {
+        if rows.len() >= max_rows {
+            has_more = true;
+            break;
+        }
+        let mut cells = Vec::with_capacity(columns.len());
+        let mut row_bytes = 0usize;
+        for idx in 0..columns.len() {
+            let val = row
+                .get_ref(idx)
+                .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
+            let cell = cell_from_value(val);
+            row_bytes += estimate_cell_bytes(&cell);
+            cells.push(cell);
+        }
+        if bytes as usize + row_bytes > PAGE_BYTES && !rows.is_empty() {
+            has_more = true;
+            break;
+        }
+        bytes += row_bytes as u64;
+        rows.push(cells);
+    }
+
+    Ok(SqliteRows {
+        columns,
+        rows,
+        bytes,
+        cut: None,
+        has_more,
+        row_estimate,
+    })
+}
+
+pub fn query(
+    path: &Path,
+    sql: &str,
+    params: &[Param],
+    max_rows: usize,
+    max_bytes: usize,
+    memory_bytes: u64,
+    timeout: Duration,
+) -> Result<SqliteRows, SqliteError> {
+    let opened = inspect_and_open(path, memory_bytes, timeout, OpenMode::Query)?;
+    let mut stmt = opened
+        .conn
+        .prepare(sql)
+        .map_err(|err| map_sqlite_error(&err, ErrorStage::Prepare))?;
+
+    if stmt.parameter_count() != params.len() {
+        return Err(sqlite_error(
+            SqliteErrorKind::InvalidConfig,
+            format!(
+                "expected {} query parameters, got {}",
+                stmt.parameter_count(),
+                params.len()
+            ),
+        ));
+    }
+
+    let columns = columns_from_stmt(&stmt);
+    let sqlite_params: Vec<_> = params.iter().map(param_to_sqlite).collect();
+
+    let mut rows_cursor = stmt
+        .query(params_from_iter(sqlite_params))
+        .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
+
+    let mut rows = Vec::new();
+    let mut bytes = 0u64;
+    let mut cut = None;
+
+    while let Some(row) = rows_cursor
+        .next()
+        .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?
+    {
+        if rows.len() >= max_rows {
+            cut = Some(Cut::Rows);
+            break;
+        }
+        let mut cells = Vec::with_capacity(columns.len());
+        let mut row_bytes = 0usize;
+        for idx in 0..columns.len() {
+            let val = row
+                .get_ref(idx)
+                .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
+            let cell = cell_from_value(val);
+            row_bytes += estimate_cell_bytes(&cell);
+            cells.push(cell);
+        }
+        if bytes as usize + row_bytes > max_bytes && !rows.is_empty() {
+            cut = Some(Cut::Bytes);
+            break;
+        }
+        bytes += row_bytes as u64;
+        rows.push(cells);
+    }
+
+    Ok(SqliteRows {
+        columns,
+        rows,
+        bytes,
+        cut,
+        has_more: cut.is_some(),
+        row_estimate: None,
+    })
+}
+
+fn columns_from_stmt(stmt: &Statement<'_>) -> Vec<ColumnInfo> {
+    stmt.columns()
+        .map(|col| {
+            let decl = col.decl_type();
+            ColumnInfo {
+                name: col.name().to_owned(),
+                data_type: format_declared_type(decl),
+                canonical_type: canonical_type(decl),
+            }
+        })
+        .collect()
+}
+
+struct PreviewCol {
+    name: String,
+    data_type: String,
+    canonical_type: data2dash_protocol::sources::CanonicalType,
+    notnull: bool,
+    pk_pos: i64,
+}
+
+fn load_preview_columns(
+    conn: &Connection,
+    table_name: &str,
+) -> Result<Vec<PreviewCol>, SqliteError> {
+    let sql = format!("PRAGMA table_xinfo({})", quote_ident(table_name));
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_error(&err, ErrorStage::Prepare))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let cid: i64 = row.get(0)?;
+            let name: Option<String> = row.get(1)?;
+            let decl: Option<String> = row.get(2)?;
+            let notnull: i64 = row.get(3)?;
+            let pk: i64 = row.get(5)?;
+            let hidden: i64 = row.get(6)?;
+            Ok((cid, name, decl, notnull, pk, hidden))
+        })
+        .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
+
+    let mut cols = Vec::new();
+    for item in rows {
+        let (cid, name, decl, notnull, pk, hidden) =
+            item.map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
+        if hidden == 1 {
+            continue;
+        }
+        let name = name
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("column_{}", cid.saturating_add(1)));
+        let declared = decl.as_deref();
+        cols.push(PreviewCol {
+            name,
+            data_type: format_declared_type(declared),
+            canonical_type: canonical_type(declared),
+            notnull: notnull != 0,
+            pk_pos: pk,
+        });
+    }
+    Ok(cols)
+}
+
+fn find_tiebreakers(
+    conn: &Connection,
+    table_name: &str,
+    table_type: &str,
+    without_rowid: bool,
+    columns: &[PreviewCol],
+    sort: &[(String, bool)],
+) -> Result<Vec<String>, SqliteError> {
+    // 1. Standard rowid table: an unshadowed rowid alias is guaranteed unique and non-null.
+    if table_type == "table" && !without_rowid {
+        let col_lower: HashSet<String> = columns
+            .iter()
+            .map(|c| c.name.to_ascii_lowercase())
+            .collect();
+        for alias in ["_rowid_", "rowid", "oid"] {
+            if !col_lower.contains(alias) {
+                return Ok(vec![format!("_t.{alias} ASC")]);
+            }
+        }
+    }
+
+    // 2. WITHOUT ROWID or shadowed rowid: primary key or a non-partial unique index with non-null columns.
+    if table_type == "table" {
+        let mut pk_cols: Vec<(i64, &PreviewCol)> = columns
+            .iter()
+            .filter(|c| c.pk_pos > 0)
+            .map(|c| (c.pk_pos, c))
+            .collect();
+        pk_cols.sort_by_key(|(pos, _)| *pos);
+        if !pk_cols.is_empty() && (without_rowid || pk_cols.iter().all(|(_, c)| c.notnull)) {
+            return Ok(pk_cols
+                .into_iter()
+                .filter(|(_, c)| !sort.iter().any(|(s, _)| s == &c.name))
+                .map(|(_, c)| format!("_t.{} ASC", quote_ident(&c.name)))
+                .collect());
+        }
+
+        if let Some(unique_cols) = find_unique_non_null_index(conn, table_name, columns)? {
+            return Ok(unique_cols
+                .into_iter()
+                .filter(|name| !sort.iter().any(|(s, _)| s == name))
+                .map(|name| format!("_t.{} ASC", quote_ident(&name)))
+                .collect());
+        }
+    }
+
+    // 3. Views, virtual tables, or tables without a guaranteed non-null unique key:
+    // order deterministically across all remaining columns (including storage class).
+    let mut parts = Vec::new();
+    for col in columns {
+        if !sort.iter().any(|(s, _)| s == &col.name) {
+            let q = quote_ident(&col.name);
+            parts.push(format!("typeof(_t.{q}) ASC, _t.{q} ASC"));
+        }
+    }
+    Ok(parts)
+}
+
+fn find_unique_non_null_index(
+    conn: &Connection,
+    table_name: &str,
+    columns: &[PreviewCol],
+) -> Result<Option<Vec<String>>, SqliteError> {
+    let notnull_cols: HashSet<&str> = columns
+        .iter()
+        .filter(|c| c.notnull)
+        .map(|c| c.name.as_str())
+        .collect();
+
+    let list_sql = format!("PRAGMA index_list({})", quote_ident(table_name));
+    let mut list_stmt = conn
+        .prepare(&list_sql)
+        .map_err(|err| map_sqlite_error(&err, ErrorStage::Prepare))?;
+    let indexes = list_stmt
+        .query_map([], |row| {
+            let name: Option<String> = row.get(1)?;
+            let unique: i64 = row.get(2)?;
+            let partial: i64 = row.get(4)?;
+            Ok((name, unique, partial))
+        })
+        .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
+
+    let mut candidates = Vec::new();
+    for item in indexes {
+        let (name, unique, partial) =
+            item.map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
+        if unique != 0
+            && partial == 0
+            && let Some(name) = name
+            && !name.is_empty()
+        {
+            candidates.push(name);
+        }
+    }
+
+    for idx_name in candidates {
+        let info_sql = format!("PRAGMA index_info({})", quote_ident(&idx_name));
+        let Ok(mut info_stmt) = conn.prepare(&info_sql) else {
+            continue;
+        };
+        let Ok(rows) = info_stmt.query_map([], |row| {
+            let seqno: i64 = row.get(0)?;
+            let cid: i64 = row.get(1)?;
+            let name: Option<String> = row.get(2)?;
+            Ok((seqno, cid, name))
+        }) else {
+            continue;
+        };
+
+        let mut parts = Vec::new();
+        let mut valid = true;
+        for item in rows {
+            let (seqno, cid, name) =
+                item.map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
+            if cid < 0 {
+                valid = false;
+                break;
+            }
+            let Some(col_name) = name.filter(|n| notnull_cols.contains(n.as_str())) else {
+                valid = false;
+                break;
+            };
+            parts.push((seqno, col_name));
+        }
+        if valid && !parts.is_empty() {
+            parts.sort_by_key(|(seqno, _)| *seqno);
+            return Ok(Some(parts.into_iter().map(|(_, n)| n).collect()));
+        }
+    }
+
+    Ok(None)
+}

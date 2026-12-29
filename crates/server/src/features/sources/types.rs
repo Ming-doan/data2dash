@@ -4,8 +4,8 @@ use axum::http::StatusCode;
 use data2dash_protocol::sources::{
     CatalogHierarchy, ConnectorCategory, ConnectorDescriptor, ConnectorErrorCode,
     ConnectorErrorDetail, ConnectorPreset, ErrorPosition, FieldGroup, FieldKind, FieldSpec,
-    FieldValidation, InvalidSealedSecret, SealedSecret, SelectOption, SourceWarning, SqlDialect,
-    TestSourceAnswer, WarningCode, WarningSeverity,
+    FieldValidation, ImportFileEntry, InvalidSealedSecret, ListImportFilesAnswer, SealedSecret,
+    SelectOption, SourceWarning, SqlDialect, TestSourceAnswer, WarningCode, WarningSeverity,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -658,4 +658,48 @@ pub struct SourceDiscoveryEvent {
     pub tables_discovered: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ImportFileEntryDto {
+    pub path: String,
+    pub size: u64,
+}
+
+impl From<ImportFileEntry> for ImportFileEntryDto {
+    fn from(entry: ImportFileEntry) -> Self {
+        Self {
+            path: entry.path,
+            size: entry.size,
+        }
+    }
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ImportFilesAnswer {
+    pub folder_missing: bool,
+    #[schema(required)]
+    pub message: Option<String>,
+    #[schema(required)]
+    pub message_key: Option<String>,
+    pub files: Vec<ImportFileEntryDto>,
+}
+
+impl From<ListImportFilesAnswer> for ImportFilesAnswer {
+    fn from(answer: ListImportFilesAnswer) -> Self {
+        let message = if answer.folder_missing {
+            Some(
+                "The /data/import folder is not mounted or does not exist on this runner."
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        Self {
+            folder_missing: answer.folder_missing,
+            message,
+            message_key: answer.message_key,
+            files: answer.files.into_iter().map(Into::into).collect(),
+        }
+    }
 }

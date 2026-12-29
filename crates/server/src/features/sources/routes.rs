@@ -8,8 +8,8 @@ use axum::{
 use data2dash_protocol::{
     CallError,
     sources::{
-        CheckSourceConfig, ListConnectors, MAX_SOURCE_CONFIG_BYTES, PutSourceSecret, SealedSecret,
-        TestSource,
+        CheckSourceConfig, ListConnectors, ListImportFiles, MAX_SOURCE_CONFIG_BYTES,
+        PutSourceSecret, SealedSecret, TestSource,
     },
 };
 use serde_json::Value;
@@ -21,8 +21,8 @@ use super::{
     queries::{self, CreateSourceOutcome, SourceRow, UpdateSourceOutcome},
     types::{
         CatalogColumn, CatalogSchema, CatalogTable, ConnectorDescriptorDto, CreateSource,
-        DiscoveryAccepted, DiscoveryStatus, ListTablesQuery, Source, TestSavedSourceInput,
-        TestSourceInput, TestSourceResult, UpdateDescription, UpdateSource,
+        DiscoveryAccepted, DiscoveryStatus, ImportFilesAnswer, ListTablesQuery, Source,
+        TestSavedSourceInput, TestSourceInput, TestSourceResult, UpdateDescription, UpdateSource,
     },
 };
 use crate::{
@@ -210,6 +210,35 @@ pub(super) async fn list_connectors(
         .map_err(map_call_error)?;
     let descriptors = call.answer().await.map_err(map_call_error)?;
     Ok(Json(descriptors.into_iter().map(Into::into).collect()))
+}
+
+/// Lists SQLite database files inside the runner's `/data/import` directory.
+#[utoipa::path(
+    get,
+    path = "/api/v1/projects/{project_id}/import-files",
+    params(("project_id" = Uuid, Path)),
+    responses((status = OK, body = ImportFilesAnswer), (status = "4XX", body = ErrorBody)),
+)]
+pub(super) async fn list_import_files(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(project_id): Path<Uuid>,
+) -> Result<Json<ImportFilesAnswer>, ApiError> {
+    let access = require_project_access(
+        &state.db,
+        user.id,
+        project_id,
+        ProjectPermission::ManageSources,
+    )
+    .await?;
+    let runner_id = require_project_runner(&state, access.project_id, access.owner_id).await?;
+    let call = state
+        .runners
+        .call(runner_id, ListImportFiles {}, RPC_TIMEOUT)
+        .await
+        .map_err(map_call_error)?;
+    let answer = call.answer().await.map_err(map_call_error)?;
+    Ok(Json(answer.into()))
 }
 
 /// Tests unsaved source settings on the project's attached runner without storing anything.

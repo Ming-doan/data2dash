@@ -4,7 +4,9 @@ use std::{fs, io, os::unix::fs::DirBuilderExt, sync::Arc, time::Duration};
 
 use data2dash_protocol::{
     Failure,
-    files::{FileError, FileErrorCode, FileState, FileStatus, MAX_PREVIEW_BYTES, ReadOptions},
+    files::{
+        FileError, FileErrorCode, FileFormat, FileState, FileStatus, MAX_PREVIEW_BYTES, ReadOptions,
+    },
     worker::{ImportedTable, Job, Reply, Source},
 };
 use tokio_util::sync::CancellationToken;
@@ -37,6 +39,12 @@ impl Files {
         let project = self.project(project_id)?;
         let _changes = lock(&self.changes);
         let mut state = Self::load(&project, file_id)?;
+        if state.format == FileFormat::Sqlite {
+            return Err(Failure::new(
+                FileErrorCode::UnsupportedFormat.as_str(),
+                "SQLite files do not need preview or Parquet conversion",
+            ));
+        }
         if state.status == FileStatus::Uploading {
             return Err(Failure::new(
                 "upload_incomplete",

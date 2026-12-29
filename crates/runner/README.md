@@ -13,6 +13,7 @@ The program on the user's machine. It connects to the platform server and works 
 | `D2D_EXEC_HELPER`                          | no       | Path to `data2dash-exec` for switching to `agent` and `sandbox` users                            |
 | `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE` | no       | See the [network guide](../../docs/network.md#proxy)                                             |
 | `D2D_LOG`                                  | no       | Log levels, default `info`. Libraries never log below `info`, because they would write secrets   |
+| `D2D_IMPORT_DIR`                           | no       | Folder for local SQLite files. Defaults to `/data/import`                                        |
 
 The runner stops with an error when trying again cannot help, for example after it was revoked or when its code was used already.
 
@@ -36,6 +37,7 @@ Without a command, the program is the runner. The installer uses these commands 
 
 - Minimum size: 2 CPU cores, 4 GB memory, 10 GB disk. Recommended: 4 CPU cores, 8 GB memory.
 - Mount a persistent Docker volume at `/var/lib/data2dash`.
+- To use local SQLite files without uploading them, mount a folder read-only at `/data/import` (`--mount type=bind,src=/path/to/sqlite,dst=/data/import,readonly`). Files inside must be readable by the container users (`chmod a+r` on files and `a+rx` on folders).
 - Never pass `--privileged` and never mount `/var/run/docker.sock`.
 - On Linux, pass `--add-host=host.docker.internal:host-gateway` so the runner can reach databases on the host machine. See the [network guide](../../docs/network.md#databases-on-the-same-machine).
 

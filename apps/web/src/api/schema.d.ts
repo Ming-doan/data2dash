@@ -499,6 +499,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/import-files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists SQLite database files inside the runner's `/data/import` directory. */
+        get: operations["list_import_files"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{project_id}/invitations": {
         parameters: {
             query?: never;
@@ -1234,7 +1251,7 @@ export interface components {
         /** @enum {string} */
         FileErrorCode: "file_corrupted" | "file_empty" | "unsupported_format" | "encoding_invalid" | "too_many_rows" | "too_many_columns" | "too_many_sheets" | "too_many_tables" | "unpacked_too_large" | "values_do_not_fit" | "table_choice_invalid" | "worker_timeout" | "worker_out_of_memory" | "worker_failed" | "interrupted";
         /** @enum {string} */
-        FileFormat: "csv" | "tsv" | "excel" | "parquet";
+        FileFormat: "csv" | "tsv" | "excel" | "parquet" | "sqlite";
         FileState: {
             error?: components["schemas"]["FileError"] | null;
             /** Format: uuid */
@@ -1254,6 +1271,17 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             provider: components["schemas"]["Provider"];
+        };
+        ImportFileEntryDto: {
+            path: string;
+            /** Format: int64 */
+            size: number;
+        };
+        ImportFilesAnswer: {
+            files: components["schemas"]["ImportFileEntryDto"][];
+            folder_missing: boolean;
+            message: string | null;
+            message_key: string | null;
         };
         /** @description What the app shows to somebody who installs a runner. */
         InstallGuide: {
@@ -2644,6 +2672,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["FileState"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_import_files: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportFilesAnswer"];
                 };
             };
             "4XX": {

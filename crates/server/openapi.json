@@ -1233,6 +1233,43 @@
         }
       }
     },
+    "/api/v1/projects/{project_id}/import-files": {
+      "get": {
+        "summary": "Lists SQLite database files inside the runner's `/data/import` directory.",
+        "operationId": "list_import_files",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportFilesAnswer"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/{project_id}/invitations": {
       "get": {
         "summary": "Lists unexpired pending invitations for the project owner.",
@@ -3676,7 +3713,8 @@
           "csv",
           "tsv",
           "excel",
-          "parquet"
+          "parquet",
+          "sqlite"
         ]
       },
       "FileState": {
@@ -3757,6 +3795,55 @@
           },
           "provider": {
             "$ref": "#/components/schemas/Provider"
+          }
+        }
+      },
+      "ImportFileEntryDto": {
+        "type": "object",
+        "required": [
+          "path",
+          "size"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ImportFilesAnswer": {
+        "type": "object",
+        "required": [
+          "folder_missing",
+          "message",
+          "message_key",
+          "files"
+        ],
+        "properties": {
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImportFileEntryDto"
+            }
+          },
+          "folder_missing": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message_key": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
