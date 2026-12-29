@@ -19,11 +19,17 @@
 //! - Enforces hard limits on input byte length, token count, bracket/`CASE`
 //!   nesting depth, operator chain length, and set-operation count before
 //!   `sqlparser` ever allocates an AST.
+//! - On request, turns `:name` into placeholders. See [`parameters`].
+
+mod parameters;
 
 use sqlparser::tokenizer::Location;
 
 use crate::dialect::Dialect;
 use crate::error::{ErrorCode, GuardError};
+
+pub(crate) use parameters::Parameters;
+pub use parameters::{MAX_PARAMETER_NAME_BYTES, MAX_PARAMETERS};
 
 /// Maximum input SQL size in bytes (64 KiB).
 pub const MAX_SQL_BYTES: usize = 65_536;
@@ -43,6 +49,8 @@ pub(crate) struct CleanedSql {
     pub(crate) sql: String,
     pub(crate) has_code_token: bool,
     pub(crate) eof_loc: Location,
+    /// Empty unless the parameters were rewritten.
+    pub(crate) parameters: Parameters,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,11 +105,27 @@ struct Scanner<'a> {
     has_code_token: bool,
     frames: Vec<ScopeFrame>,
     prev_into_loc: Option<Location>,
+    /// Set when `:name` is to be rewritten.
+    parameters: Option<Parameters>,
 }
 
 /// Scans `sql` under `dialect`, strips comments to spaces preserving positions,
 /// refuses ambiguous/disallowed lexical constructs, and enforces pre-parse limits.
 pub(crate) fn clean_and_limit(sql: &str, dialect: Dialect) -> Result<CleanedSql, GuardError> {
+    scan(sql, dialect, None)
+}
+
+/// As [`clean_and_limit`], and turns `:name` into the placeholders of `dialect`.
+/// The result has passed no check of the statement yet.
+pub(crate) fn rewrite_parameters(sql: &str, dialect: Dialect) -> Result<CleanedSql, GuardError> {
+    scan(sql, dialect, Some(Parameters::default()))
+}
+
+fn scan(
+    sql: &str,
+    dialect: Dialect,
+    parameters: Option<Parameters>,
+) -> Result<CleanedSql, GuardError> {
     if sql.len() > MAX_SQL_BYTES {
         return Err(GuardError::at_location(
             ErrorCode::LimitExceeded,
@@ -129,6 +153,7 @@ pub(crate) fn clean_and_limit(sql: &str, dialect: Dialect) -> Result<CleanedSql,
             set_ops: 0,
         }],
         prev_into_loc: None,
+        parameters,
     };
 
     scanner.scan_all()?;
@@ -138,6 +163,7 @@ pub(crate) fn clean_and_limit(sql: &str, dialect: Dialect) -> Result<CleanedSql,
         sql: scanner.out,
         has_code_token: scanner.has_code_token,
         eof_loc,
+        parameters: scanner.parameters.unwrap_or_default(),
     })
 }
 
@@ -376,6 +402,10 @@ impl<'a> Scanner<'a> {
                 ));
             }
 
+            if self.parameters.is_some() && self.scan_parameter(loc)? {
+                continue;
+            }
+
             match ch {
                 '\'' => {
                     self.prev_into_loc = None;
@@ -517,6 +547,16 @@ impl<'a> Scanner<'a> {
                         _ => {
                             self.bump_emit();
                         }
+                    }
+                }
+                // Only PostgreSQL has operators with `?`. The others read a
+                // placeholder, which must not count towards the chain limit.
+                '?' if self.dialect != Dialect::PostgreSql => {
+                    self.prev_into_loc = None;
+                    self.count_token(loc, false)?;
+                    self.bump_emit();
+                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        self.bump_emit();
                     }
                 }
                 '+' | '-' | '*' | '/' | '%' | '=' | '<' | '>' | '!' | '~' | '&' | '|' | '^'
@@ -1326,13 +1366,15 @@ impl<'a> Scanner<'a> {
             1
         };
         // A comment starts wherever `--` or `/*` does, even inside `#-` or `//`.
-        // SQLite has no operator with `@`, which starts a parameter there.
+        // SQLite has no operator with `@`, which starts a parameter there, and
+        // only PostgreSQL has `?` in an operator: DuckDB reads `@?` as `@ ?`.
         let len = (1..multi_len)
             .find(|&i| {
                 let tail = &rest[i..];
                 tail.starts_with("--")
                     || tail.starts_with("/*")
                     || (self.dialect == Dialect::Sqlite && tail.starts_with('@'))
+                    || (self.dialect != Dialect::PostgreSql && tail.starts_with('?'))
             })
             .unwrap_or(multi_len);
         for _ in 0..len {

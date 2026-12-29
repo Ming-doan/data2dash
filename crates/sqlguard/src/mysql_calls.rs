@@ -17,18 +17,28 @@ pub(crate) fn check_call_spacing(tokens: &[TokenWithSpan]) -> Result<(), GuardEr
             Token::Whitespace(_) => spaced = true,
             Token::Word(word) => {
                 let lower = word.value.to_ascii_lowercase();
-                name = is_allowed_scalar_function(Dialect::MySql, std::slice::from_ref(&lower))
-                    .then_some((lower, token.span.start));
+                // `CAST` is syntax and not on the list, but a stored function
+                // can have its name.
+                name = (lower == "cast"
+                    || is_allowed_scalar_function(Dialect::MySql, std::slice::from_ref(&lower)))
+                .then_some((lower, token.span.start));
                 spaced = false;
             }
             Token::LParen => {
                 if let Some((function, location)) = name.take()
                     && spaced
                 {
+                    let detail = if function == "interval" {
+                        "do not put space before '(' here; for a date, write the amount without \
+                         parentheses, as in INTERVAL 1 + 1 DAY"
+                            .to_string()
+                    } else {
+                        format!("write '(' directly after '{function}'")
+                    };
                     return Err(GuardError::at_location(
                         ErrorCode::DisallowedFunction,
                         location,
-                        format!("write '(' directly after '{function}'"),
+                        detail,
                     ));
                 }
             }

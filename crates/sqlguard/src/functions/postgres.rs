@@ -43,9 +43,16 @@ pub(crate) fn is_unsafe_field_name(name: &str) -> bool {
         && !COLUMN_NAMES.contains(&name)
 }
 
+/// What `unnest` returns for a `tsvector`.
+pub(crate) const TSVECTOR_COLUMNS: &[&str] = &["lexeme", "positions", "weights"];
+
 /// The columns of an allow-listed table function called without a column list,
 /// or `None` when its row is a composite type that only the database knows.
-pub(crate) fn table_function_columns(name: &str, qualifier: &str) -> Option<HashSet<String>> {
+pub(crate) fn table_function_columns(
+    name: &str,
+    qualifier: &str,
+    tsvector: bool,
+) -> Option<HashSet<String>> {
     let columns: &[&str] = match name {
         "json_populate_record"
         | "json_populate_recordset"
@@ -58,8 +65,9 @@ pub(crate) fn table_function_columns(name: &str, qualifier: &str) -> Option<Hash
         | "jsonb_array_elements"
         | "jsonb_array_elements_text" => &["value"],
         "json_each" | "json_each_text" | "jsonb_each" | "jsonb_each_text" => &["key", "value"],
-        // One column named like the alias, or three for a `tsvector`.
-        "unnest" => &[qualifier, "lexeme", "positions", "weights"],
+        // Three columns for a `tsvector`, else one named like the alias. On
+        // that one value `alias.lexeme` would call a user function.
+        "unnest" if tsvector => TSVECTOR_COLUMNS,
         _ => &[qualifier],
     };
     Some(columns.iter().map(ToString::to_string).collect())

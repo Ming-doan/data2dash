@@ -47,6 +47,12 @@ pub enum ErrorCode {
     VariableAssignment,
     /// Syntax node is not supported for this dialect.
     UnsupportedSyntax,
+    /// A parameter without a name, such as `?` or `$1`.
+    PositionalParameter,
+    /// `:name` could also separate two values, as in a slice.
+    AmbiguousParameter,
+    /// More than [`MAX_PARAMETERS`](crate::MAX_PARAMETERS) different names.
+    TooManyParameters,
 }
 
 impl ErrorCode {
@@ -75,6 +81,9 @@ impl ErrorCode {
             Self::DisallowedOperator => "disallowed_operator",
             Self::VariableAssignment => "variable_assignment",
             Self::UnsupportedSyntax => "unsupported_syntax",
+            Self::PositionalParameter => "positional_parameter",
+            Self::AmbiguousParameter => "ambiguous_parameter",
+            Self::TooManyParameters => "too_many_parameters",
         }
     }
 
@@ -103,6 +112,9 @@ impl ErrorCode {
             Self::DisallowedOperator => "sqlguard.error.disallowed_operator",
             Self::VariableAssignment => "sqlguard.error.variable_assignment",
             Self::UnsupportedSyntax => "sqlguard.error.unsupported_syntax",
+            Self::PositionalParameter => "sqlguard.error.positional_parameter",
+            Self::AmbiguousParameter => "sqlguard.error.ambiguous_parameter",
+            Self::TooManyParameters => "sqlguard.error.too_many_parameters",
         }
     }
 }

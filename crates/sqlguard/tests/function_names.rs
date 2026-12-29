@@ -143,6 +143,25 @@ fn mysql_function_names_must_touch_the_parenthesis() {
 }
 
 #[test]
+fn mysql_names_that_a_supported_version_lacks_are_refused() {
+    // MySQL 9.7 has no `md5`, `sha` or `sha1`, and MariaDB 10.6 no
+    // `json_overlaps` or `json_schema_valid`: a stored function would answer.
+    assert_refused(
+        Dialect::MySql,
+        ErrorCode::DisallowedFunction,
+        &[
+            "SELECT md5('a')",
+            "SELECT SHA('a')",
+            "SELECT sha1('a')",
+            "SELECT json_overlaps('[1]', '[1]')",
+            "SELECT json_schema_valid('{}', '{}')",
+        ],
+    );
+    assert_accepted(Dialect::MySql, &["SELECT sha2('a', 256)"]);
+    assert_accepted(Dialect::PostgreSql, &["SELECT md5('a')"]);
+}
+
+#[test]
 fn sqlite_variable_tokens_cannot_hide_text() {
     // SQLite reads each `$a...(...)` as one variable, so what follows the
     // parenthesis is code even where it looks quoted or commented.
