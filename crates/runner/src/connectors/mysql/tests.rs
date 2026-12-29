@@ -225,12 +225,20 @@ fn type_mapping_and_cell_conversion_cover_all_special_mysql_types() {
     let col_dt = Column::new(ColumnType::MYSQL_TYPE_DATETIME);
     assert_eq!(
         cell_from_mysql(&col_dt, Value::Date(0, 0, 0, 0, 0, 0, 0)).unwrap(),
-        CellValue::Timestamp("0000-00-00 00:00:00".to_owned())
+        CellValue::Timestamp("0000-00-00T00:00:00".to_owned())
+    );
+    assert_eq!(
+        cell_from_mysql(&col_dt, Value::Date(2026, 1, 31, 13, 5, 0, 500_000)).unwrap(),
+        CellValue::Timestamp("2026-01-31T13:05:00.5".to_owned())
     );
     let col_ts = Column::new(ColumnType::MYSQL_TYPE_TIMESTAMP);
     assert_eq!(
         cell_from_mysql(&col_ts, Value::Date(0, 0, 0, 0, 0, 0, 0)).unwrap(),
-        CellValue::TimestampTz("0000-00-00 00:00:00".to_owned())
+        CellValue::TimestampTz("0000-00-00T00:00:00Z".to_owned())
+    );
+    assert_eq!(
+        cell_from_mysql(&col_ts, Value::Date(2026, 1, 31, 6, 5, 0, 0)).unwrap(),
+        CellValue::TimestampTz("2026-01-31T06:05:00Z".to_owned())
     );
 
     // 4. BIT

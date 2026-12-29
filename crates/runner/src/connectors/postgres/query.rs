@@ -9,7 +9,10 @@ use tokio_postgres::{Statement, Transaction, types::ToSql};
 use super::{
     PostgresConfig, require_password,
     tls::{self, DEFAULT_CONNECT_TIMEOUT, map_driver_error, map_execute_error, map_prepare_error},
-    types::{BoundParam, canonical_type_for, decode_row_cells, is_directly_decodable},
+    types::{
+        BoundParam, canonical_type_for, decode_row_cells, is_directly_decodable,
+        numeric_precision_scale,
+    },
 };
 use crate::connectors::{
     ConnectorContext, ConnectorError, DEFAULT_QUERY_MAX_BYTES, Flow, MAX_PREVIEW_OFFSET,
@@ -462,12 +465,15 @@ async fn prepare_checked_query(
     let cols: Vec<QueryColumn> = stmt
         .columns()
         .iter()
-        .map(|c| QueryColumn {
-            name: c.name().to_owned(),
-            data_type: c.type_().name().to_owned(),
-            canonical_type: canonical_type_for(c.type_()),
-            precision: None,
-            scale: None,
+        .map(|c| {
+            let (precision, scale) = numeric_precision_scale(c.type_(), c.type_modifier());
+            QueryColumn {
+                name: c.name().to_owned(),
+                data_type: c.type_().name().to_owned(),
+                canonical_type: canonical_type_for(c.type_()),
+                precision,
+                scale,
+            }
         })
         .collect();
 

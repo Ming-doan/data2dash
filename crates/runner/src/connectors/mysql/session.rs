@@ -82,6 +82,9 @@ async fn configure_conn_settings(
         conn.query_drop("SET NAMES utf8mb4")
             .await
             .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
+        conn.query_drop("SET time_zone = '+00:00'")
+            .await
+            .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
         conn.query_drop("SET SESSION TRANSACTION READ ONLY")
             .await
             .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;

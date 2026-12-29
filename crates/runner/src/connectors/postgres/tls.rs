@@ -306,7 +306,9 @@ pub async fn begin_read_only_tx<'a>(
 
     let timeout_ms = timeout.as_millis().clamp(1, 300_000);
     let setup_sql = format!(
-        "SET LOCAL statement_timeout = {timeout_ms}; SET LOCAL standard_conforming_strings = on;"
+        "SET LOCAL statement_timeout = {timeout_ms}; \
+         SET LOCAL standard_conforming_strings = on; \
+         SET LOCAL TimeZone = 'UTC';"
     );
     tx.batch_execute(&setup_sql)
         .await

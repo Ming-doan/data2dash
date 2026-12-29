@@ -20,7 +20,7 @@ use data2dash_runner::connectors::{
     postgres::{
         PostgresConfig, PostgresConnector, READ_ONLY_ROLE_SQL,
         tls::{char_offset_to_position, is_syntactically_local_host, resolve_host},
-        types::decode_numeric,
+        types::{decode_array, decode_numeric},
     },
 };
 use futures_util::future::BoxFuture;
@@ -248,6 +248,18 @@ fn numeric_binary_decoding_preserves_full_precision_and_special_values() {
         decode_numeric(&encode_raw(0, 0, 0xF000, 0, &[])).unwrap(),
         "-Infinity"
     );
+}
+
+#[test]
+fn crafted_array_header_with_two_billion_elements_fails_without_allocating() {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&1i32.to_be_bytes()); // ndim = 1
+    raw.extend_from_slice(&0i32.to_be_bytes()); // has_null = 0
+    raw.extend_from_slice(&23i32.to_be_bytes()); // elem_oid = INT4
+    raw.extend_from_slice(&i32::MAX.to_be_bytes()); // dim_len = 2^31 - 1
+    raw.extend_from_slice(&1i32.to_be_bytes()); // lower_bound = 1
+    let err = decode_array(&tokio_postgres::types::Type::INT4, &raw).unwrap_err();
+    assert!(err.to_string().contains("truncated"), "{err}");
 }
 
 #[test]
@@ -857,6 +869,10 @@ async fn verify_types_on_image(image: &str) {
     let admin = pg.admin_client().await;
 
     admin
+        .batch_execute("ALTER DATABASE analytics SET TimeZone TO 'Asia/Ho_Chi_Minh'")
+        .await
+        .expect("set non-UTC database timezone");
+    admin
         .batch_execute(
             "
             CREATE TYPE mood_enum AS ENUM ('happy', 'neutral', 'curious');
@@ -865,9 +881,12 @@ async fn verify_types_on_image(image: &str) {
             CREATE TABLE all_types (
                 id INT PRIMARY KEY,
                 num_precise NUMERIC(60, 20),
+                num_12_2 NUMERIC(12, 2),
                 num_nan NUMERIC,
                 num_pinf NUMERIC,
                 num_ninf NUMERIC,
+                flt4 REAL,
+                flt8_inf DOUBLE PRECISION,
                 big_pos BIGINT,
                 big_neg BIGINT,
                 ts_tz TIMESTAMPTZ,
@@ -901,9 +920,12 @@ async fn verify_types_on_image(image: &str) {
             INSERT INTO all_types VALUES (
                 1,
                 1234567890123456789012345678901234567890.12345678901234567890,
+                1.50,
                 'NaN',
                 'Infinity',
                 '-Infinity',
+                0.1,
+                'Infinity',
                 9223372036854775807,
                 -9223372036854775808,
                 '2026-12-29T03:44:46.123456+00:00',
@@ -983,75 +1005,81 @@ async fn verify_types_on_image(image: &str) {
 
     // Check query() values & wire JSON fidelity.
     let req = QueryRequest {
-        sql: "SELECT num_precise, num_nan, num_pinf, num_ninf, big_pos, big_neg, ts_tz, ts_inf, js, jsb, js_huge, jsb_precise, jsb_inf, jsb_null, arr_jsb, d_far, d_bc, tstz_far, tstz_bc, t_24, ttz_24, iv, arr_big, arr_num, arr_2d, arr_empty, uid, raw_bytes, mood, dom_val, null_col, rng, comp FROM all_types".to_owned(),
+        sql: "SELECT num_precise, num_12_2, num_nan, num_pinf, num_ninf, flt4, flt8_inf, big_pos, big_neg, ts_tz, ts_inf, js, jsb, js_huge, jsb_precise, jsb_inf, jsb_null, arr_jsb, d_far, d_bc, tstz_far, tstz_bc, t_24, ttz_24, iv, arr_big, arr_num, arr_2d, arr_empty, uid, raw_bytes, mood, dom_val, null_col, rng, comp, ts_tz::timestamp FROM all_types".to_owned(),
         params: Vec::new(),
         timeout: DEFAULT_QUERY_TIMEOUT,
     };
     let mut q_sink = CollectSink::new(ResultLimits::default());
     connector.query(&ctx, &req, &mut q_sink).await.unwrap();
     assert_eq!(q_sink.row_count(), 1);
+    assert_eq!(q_sink.columns[1].precision, Some(12));
+    assert_eq!(q_sink.columns[1].scale, Some(2));
 
     let row = &q_sink.rows[0];
     assert_eq!(
         row[0].to_wire_json(),
         json!("1234567890123456789012345678901234567890.12345678901234567890")
     );
-    assert_eq!(row[1].to_wire_json(), json!("NaN"));
-    assert_eq!(row[2].to_wire_json(), json!("Infinity"));
-    assert_eq!(row[3].to_wire_json(), json!("-Infinity"));
-    assert_eq!(row[4].to_wire_json(), json!("9223372036854775807"));
-    assert_eq!(row[5].to_wire_json(), json!("-9223372036854775808"));
-    assert_eq!(row[6].to_wire_json(), json!("2026-12-29T03:44:46.123456Z"));
-    assert_eq!(row[7].to_wire_json(), json!("infinity"));
-    assert_eq!(row[8].to_wire_json(), json!(r#"{"k":"v","n":1}"#));
-    assert_eq!(row[9].to_wire_json(), json!(r#"{"tags": ["a", "b"]}"#));
+    assert_eq!(row[1].to_wire_json(), json!("1.50"));
+    assert_eq!(row[2].to_wire_json(), json!("NaN"));
+    assert_eq!(row[3].to_wire_json(), json!("Infinity"));
+    assert_eq!(row[4].to_wire_json(), json!("-Infinity"));
+    assert_eq!(row[5].to_wire_json(), json!(0.1));
+    assert_eq!(row[6].to_wire_json(), json!("Infinity"));
+    assert_eq!(row[7].to_wire_json(), json!("9223372036854775807"));
+    assert_eq!(row[8].to_wire_json(), json!("-9223372036854775808"));
+    assert_eq!(row[9].to_wire_json(), json!("2026-12-29T03:44:46.123456Z"));
+    assert_eq!(row[10].to_wire_json(), json!("infinity"));
+    assert_eq!(row[11].to_wire_json(), json!(r#"{"k":"v","n":1}"#));
+    assert_eq!(row[12].to_wire_json(), json!(r#"{"tags": ["a", "b"]}"#));
     assert_eq!(
-        row[10].to_wire_json(),
+        row[13].to_wire_json(),
         json!(r#"{"n":123456789012345678901234567890}"#)
     );
     assert_eq!(
-        row[11].to_wire_json(),
+        row[14].to_wire_json(),
         json!(r#"{"n": 123456789012345678.123456789}"#)
     );
     let jsonb_1e400 = format!(r#"{{"n": 1{}}}"#, "0".repeat(400));
-    assert_eq!(row[12].to_wire_json(), json!(jsonb_1e400));
-    assert_eq!(row[13].to_wire_json(), json!("null"));
+    assert_eq!(row[15].to_wire_json(), json!(jsonb_1e400));
+    assert_eq!(row[16].to_wire_json(), json!("null"));
     assert_eq!(
-        row[14].to_wire_json(),
+        row[17].to_wire_json(),
         json!([jsonb_1e400, r#"{"n": 123456789012345678.123456789}"#])
     );
-    assert_eq!(row[15].to_wire_json(), json!("10000-01-01"));
-    assert_eq!(row[16].to_wire_json(), json!("0044-03-15 BC"));
-    assert_eq!(row[17].to_wire_json(), json!("10000-01-01T00:00:00Z"));
-    assert_eq!(row[18].to_wire_json(), json!("0044-03-15T00:00:00Z BC"));
-    assert_eq!(row[19].to_wire_json(), json!("24:00:00"));
-    assert_eq!(row[20].to_wire_json(), json!("24:00:00+00:00"));
+    assert_eq!(row[18].to_wire_json(), json!("10000-01-01"));
+    assert_eq!(row[19].to_wire_json(), json!("0044-03-15 BC"));
+    assert_eq!(row[20].to_wire_json(), json!("10000-01-01T00:00:00Z"));
+    assert_eq!(row[21].to_wire_json(), json!("0044-03-15T00:00:00Z BC"));
+    assert_eq!(row[22].to_wire_json(), json!("24:00:00"));
+    assert_eq!(row[23].to_wire_json(), json!("24:00:00+00:00"));
     assert_eq!(
-        row[21].to_wire_json(),
+        row[24].to_wire_json(),
         json!("1 year 2 mons 3 days 04:05:06")
     );
     assert_eq!(
-        row[22].to_wire_json(),
+        row[25].to_wire_json(),
         json!(["9007199254740993", null, "-9223372036854775808"])
     );
     assert_eq!(
-        row[23].to_wire_json(),
+        row[26].to_wire_json(),
         json!(["123456789012345678901234567890.987654321", "NaN", null])
     );
-    assert_eq!(row[24].to_wire_json(), json!([["1", "2"], ["3", "4"]]));
-    assert_eq!(row[25].to_wire_json(), json!([]));
+    assert_eq!(row[27].to_wire_json(), json!([["1", "2"], ["3", "4"]]));
+    assert_eq!(row[28].to_wire_json(), json!([]));
     assert_eq!(
-        row[26].to_wire_json(),
+        row[29].to_wire_json(),
         json!("01900000-0000-7000-8000-000000000042")
     );
-    assert_eq!(row[27], CellValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
-    assert_eq!(row[28].to_wire_json(), json!("curious"));
-    assert_eq!(row[29].to_wire_json(), json!("42.1250"));
-    assert_eq!(row[30], CellValue::Null);
-    assert_eq!(row[31].to_wire_json(), json!("[1,10)"));
-    assert_eq!(row[32].to_wire_json(), json!("(7,hello)"));
+    assert_eq!(row[30], CellValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+    assert_eq!(row[31].to_wire_json(), json!("curious"));
+    assert_eq!(row[32].to_wire_json(), json!("42.1250"));
+    assert_eq!(row[33], CellValue::Null);
+    assert_eq!(row[34].to_wire_json(), json!("[1,10)"));
+    assert_eq!(row[35].to_wire_json(), json!("(7,hello)"));
+    assert_eq!(row[36].to_wire_json(), json!("2026-12-29T03:44:46.123456"));
 
-    // Verify preview_page also handles 1e400 JSONB and extended dates/times without failure.
+    // Verify preview_page also handles 1e400 JSONB, FLOAT4, and extended dates/times without failure.
     let preview = connector
         .preview_page(
             &ctx,
@@ -1069,6 +1097,18 @@ async fn verify_types_on_image(image: &str) {
         .await
         .unwrap();
     assert_eq!(preview.rows.len(), 1);
+    let flt4_idx = preview
+        .columns
+        .iter()
+        .position(|c| c.name == "flt4")
+        .unwrap();
+    assert_eq!(preview.rows[0][flt4_idx].to_wire_json(), json!(0.1));
+    let flt8_idx = preview
+        .columns
+        .iter()
+        .position(|c| c.name == "flt8_inf")
+        .unwrap();
+    assert_eq!(preview.rows[0][flt8_idx].to_wire_json(), json!("Infinity"));
 }
 
 #[tokio::test]

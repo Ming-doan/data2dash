@@ -288,6 +288,8 @@ impl MysqlContainer {
                 dec_val DECIMAL(38, 10) NOT NULL,
                 zero_date DATE NOT NULL,
                 zero_dt DATETIME NOT NULL,
+                ts_utc TIMESTAMP(3) NOT NULL,
+                flt4 FLOAT NOT NULL,
                 bit_val BIT(8) NOT NULL,
                 bit64_val BIT(64) NOT NULL,
                 json_val JSON NOT NULL,
@@ -327,7 +329,13 @@ impl MysqlContainer {
                 .unwrap_or_else(|e| panic!("seed failed on `{sql}`: {e}"));
         }
 
-        // Allow zero dates during test seeding (many servers enable NO_ZERO_DATE in strict mode).
+        // Allow zero dates during test seeding and set non-UTC global zone to prove sessions force UTC.
+        conn.query_drop("SET GLOBAL time_zone = '+07:00'")
+            .await
+            .unwrap();
+        conn.query_drop("SET SESSION time_zone = '+00:00'")
+            .await
+            .unwrap();
         conn.query_drop("SET SESSION sql_mode = ''").await.unwrap();
         conn.query_drop(
             "INSERT INTO analytics.special_types VALUES (
@@ -336,6 +344,8 @@ impl MysqlContainer {
                 1234567890123456789012345678.1234567890,
                 '0000-00-00',
                 '0000-00-00 00:00:00',
+                '2026-01-31 06:05:00.500',
+                0.1,
                 b'10101010',
                 b'1111111111111111111111111111111111111111111111111111111111111111',
                 '{\"city\":\"Hà Nội\",\"tags\":[\"vip\",\"🚀\"]}',
@@ -608,7 +618,7 @@ async fn verify_image(image: &str) {
         .query(
             &ctx_ro,
             &QueryRequest {
-                sql: "SELECT u64_val, dec_val, zero_date, zero_dt, bit_val, bit64_val, json_val, enum_val, set_val, year_val, time_over_24, neg_time, utf8_text, utf8_bin_text, bin_val, blob_val FROM analytics.special_types".to_owned(),
+                sql: "SELECT u64_val, dec_val, zero_date, zero_dt, ts_utc, flt4, bit_val, bit64_val, json_val, enum_val, set_val, year_val, time_over_24, neg_time, utf8_text, utf8_bin_text, bin_val, blob_val FROM analytics.special_types".to_owned(),
                 params: Vec::new(),
                 timeout: DEFAULT_QUERY_TIMEOUT,
             },
@@ -624,6 +634,8 @@ async fn verify_image(image: &str) {
     assert_eq!(row[0].to_wire_json(), json!("18446744073709551615"));
 
     assert_eq!(cols[1].canonical_type, CanonicalType::Decimal);
+    assert_eq!(cols[1].precision, Some(38));
+    assert_eq!(cols[1].scale, Some(10));
     assert_eq!(
         row[1],
         CellValue::Decimal("1234567890123456789012345678.1234567890".to_owned())
@@ -635,16 +647,25 @@ async fn verify_image(image: &str) {
     assert_eq!(cols[3].canonical_type, CanonicalType::Timestamp);
     assert_eq!(
         row[3],
-        CellValue::Timestamp("0000-00-00 00:00:00".to_owned())
+        CellValue::Timestamp("0000-00-00T00:00:00".to_owned())
     );
 
-    assert_eq!(cols[4].canonical_type, CanonicalType::Uint64);
-    assert_eq!(row[4], CellValue::Uint64(170));
-    assert_eq!(row[5], CellValue::Uint64(u64::MAX));
+    assert_eq!(cols[4].canonical_type, CanonicalType::TimestampTz);
+    assert_eq!(
+        row[4],
+        CellValue::TimestampTz("2026-01-31T06:05:00.5Z".to_owned())
+    );
+
+    assert_eq!(cols[5].canonical_type, CanonicalType::Float64);
+    assert_eq!(row[5].to_wire_json(), json!(0.1));
+
+    assert_eq!(cols[6].canonical_type, CanonicalType::Uint64);
+    assert_eq!(row[6], CellValue::Uint64(170));
+    assert_eq!(row[7], CellValue::Uint64(u64::MAX));
 
     let is_mariadb = image.contains("mariadb");
     // MariaDB stores JSON as text and reports it so in results.
-    let raw_json = match &row[6] {
+    let raw_json = match &row[8] {
         CellValue::Text(s) if is_mariadb => s,
         CellValue::JsonRaw(s) if !is_mariadb => s,
         other => panic!("unexpected json cell: {other:?}"),
@@ -653,22 +674,22 @@ async fn verify_image(image: &str) {
         serde_json::from_str::<Value>(raw_json).unwrap(),
         json!({ "city": "Hà Nội", "tags": ["vip", "🚀"] })
     );
-    assert_eq!(row[7], CellValue::Text("paid".to_owned()));
-    assert_eq!(row[8], CellValue::Text("read,export".to_owned()));
-    assert_eq!(row[9], CellValue::Int64(2026));
-    assert_eq!(row[10], CellValue::Time("123:45:06.789000".to_owned()));
-    assert_eq!(row[11], CellValue::Time("-48:15:30".to_owned()));
-    assert_eq!(row[12], CellValue::Text("Phở bò Hà Nội 🍜🚀🎉".to_owned()));
-    assert_eq!(cols[13].canonical_type, CanonicalType::Text);
-    assert_eq!(row[13], CellValue::Text("Tiếng Việt 🇻🇳".to_owned()));
-    assert_eq!(cols[14].canonical_type, CanonicalType::Binary);
+    assert_eq!(row[9], CellValue::Text("paid".to_owned()));
+    assert_eq!(row[10], CellValue::Text("read,export".to_owned()));
+    assert_eq!(row[11], CellValue::Int64(2026));
+    assert_eq!(row[12], CellValue::Time("123:45:06.789".to_owned()));
+    assert_eq!(row[13], CellValue::Time("-48:15:30".to_owned()));
+    assert_eq!(row[14], CellValue::Text("Phở bò Hà Nội 🍜🚀🎉".to_owned()));
+    assert_eq!(cols[15].canonical_type, CanonicalType::Text);
+    assert_eq!(row[15], CellValue::Text("Tiếng Việt 🇻🇳".to_owned()));
+    assert_eq!(cols[16].canonical_type, CanonicalType::Binary);
     assert_eq!(
-        row[14],
+        row[16],
         CellValue::Bytes(vec![0x00, 0xFF, 0x80, 0xFE, 0x01, 0x02])
     );
-    assert_eq!(cols[15].canonical_type, CanonicalType::Binary);
+    assert_eq!(cols[17].canonical_type, CanonicalType::Binary);
     assert_eq!(
-        row[15],
+        row[17],
         CellValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE])
     );
 
@@ -690,6 +711,19 @@ async fn verify_image(image: &str) {
         .unwrap();
     assert_eq!(preview.rows.len(), 1);
     assert_eq!(preview.rows[0][1], CellValue::Uint64(u64::MAX));
+    assert_eq!(
+        preview.rows[0][4],
+        CellValue::Timestamp("0000-00-00T00:00:00".to_owned())
+    );
+    assert_eq!(
+        preview.rows[0][5],
+        CellValue::TimestampTz("2026-01-31T06:05:00.5Z".to_owned())
+    );
+    assert_eq!(preview.rows[0][6].to_wire_json(), json!(0.1));
+    assert_eq!(
+        preview.rows[0][13],
+        CellValue::Time("123:45:06.789".to_owned())
+    );
 
     // 4. Verify TLS verification fails on wrong CA and wrong hostname (no silent fallback)
     let mut wrong_ca_cfg = ro_config.clone();

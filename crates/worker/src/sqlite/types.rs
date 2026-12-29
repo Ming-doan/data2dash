@@ -120,10 +120,14 @@ fn cell_from_value(value: ValueRef<'_>) -> SqliteCell {
         ValueRef::Null => SqliteCell::Null,
         ValueRef::Integer(n) => SqliteCell::Int64(n),
         ValueRef::Real(f) => {
-            if f.is_finite() {
-                SqliteCell::Float64(f)
+            if f.is_nan() {
+                SqliteCell::Text("NaN".to_owned())
+            } else if f == f64::INFINITY {
+                SqliteCell::Text("Infinity".to_owned())
+            } else if f == f64::NEG_INFINITY {
+                SqliteCell::Text("-Infinity".to_owned())
             } else {
-                SqliteCell::Text(f.to_string())
+                SqliteCell::Float64(f)
             }
         }
         ValueRef::Text(bytes) => SqliteCell::Text(String::from_utf8_lossy(bytes).into_owned()),

@@ -161,6 +161,7 @@ pub enum CellValue {
     /// (`1e400`) are not rounded by Rust `serde_json::Value` or browser `JSON.parse`.
     JsonRaw(String),
     Bytes(Vec<u8>),
+    Array(Vec<CellValue>),
 }
 
 impl CellValue {
@@ -174,10 +175,15 @@ impl CellValue {
             Self::Int64(value) => Value::String(value.to_string()),
             Self::Uint64(value) => Value::String(value.to_string()),
             Self::Float64(value) => {
-                if value.is_finite() {
-                    serde_json::Number::from_f64(*value).map_or(Value::Null, Value::Number)
+                if value.is_nan() {
+                    Value::String("NaN".to_owned())
+                } else if *value == f64::INFINITY {
+                    Value::String("Infinity".to_owned())
+                } else if *value == f64::NEG_INFINITY {
+                    Value::String("-Infinity".to_owned())
                 } else {
-                    Value::String(value.to_string())
+                    let normalized = if *value == 0.0 { 0.0 } else { *value };
+                    serde_json::Number::from_f64(normalized).map_or(Value::Null, Value::Number)
                 }
             }
             Self::Decimal(value)
@@ -190,6 +196,7 @@ impl CellValue {
             Self::Json(value) => value.clone(),
             Self::JsonRaw(raw) => Value::String(raw.clone()),
             Self::Bytes(bytes) => Value::String(BASE64_STANDARD.encode(bytes)),
+            Self::Array(items) => Value::Array(items.iter().map(Self::to_wire_json).collect()),
         }
     }
 }

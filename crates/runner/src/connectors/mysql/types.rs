@@ -233,6 +233,15 @@ fn format_date(year: u16, month: u8, day: u8) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+fn format_fractional(micros: u32) -> String {
+    if micros == 0 {
+        String::new()
+    } else {
+        let base = format!(".{micros:06}");
+        base.trim_end_matches('0').to_owned()
+    }
+}
+
 fn format_datetime(
     year: u16,
     month: u8,
@@ -242,29 +251,62 @@ fn format_datetime(
     second: u8,
     micros: u32,
 ) -> String {
-    if micros > 0 {
-        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{micros:06}")
-    } else {
-        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
-    }
+    let frac = format_fractional(micros);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{frac}")
 }
 
 fn format_time(neg: bool, days: u32, hours: u8, minutes: u8, seconds: u8, micros: u32) -> String {
     let total_hours = days.saturating_mul(24).saturating_add(u32::from(hours));
     let sign = if neg { "-" } else { "" };
-    if micros > 0 {
-        format!("{sign}{total_hours:02}:{minutes:02}:{seconds:02}.{micros:06}")
+    let frac = format_fractional(micros);
+    format!("{sign}{total_hours:02}:{minutes:02}:{seconds:02}{frac}")
+}
+
+fn trim_trailing_fraction(s: &str) -> String {
+    if let Some((head, frac)) = s.split_once('.') {
+        let trimmed = frac.trim_end_matches('0');
+        if trimmed.is_empty() {
+            head.to_owned()
+        } else {
+            format!("{head}.{trimmed}")
+        }
     } else {
-        format!("{sign}{total_hours:02}:{minutes:02}:{seconds:02}")
+        s.to_owned()
+    }
+}
+
+fn normalize_datetime_text(s: &str, suffix: &str) -> String {
+    let iso = s.replacen(' ', "T", 1);
+    let trimmed = trim_trailing_fraction(&iso);
+    if suffix.is_empty() || trimmed.ends_with(suffix) {
+        trimmed
+    } else {
+        format!("{trimmed}{suffix}")
     }
 }
 
 /// Keeps the shortest decimal text of a `FLOAT`: 0.1 stays 0.1, not 0.10000000149011612.
 fn widen_float(value: f32) -> f64 {
-    value
-        .to_string()
-        .parse()
-        .unwrap_or_else(|_| f64::from(value))
+    if value.is_finite() {
+        value
+            .to_string()
+            .parse()
+            .unwrap_or_else(|_| f64::from(value))
+    } else {
+        f64::from(value)
+    }
+}
+
+fn format_decimal_float(value: f64) -> String {
+    if value.is_nan() {
+        "NaN".to_owned()
+    } else if value == f64::INFINITY {
+        "Infinity".to_owned()
+    } else if value == f64::NEG_INFINITY {
+        "-Infinity".to_owned()
+    } else {
+        value.to_string()
+    }
 }
 
 pub fn cell_from_mysql(col: &Column, value: Value) -> Result<CellValue, ConnectorError> {
@@ -341,8 +383,8 @@ pub fn cell_from_mysql(col: &Column, value: Value) -> Result<CellValue, Connecto
             Value::Bytes(bytes) => Ok(CellValue::Decimal(decode_utf8(bytes)?)),
             Value::Int(i) => Ok(CellValue::Decimal(i.to_string())),
             Value::UInt(u) => Ok(CellValue::Decimal(u.to_string())),
-            Value::Float(f) => Ok(CellValue::Decimal(f.to_string())),
-            Value::Double(d) => Ok(CellValue::Decimal(d.to_string())),
+            Value::Float(f) => Ok(CellValue::Decimal(format_decimal_float(widen_float(f)))),
+            Value::Double(d) => Ok(CellValue::Decimal(format_decimal_float(d))),
             other => fallback_cell(other),
         },
         CanonicalType::Date => match value {
@@ -354,21 +396,31 @@ pub fn cell_from_mysql(col: &Column, value: Value) -> Result<CellValue, Connecto
             Value::Time(neg, days, hours, mins, secs, micros) => Ok(CellValue::Time(format_time(
                 neg, days, hours, mins, secs, micros,
             ))),
-            Value::Bytes(bytes) => Ok(CellValue::Time(decode_utf8(bytes)?)),
+            Value::Bytes(bytes) => Ok(CellValue::Time(trim_trailing_fraction(&decode_utf8(
+                bytes,
+            )?))),
             other => fallback_cell(other),
         },
         CanonicalType::Timestamp => match value {
             Value::Date(y, m, d, h, min, s, micros) => Ok(CellValue::Timestamp(format_datetime(
                 y, m, d, h, min, s, micros,
             ))),
-            Value::Bytes(bytes) => Ok(CellValue::Timestamp(decode_utf8(bytes)?)),
+            Value::Bytes(bytes) => Ok(CellValue::Timestamp(normalize_datetime_text(
+                &decode_utf8(bytes)?,
+                "",
+            ))),
             other => fallback_cell(other),
         },
         CanonicalType::TimestampTz => match value {
-            Value::Date(y, m, d, h, min, s, micros) => Ok(CellValue::TimestampTz(format_datetime(
-                y, m, d, h, min, s, micros,
+            Value::Date(y, m, d, h, min, s, micros) => {
+                let mut formatted = format_datetime(y, m, d, h, min, s, micros);
+                formatted.push('Z');
+                Ok(CellValue::TimestampTz(formatted))
+            }
+            Value::Bytes(bytes) => Ok(CellValue::TimestampTz(normalize_datetime_text(
+                &decode_utf8(bytes)?,
+                "Z",
             ))),
-            Value::Bytes(bytes) => Ok(CellValue::TimestampTz(decode_utf8(bytes)?)),
             other => fallback_cell(other),
         },
         CanonicalType::Json => match value {

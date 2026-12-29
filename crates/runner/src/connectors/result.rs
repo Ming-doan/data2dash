@@ -275,6 +275,16 @@ fn write_cell(cell: &CellValue, out: &mut Vec<u8>, max: usize) -> Result<(), Con
             let encoded = BASE64_STANDARD.encode(bytes);
             write_json_str(&encoded, out, max)
         }
+        CellValue::Array(items) => {
+            push_bytes(out, b"[", max)?;
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    push_bytes(out, b",", max)?;
+                }
+                write_cell(item, out, max)?;
+            }
+            push_bytes(out, b"]", max)
+        }
     }
 }
 
@@ -443,5 +453,50 @@ mod tests {
             check_columns(&huge_col).unwrap_err().code,
             ConnectorErrorCode::TooManyColumns
         );
+    }
+
+    #[test]
+    fn write_row_and_wire_json_match_exact_type_table() {
+        let uid = uuid::Uuid::parse_str("01900000-0000-7000-8000-000000000042").unwrap();
+        let cells = vec![
+            CellValue::Null,
+            CellValue::Boolean(true),
+            CellValue::Boolean(false),
+            CellValue::Int64(9_223_372_036_854_775_807),
+            CellValue::Uint64(18_446_744_073_709_551_615),
+            CellValue::Decimal("1.50".to_owned()),
+            CellValue::Float64(0.1),
+            CellValue::Float64(f64::NAN),
+            CellValue::Float64(f64::INFINITY),
+            CellValue::Float64(f64::NEG_INFINITY),
+            CellValue::Text("hello".to_owned()),
+            CellValue::Uuid(uid),
+            CellValue::Date("2026-01-31".to_owned()),
+            CellValue::Time("13:05:00.5".to_owned()),
+            CellValue::Timestamp("2026-01-31T13:05:00".to_owned()),
+            CellValue::TimestampTz("2026-01-31T06:05:00Z".to_owned()),
+            CellValue::JsonRaw("{\"a\":1,\"huge\":1e400}".to_owned()),
+            CellValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            CellValue::Array(vec![CellValue::Int64(1), CellValue::Int64(2)]),
+            CellValue::Text("(7,hello)".to_owned()),
+        ];
+
+        let mut line = Vec::new();
+        write_row(&cells, &mut line, usize::MAX).unwrap();
+        assert!(line.ends_with(b"\n"));
+        let text = std::str::from_utf8(&line[..line.len() - 1]).unwrap();
+        assert_eq!(
+            text,
+            r#"[null,true,false,"9223372036854775807","18446744073709551615","1.50",0.1,"NaN","Infinity","-Infinity","hello","01900000-0000-7000-8000-000000000042","2026-01-31","13:05:00.5","2026-01-31T13:05:00","2026-01-31T06:05:00Z","{\"a\":1,\"huge\":1e400}","3q2+7w==",["1","2"],"(7,hello)"]"#
+        );
+
+        let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+        let wire: Vec<serde_json::Value> = cells.iter().map(CellValue::to_wire_json).collect();
+        assert_eq!(parsed, serde_json::Value::Array(wire));
+
+        // Array writing stops at max without building unbounded buffers.
+        let large_array = vec![CellValue::Array(vec![CellValue::Int64(1); 100])];
+        let err = write_row(&large_array, &mut line, 32).unwrap_err();
+        assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
     }
 }

@@ -8,7 +8,6 @@ use std::{
 
 use bytes::BytesMut;
 use data2dash_protocol::sources::CanonicalType;
-use serde_json::Value;
 use time::{
     Date, OffsetDateTime, PrimitiveDateTime, Time,
     format_description::well_known::{Iso8601, Rfc3339},
@@ -49,6 +48,36 @@ pub fn canonical_type_for(ty: &Type) -> CanonicalType {
             _ if ty.name() == "citext" => CanonicalType::Text,
             _ => CanonicalType::Unknown,
         },
+    }
+}
+
+/// Extracts `(precision, scale)` from a PostgreSQL column type modifier when known.
+#[must_use]
+pub fn numeric_precision_scale(ty: &Type, type_modifier: i32) -> (Option<u32>, Option<u32>) {
+    match ty.kind() {
+        Kind::Domain(base) => numeric_precision_scale(base, type_modifier),
+        _ if *ty == Type::NUMERIC && type_modifier >= 4 => {
+            let adjusted = type_modifier - 4;
+            let precision = u32::try_from((adjusted >> 16) & 0xFFFF)
+                .ok()
+                .filter(|&p| p > 0);
+            let scale_i16 = (adjusted & 0xFFFF) as i16;
+            let scale = u32::try_from(scale_i16).ok();
+            (precision, scale)
+        }
+        _ => (None, None),
+    }
+}
+
+/// Keeps the shortest decimal text of a `FLOAT4`: 0.1 stays 0.1, not 0.10000000149011612.
+fn widen_float(value: f32) -> f64 {
+    if value.is_finite() {
+        value
+            .to_string()
+            .parse()
+            .unwrap_or_else(|_| f64::from(value))
+    } else {
+        f64::from(value)
     }
 }
 
@@ -149,7 +178,7 @@ fn decode_value(ty: &Type, raw: &[u8]) -> Result<CellValue, Box<dyn StdError + S
                 Ok(CellValue::Text(char::from(v as u8).to_string()))
             }
         }
-        Type::FLOAT4 => Ok(CellValue::Float64(f64::from(f32::from_sql(ty, raw)?))),
+        Type::FLOAT4 => Ok(CellValue::Float64(widen_float(f32::from_sql(ty, raw)?))),
         Type::FLOAT8 => Ok(CellValue::Float64(f64::from_sql(ty, raw)?)),
         Type::NUMERIC => Ok(CellValue::Decimal(decode_numeric(raw)?)),
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::XML | Type::UNKNOWN => {
@@ -445,7 +474,10 @@ fn decode_bit(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
     Ok(out)
 }
 
-fn decode_array(elem_ty: &Type, raw: &[u8]) -> Result<CellValue, Box<dyn StdError + Sync + Send>> {
+pub fn decode_array(
+    elem_ty: &Type,
+    raw: &[u8],
+) -> Result<CellValue, Box<dyn StdError + Sync + Send>> {
     if raw.len() < 12 {
         return Err("invalid array header".into());
     }
@@ -455,9 +487,11 @@ fn decode_array(elem_ty: &Type, raw: &[u8]) -> Result<CellValue, Box<dyn StdErro
     }
     let ndim = ndim as usize;
     if ndim == 0 {
-        return Ok(CellValue::Json(Value::Array(Vec::new())));
+        return Ok(CellValue::Array(Vec::new()));
     }
-    let header_end = 12 + ndim * 8;
+    let header_end = 12usize
+        .checked_add(ndim.checked_mul(8).ok_or("array header overflow")?)
+        .ok_or("array header overflow")?;
     if raw.len() < header_end {
         return Err("truncated array dimension header".into());
     }
@@ -476,6 +510,13 @@ fn decode_array(elem_ty: &Type, raw: &[u8]) -> Result<CellValue, Box<dyn StdErro
         dims.push(dim_len);
     }
 
+    // Every element needs at least a 4-byte length prefix in `raw`, so refuse crafted headers
+    // naming millions/billions of items before reserving any memory.
+    let max_possible_elems = (raw.len() - header_end) / 4;
+    if total_elems > max_possible_elems {
+        return Err("truncated array payload".into());
+    }
+
     let mut pos = header_end;
     let mut flat = Vec::with_capacity(total_elems);
     for _ in 0..total_elems {
@@ -485,7 +526,7 @@ fn decode_array(elem_ty: &Type, raw: &[u8]) -> Result<CellValue, Box<dyn StdErro
         let len = i32::from_be_bytes(raw[pos..pos + 4].try_into()?);
         pos += 4;
         if len < 0 {
-            flat.push(Value::Null);
+            flat.push(CellValue::Null);
             continue;
         }
         let len = len as usize;
@@ -494,19 +535,21 @@ fn decode_array(elem_ty: &Type, raw: &[u8]) -> Result<CellValue, Box<dyn StdErro
         }
         let cell = decode_value(elem_ty, &raw[pos..pos + len])?;
         pos += len;
-        flat.push(cell.to_wire_json());
+        flat.push(cell);
     }
 
     let mut iter = flat.into_iter();
     let nested = reshape_array(&dims, &mut iter);
-    Ok(CellValue::Json(nested))
+    Ok(nested)
 }
 
-fn reshape_array(dims: &[usize], iter: &mut impl Iterator<Item = Value>) -> Value {
+fn reshape_array(dims: &[usize], iter: &mut impl Iterator<Item = CellValue>) -> CellValue {
     match dims {
-        [] => iter.next().unwrap_or(Value::Null),
-        [len] => Value::Array((0..*len).filter_map(|_| iter.next()).collect()),
-        [len, rest @ ..] => Value::Array((0..*len).map(|_| reshape_array(rest, iter)).collect()),
+        [] => iter.next().unwrap_or(CellValue::Null),
+        [len] => CellValue::Array((0..*len).filter_map(|_| iter.next()).collect()),
+        [len, rest @ ..] => {
+            CellValue::Array((0..*len).map(|_| reshape_array(rest, iter)).collect())
+        }
     }
 }
 

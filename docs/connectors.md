@@ -89,3 +89,32 @@ The descriptor decides what the fixture must contain:
 - `project_dir` is the folder of the project, for a connector that reads files from it. `ProjectRegistry::ensure` makes one for a test.
 
 All other checks are the same for every connector: the form, the catalog, pages of a preview, limits, bound parameters, no writing, and a prompt stop.
+
+## Queries
+
+A connector runs one read-only query and pushes columns and rows into a `ResultSink`:
+
+- `columns` is called once before any row, also when a query returns zero rows.
+- Columns are limited to 1,000 and 256 KiB of column metadata.
+- `row` encodes each row as a JSON array and checks `RowBudget` on the exact line bytes.
+- When `row` returns `Flow::Stop` or an error, the connector cancels the query in the database and closes the connection without reading the rest.
+- Connections run in UTC (`TimeZone = 'UTC'`, `time_zone = '+00:00'`).
+
+### Exact JSON types
+
+Every row is a JSON array so duplicate column names stay intact. Each `CellValue` encodes as:
+
+| Type                         | JSON                            | Example                                     |
+| ---------------------------- | ------------------------------- | ------------------------------------------- |
+| `null`                       | `null`                          | `null`                                      |
+| `boolean`                    | `true`, `false`                 | `true`                                      |
+| `int64`, `uint64`, `decimal` | string                          | `"9223372036854775807"`, `"1.50"`           |
+| `float64`                    | number, else string             | `0.1`, `"NaN"`, `"Infinity"`, `"-Infinity"` |
+| `text`, `uuid`               | string                          | `"01900000-0000-7000-8000-000000000042"`    |
+| `date`, `time`               | string                          | `"2026-01-31"`, `"13:05:00.5"`              |
+| `timestamp`                  | string without zone (`T`)       | `"2026-01-31T13:05:00"`                     |
+| `timestamp_tz`               | string in UTC (`T` and `Z`)     | `"2026-01-31T06:05:00Z"`                    |
+| `json`                       | string with original text       | `"{\"a\":1}"`                               |
+| `binary`                     | base64 string                   | `"3q2+7w=="`                                |
+| `array`                      | JSON array, items by this table | `["1","2"]`                                 |
+| `unknown`                    | database text as string         | `"(7,hello)"`                               |
