@@ -46,6 +46,10 @@ pub fn open(path: &Path) -> Result<Workbook> {
             continue;
         }
         let sheet = sheet(name, cells);
+        let too_wide = |block: &CellRange| block.last_column - block.first_column >= MAX_COLUMNS;
+        if sheet.blocks.iter().any(too_wide) {
+            return Err(FileErrorCode::TooManyColumns.into());
+        }
         tables += sheet.blocks.len();
         if tables > MAX_TABLES {
             return Err(FileErrorCode::TooManyTables.into());
@@ -169,7 +173,6 @@ fn sheet(name: String, cells: Vec<Cell>) -> Sheet {
     if blocks.is_empty() {
         blocks = all;
     }
-    blocks.retain(|block| block.last_column - block.first_column < MAX_COLUMNS);
     Sheet {
         name: Some(name),
         rows,

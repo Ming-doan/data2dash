@@ -118,3 +118,29 @@ fn refuses_macros_and_files_that_are_no_workbook() {
     let file = folder.file("b.xlsx", b"name,qty\nbolt,4\n");
     assert_eq!(refused(&folder, file), FileErrorCode::FileCorrupted);
 }
+
+#[test]
+fn refuses_a_table_with_too_many_columns() {
+    let folder = Folder::new();
+    let mut workbook = Workbook::new();
+    let sheet = workbook.add_worksheet();
+    for column in 0..1001 {
+        sheet.write(0, column, "name").unwrap();
+        sheet.write(1, column, 1).unwrap();
+    }
+    let file = folder.path().join("data/a.xlsx");
+    workbook.save(&file).unwrap();
+
+    assert_eq!(
+        refused(&folder, file.clone()),
+        FileErrorCode::TooManyColumns
+    );
+    let job = Job::Import {
+        source: source(file, FileFormat::Excel),
+        out: folder.path().join("work/out"),
+    };
+    match folder.run(job) {
+        Reply::File(error) => assert_eq!(error.code, FileErrorCode::TooManyColumns),
+        other => panic!("not refused: {other:?}"),
+    }
+}
