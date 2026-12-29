@@ -179,9 +179,10 @@ replace_container() {
     if docker stop "$set_aside" >/dev/null &&
         docker rename "$set_aside" "$set_aside-previous" &&
         start_new_container && wait_until_online; then
-        # From here on, the runner lives in the new place.
+        # From here on, the runner lives in the new place. No signal may stop the caller before it
+        # has saved the settings.
+        trap '' HUP INT TERM
         new_data=0
-        trap - HUP INT TERM
         docker rm --force --volumes "$set_aside-previous" >/dev/null
         return 0
     fi

@@ -242,11 +242,13 @@ Options:
         Invoke-SetupSignIn $plan $key
         Write-Host 'Starting the runner...'
         Switch-Container $(if ($oldName) { $oldName } else { $Runner.NAME })
+        Invoke-WithoutCtrlC {
+            Save-Settings
+            Install-Command
+        }
     } finally {
         Undo-NewData
     }
-    Save-Settings
-    Install-Command
 
     Write-Host ''
     Write-Host "The runner $($Runner.NAME) is online. Look at it with: data2dash status"

@@ -41,6 +41,16 @@ function Assert-Docker([string]$Problem) {
     if ($LASTEXITCODE -ne 0) { throw $Problem }
 }
 
+# Ctrl+C is only a key while this runs, so it stops neither the script nor docker.
+function Invoke-WithoutCtrlC([scriptblock]$Action) {
+    # There is no such setting without a console.
+    try { $ctrlC = [Console]::TreatControlCAsInput } catch { $ctrlC = $null }
+    if ($null -ne $ctrlC) { [Console]::TreatControlCAsInput = $true }
+    try { & $Action } finally {
+        if ($null -ne $ctrlC) { [Console]::TreatControlCAsInput = $ctrlC }
+    }
+}
+
 # --- Settings
 
 function Read-Values([string[]]$Lines) {
@@ -160,9 +170,9 @@ function Switch-Container([string]$Old) {
         $NewData.Clear()
     } finally {
         # Ctrl+C comes here too.
-        if (-not $online) { Restore-Container $Old $before }
+        if (-not $online) { Invoke-WithoutCtrlC { Restore-Container $Old $before } }
     }
-    [void](Invoke-Docker 'rm', '--force', '--volumes', "$Old-previous")
+    Invoke-WithoutCtrlC { [void](Invoke-Docker 'rm', '--force', '--volumes', "$Old-previous") }
 }
 
 function Restore-Container([string]$Old, [string]$Before) {
@@ -248,37 +258,39 @@ function Initialize-Data {
 }
 
 # Gives a place back when this run made it. Everything in it is from this run, also the pairing.
-# Ctrl+C comes here too, and then a command that writes output would end this.
 function Undo-NewData {
     $origin = $NewData.Origin
     $parents = $NewData.Parents
     $NewData.Clear()
     if (-not $origin) { return }
-    $source = $Runner.DATA_SOURCE
-    Write-Host "Removing what this run made in $source..."
-    $containers = (Get-DockerText 'ps', '--all', '--quiet', '--filter', "label=data2dash.run=$RunId") -split "`n"
-    foreach ($container in ($containers | Where-Object { $_ })) {
-        [void](Invoke-Docker 'rm', '--force', '--volumes', $container)
-        if ($LASTEXITCODE -ne 0) { Write-Host "A container is left. Remove it with: docker rm --force $container" }
-    }
-    [void](Invoke-Docker (@('run', '--rm') + @(Get-RunOptions) + $Runner.IMAGE + 'revoke'))
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "The new runner could not be revoked at $($Runner.SERVER_URL). If the app lists it, revoke it there."
-    }
-    try {
-        Remove-Data
-        foreach ($parent in $parents) {
-            if (@(Get-ChildItem -LiteralPath $parent -Force).Count -gt 0) { break }
-            Remove-Item -LiteralPath $parent
+    # Ctrl+C must not stop this half way.
+    Invoke-WithoutCtrlC {
+        $source = $Runner.DATA_SOURCE
+        Write-Host "Removing what this run made in $source..."
+        $containers = (Get-DockerText 'ps', '--all', '--quiet', '--filter', "label=data2dash.run=$RunId") -split "`n"
+        foreach ($container in ($containers | Where-Object { $_ })) {
+            [void](Invoke-Docker 'rm', '--force', '--volumes', $container)
+            if ($LASTEXITCODE -ne 0) { Write-Host "A container is left. Remove it with: docker rm --force $container" }
         }
-        Write-Host "What this run made in $source is removed."
-    } catch {
-        Write-Host $_
-        Write-Host "The clean-up failed. $source ($($Runner.DATA_KIND)) is left and can hold keys. Remove them with:"
-        $quoted = "'$($source -replace "'", "''")'"
-        if ($Runner.DATA_KIND -eq 'volume') { Write-Host "  docker volume rm $source" }
-        elseif ($origin -eq 'created') { Write-Host "  Remove-Item -Recurse -Force -LiteralPath $quoted" }
-        else { Write-Host "  Get-ChildItem -Force -LiteralPath $quoted | Remove-Item -Recurse -Force" }
+        [void](Invoke-Docker (@('run', '--rm') + @(Get-RunOptions) + $Runner.IMAGE + 'revoke'))
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "The new runner could not be revoked at $($Runner.SERVER_URL). If the app lists it, revoke it there."
+        }
+        try {
+            Remove-Data
+            foreach ($parent in $parents) {
+                if (@(Get-ChildItem -LiteralPath $parent -Force).Count -gt 0) { break }
+                Remove-Item -LiteralPath $parent
+            }
+            Write-Host "What this run made in $source is removed."
+        } catch {
+            Write-Host $_
+            Write-Host "The clean-up failed. $source ($($Runner.DATA_KIND)) is left and can hold keys. Remove them with:"
+            $quoted = "'$($source -replace "'", "''")'"
+            if ($Runner.DATA_KIND -eq 'volume') { Write-Host "  docker volume rm $source" }
+            elseif ($origin -eq 'created') { Write-Host "  Remove-Item -Recurse -Force -LiteralPath $quoted" }
+            else { Write-Host "  Get-ChildItem -Force -LiteralPath $quoted | Remove-Item -Recurse -Force" }
+        }
     }
 }
 

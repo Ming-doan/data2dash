@@ -22,9 +22,18 @@ pub struct Terminal {
 impl Terminal {
     /// Starts a shell command with the folder and the environment of `settings`.
     pub fn start(settings: &Command, command: &str) -> Self {
-        let mut script = Command::new("script");
-        script.args(["--quiet", "--flush", "--return", "--command", command]);
-        script.arg("/dev/null");
+        // A real terminal starts with SIGHUP enabled; reset it in case the test runner ignores it.
+        let mut script = Command::new("env");
+        script.args([
+            "--default-signal=HUP",
+            "script",
+            "--quiet",
+            "--flush",
+            "--return",
+            "--command",
+            command,
+            "/dev/null",
+        ]);
         for (name, value) in settings.get_envs() {
             script.env(name, value.unwrap());
         }
