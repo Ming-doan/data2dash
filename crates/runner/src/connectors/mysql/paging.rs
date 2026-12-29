@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use data2dash_protocol::{
-    keyset::{Condition, KeyValue, NullOrder, OrderTerm, decode_marker, encode_marker},
+    keyset::{Condition, KeyValue, NullOrder, OrderTerm, Seek, decode_marker, encode_marker},
     preview::SOURCE_VALUE_BYTES,
 };
 use mysql_async::{Conn, Row, Value, prelude::Queryable};
@@ -230,11 +230,13 @@ impl<'a> Keyset<'a> {
                 nullable: columns.iter().any(|c| c.name == spec.column && c.nullable),
             })
             .collect();
+        // Ties go the way of the sort, as the end of an index does.
+        let descending = order.first().is_some_and(|term| term.descending);
         for name in key.iter().filter(|_| !total) {
             if !order.iter().any(|term| term.column == *name) {
                 order.push(OrderTerm {
                     column: name.clone(),
-                    descending: false,
+                    descending,
                     nullable: false,
                 });
             }
@@ -264,8 +266,8 @@ impl<'a> Keyset<'a> {
             .collect()
     }
 
-    /// The condition after a marker, with its parameters in the order of the text.
-    pub fn after(&self, token: &str) -> Result<(String, Vec<Value>), ConnectorError> {
+    /// The `WHERE` of each range after a marker, with its parameters in the order of the text.
+    pub fn after(&self, token: &str) -> Result<Vec<(String, Vec<Value>)>, ConnectorError> {
         let values = decode_marker(token, &self.order).ok_or_else(invalid_cursor)?;
         let bound: Vec<Value> = values
             .iter()
@@ -288,16 +290,14 @@ impl<'a> Keyset<'a> {
             .iter()
             .map(|term| format!("t.{}", quote_ident(&term.column)))
             .collect();
-        let mut params = Vec::new();
-        let condition = Condition {
+        let ranges = Condition {
             columns: &quoted,
             order: &self.order,
             values: &values,
             nulls: NullOrder::First,
-            row_values: false,
+            seek: Seek::Either,
         }
-        .sql(|index| {
-            params.push(bound[index].clone());
+        .ranges(|index, _| {
             let column = self.columns[index];
             // A decimal compared with a text would be compared as a floating point number.
             if column.data_type == "decimal" {
@@ -306,7 +306,17 @@ impl<'a> Keyset<'a> {
                 "?".to_owned()
             }
         });
-        Ok((format!(" WHERE {condition}"), params))
+        Ok(ranges
+            .into_iter()
+            .map(|range| {
+                let params = range
+                    .terms
+                    .iter()
+                    .map(|&index| bound[index].clone())
+                    .collect();
+                (format!(" WHERE {}", range.condition), params)
+            })
+            .collect())
     }
 
     /// The marker after a row. `values` are the values of the columns of the order.

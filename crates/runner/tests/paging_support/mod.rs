@@ -3,7 +3,10 @@
 use std::process::Command;
 
 use data2dash_protocol::sources::DiscoveredTable;
-use data2dash_runner::connectors::{ConnectorError, DiscoverSink};
+use data2dash_runner::connectors::{
+    CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, PageCursor,
+    PreviewRequest,
+};
 use futures_util::future::BoxFuture;
 
 pub struct Container {
@@ -99,4 +102,43 @@ impl DiscoverSink for Catalog {
             Ok(())
         })
     }
+}
+
+/// The first column of every row of a table, page after page, and the cursors at `stops`, which
+/// count rows from the start.
+pub async fn walk(
+    connector: &dyn Connector,
+    context: &ConnectorContext<'_>,
+    request: &PreviewRequest,
+    stops: &[usize],
+) -> (Vec<i64>, Vec<PageCursor>) {
+    let mut ids = Vec::new();
+    let mut cursors = Vec::new();
+    let mut request = request.clone();
+    let largest = request.page_size;
+    loop {
+        let stop = stops.iter().find(|stop| **stop > ids.len());
+        request.page_size = stop.map_or(largest, |stop| {
+            largest.min(u32::try_from(stop - ids.len()).unwrap())
+        });
+        let page = connector.browse_page(context, &request).await.unwrap();
+        ids.extend(page.rows.iter().map(|row| match row[0] {
+            CellValue::Int64(id) => id,
+            ref other => panic!("an id, not {other:?}"),
+        }));
+        let Some(next) = page.next_cursor else {
+            return (ids, cursors);
+        };
+        if stops.contains(&ids.len()) {
+            cursors.push(next.clone());
+        }
+        request.cursor = Some(next);
+    }
+}
+
+/// Fails with the first place where the pages differ from one ordered query.
+pub fn assert_same_rows(found: &[i64], expected: &[i64], case: &str) {
+    let differs = found.iter().zip(expected).position(|(a, b)| a != b);
+    assert_eq!(differs, None, "{case}: the rows differ from one query");
+    assert_eq!(found.len(), expected.len(), "{case}: rows lost or repeated");
 }

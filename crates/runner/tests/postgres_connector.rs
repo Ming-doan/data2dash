@@ -1889,14 +1889,17 @@ async fn verify_keyset_pages_on_image(image: &str) {
         // An indexed column that may be NULL, with many equal values.
         assert_eq!(
             keys_of_all_pages(&connector, &ctx, "pairs", Some(("note", direction))).await,
-            ordered(format!("SELECT id FROM pairs ORDER BY note {way}, a, b")).await
+            ordered(format!(
+                "SELECT id FROM pairs ORDER BY note {way}, a {way}, b {way}"
+            ))
+            .await
         );
         for column in ["at", "amount", "big", "ratio"] {
             let sort = Some((column, direction));
             assert_eq!(
                 keys_of_all_pages(&connector, &ctx, "Odd \"Name", sort).await,
                 ordered(format!(
-                    "SELECT \"Key;\" FROM \"Odd \"\"Name\" ORDER BY {column} {way}, \"Key;\""
+                    "SELECT \"Key;\" FROM \"Odd \"\"Name\" ORDER BY {column} {way}, \"Key;\" {way}"
                 ))
                 .await,
                 "{column} {way}"

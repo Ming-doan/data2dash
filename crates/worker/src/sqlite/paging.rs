@@ -1,16 +1,83 @@
-//! Which columns of a table of SQLite an index gives in the order of a preview. SQLite itself is
-//! asked: a partial index, an index of an expression, another collation or another direction all
-//! show as a sort in its plan.
+//! The sorted pages of a preview of SQLite. SQLite itself is asked which columns an index gives
+//! in order: a partial index, an index of an expression, another collation or another direction
+//! all show as a sort in its plan.
 
 use std::collections::HashSet;
 
-use data2dash_protocol::worker::SqliteError;
-use rusqlite::Connection;
+use data2dash_protocol::{
+    keyset::{Condition, KeyValue, NullOrder, OrderTerm, Seek},
+    worker::SqliteError,
+};
+use rusqlite::{
+    Connection,
+    types::{Value, ValueRef},
+};
 
 use super::{
     query::{Tiebreak, find_tiebreakers, load_preview_columns},
     types::{ErrorStage, map_sqlite_error, quote_ident},
 };
+
+pub fn key_value(value: ValueRef<'_>) -> KeyValue {
+    match value {
+        ValueRef::Null => KeyValue::Null,
+        ValueRef::Integer(n) => KeyValue::Int(n),
+        ValueRef::Real(f) => KeyValue::Real(f.to_string()),
+        ValueRef::Text(bytes) => KeyValue::raw_text(bytes),
+        ValueRef::Blob(bytes) => KeyValue::bytes(bytes),
+    }
+}
+
+/// The `WHERE` of each range after a marker, with its parameters, numbered from 3. In an index
+/// that ends with the rowid, SQLite seeks by neither a row value nor an `OR`.
+pub fn ranges_after(
+    columns: &[String],
+    order: &[OrderTerm],
+    values: &[KeyValue],
+) -> Option<Vec<(String, Vec<Value>)>> {
+    let bound: Vec<(Value, bool)> = values
+        .iter()
+        .map(|value| {
+            Some(match value {
+                KeyValue::Null => (Value::Null, false),
+                KeyValue::Int(n) => (Value::Integer(*n), false),
+                KeyValue::Uint(n) => (Value::Integer(i64::try_from(*n).ok()?), false),
+                KeyValue::Real(text) => (Value::Real(text.parse().ok()?), false),
+                KeyValue::Text(text) => (Value::Text(text.clone()), false),
+                KeyValue::Bytes(encoded) => (Value::Blob(KeyValue::decode_bytes(encoded)?), false),
+                KeyValue::RawText(encoded) => (Value::Blob(KeyValue::decode_bytes(encoded)?), true),
+            })
+        })
+        .collect::<Option<_>>()?;
+    let ranges = Condition {
+        columns,
+        order,
+        values,
+        nulls: NullOrder::First,
+        seek: Seek::Ranges,
+    }
+    .ranges(|index, place| {
+        let number = 3 + place;
+        if bound[index].1 {
+            format!("CAST(?{number} AS TEXT)")
+        } else {
+            format!("?{number}")
+        }
+    });
+    Some(
+        ranges
+            .into_iter()
+            .map(|range| {
+                let params = range
+                    .terms
+                    .iter()
+                    .map(|&index| bound[index].0.clone())
+                    .collect();
+                (format!(" WHERE {}", range.condition), params)
+            })
+            .collect(),
+    )
+}
 
 /// The columns that can be sorted, by their names in the table. Without a key none is: rows with
 /// equal values then need a sort of their own.
@@ -77,4 +144,102 @@ fn gives_order(conn: &Connection, table_name: &str, column: &str, key: &[String]
             .collect::<rusqlite::Result<Vec<_>>>()
     });
     steps.is_ok_and(|steps| !steps.iter().any(|step| step.contains("TEMP B-TREE")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    use data2dash_protocol::worker::{SqliteCell, SqliteRows};
+    use rusqlite::Connection;
+
+    use super::super::query::read_page;
+
+    /// Where a late page is read: in the middle, and where the values meet the rows without one.
+    const STOPS: [usize; 4] = [9_950, 20_000, 29_950, 39_800];
+    /// The most steps of the machine of SQLite that a page of 100 may take. A row takes about 20,
+    /// so this is far below a walk over the table of 40,000 rows.
+    const STEPS_FOR_A_PAGE: u64 = 10_000;
+
+    fn page(conn: &Connection, sort: (&str, bool), limit: u32, after: Option<&str>) -> SqliteRows {
+        let sort = [(sort.0.to_owned(), sort.1)];
+        read_page(conn, "late", 0, limit, &sort, true, after).unwrap()
+    }
+
+    fn id(row: &[SqliteCell]) -> i64 {
+        match row[0] {
+            SqliteCell::Int64(id) => id,
+            ref other => panic!("an id, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_late_sorted_page_takes_about_the_steps_of_its_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE late (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, mark INTEGER);
+             WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 40000)
+             INSERT INTO late SELECT n, n % 8, CASE WHEN n % 4 <> 0 THEN n % 101 END FROM r;
+             CREATE INDEX late_grp ON late (grp);
+             CREATE INDEX late_mark ON late (mark);",
+        )
+        .unwrap();
+
+        for (column, descending) in [("grp", false), ("grp", true)] {
+            let case = format!("{column} descending={descending}");
+            let way = if descending { "DESC" } else { "ASC" };
+            let expected: Vec<i64> = conn
+                .prepare(&format!(
+                    "SELECT id FROM late ORDER BY {column} {way}, id {way}"
+                ))
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+
+            let mut ids = Vec::new();
+            let mut markers = Vec::new();
+            let mut after: Option<String> = None;
+            loop {
+                let stop = STOPS.iter().find(|stop| **stop > ids.len());
+                let limit = stop.map_or(1000, |stop| 1000.min(stop - ids.len()));
+                let limit = u32::try_from(limit).unwrap();
+                let found = page(&conn, (column, descending), limit, after.as_deref());
+                ids.extend(found.rows.iter().map(|row| id(row)));
+                let Some(next) = found.marker else { break };
+                if STOPS.contains(&ids.len()) {
+                    markers.push(next.clone());
+                }
+                after = Some(next);
+            }
+            for (stop, marker) in STOPS.iter().zip(&markers) {
+                let steps = Arc::new(AtomicU64::new(0));
+                let counter = Arc::clone(&steps);
+                conn.progress_handler(
+                    1,
+                    Some(move || {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        false
+                    }),
+                )
+                .unwrap();
+                let found = page(&conn, (column, descending), 100, Some(marker));
+                conn.progress_handler(1, None::<fn() -> bool>).unwrap();
+                let steps = steps.load(Ordering::Relaxed);
+                assert_eq!(found.rows.len(), 100);
+                println!("{case} after {stop}: {steps} steps");
+                assert!(
+                    steps <= STEPS_FOR_A_PAGE,
+                    "{case}: the page after {stop} rows took {steps} steps"
+                );
+            }
+            let differs = ids.iter().zip(&expected).position(|(a, b)| a != b);
+            assert_eq!(differs, None, "{case}: the rows differ from one query");
+            assert_eq!(ids.len(), expected.len(), "{case}: rows lost or repeated");
+        }
+    }
 }

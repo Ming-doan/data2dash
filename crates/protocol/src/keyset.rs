@@ -99,35 +99,94 @@ pub fn decode_marker(token: &str, order: &[OrderTerm]) -> Option<Vec<KeyValue>> 
     (same_order && marker.values.len() == order.len()).then_some(marker.values)
 }
 
-/// What a connector needs to write the condition.
+/// One stretch of the rows after a marker, which an index gives in one piece.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Range {
+    pub condition: String,
+    /// The term whose value each placeholder takes, in the order of the text.
+    pub terms: Vec<usize>,
+}
+
+/// How a database seeks into an index on several columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seek {
+    /// `(a, b) > (x, y)`.
+    RowValues,
+    /// `a >= x AND (a > x OR (a = x AND b > y))`.
+    Either,
+    /// Only by `a = x AND b > y` and by `a > x`, each as a query of its own.
+    Ranges,
+}
+
+/// What a connector needs to write the conditions.
 pub struct Condition<'a> {
     /// The quoted name of each term.
     pub columns: &'a [String],
     pub order: &'a [OrderTerm],
     pub values: &'a [KeyValue],
     pub nulls: NullOrder,
-    /// Whether the database reads `(a, b) > (x, y)` from an index.
-    pub row_values: bool,
+    pub seek: Seek,
 }
 
 impl Condition<'_> {
-    /// The condition for the rows after the marker. `bind` gives the placeholder of the value of a
-    /// term. It is called in the order of the text, each time the value is used.
-    pub fn sql(&self, mut bind: impl FnMut(usize) -> String) -> String {
+    /// The rows after the marker, as stretches of the order. A connector reads them one after
+    /// another, each in the whole order, until the page is full. `placeholder` gets the term of a
+    /// value and the place of the value among those of its range.
+    pub fn ranges(&self, mut placeholder: impl FnMut(usize, usize) -> String) -> Vec<Range> {
+        let order = self.order;
+        let plain =
+            order.iter().all(|term| !term.nullable) && !self.values.contains(&KeyValue::Null);
+        let same_direction = order.windows(2).all(|w| w[0].descending == w[1].descending);
+        let row_value = self.seek == Seek::RowValues && same_direction && order.len() > 1 && plain;
+        if !row_value && !(plain && self.seek == Seek::Ranges) {
+            return vec![self.branches(&mut placeholder)];
+        }
+        let columns = self.columns;
+        let compare = |index: usize| if order[index].descending { "<" } else { ">" };
+        if row_value {
+            let values: Vec<String> = (0..order.len()).map(|i| placeholder(i, i)).collect();
+            return vec![Range {
+                condition: format!(
+                    "({}) {} ({})",
+                    columns.join(", "),
+                    compare(0),
+                    values.join(", ")
+                ),
+                terms: (0..order.len()).collect(),
+            }];
+        }
+        // The rows that share most with the marker come first.
+        (0..order.len())
+            .rev()
+            .map(|last| {
+                let parts: Vec<String> = (0..=last)
+                    .map(|index| {
+                        let operator = if index == last { compare(index) } else { "=" };
+                        format!(
+                            "{} {operator} {}",
+                            columns[index],
+                            placeholder(index, index)
+                        )
+                    })
+                    .collect();
+                Range {
+                    condition: parts.join(" AND "),
+                    terms: (0..=last).collect(),
+                }
+            })
+            .collect()
+    }
+
+    /// One condition for an order with NULLs.
+    fn branches(&self, placeholder: &mut impl FnMut(usize, usize) -> String) -> Range {
+        let mut terms = Vec::new();
+        let mut bind = |index: usize| {
+            let text = placeholder(index, terms.len());
+            terms.push(index);
+            text
+        };
         let columns = self.columns;
         let order = self.order;
-        let same_direction = order.windows(2).all(|w| w[0].descending == w[1].descending);
-        if self.row_values
-            && order.len() > 1
-            && same_direction
-            && order.iter().all(|term| !term.nullable)
-            && !self.values.contains(&KeyValue::Null)
-        {
-            let compare = if order[0].descending { "<" } else { ">" };
-            let values: Vec<String> = (0..order.len()).map(&mut bind).collect();
-            return format!("({}) {compare} ({})", columns.join(", "), values.join(", "));
-        }
-
         // A bound on the first column alone lets the database start in the middle of its index.
         let mut bound = None;
         if let Some(first) = order.first()
@@ -167,14 +226,16 @@ impl Condition<'_> {
             branches.push(format!("({})", parts.join(" AND ")));
         }
 
-        if branches.is_empty() {
-            return "1 = 0".to_owned();
-        }
-        let any = branches.join(" OR ");
-        match bound {
-            Some(bound) => format!("{bound} AND ({any})"),
-            None => format!("({any})"),
-        }
+        let condition = if branches.is_empty() {
+            "1 = 0".to_owned()
+        } else {
+            let any = branches.join(" OR ");
+            match bound {
+                Some(bound) => format!("{bound} AND ({any})"),
+                None => format!("({any})"),
+            }
+        };
+        Range { condition, terms }
     }
 
     fn nulls_last(&self, term: &OrderTerm) -> bool {

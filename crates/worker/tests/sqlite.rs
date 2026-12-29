@@ -1018,14 +1018,16 @@ fn worker_pages_by_key_without_a_gap_or_a_repeat() {
             walk(&folder, &db, "pairs", &[("note".to_owned(), descending)]),
             all_at_once(
                 &db,
-                &format!("SELECT a, b FROM pairs ORDER BY note {direction}, a, b")
+                &format!(
+                    "SELECT a, b FROM pairs ORDER BY note {direction}, a {direction}, b {direction}"
+                )
             )
         );
         assert_eq!(
             walk(&folder, &db, "plain", &[("score".to_owned(), descending)]),
             all_at_once(
                 &db,
-                &format!("SELECT id, score FROM plain ORDER BY score {direction}, id")
+                &format!("SELECT id, score FROM plain ORDER BY score {direction}, id {direction}")
             )
         );
     }

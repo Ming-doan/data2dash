@@ -1,7 +1,7 @@
 //! How a preview of PostgreSQL goes on by key, and what it reads of long values.
 
 use data2dash_protocol::{
-    keyset::{Condition, KeyValue, NullOrder, OrderTerm, decode_marker, encode_marker},
+    keyset::{Condition, KeyValue, NullOrder, OrderTerm, Seek, decode_marker, encode_marker},
     preview::SOURCE_VALUE_BYTES,
 };
 use tokio_postgres::{
@@ -65,6 +65,9 @@ pub struct Keyset {
     types: Vec<String>,
 }
 
+/// The `WHERE` of one range of rows, with its parameters.
+pub type RangeSql = (String, Vec<Option<String>>);
+
 pub fn invalid_cursor() -> ConnectorError {
     ConnectorError::invalid_config("invalid page cursor")
 }
@@ -85,11 +88,14 @@ impl Keyset {
                     .any(|column| column.name == spec.column && column.not_null),
             })
             .collect();
+        // Ties go the way of the sort, so that an index on the sort column and the key can be
+        // read from either end.
+        let descending = order.first().is_some_and(|term| term.descending);
         for name in key {
             if !order.iter().any(|term| term.column == *name) {
                 order.push(OrderTerm {
                     column: name.clone(),
-                    descending: false,
+                    descending,
                     nullable: false,
                 });
             }
@@ -129,45 +135,50 @@ impl Keyset {
         self.order.len()
     }
 
-    /// The condition after a marker and its parameters, numbered from `first`.
+    /// The `WHERE` of each range after a marker with its parameters, numbered from `first`.
     pub fn after(
         &self,
-        cursor: &PageCursor,
+        token: &str,
         first: usize,
         quote: impl Fn(&str) -> String,
-    ) -> Result<(String, Vec<Option<String>>), ConnectorError> {
-        let PageCursor::Keyset(token) = cursor else {
-            return Ok((String::new(), Vec::new()));
-        };
+    ) -> Result<Vec<RangeSql>, ConnectorError> {
         let values = decode_marker(token, &self.order).ok_or_else(invalid_cursor)?;
-        if !values
-            .iter()
-            .all(|value| matches!(value, KeyValue::Null | KeyValue::Text(_)))
-        {
-            return Err(invalid_cursor());
-        }
+        let values: Vec<Option<String>> = values
+            .into_iter()
+            .map(|value| match value {
+                KeyValue::Null => Ok(None),
+                KeyValue::Text(text) => Ok(Some(text)),
+                _ => Err(invalid_cursor()),
+            })
+            .collect::<Result<_, _>>()?;
         let columns: Vec<String> = self
             .order
             .iter()
             .map(|term| format!("t.{}", quote(&term.column)))
             .collect();
-        let mut params = Vec::new();
-        let condition = Condition {
+        let kinds: Vec<KeyValue> = values
+            .iter()
+            .map(|value| value.clone().map_or(KeyValue::Null, KeyValue::Text))
+            .collect();
+        let ranges = Condition {
             columns: &columns,
             order: &self.order,
-            values: &values,
+            values: &kinds,
             nulls: NullOrder::Last,
-            row_values: true,
+            seek: Seek::RowValues,
         }
-        .sql(|index| {
-            params.push(match &values[index] {
-                KeyValue::Text(text) => Some(text.clone()),
-                _ => None,
-            });
-            let number = first + params.len() - 1;
-            format!("${number}::text::{}", self.types[index])
-        });
-        Ok((format!(" WHERE {condition}"), params))
+        .ranges(|index, place| format!("${}::text::{}", first + place, self.types[index]));
+        Ok(ranges
+            .into_iter()
+            .map(|range| {
+                let params = range
+                    .terms
+                    .iter()
+                    .map(|&index| values[index].clone())
+                    .collect();
+                (format!(" WHERE {}", range.condition), params)
+            })
+            .collect())
     }
 
     /// The marker after a row with this key.

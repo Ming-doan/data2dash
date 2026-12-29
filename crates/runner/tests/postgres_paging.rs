@@ -9,13 +9,21 @@ use data2dash_runner::connectors::{
     Connector, ConnectorContext, ConnectorError, PreviewPage, PreviewRequest, SecretMap,
     SortDirection, SortSpec, TableRef, postgres::PostgresConnector,
 };
-use paging_support::{Catalog, Container};
+use paging_support::{Catalog, Container, assert_same_rows, walk};
 use serde_json::{Value, json};
 use tokio_postgres::NoTls;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const PASSWORD: &str = "only-for-this-test";
+/// Rows of the table of the late pages. A quarter has no `mark`, and many share each value.
+const LATE_ROWS: i64 = 40_000;
+/// Where a late page is read: in the middle, and where the values meet the rows without one.
+const LATE_STOPS: [usize; 4] = [9_950, 20_000, 29_950, 39_800];
+/// The most rows that a page of 100 may read.
+const READ_FOR_A_PAGE: u64 = 250;
+const LATE_CASES: [(&str, SortDirection); 2] =
+    [("grp", SortDirection::Asc), ("grp", SortDirection::Desc)];
 
 struct Postgres {
     _container: Container,
@@ -227,4 +235,87 @@ async fn only_a_column_that_an_index_orders_is_sorted_on_postgres_14() {
 #[ignore = "requires Docker daemon"]
 async fn only_a_column_that_an_index_orders_is_sorted_on_postgres_19() {
     verify_sortable_columns("postgres:19-alpine").await;
+}
+
+impl Postgres {
+    /// Rows of `late` that all queries so far have read.
+    async fn rows_read(&self) -> u64 {
+        // A connection reports what it read when it closes, which takes a moment.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let row = self
+            .admin
+            .query_one(
+                "SELECT seq_tup_read + COALESCE(idx_tup_fetch, 0) FROM pg_stat_user_tables
+                 WHERE relname = 'late'",
+                &[],
+            )
+            .await
+            .unwrap();
+        u64::try_from(row.get::<_, i64>(0)).unwrap()
+    }
+}
+
+async fn verify_late_pages(image: &str) {
+    let db = Postgres::start(image).await;
+    db.run(&format!(
+        "CREATE TABLE late (id INT PRIMARY KEY, grp INT NOT NULL, mark INT)
+             WITH (autovacuum_enabled = false);
+         INSERT INTO late
+             SELECT n, n % 8, CASE WHEN n % 4 <> 0 THEN n % 101 END
+             FROM generate_series(1, {LATE_ROWS}) n;
+         CREATE INDEX ON late (grp, id);
+         CREATE INDEX ON late (mark, id);"
+    ))
+    .await;
+    db.run("VACUUM ANALYZE late").await;
+
+    for (column, direction) in LATE_CASES {
+        let case = format!("{column} {direction:?}");
+        let mut request = request("late", Some((column, direction)));
+        request.page_size = 1000;
+        let connector = PostgresConnector::new();
+        let (ids, cursors) = walk(&connector, &db.context(), &request, &LATE_STOPS).await;
+        let way = if direction == SortDirection::Asc {
+            "ASC"
+        } else {
+            "DESC"
+        };
+        let expected: Vec<i64> = db
+            .admin
+            .query(
+                &format!("SELECT id::int8 FROM late ORDER BY {column} {way}, id {way}"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        for (stop, cursor) in LATE_STOPS.iter().zip(cursors) {
+            request.page_size = 100;
+            request.cursor = Some(cursor);
+            let before = db.rows_read().await;
+            let page = db.browse(&request).await.unwrap();
+            let read = db.rows_read().await - before;
+            assert_eq!(page.rows.len(), 100);
+            println!("{image} {case} after {stop}: {read} rows read");
+            assert!(
+                read <= READ_FOR_A_PAGE,
+                "{case}: the page after {stop} rows read {read} rows"
+            );
+        }
+        assert_same_rows(&ids, &expected, &case);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn a_late_sorted_page_reads_about_what_it_returns_on_postgres_14() {
+    verify_late_pages("postgres:14").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn a_late_sorted_page_reads_about_what_it_returns_on_postgres_19() {
+    verify_late_pages("postgres:19").await;
 }

@@ -1043,7 +1043,7 @@ async fn verify_keyset_pages(
                     column: column.to_owned(),
                     direction,
                 }),
-                format!("{column} {way}, a, b"),
+                format!("{column} {way}, a {way}, b {way}"),
             ));
         }
     }

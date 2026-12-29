@@ -187,10 +187,11 @@ async fn preview_inside_tx(
         None if total => {}
         None => order_clauses.extend(tiebreakers(&columns, &req.sort)),
     }
-    let (where_sql, mut params) = match (&req.cursor, &keyset) {
+    // A page after a marker is read range by range.
+    let ranges = match (&req.cursor, &keyset) {
         (Some(PageCursor::Keyset(token)), Some(keyset)) => keyset.after(token)?,
         (Some(PageCursor::Keyset(_)), None) => return Err(paging::invalid_cursor()),
-        _ => (String::new(), Vec::new()),
+        _ => vec![(String::new(), Vec::new())],
     };
 
     let order_sql = if order_clauses.is_empty() {
@@ -231,48 +232,52 @@ async fn preview_inside_tx(
         .collect();
 
     let fetch_limit = u64::from(page_size) + 1;
-    let sql = format!(
-        "SELECT {} FROM {table} AS t{where_sql}{order_sql} LIMIT ? OFFSET ?",
-        select_exprs.join(", ")
-    );
-    params.push(Value::UInt(fetch_limit));
-    params.push(Value::UInt(offset));
-
-    let result = conn
-        .exec_iter(&sql, Params::Positional(params))
-        .await
-        .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
-
-    let mut columns = Vec::new();
+    let columns = shown.iter().map(result_column_from_mysql).collect();
     let mut rows: Vec<Vec<CellValue>> = Vec::new();
     let mut has_more = false;
     let mut last_key = Vec::new();
 
-    if let Some(mut stream) = result
-        .stream_and_drop::<Row>()
-        .await
-        .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?
-    {
-        columns = shown.iter().map(result_column_from_mysql).collect();
+    for (where_sql, mut params) in ranges {
+        let wanted = fetch_limit.saturating_sub(rows.len() as u64);
+        if has_more || wanted == 0 {
+            break;
+        }
+        let sql = format!(
+            "SELECT {} FROM {table} AS t{where_sql}{order_sql} LIMIT ? OFFSET ?",
+            select_exprs.join(", ")
+        );
+        params.push(Value::UInt(wanted));
+        params.push(Value::UInt(offset));
 
-        while let Some(row) = stream
-            .try_next()
+        let result = conn
+            .exec_iter(&sql, Params::Positional(params))
+            .await
+            .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
+
+        if let Some(mut stream) = result
+            .stream_and_drop::<Row>()
             .await
             .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?
         {
-            if rows.len() >= page_size as usize {
-                has_more = true;
-                break;
+            while let Some(row) = stream
+                .try_next()
+                .await
+                .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?
+            {
+                if rows.len() >= page_size as usize {
+                    has_more = true;
+                    break;
+                }
+                let values = row.unwrap();
+                if let Some(positions) = &key_positions {
+                    last_key = positions.iter().map(|&i| values[i].clone()).collect();
+                }
+                let mut cells = Vec::with_capacity(values.len());
+                for (col, val) in shown.iter().zip(values) {
+                    cells.push(cell_from_mysql(col, val)?);
+                }
+                rows.push(cells);
             }
-            let values = row.unwrap();
-            if let Some(positions) = &key_positions {
-                last_key = positions.iter().map(|&i| values[i].clone()).collect();
-            }
-            let mut cells = Vec::with_capacity(values.len());
-            for (col, val) in shown.iter().zip(values) {
-                cells.push(cell_from_mysql(col, val)?);
-            }
-            rows.push(cells);
         }
     }
 
@@ -315,9 +320,14 @@ fn tiebreakers(columns: &[PreviewColumn], sort: &[SortSpec]) -> Vec<String> {
             return vec![row_digest(key.into_iter())];
         }
     }
+    // Ties go the way of the sort, as the end of an index does.
+    let descending = sort
+        .first()
+        .is_some_and(|spec| spec.direction == SortDirection::Desc);
+    let direction = if descending { "DESC" } else { "ASC" };
     key.into_iter()
         .filter(|c| !sort.iter().any(|spec| spec.column == c.name))
-        .map(|c| format!("t.{} ASC", quote_ident(&c.name)))
+        .map(|c| format!("t.{} {direction}", quote_ident(&c.name)))
         .collect()
 }
 

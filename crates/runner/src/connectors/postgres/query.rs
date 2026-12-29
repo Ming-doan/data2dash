@@ -257,13 +257,14 @@ pub async fn preview_page(
                 .map_err(|err| map_driver_error(&err))?;
             String::new()
         };
-        // Limit and offset are the first two parameters.
-        let (where_clause, key_params) = match (&req.cursor, &keyset) {
-            (Some(cursor @ PageCursor::Keyset(_)), Some(keyset)) => {
-                keyset.after(cursor, 3, quote_ident)?
+        // Limit and offset are the first two parameters. A page after a marker is read range by
+        // range.
+        let ranges = match (&req.cursor, &keyset) {
+            (Some(PageCursor::Keyset(token)), Some(keyset)) => {
+                keyset.after(token, 3, quote_ident)?
             }
             (Some(PageCursor::Keyset(_)), None) => return Err(paging::invalid_cursor()),
-            _ => (String::new(), Vec::new()),
+            _ => vec![(String::new(), Vec::new())],
         };
 
         let probe_cols: Vec<String> = col_names.iter().map(|c| quote_ident(c)).collect();
@@ -311,29 +312,36 @@ pub async fn preview_page(
         let offset_i64 = i64::try_from(offset)
             .map_err(|_| ConnectorError::invalid_config("preview offset is out of range"))?;
 
-        let page_sql = format!(
-            "SELECT {} FROM {}.{} AS t{where_clause}{order_clause} LIMIT $1 OFFSET $2",
-            select_exprs.join(", "),
-            quote_ident(&req.table.schema_name),
-            quote_ident(&req.table.name)
-        );
-
-        let page_stmt = tx
-            .prepare(&page_sql)
-            .await
-            .map_err(|err| map_prepare_error(&err, &page_sql))?;
-        let mut params: Vec<&(dyn ToSql + Sync)> = vec![&fetch_limit, &offset_i64];
-        params.extend(key_params.iter().map(|p| p as &(dyn ToSql + Sync)));
-        let raw_rows = tx.query(&page_stmt, &params).await.map_err(|err| {
-            // A value of a marker that does not fit its column is an error of the marker.
-            if !key_params.is_empty()
-                && err.code().is_some_and(|code| code.code().starts_with("22"))
-            {
-                paging::invalid_cursor()
-            } else {
-                map_execute_error(&err, &page_sql)
+        let mut raw_rows = Vec::new();
+        for (where_clause, key_params) in &ranges {
+            let wanted = fetch_limit - i64::try_from(raw_rows.len()).unwrap_or(fetch_limit);
+            if wanted <= 0 {
+                break;
             }
-        })?;
+            let page_sql = format!(
+                "SELECT {} FROM {}.{} AS t{where_clause}{order_clause} LIMIT $1 OFFSET $2",
+                select_exprs.join(", "),
+                quote_ident(&req.table.schema_name),
+                quote_ident(&req.table.name)
+            );
+            let page_stmt = tx
+                .prepare(&page_sql)
+                .await
+                .map_err(|err| map_prepare_error(&err, &page_sql))?;
+            let mut params: Vec<&(dyn ToSql + Sync)> = vec![&wanted, &offset_i64];
+            params.extend(key_params.iter().map(|p| p as &(dyn ToSql + Sync)));
+            let found = tx.query(&page_stmt, &params).await.map_err(|err| {
+                // A value of a marker that does not fit its column is an error of the marker.
+                if !key_params.is_empty()
+                    && err.code().is_some_and(|code| code.code().starts_with("22"))
+                {
+                    paging::invalid_cursor()
+                } else {
+                    map_execute_error(&err, &page_sql)
+                }
+            })?;
+            raw_rows.extend(found);
+        }
 
         let has_more_rows = raw_rows.len() > page_size as usize;
         let mut rows = Vec::with_capacity(raw_rows.len().min(page_size as usize));

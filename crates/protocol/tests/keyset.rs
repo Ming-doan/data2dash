@@ -1,7 +1,7 @@
 //! The marker of a page and the condition for the rows after it.
 
 use data2dash_protocol::keyset::{
-    Condition, KeyValue, MAX_MARKER_BYTES, NullOrder, OrderTerm, decode_marker, encode_marker,
+    Condition, KeyValue, MAX_MARKER_BYTES, NullOrder, OrderTerm, Seek, decode_marker, encode_marker,
 };
 
 fn term(column: &str, descending: bool, nullable: bool) -> OrderTerm {
@@ -12,27 +12,37 @@ fn term(column: &str, descending: bool, nullable: bool) -> OrderTerm {
     }
 }
 
-/// The condition with `$1`, `$2`, … and the value of the term of each placeholder.
-fn condition(
+/// The ranges with `$1`, `$2`, … in each, and the term of each placeholder.
+fn ranges(
     order: &[OrderTerm],
     values: &[KeyValue],
     nulls: NullOrder,
-    row_values: bool,
-) -> (String, Vec<usize>) {
+    seek: Seek,
+) -> Vec<(String, Vec<usize>)> {
     let columns: Vec<String> = order.iter().map(|t| t.column.clone()).collect();
-    let mut bound = Vec::new();
-    let sql = Condition {
+    Condition {
         columns: &columns,
         order,
         values,
         nulls,
-        row_values,
+        seek,
     }
-    .sql(|index| {
-        bound.push(index);
-        format!("${}", bound.len())
-    });
-    (sql, bound)
+    .ranges(|_, place| format!("${}", place + 1))
+    .into_iter()
+    .map(|range| (range.condition, range.terms))
+    .collect()
+}
+
+/// The condition of an order that has one range.
+fn condition(
+    order: &[OrderTerm],
+    values: &[KeyValue],
+    nulls: NullOrder,
+    seek: Seek,
+) -> (String, Vec<usize>) {
+    let mut found = ranges(order, values, nulls, seek);
+    assert_eq!(found.len(), 1);
+    found.remove(0)
 }
 
 #[test]
@@ -68,30 +78,46 @@ fn a_key_of_several_columns_is_compared_as_a_row() {
     let order = [term("a", false, false), term("b", false, false)];
     let values = [KeyValue::Int(1), KeyValue::Int(2)];
 
-    let (sql, bound) = condition(&order, &values, NullOrder::Last, true);
+    let (sql, bound) = condition(&order, &values, NullOrder::Last, Seek::RowValues);
 
     assert_eq!(sql, "(a, b) > ($1, $2)");
     assert_eq!(bound, [0, 1]);
 }
 
 #[test]
-fn mixed_directions_and_nulls_are_written_out() {
-    let order = [term("a", true, false), term("b", false, false)];
+fn without_row_values_each_range_is_one_piece_of_an_index() {
+    let order = [term("a", true, false), term("b", true, false)];
     let values = [KeyValue::Int(1), KeyValue::Int(2)];
-    let (sql, bound) = condition(&order, &values, NullOrder::Last, true);
-    assert_eq!(sql, "a <= $1 AND ((a < $2) OR (a = $3 AND b > $4))");
-    assert_eq!(bound, [0, 0, 0, 1]);
+
+    let found = ranges(&order, &values, NullOrder::First, Seek::Ranges);
+
+    // First the rows with the same `a`, then the rows after it.
+    assert_eq!(
+        found,
+        [
+            ("a = $1 AND b < $2".to_owned(), vec![0, 1]),
+            ("a < $1".to_owned(), vec![0]),
+        ]
+    );
+
+    let (sql, _) = condition(&order, &values, NullOrder::First, Seek::Either);
+    assert_eq!(sql, "a <= $1 AND ((a < $2) OR (a = $3 AND b < $4))");
+}
+
+#[test]
+fn nulls_are_written_out() {
+    let values = [KeyValue::Int(1), KeyValue::Int(2)];
 
     // NULL comes last in an ascending order here: after a value, the NULLs follow.
     let order = [term("n", false, true), term("id", false, false)];
-    let (sql, _) = condition(&order, &values, NullOrder::Last, true);
+    let (sql, _) = condition(&order, &values, NullOrder::Last, Seek::RowValues);
     assert_eq!(sql, "(((n > $1 OR n IS NULL)) OR (n = $2 AND id > $3))");
     let at_null = [KeyValue::Null, KeyValue::Int(2)];
-    let (sql, _) = condition(&order, &at_null, NullOrder::Last, true);
+    let (sql, _) = condition(&order, &at_null, NullOrder::Last, Seek::RowValues);
     assert_eq!(sql, "((n IS NULL AND id > $1))");
 
     // And first here: after a NULL, the values follow.
-    let (sql, _) = condition(&order, &at_null, NullOrder::First, true);
+    let (sql, _) = condition(&order, &at_null, NullOrder::First, Seek::RowValues);
     assert_eq!(sql, "((n IS NOT NULL) OR (n IS NULL AND id > $1))");
 }
 

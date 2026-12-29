@@ -11,12 +11,20 @@ use data2dash_runner::connectors::{
     SortDirection, SortSpec, TableRef, mysql::MysqlConnector,
 };
 use mysql_async::{Conn, OptsBuilder, Row, prelude::Queryable};
-use paging_support::{Catalog, Container};
+use paging_support::{Catalog, Container, assert_same_rows, walk};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const PASSWORD: &str = "only-for-this-test";
+/// Rows of the table of the late pages. A quarter has no `mark`, and many share each value.
+const LATE_ROWS: i64 = 40_000;
+/// Where a late page is read: in the middle, and where the values meet the rows without one.
+const LATE_STOPS: [usize; 4] = [9_950, 20_000, 29_950, 39_800];
+/// The most rows that a page of 100 may read.
+const READ_FOR_A_PAGE: u64 = 250;
+const LATE_CASES: [(&str, SortDirection); 2] =
+    [("grp", SortDirection::Asc), ("grp", SortDirection::Desc)];
 
 struct Mysql {
     _container: Container,
@@ -228,4 +236,97 @@ async fn only_a_column_that_an_index_orders_is_sorted_on_mysql() {
 #[ignore = "requires Docker daemon"]
 async fn only_a_column_that_an_index_orders_is_sorted_on_mariadb() {
     verify_sortable_columns("mariadb:12.3").await;
+}
+
+impl Mysql {
+    /// The page, and the rows of the table that the server examined for it, from its log of slow
+    /// queries.
+    async fn browse_and_count(&mut self, request: &PreviewRequest) -> (PreviewPage, u64) {
+        self.run(&["TRUNCATE mysql.slow_log"]).await;
+        let page = self.browse(request).await.unwrap();
+        let (queries, read): (u64, u64) = self
+            .admin
+            .query_first(
+                "SELECT COUNT(*), CAST(COALESCE(SUM(rows_examined), 0) AS UNSIGNED)
+                 FROM mysql.slow_log
+                 WHERE CONVERT(sql_text USING utf8mb4) LIKE '%`late` AS t%'",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(queries > 0, "the query of the page is in the log");
+        (page, read)
+    }
+}
+
+async fn verify_late_pages(image: &str) {
+    let mut db = Mysql::start(image).await;
+    let fill = format!(
+        "INSERT INTO late {NUMBERS}, s AS (SELECT 0 s UNION ALL SELECT 1 UNION ALL SELECT 2
+             UNION ALL SELECT 3)
+         SELECT n + s * 10000, (n + s * 10000) % 8,
+             IF((n + s * 10000) % 4 <> 0, (n + s * 10000) % 101, NULL)
+         FROM r, s"
+    );
+    db.run(&[
+        "CREATE TABLE late (id INT PRIMARY KEY, grp INT NOT NULL, mark INT,
+             INDEX (grp), INDEX (mark))",
+        &fill,
+        "ANALYZE TABLE late",
+        // New connections, as each page opens one, log every query.
+        "SET GLOBAL log_output = 'TABLE'",
+        "SET GLOBAL slow_query_log = 1",
+        "SET GLOBAL long_query_time = 0",
+    ])
+    .await;
+    let count: Option<i64> = db
+        .admin
+        .query_first("SELECT COUNT(*) FROM late")
+        .await
+        .unwrap();
+    assert_eq!(count, Some(LATE_ROWS));
+
+    for (column, direction) in LATE_CASES {
+        let case = format!("{column} {direction:?}");
+        let mut request = request("late", Some((column, direction)));
+        request.page_size = 1000;
+        let connector = MysqlConnector::new();
+        let (ids, cursors) = walk(&connector, &db.context(), &request, &LATE_STOPS).await;
+        let way = if direction == SortDirection::Asc {
+            "ASC"
+        } else {
+            "DESC"
+        };
+        let expected: Vec<i64> = db
+            .admin
+            .query(format!(
+                "SELECT id FROM late ORDER BY {column} {way}, id {way}"
+            ))
+            .await
+            .unwrap();
+        for (stop, cursor) in LATE_STOPS.iter().zip(cursors) {
+            request.page_size = 100;
+            request.cursor = Some(cursor);
+            let (page, read) = db.browse_and_count(&request).await;
+            assert_eq!(page.rows.len(), 100);
+            println!("{image} {case} after {stop}: {read} rows examined");
+            assert!(
+                read <= READ_FOR_A_PAGE,
+                "{case}: the page after {stop} rows examined {read} rows"
+            );
+        }
+        assert_same_rows(&ids, &expected, &case);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn a_late_sorted_page_reads_about_what_it_returns_on_mysql() {
+    verify_late_pages("mysql:8.0").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn a_late_sorted_page_reads_about_what_it_returns_on_mariadb() {
+    verify_late_pages("mariadb:12.3").await;
 }
