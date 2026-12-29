@@ -1753,6 +1753,74 @@
           }
         }
       }
+    },
+    "/install.ps1": {
+      "get": {
+        "summary": "The installer for Windows.",
+        "operationId": "install_ps1",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/install.ps1.sha256": {
+      "get": {
+        "summary": "The SHA-256 checksum of `/install.ps1`.",
+        "operationId": "install_ps1_sha256",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/install.sh": {
+      "get": {
+        "summary": "The installer for Linux and macOS.",
+        "operationId": "install_sh",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/install.sh.sha256": {
+      "get": {
+        "summary": "The SHA-256 checksum of `/install.sh`.",
+        "operationId": "install_sh_sha256",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {

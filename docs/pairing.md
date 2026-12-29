@@ -5,8 +5,8 @@ A runner belongs to one account. It proves this with a key that never leaves its
 ## For the owner of a runner
 
 1. Create a runner in the app. It shows a code such as `7Q2M-0XKD-93TB`. The code works once, for 10 minutes.
-2. Start the runner with the code in `D2D_PAIRING_CODE`. After that it needs no code. The setting may stay: a paired runner does not read it.
-3. Compare the fingerprint in the app with the one in the log of the runner, for example `XHF0-WNXX-FWTN-QMRG-4Q6N`. All 20 characters must be the same. Enter the first password only after that.
+2. [Install the runner](runner-install.md) with the code. A container that you start yourself takes it from `D2D_PAIRING_CODE`. After that it needs no code. The setting may stay: a paired runner does not read it.
+3. Compare the fingerprint in the app with the one that the installer shows, or the one in the log of the runner, for example `XHF0-WNXX-FWTN-QMRG-4Q6N`. All 20 characters must be the same. Enter the first password only after that.
 
 | What you see                                           | What it means                                             | What to do                                                                                         |
 | ------------------------------------------------------ | --------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |

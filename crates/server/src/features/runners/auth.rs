@@ -58,4 +58,9 @@ pub trait RunnerAuth: Send + Sync + 'static {
         identity: RunnerIdentity,
         sighting: Sighting<'a>,
     ) -> BoxFuture<'a, Result<bool, AuthError>>;
+
+    /// Revokes the runner so it is disconnected and cannot log in again.
+    fn revoke(&self, _identity: RunnerIdentity) -> BoxFuture<'_, Result<bool, AuthError>> {
+        Box::pin(async { Ok(true) })
+    }
 }
