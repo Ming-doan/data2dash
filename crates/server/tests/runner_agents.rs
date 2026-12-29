@@ -235,7 +235,7 @@ fn runner_with_program(layout: &DataLayout, credentials: &StoredCredentials) -> 
     features::handlers(FeatureContext {
         identity: credentials.identity_arc(),
         source_secrets: Arc::new(SourceSecrets::new(secrets)),
-        projects: Arc::new(ProjectRegistry::open(&layout, None).unwrap()),
+        projects: Arc::new(ProjectRegistry::open(layout, None).unwrap()),
         connectors: Arc::new(ConnectorRegistry::new()),
         agents: Arc::new(agents),
     })
