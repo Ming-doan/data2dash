@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT used.runner_id AS \"runner_id!\", p.id, p.name\n           FROM projects p\n           JOIN (SELECT id AS project_id, runner_id FROM projects\n                 UNION\n                 SELECT project_id, runner_id FROM sources) used ON used.project_id = p.id\n           WHERE p.owner_id = $1 AND used.runner_id IS NOT NULL\n           ORDER BY p.name, p.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "runner_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false
+    ]
+  },
+  "hash": "e9ee9e80556adb917cd515ab75b3e14a03dc6fb28b293d1a9aaf1fa2c2a8cdf1"
+}

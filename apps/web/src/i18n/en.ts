@@ -4,6 +4,7 @@ import { uiEn } from '../components/i18n/en'
 import { authEn } from '../features/auth/i18n/en'
 import { devUiEn } from '../features/dev-ui/i18n/en'
 import { projectsEn } from '../features/projects/i18n/en'
+import { runnersEn } from '../features/runners/i18n/en'
 import { settingsEn } from '../features/settings/i18n/en'
 
 const includeDevUi = typeof import.meta.env === 'undefined' ? true : import.meta.env.DEV
@@ -13,6 +14,7 @@ export const enDict = {
   ...uiEn,
   ...authEn,
   ...projectsEn,
+  ...runnersEn,
   ...settingsEn,
   ...(includeDevUi ? devUiEn : ({} as typeof devUiEn)),
 } as const

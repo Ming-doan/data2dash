@@ -16,6 +16,7 @@ export const projectsVi: MatchDictionary<typeof projectsEn> = {
     emptyDescription:
       'Tạo dự án để kết nối nguồn dữ liệu, chạy truy vấn và xây dựng bảng điều khiển.',
     noRunner: 'Chưa có runner',
+    hasRunner: 'Đã có runner',
     updatedAt: 'Cập nhật {{ date }}',
     cardMenu: 'Tác vụ cho dự án {{ name }}',
     open: 'Mở',
@@ -43,7 +44,6 @@ export const projectsVi: MatchDictionary<typeof projectsEn> = {
       namePlaceholder: 'Nhập tên dự án',
       reroll: 'Tạo tên khác',
       runnerLabel: 'Runner',
-      runnerPlaceholder: 'Chưa có runner',
       runnerDescription: 'Bạn có thể gắn runner sau trong phần Cài đặt.',
       cancel: 'Hủy',
       confirm: 'Tạo dự án',

@@ -77,6 +77,13 @@ describe('websocket client', () => {
     expect(computeReconnectDelay(6, maxPolicy)).toBe(4000)
   })
 
+  it('parses the events of runners', () => {
+    const event = { type: 'runner_status', runner_id: 'r1', status: 'online' }
+    expect(parseServerMessage(JSON.stringify(event))).toEqual(event)
+    expect(parseServerMessage(JSON.stringify({ ...event, status: 'asleep' }))).toBeNull()
+    expect(parseServerMessage(JSON.stringify({ ...event, runner_id: 1 }))).toBeNull()
+  })
+
   it('parses typed server messages and ignores malformed ones', () => {
     expect(parseServerMessage('{"type":"heartbeat"}')).toEqual({ type: 'heartbeat' })
     expect(

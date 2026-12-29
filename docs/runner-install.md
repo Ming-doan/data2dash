@@ -6,7 +6,7 @@ A runner works on the machine that you choose. It runs in one Docker container a
 
 - Docker: [Docker Engine](https://docs.docker.com/engine/install/) on Linux, or Docker Desktop on [macOS](https://docs.docker.com/desktop/setup/install/mac-install/) and [Windows](https://docs.docker.com/desktop/setup/install/windows-install/).
 - 2 CPU cores, 4 GB of memory and 10 GB of disk. Better: 4 cores and 8 GB.
-- A pairing code. Create a runner in the app, and it shows one. It works once, for 10 minutes.
+- A pairing code. In the app, open Settings, then Runner, and add a runner. It shows the code and the command for your server. The code works once, for 10 minutes.
 - An account or an API key of Anthropic, OpenAI or another provider.
 - The [outgoing addresses](network.md) must be reachable.
 

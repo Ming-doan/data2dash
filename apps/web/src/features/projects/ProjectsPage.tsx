@@ -5,6 +5,8 @@ import IconSettings from '~icons/lucide/settings'
 import { ApiRequestError, translateApiError } from '../../api/errors'
 import { Button, EmptyState, Skeleton } from '../../components'
 import { useI18n } from '../../i18n/context'
+import { useAuth } from '../auth/context'
+import { createRunnerList } from '../runners/runnerList'
 import { listProjects, type Project } from './api'
 import { CreateProjectDialog } from './CreateProjectDialog'
 import { DeleteProjectDialog } from './DeleteProjectDialog'
@@ -13,6 +15,8 @@ import { notifyProjectsChanged, projectsRevision } from './projectEvents'
 
 export default function ProjectsPage() {
   const { t } = useI18n()
+  const auth = useAuth()
+  const runners = createRunnerList(() => Boolean(auth.user()))
   const [reloadCount, setReloadCount] = createSignal(0)
   const [added, setAdded] = createSignal<Project[]>([])
   const [removedIds, setRemovedIds] = createSignal<ReadonlySet<string>>(new Set())
@@ -170,7 +174,15 @@ export default function ProjectsPage() {
           >
             <div class="d2d-grid sm:grid-cols-2 lg:grid-cols-3" data-testid="projects-grid">
               <For each={projects()} keyed={(project) => project.id}>
-                {(project) => <ProjectCard project={project()} onRequestDelete={setDeleteTarget} />}
+                {(project) => (
+                  <ProjectCard
+                    project={project()}
+                    runnerName={
+                      runners.runners()?.find((item) => item.id === project().runner_id)?.name
+                    }
+                    onRequestDelete={setDeleteTarget}
+                  />
+                )}
               </For>
             </div>
           </Show>

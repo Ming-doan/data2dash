@@ -716,6 +716,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/runners/install-guide": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The commands that install a runner of this server. */
+        get: operations["install_guide"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/runners/{id}": {
         parameters: {
             query?: never;
@@ -930,7 +947,10 @@ export interface components {
         CreateProject: {
             /** @description 1 to 80 characters after trimming. Omit to generate a random adjective-noun name. */
             name?: string | null;
-            /** Format: uuid */
+            /**
+             * Format: uuid
+             * @description A paired runner of the account.
+             */
             runner_id?: string | null;
         };
         CreateSource: {
@@ -1023,6 +1043,23 @@ export interface components {
             created_at: string;
             provider: components["schemas"]["Provider"];
         };
+        /** @description What the app shows to somebody who installs a runner. */
+        InstallGuide: {
+            /** @description Without an image both installers stop. The operator sets `D2D_RUNNER_IMAGE`. */
+            has_runner_image: boolean;
+            /**
+             * @description The line for PowerShell on Windows.
+             * @example irm https://data.example.com/install.ps1 | iex
+             */
+            powershell: string;
+            /** @description The public address of this server. */
+            server_url: string;
+            /**
+             * @description The line for Linux and macOS.
+             * @example curl -fsSL https://data.example.com/install.sh | sh
+             */
+            shell: string;
+        };
         /** @enum {string} */
         InviteRole: "editor" | "viewer";
         /** @enum {string} */
@@ -1061,6 +1098,11 @@ export interface components {
             code: string;
             /** Format: date-time */
             expires_at: string;
+            /**
+             * Format: int64
+             * @description The time that is left. It does not depend on the clock of the browser.
+             */
+            expires_in_seconds: number;
         };
         NewRunner: {
             pairing: components["schemas"]["NewPairingCode"];
@@ -1139,6 +1181,8 @@ export interface components {
              * @description The end of the newest pairing code. Empty after the pairing.
              */
             pairing_expires_at: string | null;
+            /** @description The projects of the account that use this runner, by name. */
+            projects: components["schemas"]["RunnerProject"][];
             /** @description The version of the runner program. */
             software: string | null;
             status: components["schemas"]["RunnerStatus"];
@@ -1156,6 +1200,11 @@ export interface components {
         };
         RunnerName: {
             /** @description 1 to 60 characters. Spaces around it are removed. */
+            name: string;
+        };
+        RunnerProject: {
+            /** Format: uuid */
+            id: string;
             name: string;
         };
         /** @enum {string} */
@@ -2845,6 +2894,33 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NewRunner"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    install_guide: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstallGuide"];
                 };
             };
             "4XX": {

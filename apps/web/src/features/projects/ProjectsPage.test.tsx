@@ -4,6 +4,7 @@ import { flush } from 'solid-js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiRequestError } from '../../api/errors'
 import { App } from '../../app/App'
+import * as runnersApi from '../runners/api'
 import type { Project } from './api'
 import * as projectsApi from './api'
 
@@ -14,6 +15,7 @@ describe('ProjectsPage', () => {
 
   it('renders empty state, creates a project in one click plus confirm, and deletes with typed confirmation', async () => {
     const projects: Project[] = []
+    vi.spyOn(runnersApi, 'listRunners').mockResolvedValue([])
     vi.spyOn(projectsApi, 'listProjects').mockImplementation(async () => [...projects])
     const createSpy = vi.spyOn(projectsApi, 'createProject').mockImplementation(async (body) => {
       const created: Project = {
@@ -72,6 +74,10 @@ describe('ProjectsPage', () => {
       const submitBtn = dialog?.querySelector(
         '[data-testid="create-project-submit"]',
       ) as HTMLButtonElement
+      await vi.waitFor(() => {
+        flush()
+        expect(submitBtn.disabled).toBe(false)
+      })
       submitBtn.click()
 
       await vi.waitFor(() => {

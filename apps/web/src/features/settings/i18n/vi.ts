@@ -22,8 +22,7 @@ export const settingsVi: MatchDictionary<typeof settingsEn> = {
       nameLabel: 'Tên dự án',
       namePlaceholder: 'Nhập tên dự án',
       runnerLabel: 'Runner mặc định',
-      runnerPlaceholder: 'Chưa có runner',
-      runnerDescription: 'Chọn runner sẽ khả dụng khi tính năng gắn runner hoàn tất ở Giai đoạn 2.',
+      runnerDescription: 'Nguồn dữ liệu và chương trình AI của dự án chạy trên runner này.',
       save: 'Lưu thay đổi',
       saving: 'Đang lưu...',
       savedToast: 'Đã cập nhật dự án',
@@ -72,11 +71,6 @@ export const settingsVi: MatchDictionary<typeof settingsEn> = {
       logRoleChanged: '{{ actor }} đã đổi {{ target }} từ {{ oldRole }} sang {{ newRole }}',
       logRemoved: '{{ actor }} đã xóa {{ target }}',
       logLeft: '{{ target }} đã rời dự án',
-    },
-    runner: {
-      title: 'Cài đặt runner',
-      description: 'Cài đặt runner sắp ra mắt.',
-      detail: 'Việc ghép nối và quản lý runner cục bộ sẽ có tại đây ở Giai đoạn 2.',
     },
     personal: {
       profileTitle: 'Hồ sơ và tùy chọn',

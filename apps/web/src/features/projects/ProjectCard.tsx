@@ -9,6 +9,8 @@ import type { Project, ProjectRole } from './api'
 
 export interface ProjectCardProps {
   project: Project
+  /** The name of its runner, which only its owner may know. */
+  runnerName: string | undefined
   onRequestDelete: (project: Project) => void
 }
 
@@ -113,7 +115,11 @@ export function ProjectCard(props: ProjectCardProps) {
         </div>
 
         <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-text-muted">
-          <span>{t('projects.noRunner')}</span>
+          <span class="min-w-0 truncate" data-testid="project-card-runner">
+            <Show when={props.project.runner_id !== null} fallback={t('projects.noRunner')}>
+              {props.runnerName ?? t('projects.hasRunner')}
+            </Show>
+          </span>
           <span>{t('projects.updatedAt', { date: updatedLabel() })}</span>
         </div>
       </div>

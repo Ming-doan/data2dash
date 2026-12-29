@@ -61,7 +61,7 @@ function SettingsShell(props: {
           <Show when={auth.user()}>
             {(account) => (
               <ProjectSettingsTab
-                project={currentProject}
+                project={props.project ?? currentProject}
                 currentUserId={account().id}
                 onProjectUpdated={(updated) => props.onProjectUpdated?.(updated)}
               />

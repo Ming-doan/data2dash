@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE projects SET runner_id = NULL, updated_at = now() WHERE runner_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3c7c422253ab1a906de86a8c6963fcd25889db4b680cca67f345af6a99410370"
+}
