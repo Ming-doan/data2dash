@@ -1,8 +1,8 @@
-import { createEffect, createSignal, Show } from 'solid-js'
+import { createEffect, createSignal, For, Show } from 'solid-js'
 import { ApiRequestError, translateApiError } from '../../api/errors'
 import { Button, Dialog, Input } from '../../components'
 import { useI18n } from '../../i18n/context'
-import { deleteAccount, fetchDeletionPreview } from '../auth/api'
+import { deleteAccount, fetchDeletionPreview, type SharedProjectSummary } from '../auth/api'
 import { AuthAlert } from '../auth/components/AuthAlert'
 import { PasswordInput } from '../auth/components/PasswordInput'
 
@@ -25,6 +25,7 @@ export function DeleteAccountDialog(props: DeleteAccountDialogProps) {
   const [error, setError] = createSignal<string | undefined>()
   const [staleLogin, setStaleLogin] = createSignal(false)
   const [offlineSecrets, setOfflineSecrets] = createSignal(false)
+  const [sharedProjects, setSharedProjects] = createSignal<SharedProjectSummary[]>([])
 
   createEffect(
     () => props.open,
@@ -36,9 +37,13 @@ export function DeleteAccountDialog(props: DeleteAccountDialogProps) {
         setStaleLogin(false)
         setSubmitting(false)
         setOfflineSecrets(false)
+        setSharedProjects([])
         // Only a warning: deleting works without it.
         fetchDeletionPreview()
-          .then((preview) => setOfflineSecrets(preview.offline_secrets))
+          .then((preview) => {
+            setOfflineSecrets(preview.offline_secrets)
+            setSharedProjects(preview.shared_projects ?? [])
+          })
           .catch(() => {})
       }
     },
@@ -110,6 +115,17 @@ export function DeleteAccountDialog(props: DeleteAccountDialogProps) {
       <form id={DELETE_ACCOUNT_FORM_ID} class="flex flex-col gap-3" onSubmit={handleSubmit}>
         <Show when={offlineSecrets()}>
           <AuthAlert variant="info" message={t('settings.personal.deleteOfflineSecrets')} />
+        </Show>
+        <Show when={sharedProjects().length > 0}>
+          <div
+            class="rounded-sm border border-border bg-status-warn-bg p-3 text-xs text-status-warn"
+            data-testid="delete-account-shared-projects"
+          >
+            <p class="m-0 font-semibold">{t('settings.personal.deleteSharedProjectsWarning')}</p>
+            <ul class="m-0 mt-1.5 list-disc pl-4">
+              <For each={sharedProjects()}>{(project) => <li>{project.name}</li>}</For>
+            </ul>
+          </div>
         </Show>
         <Show when={error()}>{(message) => <AuthAlert variant="err" message={message()} />}</Show>
         <Show when={staleLogin()}>

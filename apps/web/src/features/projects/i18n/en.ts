@@ -17,6 +17,22 @@ export const projectsEn = {
     cardMenu: 'Project actions for {{ name }}',
     open: 'Open',
     delete: 'Delete',
+    ownerLabel: 'Owner: {{ name }}',
+    unnamedOwner: 'Project owner',
+    roles: {
+      owner: 'Owner',
+      editor: 'Editor',
+      viewer: 'Viewer',
+    },
+    invite: {
+      title: 'Project invitation',
+      guestSubtitle: 'Log in or create an account with your invited email address to join.',
+      joining: 'Accepting invitation...',
+      signedInAs: 'Signed in as {{ email }}.',
+      switchAccount: 'Log out and switch account',
+      missingTitle: 'Invalid invitation link',
+      missingBody: 'This invitation link is incomplete or missing its token.',
+    },
     createDialog: {
       title: 'New project',
       description: 'Give the project a name and choose a runner when one is available.',

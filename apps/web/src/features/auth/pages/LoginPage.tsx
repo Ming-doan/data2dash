@@ -3,13 +3,13 @@ import { createMemo, createSignal, Show } from 'solid-js'
 import { ApiRequestError, translateApiError } from '../../../api/errors'
 import { Button, Input } from '../../../components'
 import { useI18n } from '../../../i18n/context'
-import { loginWithPassword } from '../api'
+import { loginWithPassword, savePendingInviteToken } from '../api'
 import { AuthAlert } from '../components/AuthAlert'
 import { AuthLayout } from '../components/AuthLayout'
 import { OAuthButtons } from '../components/OAuthButtons'
 import { PasswordInput } from '../components/PasswordInput'
 import { useAuth } from '../context'
-import { safeNextPath, validateEmail, validateLoginPassword } from '../validation'
+import { parseHashToken, safeNextPath, validateEmail, validateLoginPassword } from '../validation'
 
 export default function LoginPage() {
   const { t } = useI18n()
@@ -28,6 +28,19 @@ export default function LoginPage() {
   const [dismissedQueryError, setDismissedQueryError] = createSignal(false)
 
   const nextPath = createMemo(() => safeNextPath(searchParams.next))
+  const inviteHash = createMemo(() => {
+    const token = parseHashToken(location.hash)
+    if (token) {
+      savePendingInviteToken(token)
+      return `#token=${encodeURIComponent(token)}`
+    }
+    return ''
+  })
+  const afterLoginTarget = createMemo(() => `${nextPath()}${inviteHash()}`)
+  const registerHref = createMemo(() => {
+    const next = searchParams.next ? `?next=${encodeURIComponent(nextPath())}` : ''
+    return `/register${next}${inviteHash()}`
+  })
 
   const queryErrorMessage = createMemo(() => {
     if (dismissedQueryError()) return undefined
@@ -72,7 +85,7 @@ export default function LoginPage() {
     try {
       const account = await loginWithPassword(trimmedEmail, password())
       auth.setAuthenticatedUser(account)
-      navigate(nextPath(), { replace: true })
+      navigate(afterLoginTarget(), { replace: true })
     } catch (err) {
       if (err instanceof ApiRequestError && err.code === 'invalid_email') {
         setEmailError(translateApiError(t, err))
@@ -113,7 +126,7 @@ export default function LoginPage() {
               {t('auth.login.alreadySignedIn', { email: account().email })}
             </p>
             <div class="flex flex-wrap gap-2">
-              <Button variant="primary" size="sm" href={nextPath()}>
+              <Button variant="primary" size="sm" href={afterLoginTarget()}>
                 {t('auth.actions.continueApp')}
               </Button>
               <Button
@@ -203,7 +216,7 @@ export default function LoginPage() {
       <p class="m-0 border-t border-border pt-4 text-sm text-text-muted">
         {t('auth.login.noAccount')}{' '}
         <a
-          href="/register"
+          href={registerHref()}
           class="font-medium text-accent-fg no-underline hover:underline"
           data-testid="register-link"
         >

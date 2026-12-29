@@ -155,11 +155,17 @@ describe('SettingsPage', () => {
       name: 'Amber Beacon',
       gradient_seed: '0123456789abcdef0123456789abcdef',
       runner_id: null,
+      role: 'owner' as const,
+      owner_name: null,
+      member_count: 1,
       created_at: '2026-12-28T21:00:00Z',
       updated_at: '2026-12-28T21:00:00Z',
     }
     vi.spyOn(projectsApi, 'listProjects').mockResolvedValue([project])
     vi.spyOn(projectsApi, 'getProject').mockResolvedValue(project)
+    vi.spyOn(projectsApi, 'listMembers').mockResolvedValue([])
+    vi.spyOn(projectsApi, 'listInvitations').mockResolvedValue([])
+    vi.spyOn(projectsApi, 'listMemberLog').mockResolvedValue([])
     const updateSpy = vi
       .spyOn(projectsApi, 'updateProject')
       .mockResolvedValue({ ...project, name: 'Cobalt Beacon' })

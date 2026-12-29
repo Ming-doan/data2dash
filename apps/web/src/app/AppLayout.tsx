@@ -1,5 +1,5 @@
 import { type RouteSectionProps, useInRouter, useNavigate } from '@solidjs/router'
-import { createEffect, createMemo, Errored, Loading, onSettled, Show } from 'solid-js'
+import { createEffect, createMemo, Errored, Loading, onCleanup, onSettled, Show } from 'solid-js'
 import type { WsConnectionState } from '../api/ws'
 import { useLiveSocket } from '../api/wsContext'
 import { translateSocketState } from '../api/wsLabel'
@@ -14,6 +14,7 @@ import {
 } from '../components'
 import type { UpdateAccountInput } from '../features/auth/api'
 import { useOptionalAuth } from '../features/auth/context'
+import { notifyProjectsChanged } from '../features/projects/projectEvents'
 import { type Locale, useI18n } from '../i18n/context'
 import { type ThemePreference, useTheme } from '../theme/context'
 import { ErrorPage } from './ErrorPage'
@@ -46,6 +47,21 @@ export function AppLayout(props: RouteSectionProps) {
   onSettled(() => {
     void auth?.ensureLoaded()
   })
+
+  createEffect(
+    () => liveSocket,
+    (socket) => {
+      const unsubscribe = socket.subscribe((message) => {
+        if (
+          message.type === 'project_access_changed' ||
+          message.type === 'project_members_changed'
+        ) {
+          notifyProjectsChanged()
+        }
+      })
+      onCleanup(unsubscribe)
+    },
+  )
 
   createEffect(
     () => auth?.sessionExpired(),

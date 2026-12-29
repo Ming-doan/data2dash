@@ -1,4 +1,4 @@
-import { createMemo, createSignal, Errored, For, Loading, Show } from 'solid-js'
+import { createEffect, createMemo, createSignal, Errored, For, Loading, Show } from 'solid-js'
 import IconFolder from '~icons/lucide/folder'
 import IconPlus from '~icons/lucide/plus'
 import IconSettings from '~icons/lucide/settings'
@@ -9,7 +9,7 @@ import { listProjects, type Project } from './api'
 import { CreateProjectDialog } from './CreateProjectDialog'
 import { DeleteProjectDialog } from './DeleteProjectDialog'
 import { ProjectCard } from './ProjectCard'
-import { notifyProjectsChanged } from './projectEvents'
+import { notifyProjectsChanged, projectsRevision } from './projectEvents'
 
 export default function ProjectsPage() {
   const { t } = useI18n()
@@ -19,8 +19,17 @@ export default function ProjectsPage() {
   const [createOpen, setCreateOpen] = createSignal(false)
   const [deleteTarget, setDeleteTarget] = createSignal<Project | null>(null)
 
+  createEffect(
+    () => projectsRevision(),
+    () => {
+      setAdded([])
+      setRemovedIds(new Set<string>())
+    },
+  )
+
   const fetchedProjects = createMemo(async () => {
     reloadCount()
+    projectsRevision()
     return listProjects()
   })
 

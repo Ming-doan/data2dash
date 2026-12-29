@@ -1,5 +1,5 @@
 import { useParams, useSearchParams } from '@solidjs/router'
-import { createMemo, createSignal, Errored, Loading, Show } from 'solid-js'
+import { createEffect, createMemo, createSignal, Errored, Loading, Show } from 'solid-js'
 import IconArrowLeft from '~icons/lucide/arrow-left'
 import IconSettings from '~icons/lucide/settings'
 import { ApiRequestError, translateApiError } from '../../api/errors'
@@ -8,6 +8,7 @@ import { Button, EmptyState, Skeleton, type TabItem, Tabs } from '../../componen
 import { useI18n } from '../../i18n/context'
 import { useAuth } from '../auth/context'
 import { getProject, type Project } from '../projects/api'
+import { projectsRevision } from '../projects/projectEvents'
 import { PersonalSettingsTab } from './PersonalSettingsTab'
 import { ProjectSettingsTab } from './ProjectSettingsTab'
 import { RunnerSettingsTab } from './RunnerSettingsTab'
@@ -57,10 +58,15 @@ function SettingsShell(props: {
         value: 'project',
         label: t('settings.tabs.project'),
         content: () => (
-          <ProjectSettingsTab
-            project={currentProject}
-            onProjectUpdated={(updated) => props.onProjectUpdated?.(updated)}
-          />
+          <Show when={auth.user()}>
+            {(account) => (
+              <ProjectSettingsTab
+                project={currentProject}
+                currentUserId={account().id}
+                onProjectUpdated={(updated) => props.onProjectUpdated?.(updated)}
+              />
+            )}
+          </Show>
         ),
       })
     }
@@ -156,8 +162,16 @@ function ProjectSettingsContent(props: { projectId: string }) {
   const [reloadCount, setReloadCount] = createSignal(0)
   const [override, setOverride] = createSignal<{ id: string; project: Project } | null>(null)
 
+  createEffect(
+    () => projectsRevision(),
+    () => {
+      setOverride(null)
+    },
+  )
+
   const fetched = createMemo(async () => {
     reloadCount()
+    projectsRevision()
     return getProject(props.projectId)
   })
 

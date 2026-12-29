@@ -8,6 +8,7 @@ import { NotFoundPage } from '../../app/NotFoundPage'
 import { Button, EmptyState, Skeleton } from '../../components'
 import { useI18n } from '../../i18n/context'
 import { getProject } from './api'
+import { projectsRevision } from './projectEvents'
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -17,6 +18,7 @@ function ProjectSourcesContent(props: { projectId: string }) {
 
   const project = createMemo(async () => {
     reloadCount()
+    projectsRevision()
     return getProject(props.projectId)
   })
 
