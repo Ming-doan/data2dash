@@ -728,6 +728,39 @@ async fn duckdb_nested_rare_types_structs_maps_lists_unions_and_enums() {
         ConnectorErrorCode::Unsupported,
         "{preview_err:?}"
     );
+
+    // TIMESTAMPTZ before Christ ends with `Z BC`, matching PostgreSQL.
+    let mut bc_sink = CollectSink::new(ResultLimits::default());
+    csv.query(
+        &ctx,
+        &QueryRequest {
+            sql: "SELECT '0044-03-15 (BC) 12:00:00+00'::TIMESTAMPTZ AS bc_tz, '0044-03-15 (BC) 12:00:00'::TIMESTAMP AS bc_ts FROM orders LIMIT 1".to_owned(),
+            params: Vec::new(),
+            timeout: DEFAULT_QUERY_TIMEOUT,
+        },
+        &mut bc_sink,
+    )
+    .await
+    .unwrap();
+    let bc_cells = bc_sink.row_json_values(0);
+    assert_eq!(bc_cells[0], json!("0044-03-15T12:00:00Z BC"));
+    assert_eq!(bc_cells[1], json!("0044-03-15T12:00:00 BC"));
+
+    // VARIANT returns Unsupported (never SyntaxError "the query failed").
+    let mut var_sink = CollectSink::new(ResultLimits::default());
+    let var_err = csv
+        .query(
+            &ctx,
+            &QueryRequest {
+                sql: "SELECT CAST(1 AS VARIANT) AS v FROM orders LIMIT 1".to_owned(),
+                params: Vec::new(),
+                timeout: DEFAULT_QUERY_TIMEOUT,
+            },
+            &mut var_sink,
+        )
+        .await
+        .expect_err("VARIANT column must return Unsupported");
+    assert_eq!(var_err.code, ConnectorErrorCode::Unsupported, "{var_err:?}");
 }
 
 fn read_vm_hwm_kib() -> u64 {

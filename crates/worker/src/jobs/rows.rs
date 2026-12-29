@@ -163,11 +163,13 @@ fn rewrite_expr(expr: &str, ty: &LogicalTypeHandle, depth: usize) -> Result<Opti
         | LogicalTypeId::Uuid
         | LogicalTypeId::Bignum
         | LogicalTypeId::Union
-        | LogicalTypeId::Variant
         | LogicalTypeId::Geometry => Ok(Some(format!("CAST({expr} AS VARCHAR)"))),
-        LogicalTypeId::Unsupported | LogicalTypeId::Invalid | LogicalTypeId::Any => Err(
-            unsupported_type_error("column type has no exact representation"),
-        ),
+        LogicalTypeId::Variant
+        | LogicalTypeId::Unsupported
+        | LogicalTypeId::Invalid
+        | LogicalTypeId::Any => Err(unsupported_type_error(
+            "column type has no exact representation",
+        )),
         LogicalTypeId::List | LogicalTypeId::Array => {
             if ty.num_children() == 0 {
                 return Err(unsupported_type_error(
@@ -333,57 +335,67 @@ fn prepare_typed_query<'conn>(
     let mut restored_names: Option<Vec<String>> = None;
     let mut overrides: Option<Vec<Option<ColumnInfo>>> = None;
 
-    if let Ok(mut probe_stmt) = connection.prepare(&probe_sql)
-        && let Ok(probe_rows) = probe_stmt.query(params_from_iter(params.iter().cloned()))
-        && let Some(exec) = probe_rows.as_ref()
-    {
-        let count = exec.column_count();
-        let real_names = real_names.filter(|names| names.len() == count);
-        let mut any_cast = false;
-        let mut any_override = false;
-        let mut aliases = Vec::with_capacity(count);
-        let mut projections = Vec::with_capacity(count);
-        let mut column_names = Vec::with_capacity(count);
-        let mut col_overrides = Vec::with_capacity(count);
-
-        for i in 0..count {
-            let logical_ty = exec.column_logical_type(i);
-            let col_name = real_names
-                .as_ref()
-                .map(|names| names[i].clone())
-                .unwrap_or_else(|| {
-                    exec.column_name(i)
-                        .cloned()
-                        .unwrap_or_else(|_| format!("column_{i}"))
-                });
-            let alias = format!("c{i}");
-            aliases.push(alias.clone());
-            column_names.push(col_name.clone());
-
-            let ov = column_info_override(col_name, &logical_ty);
-            if ov.is_some() {
-                any_override = true;
+    if let Ok(mut probe_stmt) = connection.prepare(&probe_sql) {
+        let probe_rows = match probe_stmt.query(params_from_iter(params.iter().cloned())) {
+            Ok(rows) => Some(rows),
+            Err(duckdb::Error::FromSqlConversionFailure(_, _, _)) => {
+                return Err(unsupported_type_error(
+                    "column type has no exact representation",
+                ));
             }
-            col_overrides.push(ov);
+            Err(_) => None,
+        };
+        if let Some(probe_rows) = probe_rows
+            && let Some(exec) = probe_rows.as_ref()
+        {
+            let count = exec.column_count();
+            let real_names = real_names.filter(|names| names.len() == count);
+            let mut any_cast = false;
+            let mut any_override = false;
+            let mut aliases = Vec::with_capacity(count);
+            let mut projections = Vec::with_capacity(count);
+            let mut column_names = Vec::with_capacity(count);
+            let mut col_overrides = Vec::with_capacity(count);
 
-            if let Some(rewritten) = rewrite_expr(&alias, &logical_ty, 0)? {
-                any_cast = true;
-                projections.push(rewritten);
-            } else {
-                projections.push(alias);
+            for i in 0..count {
+                let logical_ty = exec.column_logical_type(i);
+                let col_name = real_names
+                    .as_ref()
+                    .map(|names| names[i].clone())
+                    .unwrap_or_else(|| {
+                        exec.column_name(i)
+                            .cloned()
+                            .unwrap_or_else(|_| format!("column_{i}"))
+                    });
+                let alias = format!("c{i}");
+                aliases.push(alias.clone());
+                column_names.push(col_name.clone());
+
+                let ov = column_info_override(col_name, &logical_ty);
+                if ov.is_some() {
+                    any_override = true;
+                }
+                col_overrides.push(ov);
+
+                if let Some(rewritten) = rewrite_expr(&alias, &logical_ty, 0)? {
+                    any_cast = true;
+                    projections.push(rewritten);
+                } else {
+                    projections.push(alias);
+                }
             }
-        }
 
-        if any_cast {
-            wrapped_sql = Some(format!(
-                "SELECT {} FROM ({inner}\n) AS _d2d_q({})",
-                projections.join(", "),
-                aliases.join(", ")
-            ));
-            restored_names = Some(column_names);
-            overrides = Some(col_overrides);
-        } else if any_override {
-            overrides = Some(col_overrides);
+            if any_cast {
+                wrapped_sql = Some(format!(
+                    "SELECT {} FROM ({inner}\n) AS _d2d_q({})",
+                    projections.join(", "),
+                    aliases.join(", ")
+                ));
+                restored_names = Some(column_names);
+                overrides = Some(col_overrides);
+            } else if any_override {
+                overrides = Some(col_overrides);
+            }
         }
     }
 
@@ -1172,7 +1184,7 @@ fn format_duckdb_timestamp(raw: i64, unit: TimeUnit, is_tz: bool) -> String {
         None => (date_part.as_str(), ""),
     };
     let z = if is_tz { "Z" } else { "" };
-    format!("{ymd}T{time_part}{bc_suffix}{z}")
+    format!("{ymd}T{time_part}{z}{bc_suffix}")
 }
 
 fn columns_from_schema(schema: &duckdb::arrow::datatypes::SchemaRef) -> Vec<ColumnInfo> {
@@ -1200,6 +1212,9 @@ struct DuckDbJsonError {
 
 /// The errors that say what is wrong with the query. Others can quote values of rows.
 fn refused(sql: &str, error: duckdb::Error) -> JobError {
+    if matches!(error, duckdb::Error::FromSqlConversionFailure(_, _, _)) {
+        return unsupported_type_error("column type has no exact representation");
+    }
     const SAFE: [&str; 4] = ["Parser", "Binder", "Catalog", "Permission"];
     const VALUE_TYPES: [&str; 3] = ["Conversion", "Invalid Input", "Out of Range"];
     let text = error.to_string();
@@ -1212,6 +1227,9 @@ fn refused(sql: &str, error: duckdb::Error) -> JobError {
     {
         if parsed.exception_type == "Out of Memory" {
             return FileErrorCode::WorkerOutOfMemory.into();
+        }
+        if parsed.exception_type == "Not Implemented" {
+            return unsupported_type_error("column type has no exact representation");
         }
         if SAFE.contains(&parsed.exception_type.as_str()) {
             let position = parsed
@@ -1432,5 +1450,31 @@ mod tests {
             ),
             "expected Unsupported end marker, got {end:?}"
         );
+    }
+
+    #[test]
+    fn variant_column_returns_unsupported() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in [
+            "SELECT CAST(1 AS VARIANT) AS v",
+            "SELECT [CAST(1 AS VARIANT)] AS v",
+            "SELECT {'a': CAST(1 AS VARIANT)} AS v",
+        ] {
+            let mut out = Vec::new();
+            stream_query(&conn, &[], sql, &[], &mut out).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            let last = text.lines().last().unwrap();
+            let end: StreamEnd = serde_json::from_str(last).unwrap();
+            assert!(
+                matches!(
+                    end,
+                    StreamEnd::QueryError {
+                        kind: QueryErrorKind::Unsupported,
+                        ..
+                    }
+                ),
+                "expected Unsupported end marker for `{sql}`, got {end:?}"
+            );
+        }
     }
 }
