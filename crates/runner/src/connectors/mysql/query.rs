@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     config::MysqlConfig,
-    session::{KillOnDrop, SessionInfo, disconnect_clean, map_driver_error, map_query_error},
+    session::{RunningQuery, SessionInfo, disconnect_clean, map_driver_error, map_query_error},
     types::{
         decode_mysql_row_to_json, param_to_mysql, query_column_from_mysql, result_column_from_mysql,
     },
@@ -23,7 +23,7 @@ use crate::connectors::{
 const MAX_FULLY_SORTED_CHARS: u64 = 255;
 
 pub async fn execute_preview(
-    mut conn: Conn,
+    conn: Conn,
     config: &MysqlConfig,
     req: &PreviewRequest,
     info: &SessionInfo,
@@ -67,15 +67,16 @@ pub async fn execute_preview(
         ));
     }
 
-    let mut drop_guard = KillOnDrop::new(kill_opts, info.connection_id);
+    let mut running = RunningQuery::new(conn, kill_opts, info.connection_id);
 
     let run = async {
+        let conn = running.conn();
         conn.query_drop("START TRANSACTION READ ONLY")
             .await
             .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
 
         let (page, stopped_early) = preview_inside_tx(
-            &mut conn,
+            conn,
             db_name,
             &req.table.name,
             page_size,
@@ -104,26 +105,19 @@ pub async fn execute_preview(
 
     match outcome {
         Ok((page, false)) => {
-            drop_guard.disarm();
-            disconnect_clean(conn).await;
+            if let Some(conn) = running.finish() {
+                disconnect_clean(conn).await;
+            }
             Ok(page)
         }
         Ok((page, true)) => {
-            // Stopped early at the row or byte limit: kill and drop the connection immediately so
-            // mysql_async does not drain megabytes of unread rows on ROLLBACK or disconnect.
-            let kill_task = drop_guard.trigger();
-            drop(conn);
-            if let Some(handle) = kill_task {
-                let _ = handle.await;
-            }
+            // Stopped early at the row or byte limit: kill, so that mysql_async does not drain
+            // megabytes of unread rows on ROLLBACK or disconnect.
+            running.kill().await;
             Ok(page)
         }
         Err(err) => {
-            let kill_task = drop_guard.trigger();
-            drop(conn);
-            if let Some(handle) = kill_task {
-                let _ = handle.await;
-            }
+            running.kill().await;
             if cancel.is_cancelled() {
                 Err(ConnectorError::cancelled())
             } else {
@@ -326,7 +320,7 @@ fn row_digest<'a>(columns: impl Iterator<Item = &'a PreviewColumn>) -> String {
 }
 
 pub async fn execute_query(
-    mut conn: Conn,
+    conn: Conn,
     req: &QueryRequest,
     info: &SessionInfo,
     sink: &mut dyn ResultSink,
@@ -341,10 +335,11 @@ pub async fn execute_query(
         .map(param_to_mysql)
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut drop_guard = KillOnDrop::new(kill_opts, info.connection_id);
+    let mut running = RunningQuery::new(conn, kill_opts, info.connection_id);
 
     let run = async {
         let sql = checked.sql();
+        let conn = running.conn();
         conn.query_drop("START TRANSACTION READ ONLY")
             .await
             .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
@@ -412,24 +407,17 @@ pub async fn execute_query(
 
     match outcome {
         Ok(false) => {
-            drop_guard.disarm();
-            disconnect_clean(conn).await;
+            if let Some(conn) = running.finish() {
+                disconnect_clean(conn).await;
+            }
             Ok(())
         }
         Ok(true) => {
-            let kill_task = drop_guard.trigger();
-            drop(conn);
-            if let Some(handle) = kill_task {
-                let _ = handle.await;
-            }
+            running.kill().await;
             Ok(())
         }
         Err(err) => {
-            let kill_task = drop_guard.trigger();
-            drop(conn);
-            if let Some(handle) = kill_task {
-                let _ = handle.await;
-            }
+            running.kill().await;
             if cancel.is_cancelled() {
                 Err(ConnectorError::cancelled())
             } else {

@@ -1088,6 +1088,159 @@ async fn kill_query_completes_even_when_caller_future_is_dropped() {
     server.abort();
 }
 
+/// The connector must not read on while the kill is on its way: a dropped `Conn` that drains the
+/// result can keep the kill from connecting, and then the query runs until its last row.
+#[tokio::test]
+async fn cut_query_reads_no_more_rows_until_the_kill_is_answered() {
+    use std::{
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let sent = Arc::new(AtomicUsize::new(0));
+    let killed = Arc::new(AtomicBool::new(false));
+    let (sent_srv, killed_srv) = (sent.clone(), killed.clone());
+    let (during_kill_tx, during_kill_rx) = oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        let caps = mock_server_caps();
+        let (mut sock1, _) = listener.accept().await.unwrap();
+        let conn1 = tokio::spawn(async move {
+            sock1.write_all(&build_handshake_v10(caps)).await.unwrap();
+            let _ = read_client_packet(&mut sock1).await.unwrap();
+            sock1.write_all(&ok_packet(2)).await.unwrap();
+
+            while let Some((_seq, payload)) = read_client_packet(&mut sock1).await {
+                let cmd = payload[0];
+                let body = String::from_utf8_lossy(&payload[1..]);
+                if cmd == 0x03 {
+                    if body.contains("SELECT VERSION()") {
+                        sock1
+                            .write_all(&text_result_one_row(
+                                1,
+                                &["VERSION()", "CONNECTION_ID()", "@@SESSION.sql_mode"],
+                                &["8.0.40", "42", "STRICT_TRANS_TABLES"],
+                            ))
+                            .await
+                            .unwrap();
+                    } else {
+                        sock1.write_all(&ok_packet(1)).await.unwrap();
+                    }
+                } else if cmd == 0x16 {
+                    let mut prepare_ok = vec![0x00];
+                    prepare_ok.extend_from_slice(&1u32.to_le_bytes());
+                    prepare_ok.extend_from_slice(&1u16.to_le_bytes());
+                    prepare_ok.extend_from_slice(&0u16.to_le_bytes());
+                    prepare_ok.push(0);
+                    prepare_ok.extend_from_slice(&0u16.to_le_bytes());
+                    sock1
+                        .write_all(&mysql_packet(1, &prepare_ok))
+                        .await
+                        .unwrap();
+                    sock1.write_all(&col_def_packet(2, "x")).await.unwrap();
+                } else if cmd == 0x17 {
+                    // Rows without end, until the kill arrives.
+                    sock1.write_all(&mysql_packet(1, &[1u8])).await.unwrap();
+                    sock1.write_all(&col_def_packet(2, "x")).await.unwrap();
+                    let mut seq = 3u8;
+                    while !killed_srv.load(Ordering::SeqCst) {
+                        let mut batch = Vec::new();
+                        for _ in 0..1000 {
+                            let mut row = vec![0x00, 0x00];
+                            row.extend_from_slice(&7u64.to_le_bytes());
+                            batch.extend_from_slice(&mysql_packet(seq, &row));
+                            seq = seq.wrapping_add(1);
+                        }
+                        if sock1.write_all(&batch).await.is_err() {
+                            return;
+                        }
+                        sent_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let mut interrupted = vec![0xff];
+                    interrupted.extend_from_slice(&1317u16.to_le_bytes());
+                    interrupted.extend_from_slice(b"#70100Query execution was interrupted");
+                    let _ = sock1.write_all(&mysql_packet(seq, &interrupted)).await;
+                }
+            }
+        });
+
+        let (mut sock2, _) = listener.accept().await.unwrap();
+        sock2.write_all(&build_handshake_v10(caps)).await.unwrap();
+        let _ = read_client_packet(&mut sock2).await.unwrap();
+        sock2.write_all(&ok_packet(2)).await.unwrap();
+        let mut during_kill_tx = Some(during_kill_tx);
+        while let Some((_seq, payload)) = read_client_packet(&mut sock2).await {
+            let body = String::from_utf8_lossy(&payload[1..]);
+            if payload[0] == 0x03 && body.contains("KILL QUERY 42") {
+                // First let the socket buffers fill, then see that nobody empties them.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let before = sent.load(Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let after = sent.load(Ordering::SeqCst);
+                if let Some(tx) = during_kill_tx.take() {
+                    let _ = tx.send((before, after));
+                }
+                killed.store(true, Ordering::SeqCst);
+                sock2.write_all(&ok_packet(1)).await.unwrap();
+            } else if payload[0] == 0x01 {
+                break;
+            } else {
+                sock2.write_all(&ok_packet(1)).await.unwrap();
+            }
+        }
+        let _ = conn1.await;
+    });
+
+    let connector = MysqlConnector::new();
+    let config = json!({
+        "host": "127.0.0.1",
+        "port": addr.port(),
+        "username": "ro",
+        "tls_mode": "disable"
+    });
+    let secrets = SecretMap::from_pairs([("password", "secret")]);
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &config,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let mut sink = CollectSink::new(ResultLimits {
+        max_rows: 5,
+        ..ResultLimits::default()
+    });
+    let req = QueryRequest {
+        sql: "SELECT 1".to_owned(),
+        params: Vec::new(),
+        timeout: Duration::from_secs(10),
+    };
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        connector.query(&ctx, &req, &mut sink),
+    )
+    .await
+    .expect("a cut query must answer")
+    .unwrap();
+    assert_eq!(sink.row_count(), 5);
+
+    let (before, after) = tokio::time::timeout(Duration::from_secs(2), during_kill_rx)
+        .await
+        .expect("KILL QUERY must arrive")
+        .unwrap();
+    assert_eq!(
+        before, after,
+        "rows were read while the kill was on its way"
+    );
+    server.abort();
+}
+
 #[tokio::test]
 async fn session_setup_respects_query_timeout() {
     use std::time::Duration;

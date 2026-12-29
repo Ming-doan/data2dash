@@ -196,24 +196,24 @@ pub async fn kill_query(opts: Opts, connection_id: u32) {
     let _ = spawn_kill_query(opts, connection_id).await;
 }
 
-pub(super) struct KillOnDrop {
+struct KillOnDrop {
     opts: Option<Opts>,
     connection_id: u32,
 }
 
 impl KillOnDrop {
-    pub(super) fn new(opts: Opts, connection_id: u32) -> Self {
+    fn new(opts: Opts, connection_id: u32) -> Self {
         Self {
             opts: Some(opts),
             connection_id,
         }
     }
 
-    pub(super) fn disarm(&mut self) {
+    fn disarm(&mut self) {
         self.opts = None;
     }
 
-    pub(super) fn trigger(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+    fn trigger(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         self.opts
             .take()
             .map(|opts| spawn_kill_query(opts, self.connection_id))
@@ -236,6 +236,61 @@ impl Drop for KillOnDrop {
                 });
             }
         }
+    }
+}
+
+/// The connection of a query that can still send rows. Unless [`Self::finish`] takes it back, it
+/// sends `KILL QUERY` and only then drops the connection.
+///
+/// A dropped `Conn` reads the rest of its result in a task of its own. With many rows on the way,
+/// that task can keep the kill from connecting in time, and the query then runs until its last row.
+pub(super) struct RunningQuery {
+    conn: Option<Conn>,
+    kill_opts: Opts,
+    connection_id: u32,
+}
+
+impl RunningQuery {
+    pub(super) fn new(conn: Conn, kill_opts: Opts, connection_id: u32) -> Self {
+        Self {
+            conn: Some(conn),
+            kill_opts,
+            connection_id,
+        }
+    }
+
+    pub(super) fn conn(&mut self) -> &mut Conn {
+        self.conn
+            .as_mut()
+            .expect("the connection is held until the query is finished or killed")
+    }
+
+    /// Gives the connection back after the server has sent the whole result.
+    pub(super) fn finish(mut self) -> Option<Conn> {
+        self.conn.take()
+    }
+
+    pub(super) async fn kill(mut self) {
+        if let Some(handle) = self.spawn_kill() {
+            let _ = handle.await;
+        }
+    }
+
+    fn spawn_kill(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let conn = self.conn.take()?;
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let opts = self.kill_opts.clone();
+        let connection_id = self.connection_id;
+        Some(runtime.spawn(async move {
+            let _ = spawn_kill_query(opts, connection_id).await;
+            drop(conn);
+        }))
+    }
+}
+
+impl Drop for RunningQuery {
+    fn drop(&mut self) {
+        self.spawn_kill();
     }
 }
 
