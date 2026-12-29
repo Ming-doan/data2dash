@@ -5,6 +5,18 @@
 //! of that name there. So `md5`, `sha` and `sha1` (not in MySQL 9.7) and
 //! `json_overlaps` and `json_schema_valid` (not in MariaDB 10.6) are refused.
 
+/// What to write instead of a name that a supported version lacks.
+pub(super) fn way_out(name: &str) -> Option<&'static str> {
+    match name {
+        "md5" | "sha" | "sha1" => Some("write SHA2(value, 256)"),
+        "json_overlaps" => {
+            Some("write JSON_CONTAINS(document, value) for each value, joined with OR")
+        }
+        "json_schema_valid" => Some("there is no replacement"),
+        _ => None,
+    }
+}
+
 pub(super) fn is_allowed_table_function(_name: &str) -> bool {
     // MySQL `JSON_TABLE` is parsed as `TableFactor::JsonTable`, not a generic table function.
     false

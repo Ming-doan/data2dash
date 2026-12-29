@@ -1313,10 +1313,36 @@ fn helpful_errors_name_the_way_out() {
             "INTERVAL 1 + 1 DAY",
             "SELECT DATE_ADD(d, INTERVAL 1 + 1 DAY) FROM t",
         ),
+        (
+            Dialect::MySql,
+            "SELECT md5(a) FROM t",
+            "write SHA2(value, 256)",
+            "SELECT SHA2(a, 256) FROM t",
+        ),
+        (
+            Dialect::MySql,
+            "SELECT SHA(a) FROM t",
+            "write SHA2(value, 256)",
+            "SELECT SHA2(a, 256) FROM t",
+        ),
+        (
+            Dialect::MySql,
+            "SELECT sha1(a) FROM t",
+            "write SHA2(value, 256)",
+            "SELECT SHA2(a, 256) FROM t",
+        ),
+        (
+            Dialect::MySql,
+            "SELECT JSON_OVERLAPS(d, '[1,2]') FROM t",
+            "write JSON_CONTAINS(document, value) for each value",
+            "SELECT JSON_CONTAINS(d, '1') OR JSON_CONTAINS(d, '2') FROM t",
+        ),
     ];
     for (dialect, refused, says, works) in cases {
         let err = check(refused, dialect).unwrap_err();
         assert!(err.detail.contains(says), "{refused}\n{err}");
         check(works, dialect).unwrap_or_else(|e| panic!("{works}\n{e}"));
     }
+    let err = check("SELECT JSON_SCHEMA_VALID(s, d) FROM t", Dialect::MySql).unwrap_err();
+    assert!(err.detail.contains("there is no replacement"), "{err}");
 }

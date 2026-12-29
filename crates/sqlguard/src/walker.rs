@@ -21,7 +21,7 @@ use crate::dialect::Dialect;
 use crate::error::{ErrorCode, GuardError};
 use crate::functions::{
     display_object_name, is_allowed_scalar_function, is_allowed_table_function,
-    normalized_function_parts,
+    normalized_function_parts, way_out,
 };
 use crate::pg_names::{PgNames, fold as pg_fold_ident};
 
@@ -2180,7 +2180,11 @@ fn walk_function(
         {
             "ARRAY(SELECT ..) is not allowed; write (SELECT array_agg(column) FROM ..)".to_string()
         } else {
-            format!("function '{}' is not allowed", parts.join("."))
+            let name = parts.join(".");
+            match way_out(dialect, &name) {
+                Some(way_out) => format!("function '{name}' is not allowed; {way_out}"),
+                None => format!("function '{name}' is not allowed"),
+            }
         };
         return Err(GuardError::at_location(
             ErrorCode::DisallowedFunction,

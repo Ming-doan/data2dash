@@ -18,6 +18,14 @@ pub(crate) use postgres::{
     table_function_columns as pg_table_function_columns,
 };
 
+/// What to write instead of a refused function, where the guard can say.
+pub(crate) fn way_out(dialect: Dialect, name: &str) -> Option<&'static str> {
+    match dialect {
+        Dialect::MySql => mysql::way_out(name),
+        Dialect::PostgreSql | Dialect::Sqlite | Dialect::DuckDb => None,
+    }
+}
+
 /// Extracts normalized lowercase ASCII path segments from `ObjectName`.
 ///
 /// Returns `None` if any segment is non-identifier, empty, or contains non-ASCII
