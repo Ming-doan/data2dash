@@ -11,7 +11,9 @@ use sqlparser::ast::{Ident, TableAlias};
 use sqlparser::tokenizer::Location;
 
 use crate::error::{ErrorCode, GuardError};
-use crate::functions::{is_pg_unsafe_field_name, pg_table_function_columns};
+use crate::functions::{
+    PG_TSVECTOR_COLUMNS as TSVECTOR_COLUMNS, is_pg_unsafe_field_name, pg_table_function_columns,
+};
 
 /// PostgreSQL cuts longer identifiers, so two different texts name one thing.
 const MAX_IDENTIFIER_BYTES: usize = 63;
@@ -45,6 +47,7 @@ impl PgNames {
         function: &str,
         alias: Option<&TableAlias>,
         with_ordinality: bool,
+        tsvector: bool,
         location: Location,
     ) -> Result<(), GuardError> {
         let declared: Vec<&Ident> = alias
@@ -56,7 +59,7 @@ impl PgNames {
         let qualifier = alias.map_or_else(|| function.to_string(), |a| fold(&a.name));
 
         let mut columns: HashSet<String> = if declared.is_empty() {
-            match pg_table_function_columns(function, &qualifier) {
+            match pg_table_function_columns(function, &qualifier, tsvector) {
                 Some(columns) => columns,
                 // A composite row: only the built-in rule applies.
                 None => return Ok(()),
@@ -105,13 +108,28 @@ impl PgNames {
             let foreign = self
                 .table_functions
                 .iter()
-                .any(|(bound, columns)| *bound == qualifier && !columns.contains(&name));
-            if foreign {
-                return refuse("is not a column of the table function, so it would be a call");
+                .find(|(bound, columns)| *bound == qualifier && !columns.contains(&name));
+            if let Some((_, columns)) = foreign {
+                return refuse(&not_a_column(&name, columns));
             }
         }
         Ok(())
     }
+}
+
+/// Says which names work, so that the query can be written again.
+fn not_a_column(name: &str, columns: &HashSet<String>) -> String {
+    let mut columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+    columns.sort_unstable();
+    let way_out = if TSVECTOR_COLUMNS.contains(&name) {
+        "unnest has it only for a tsvector: add ::tsvector to the argument of unnest"
+    } else {
+        "A column list in the alias must name every column that is used, as in AS t(key, value)"
+    };
+    format!(
+        "is not a column of the table function, so it would be a call. Its columns here: {}. {way_out}",
+        columns.join(", ")
+    )
 }
 
 /// Unquoted names fold to lowercase in PostgreSQL; quoted names keep their case.

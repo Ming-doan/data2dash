@@ -65,11 +65,13 @@
 //!
 //! # Queries that are refused on purpose
 //!
-//! - MySQL and `MariaDB`: space between a function name and `(`, and quoted
-//!   function names. Both can call a stored function instead of the built-in.
+//! - MySQL and `MariaDB`: space between a function name or `CAST` and `(`,
+//!   quoted function names, and `TRY_CAST`. Each can call a stored function
+//!   instead of the built-in.
 //! - PostgreSQL: quoted function names, and `alias.name` where `name` is a
 //!   built-in that is not allowed. A column with such a name must be written
-//!   without the alias.
+//!   without the alias. `alias.lexeme`, `.positions` and `.weights` need an
+//!   `unnest` whose argument is written as a `tsvector`.
 //! - SQLite: `::`, and `(` directly after a `$`, `:` or `@` name.
 
 mod dialect;

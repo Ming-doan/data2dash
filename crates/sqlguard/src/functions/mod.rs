@@ -14,7 +14,7 @@ use sqlparser::ast::{ObjectName, ObjectNamePart};
 use crate::dialect::Dialect;
 
 pub(crate) use postgres::{
-    is_unsafe_field_name as is_pg_unsafe_field_name,
+    TSVECTOR_COLUMNS as PG_TSVECTOR_COLUMNS, is_unsafe_field_name as is_pg_unsafe_field_name,
     table_function_columns as pg_table_function_columns,
 };
 
