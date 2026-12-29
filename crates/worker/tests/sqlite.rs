@@ -684,7 +684,7 @@ fn worker_never_reports_a_discovery_that_ran_out_of_time_as_complete() {
     seed_db(&db, &format!("BEGIN; {ddl} COMMIT;"));
 
     let mut timeouts = 0;
-    for timeout_ms in [1, 25, 50, 100, 150, 200, 300, 450, 600, 900] {
+    for timeout_ms in [1, 1, 1, 2, 3, 25, 50, 100, 150, 200, 300, 450, 600, 900] {
         match folder.run(Job::SqliteDiscover {
             path: db.clone(),
             sidecars: Vec::new(),

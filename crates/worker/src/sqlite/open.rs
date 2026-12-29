@@ -642,6 +642,10 @@ fn harden_connection(
         conn.set_limit(limit, value).map_err(internal)?;
     }
 
+    // Read before the time limit is on, which would fail it as a damaged file, and before the
+    // authorizer, which refuses this pragma.
+    let registered = registered_functions(conn).map_err(internal)?;
+
     conn.progress_handler(
         PROGRESS_STEP_INTERVAL,
         Some(move || Instant::now() >= deadline),
@@ -669,8 +673,6 @@ fn harden_connection(
         }
     });
 
-    // Read before the authorizer is on, which refuses this pragma.
-    let registered = registered_functions(conn).map_err(internal)?;
     conn.authorizer(Some(move |ctx: AuthContext<'_>| {
         // Refusing is the only way to stop a prepare from here. `with_opened` tells it apart.
         if Instant::now() >= deadline {
