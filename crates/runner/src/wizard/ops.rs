@@ -101,7 +101,7 @@ impl LauncherAiOps {
     }
 }
 
-/// The reason of a failure is what the program printed.
+/// The reason of a failure is in the last lines that the program printed.
 pub(super) fn success(output: RunOutput) -> Result<(), String> {
     if output.timed_out {
         return Err("it took too long".to_owned());
@@ -113,10 +113,17 @@ pub(super) fn success(output: RunOutput) -> Result<(), String> {
         return Ok(());
     }
     let printed = [&output.stderr, &output.stdout]
-        .map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned())
+        .map(|bytes| last_lines(&String::from_utf8_lossy(bytes)))
         .into_iter()
         .find(|text| !text.is_empty());
     Err(printed.unwrap_or_else(|| status.to_string()))
+}
+
+fn last_lines(text: &str) -> String {
+    let mut lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    lines.retain(|line| !line.is_empty());
+    lines.dedup();
+    lines[lines.len().saturating_sub(3)..].join("\n")
 }
 
 impl AiProgramOps for LauncherAiOps {

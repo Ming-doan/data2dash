@@ -163,6 +163,7 @@ fn ask_sign_in(
     }
     let existing = existing_method(agent, opts);
     if opts.auth_raw.is_none()
+        && !opts.api_key_ready
         && let Some(method) = existing
         && prompt_yes_no(io, &format!("Keep the sign-in: {}?", method.label()), true)?
     {
