@@ -7,7 +7,7 @@ INTEGRATION_GROUPS=(
   "docker-isolation:data2dash-runner:docker_isolation"
   "databases:data2dash-runner:postgres_connector"
   "databases:data2dash-runner:mysql_connector"
-  "databases:sqlguard:readonly_db"
+  "databases:data2dash-sqlguard:readonly_db"
   "server-runner:data2dash-server:runner_container"
   "server-runner:data2dash-server:runner_install_docker"
   "server-runner:data2dash-server:runner_network"
