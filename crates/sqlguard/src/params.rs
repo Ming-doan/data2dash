@@ -48,7 +48,7 @@ pub fn check_with_params(sql: &str, dialect: Dialect) -> Result<CheckedQuery, Gu
     let rewritten = lexer::rewrite_parameters(sql, dialect)?;
     let parameters = rewritten.parameters;
     let checked = check(&rewritten.sql, dialect)
-        .map_err(|error| name_positional(error, &rewritten.sql))
+        .map_err(|error| name_positional(error, &rewritten.sql, dialect))
         .and_then(|checked| {
             check_placeholders(checked.sql(), dialect, &parameters.spots)?;
             Ok(checked)
@@ -110,14 +110,15 @@ fn check_placeholders(
 }
 
 /// PostgreSQL has no `?` parameter, only operators with `?`. Where the parser
-/// expects a value and finds one, the user meant a parameter.
-fn name_positional(error: GuardError, sql: &str) -> GuardError {
+/// expects a value and finds one, the user meant a parameter. In the other
+/// dialects the lexer refuses `?`, and one in the new text is a placeholder.
+fn name_positional(error: GuardError, sql: &str, dialect: Dialect) -> GuardError {
     let found = usize::try_from(error.line - 1)
         .ok()
         .and_then(|line| sql.split('\n').nth(line))
         .zip(usize::try_from(error.column - 1).ok())
         .and_then(|(line, column)| line.chars().nth(column));
-    if error.code != ErrorCode::ParseError || found != Some('?') {
+    if dialect != Dialect::PostgreSql || error.code != ErrorCode::ParseError || found != Some('?') {
         return error;
     }
     GuardError::at_location(

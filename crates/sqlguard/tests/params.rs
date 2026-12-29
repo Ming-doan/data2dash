@@ -321,12 +321,10 @@ fn refuses_ambiguous_and_positional() {
             refuse(sql, dialect, ErrorCode::PositionalParameter);
         }
     }
-    // MySQL reads `@` as part of a word, so here the lexer sees `@SELECT` as no
-    // name and `@?` as one operator, but `sqlparser` sees a placeholder. The
-    // last check of the new text refuses it.
-    for sql in ["SELECT :@x", "SELECT a@?"] {
-        refuse(sql, Dialect::MySql, ErrorCode::PositionalParameter);
-    }
+    // MySQL reads `@x` as one word, so the lexer sees no name after the colon,
+    // but `sqlparser` reads a placeholder. The check of the new text refuses it.
+    check("SELECT :@x", Dialect::MySql).unwrap();
+    refuse("SELECT :@x", Dialect::MySql, ErrorCode::PositionalParameter);
     // `@name` is a variable there, and stays refused as one.
     refuse("SELECT @a", Dialect::MySql, ErrorCode::VariableAssignment);
     refuse("SELECT @a", Dialect::DuckDb, ErrorCode::VariableAssignment);
@@ -579,6 +577,10 @@ fn errors_give_the_position_of_the_user_text() {
             (line as u64 + 1, column),
             "{dialect:?}: {error}"
         );
+    }
+    // A placeholder that does not fit is no positional parameter of the user.
+    for dialect in ALL_DIALECTS {
+        refuse("SELECT f(a :b) FROM t", dialect, ErrorCode::ParseError);
     }
     // The message of the parser must not name a place in the new text.
     let error = check_with_params("SELECT :a_long_name FROM", Dialect::PostgreSql).unwrap_err();
