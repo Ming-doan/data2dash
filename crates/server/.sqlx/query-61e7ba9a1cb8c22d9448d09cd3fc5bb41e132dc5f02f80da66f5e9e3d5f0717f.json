@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE projects\n         SET name = COALESCE($2, name),\n             runner_id = CASE WHEN $3 THEN $4 ELSE runner_id END,\n             updated_at = now()\n         WHERE id = $1\n         RETURNING id, name, gradient_seed, runner_id, created_at, updated_at",
+  "query": "SELECT pm.id, pm.user_id, pm.role, u.display_name, u.email, pm.created_at\n         FROM project_members pm\n         JOIN users u ON u.id = pm.user_id\n         WHERE pm.id = $1 AND pm.project_id = $2\n         FOR UPDATE OF pm",
   "describe": {
     "columns": [
       {
@@ -9,63 +9,63 @@
         "type_info": "Uuid",
         "origin": {
           "Table": {
-            "table": "projects",
+            "table": "project_members",
             "name": "id"
           }
         }
       },
       {
         "ordinal": 1,
-        "name": "name",
-        "type_info": "Text",
+        "name": "user_id",
+        "type_info": "Uuid",
         "origin": {
           "Table": {
-            "table": "projects",
-            "name": "name"
+            "table": "project_members",
+            "name": "user_id"
           }
         }
       },
       {
         "ordinal": 2,
-        "name": "gradient_seed",
+        "name": "role",
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "projects",
-            "name": "gradient_seed"
+            "table": "project_members",
+            "name": "role"
           }
         }
       },
       {
         "ordinal": 3,
-        "name": "runner_id",
-        "type_info": "Uuid",
+        "name": "display_name",
+        "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "projects",
-            "name": "runner_id"
+            "table": "users",
+            "name": "display_name"
           }
         }
       },
       {
         "ordinal": 4,
-        "name": "created_at",
-        "type_info": "Timestamptz",
+        "name": "email",
+        "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "projects",
-            "name": "created_at"
+            "table": "users",
+            "name": "email"
           }
         }
       },
       {
         "ordinal": 5,
-        "name": "updated_at",
+        "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
           "Table": {
-            "table": "projects",
-            "name": "updated_at"
+            "table": "project_members",
+            "name": "created_at"
           }
         }
       }
@@ -73,8 +73,6 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Text",
-        "Bool",
         "Uuid"
       ]
     },
@@ -87,5 +85,5 @@
       false
     ]
   },
-  "hash": "8bc1eb8e3afcc5c25a6bb5654bd09c638ff8d7079e8ed0e7eb252cfdf7eb66d2"
+  "hash": "61e7ba9a1cb8c22d9448d09cd3fc5bb41e132dc5f02f80da66f5e9e3d5f0717f"
 }

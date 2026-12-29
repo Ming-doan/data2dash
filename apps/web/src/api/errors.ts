@@ -108,6 +108,18 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.last_login_method')
     case 'forbidden':
       return t('errors.forbidden')
+    case 'already_a_member':
+      return t('errors.already_a_member')
+    case 'invitation_already_pending':
+      return t('errors.invitation_already_pending')
+    case 'project_member_limit_reached':
+      return t('errors.project_member_limit_reached')
+    case 'too_many_invitations':
+      return t('errors.too_many_invitations')
+    case 'owner_role_fixed':
+      return t('errors.owner_role_fixed')
+    case 'invitation_email_mismatch':
+      return t('errors.invitation_email_mismatch')
     case 'project_name_invalid':
       return t('errors.project_name_invalid')
     case 'project_name_mismatch':

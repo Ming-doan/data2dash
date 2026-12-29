@@ -4,6 +4,7 @@ mod about;
 pub mod accounts;
 pub mod health;
 pub mod live;
+pub mod members;
 pub mod projects;
 pub mod runners;
 pub mod sources;
@@ -46,6 +47,7 @@ fn private_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .merge(accounts::routes())
         .merge(live::routes())
+        .merge(members::routes())
         .merge(projects::routes())
         .merge(runners::routes())
         .merge(sources::routes())

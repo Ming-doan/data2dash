@@ -5,14 +5,25 @@ import IconSettings from '~icons/lucide/settings'
 import IconTrash2 from '~icons/lucide/trash-2'
 import { ApiRequestError, translateApiError } from '../../api/errors'
 import { NotFoundPage } from '../../app/NotFoundPage'
-import { Button, Skeleton } from '../../components'
+import { Badge, Button, Skeleton } from '../../components'
 import { seedGradient } from '../../design/seedGradient'
 import { useI18n } from '../../i18n/context'
-import { getProject } from './api'
+import { getProject, type ProjectRole } from './api'
 import { DeleteProjectDialog } from './DeleteProjectDialog'
-import { notifyProjectsChanged } from './projectEvents'
+import { notifyProjectsChanged, projectsRevision } from './projectEvents'
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function roleLabel(t: ReturnType<typeof useI18n>['t'], role: ProjectRole): string {
+  switch (role) {
+    case 'owner':
+      return t('projects.roles.owner')
+    case 'editor':
+      return t('projects.roles.editor')
+    case 'viewer':
+      return t('projects.roles.viewer')
+  }
+}
 
 function ProjectDetailContent(props: { projectId: string }) {
   const { t } = useI18n()
@@ -22,6 +33,7 @@ function ProjectDetailContent(props: { projectId: string }) {
 
   const project = createMemo(async () => {
     reloadCount()
+    projectsRevision()
     return getProject(props.projectId)
   })
 
@@ -74,10 +86,26 @@ function ProjectDetailContent(props: { projectId: string }) {
           />
           <div class="flex flex-wrap items-center justify-between gap-4 px-4 py-5">
             <div class="min-w-0">
-              <h1 class="m-0 text-lg font-bold tracking-tight text-text break-words">
-                {project().name}
-              </h1>
-              <p class="m-0 mt-1 text-xs text-text-muted">{t('projects.noRunner')}</p>
+              <div class="flex flex-wrap items-center gap-2">
+                <h1 class="m-0 text-lg font-bold tracking-tight text-text break-words">
+                  {project().name}
+                </h1>
+                <Show when={project().role !== 'owner' || project().member_count > 1}>
+                  <Badge
+                    variant={project().role === 'owner' ? 'accent' : 'neutral'}
+                    data-testid="project-detail-role"
+                  >
+                    {roleLabel(t, project().role)}
+                  </Badge>
+                </Show>
+              </div>
+              <p class="m-0 mt-1 text-xs text-text-muted">
+                <Show when={project().role !== 'owner'} fallback={t('projects.noRunner')}>
+                  {t('projects.ownerLabel', {
+                    name: project().owner_name?.trim() || t('projects.unnamedOwner'),
+                  })}
+                </Show>
+              </p>
             </div>
             <div class="flex flex-wrap items-center gap-2">
               <Button
@@ -97,15 +125,17 @@ function ProjectDetailContent(props: { projectId: string }) {
               >
                 {t('projects.detail.settings')}
               </Button>
-              <Button
-                variant="danger"
-                size="sm"
-                onClick={() => setDeleting(true)}
-                leadingIcon={<IconTrash2 class="size-3.5" aria-hidden="true" />}
-                data-testid="project-detail-delete"
-              >
-                {t('projects.delete')}
-              </Button>
+              <Show when={project().role === 'owner'}>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  onClick={() => setDeleting(true)}
+                  leadingIcon={<IconTrash2 class="size-3.5" aria-hidden="true" />}
+                  data-testid="project-detail-delete"
+                >
+                  {t('projects.delete')}
+                </Button>
+              </Show>
             </div>
           </div>
           <div class="p-4">

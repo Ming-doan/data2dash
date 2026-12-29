@@ -92,6 +92,13 @@ export const shellVi: MatchDictionary<typeof shellEn> = {
     reauthentication_required: 'Hãy xác nhận đó là bạn: nhập mật khẩu, hoặc đăng nhập lại.',
     last_login_method: 'Đây là cách đăng nhập duy nhất của bạn. Hãy thêm cách khác trước.',
     forbidden: 'Bạn không có quyền thực hiện thao tác này.',
+    already_a_member: 'Người này đã là thành viên của dự án.',
+    invitation_already_pending: 'Đã có lời mời đang chờ cho địa chỉ email này.',
+    project_member_limit_reached: 'Dự án này đã đạt giới hạn số thành viên.',
+    too_many_invitations: 'Dự án này có quá nhiều lời mời đang chờ.',
+    owner_role_fixed: 'Không thể thay đổi vai trò hoặc xóa chủ dự án.',
+    invitation_email_mismatch:
+      'Lời mời này được gửi tới một địa chỉ email khác. Hãy đăng nhập bằng email được mời.',
     project_name_invalid: 'Hãy nhập tên dự án có từ 1 đến 80 ký tự.',
     project_name_mismatch: 'Tên vừa nhập không khớp với tên dự án.',
     runner_not_found: 'Không tìm thấy runner này.',
