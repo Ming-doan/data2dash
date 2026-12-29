@@ -310,35 +310,64 @@ pub async fn preview_page(
             .prepare(&page_sql)
             .await
             .map_err(|err| map_prepare_error(&err, &page_sql))?;
-        let raw_rows = tx
-            .query(&page_stmt, &[&fetch_limit, &offset_i64])
+        let portal = tx
+            .bind(&page_stmt, &[&fetch_limit, &offset_i64])
             .await
             .map_err(|err| map_execute_error_with_guard(&err, &page_sql, &rejected))?;
 
-        let has_more_rows = raw_rows.len() > page_size as usize;
-        let mut rows = Vec::with_capacity(raw_rows.len().min(page_size as usize));
-        let mut total_bytes = 0usize;
+        let max_bytes = usize::try_from(DEFAULT_QUERY_MAX_BYTES).unwrap_or(usize::MAX);
+        let mut rows = Vec::with_capacity(page_size as usize);
+        let mut has_more_rows = false;
         let mut stopped_by_bytes = false;
-
+        let mut total_bytes = 0usize;
         let mut row_line_buf = Vec::new();
+        // Start with 1 row to probe width, then batch up to 16 for normal narrow rows so 100-row
+        // giant previews never pull 100 x 4 MB rows into memory before stopping on bytes.
+        let mut batch_size: i32 = 1;
 
-        for row in raw_rows.into_iter().take(page_size as usize) {
-            let cells = decode_row_cells(&row)?;
-            let max_bytes = usize::try_from(DEFAULT_QUERY_MAX_BYTES).unwrap_or(usize::MAX);
-            if write_row(&cells, &mut row_line_buf, max_bytes).is_err()
-                || total_bytes.saturating_add(row_line_buf.len()) > max_bytes
+        'preview: loop {
+            let stream = tx
+                .query_portal_raw(&portal, batch_size)
+                .await
+                .map_err(|err| map_execute_error_with_guard(&err, &page_sql, &rejected))?;
+            tokio::pin!(stream);
+
+            let mut fetched = 0usize;
+            while let Some(row) = stream
+                .try_next()
+                .await
+                .map_err(|err| map_execute_error_with_guard(&err, &page_sql, &rejected))?
             {
-                if rows.is_empty() {
-                    return Err(ConnectorError::invalid_config(
-                        "preview row exceeds maximum allowed byte size",
-                    ));
+                fetched += 1;
+                if rows.len() >= page_size as usize {
+                    has_more_rows = true;
+                    break 'preview;
                 }
-                stopped_by_bytes = true;
+                let cells = decode_row_cells(&row)?;
+                if write_row(&cells, &mut row_line_buf, max_bytes).is_err()
+                    || total_bytes.saturating_add(row_line_buf.len()) > max_bytes
+                {
+                    if rows.is_empty() {
+                        drop(portal);
+                        return Err(ConnectorError::invalid_config(
+                            "preview row exceeds maximum allowed byte size",
+                        ));
+                    }
+                    stopped_by_bytes = true;
+                    break 'preview;
+                }
+                total_bytes = total_bytes.saturating_add(row_line_buf.len());
+                rows.push(cells);
+                if batch_size == 1 && row_line_buf.len() < 64 * 1024 {
+                    batch_size = 16;
+                }
+            }
+
+            if fetched < batch_size as usize {
                 break;
             }
-            total_bytes = total_bytes.saturating_add(row_line_buf.len());
-            rows.push(cells);
         }
+        drop(portal);
 
         let next_offset = offset + rows.len() as u64;
         let next_cursor = ((has_more_rows || stopped_by_bytes)

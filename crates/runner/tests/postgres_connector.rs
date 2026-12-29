@@ -2249,3 +2249,87 @@ async fn lost_client_ends_the_query_within_2_s() {
         "lost PostgreSQL client query stayed active past 2s despite client_connection_check_interval"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn preview_100_4mb_rows_stays_bounded() {
+    if let Ok(port_str) = std::env::var("D2D_PG_PREVIEW_MEM_PORT") {
+        let port: u16 = port_str.parse().unwrap();
+        let password = std::env::var("D2D_PG_PREVIEW_MEM_PASS").unwrap();
+        let start_hwm = read_vm_hwm_kib();
+        let connector = PostgresConnector::new();
+        let cfg = json!({
+            "host": "127.0.0.1",
+            "port": port,
+            "database": "analytics",
+            "username": "postgres",
+            "tls_mode": "disable",
+        });
+        let secrets = SecretMap::from_pairs([("password", password.as_str())]);
+        let ctx = ConnectorContext {
+            project_id: Uuid::now_v7(),
+            source_id: None,
+            config: &cfg,
+            secrets: &secrets,
+            project_dir: None,
+            cancel: CancellationToken::new(),
+        };
+        let req = PreviewRequest {
+            table: TableRef {
+                database_name: "analytics".to_owned(),
+                schema_name: "public".to_owned(),
+                name: "big_preview".to_owned(),
+            },
+            page_size: 100,
+            cursor: None,
+            sort: Vec::new(),
+        };
+        let page = connector.preview_page(&ctx, &req).await.unwrap();
+        let peak_hwm = read_vm_hwm_kib();
+        let delta_kib = peak_hwm.saturating_sub(start_hwm);
+        println!(
+            "pg_preview_4mb: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB rows={}",
+            start_hwm as f64 / 1024.0,
+            peak_hwm as f64 / 1024.0,
+            delta_kib as f64 / 1024.0,
+            page.rows.len(),
+        );
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!(page.next_cursor, Some(PageCursor::Offset(2)));
+        assert!(
+            delta_kib < 128 * 1024,
+            "PostgreSQL 100x4MB preview exceeded 128 MiB delta: {delta_kib} KiB"
+        );
+        return;
+    }
+
+    let pg = PgContainer::start("postgres:19-alpine", None).await;
+    let admin = pg.admin_client().await;
+    admin
+        .batch_execute(
+            "CREATE TABLE big_preview(id INT PRIMARY KEY, body TEXT); \
+             INSERT INTO big_preview SELECT i, repeat('x', 4194304) FROM generate_series(1, 105) AS i;",
+        )
+        .await
+        .unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let out = Command::new(&exe)
+        .args([
+            "--ignored",
+            "--exact",
+            "preview_100_4mb_rows_stays_bounded",
+            "--nocapture",
+        ])
+        .env("D2D_PG_PREVIEW_MEM_PORT", pg.port.to_string())
+        .env("D2D_PG_PREVIEW_MEM_PASS", pg.admin_password.as_str())
+        .output()
+        .expect("spawn preview memory subprocess");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    print!("{stdout}");
+    assert!(
+        out.status.success(),
+        "preview_100_4mb_rows_stays_bounded failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
