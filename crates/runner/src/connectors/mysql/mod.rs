@@ -175,7 +175,10 @@ impl Connector for MysqlConnector {
             let password = load_password(ctx)?;
             let opts = cfg.build_opts(&password)?;
             let kill_opts = opts.clone();
-            let timeout = req.limits.clamped_timeout();
+            let timeout = req
+                .limits
+                .clamped_timeout()
+                .min(Duration::from_secs(cfg.query_timeout_secs));
 
             let (mut conn, info) = open_readonly_session(opts, timeout, &ctx.cancel).await?;
             let summary = execute_query(&mut conn, req, &info, tx, &ctx.cancel, kill_opts).await?;
