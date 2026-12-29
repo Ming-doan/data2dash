@@ -1,6 +1,7 @@
 //! Unit and Dockerized PostgreSQL 14 & 19 integration tests for the PostgreSQL connector.
 
 use std::{
+    collections::HashSet,
     net::TcpListener,
     path::PathBuf,
     process::Command,
@@ -1578,6 +1579,24 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
                 (3, 20, '20 days', '[20,21)');
             CREATE TABLE span_key (span INTERVAL PRIMARY KEY);
             INSERT INTO span_key VALUES ('100 days'), ('9 days'), ('20 days');
+
+            CREATE TABLE ties (id INT PRIMARY KEY, grp TEXT NOT NULL);
+            INSERT INTO ties SELECT n, 'group-' || n % 2 FROM generate_series(1, 2048) n;
+            CREATE TABLE ties_no_key AS SELECT grp, id AS n FROM ties;
+            CREATE VIEW ties_view AS SELECT * FROM ties_no_key;
+            CREATE TABLE ties_json AS SELECT grp, json_build_object('n', id) AS j FROM ties;
+            CREATE TABLE ties_point AS SELECT grp, point(id, 1) AS p FROM ties;
+            CREATE TABLE ties_unique_key (grp TEXT, a INT NOT NULL, b INT NOT NULL, UNIQUE (a, b));
+            INSERT INTO ties_unique_key SELECT grp, 1, id FROM ties;
+            CREATE TABLE ties_nulls (grp TEXT, a INT UNIQUE, b INT);
+            INSERT INTO ties_nulls SELECT grp, NULL, id FROM ties;
+            CREATE TABLE ties_partial_key (grp TEXT, a INT NOT NULL, b INT);
+            CREATE UNIQUE INDEX ON ties_partial_key (a) WHERE b < 0;
+            INSERT INTO ties_partial_key SELECT grp, 1, id FROM ties;
+            -- The key of a parent does not cover the rows of its children.
+            CREATE TABLE ties_parent (id INT PRIMARY KEY, grp TEXT, n INT);
+            CREATE TABLE ties_child () INHERITS (ties_parent);
+            INSERT INTO ties_child SELECT 1, grp, id FROM ties;
             ",
         )
         .await
@@ -1680,11 +1699,68 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
         }
     }
 
+    verify_sorted_preview_has_no_repeats(&connector, &ctx).await;
+
     let page = preview("span_key", Vec::new()).await.unwrap();
     let spans: Vec<_> = page.rows.iter().map(|r| r[0].to_wire_json()).collect();
     assert_eq!(
         spans,
         [json!("9 days"), json!("20 days"), json!("100 days")]
+    );
+}
+
+async fn verify_sorted_preview_has_no_repeats(
+    connector: &PostgresConnector,
+    ctx: &ConnectorContext<'_>,
+) {
+    let mut broken = Vec::new();
+    for table in [
+        "ties",
+        "ties_no_key",
+        "ties_view",
+        "ties_json",
+        "ties_point",
+        "ties_unique_key",
+        "ties_nulls",
+        "ties_partial_key",
+        "ties_parent",
+    ] {
+        for direction in [SortDirection::Asc, SortDirection::Desc] {
+            let mut request = PreviewRequest {
+                table: TableRef {
+                    database_name: "analytics".to_owned(),
+                    schema_name: "public".to_owned(),
+                    name: table.to_owned(),
+                },
+                page_size: 100,
+                cursor: None,
+                sort: vec![SortSpec {
+                    column: "grp".to_owned(),
+                    direction,
+                }],
+            };
+            let mut rows = 0;
+            let mut distinct = HashSet::new();
+            loop {
+                let page = connector.preview_page(ctx, &request).await.unwrap();
+                rows += page.rows.len();
+                distinct.extend(page.rows.iter().map(|row| format!("{row:?}")));
+                request.cursor = page.next_cursor;
+                if request.cursor.is_none() {
+                    break;
+                }
+            }
+            if (rows, distinct.len()) != (2048, 2048) {
+                broken.push(format!(
+                    "{table} {direction:?}: {rows} rows, {} distinct",
+                    distinct.len()
+                ));
+            }
+        }
+    }
+    assert!(
+        broken.is_empty(),
+        "pages repeat or skip rows with equal sort values: {broken:#?}"
     );
 }
 
