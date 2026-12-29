@@ -11,6 +11,24 @@ use crate::connectors::ConnectorError;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Modes that change how the server reads SQL text. The guard reads it with the default rules, so
+/// the session must do the same. The combination modes switch the others on again.
+const DIALECT_SQL_MODES: [&str; 13] = [
+    "ANSI",
+    "ANSI_QUOTES",
+    "DB2",
+    "HIGH_NOT_PRECEDENCE",
+    "IGNORE_SPACE",
+    "MAXDB",
+    "MSSQL",
+    "MYSQL323",
+    "MYSQL40",
+    "NO_BACKSLASH_ESCAPES",
+    "ORACLE",
+    "PIPES_AS_CONCAT",
+    "POSTGRESQL",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServerKind {
     MySql,
@@ -85,8 +103,7 @@ async fn configure_conn_settings(
             ServerKind::MySql
         };
 
-        if kind == ServerKind::MariaDb && has_oracle_sql_mode(&sql_mode) {
-            let cleaned = strip_oracle_sql_mode(&sql_mode);
+        if let Some(cleaned) = without_dialect_modes(&sql_mode) {
             conn.exec_drop("SET SESSION sql_mode = ?", (cleaned,))
                 .await
                 .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
@@ -122,19 +139,15 @@ async fn configure_conn_settings(
     }
 }
 
-fn has_oracle_sql_mode(sql_mode: &str) -> bool {
-    sql_mode
-        .split(',')
-        .any(|mode| mode.trim().eq_ignore_ascii_case("ORACLE"))
-}
-
-fn strip_oracle_sql_mode(sql_mode: &str) -> String {
-    sql_mode
-        .split(',')
-        .map(str::trim)
-        .filter(|mode| !mode.is_empty() && !mode.eq_ignore_ascii_case("ORACLE"))
-        .collect::<Vec<_>>()
-        .join(",")
+/// `None` when the mode already reads SQL the way the guard does.
+pub(super) fn without_dialect_modes(sql_mode: &str) -> Option<String> {
+    let (dialect, kept): (Vec<&str>, Vec<&str>) =
+        sql_mode.split(',').map(str::trim).partition(|mode| {
+            DIALECT_SQL_MODES
+                .iter()
+                .any(|dialect| mode.eq_ignore_ascii_case(dialect))
+        });
+    (!dialect.is_empty()).then(|| kept.join(","))
 }
 
 /// Sends `KILL QUERY <connection_id>` on a dedicated second connection so the target query
