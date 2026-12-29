@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs,
     net::TcpListener,
     os::unix::fs::PermissionsExt,
@@ -361,14 +362,57 @@ impl MysqlContainer {
         .await
         .unwrap();
 
-        // More rows than one page, all with the same sort value
-        let ties: Vec<String> = (1..=2048).map(|i| format!("({i}, 'same')")).collect();
+        // Many pages of rows with only two sort values
+        let ties: Vec<String> = (1..=2048)
+            .map(|i| format!("({i}, 'group-{}')", i % 2))
+            .collect();
         for sql in [
             "CREATE TABLE analytics.ties (id INT PRIMARY KEY, grp VARCHAR(8) NOT NULL)".to_owned(),
             format!("INSERT INTO analytics.ties VALUES {}", ties.join(",")),
         ] {
             conn.query_drop(sql).await.unwrap();
         }
+
+        // Rows that a plain ORDER BY takes for equal although they differ
+        let letter_case: Vec<String> = (0..11)
+            .map(|bit| format!("IF((id - 1) & {}, 'A', 'a')", 1 << bit))
+            .collect();
+        let letter_case = format!("CONCAT({})", letter_case.join(","));
+        for (table, definition, value) in [
+            ("no_key", "n INT", "id"),
+            ("long_text", "t LONGTEXT", "CONCAT(REPEAT('x', 2000), id)"),
+            ("letter_case", "t VARCHAR(20)", &letter_case),
+            ("float", "f FLOAT", "1 + id / 1048576e0"),
+            ("json", "j JSON", "JSON_OBJECT('n', id)"),
+            ("point", "p POINT", "POINT(id, 1)"),
+            ("nulls", "a INT, b INT", "NULL, id"),
+            (
+                "long_key",
+                "k VARCHAR(700) PRIMARY KEY",
+                "CONCAT(REPEAT('x', 690), id)",
+            ),
+            (
+                "unique_key",
+                "a INT NOT NULL, b INT NOT NULL, UNIQUE (a, b)",
+                "1, id",
+            ),
+        ] {
+            for sql in [
+                format!(
+                    "CREATE TABLE analytics.ties_{table} (grp VARCHAR(8) NOT NULL, {definition})"
+                ),
+                format!(
+                    "INSERT INTO analytics.ties_{table} SELECT grp, {value} FROM analytics.ties"
+                ),
+            ] {
+                conn.query_drop(&sql)
+                    .await
+                    .unwrap_or_else(|e| panic!("seed failed on `{sql}`: {e}"));
+            }
+        }
+        conn.query_drop("CREATE VIEW analytics.ties_view AS SELECT * FROM analytics.ties_no_key")
+            .await
+            .unwrap();
 
         if !self.is_mariadb {
             conn.query_drop(
@@ -888,34 +932,56 @@ async fn verify_sorted_preview_has_no_repeats(
     connector: &MysqlConnector,
     ctx: &ConnectorContext<'_>,
 ) {
-    let mut request = PreviewRequest {
-        table: TableRef {
-            database_name: "analytics".to_owned(),
-            schema_name: String::new(),
-            name: "ties".to_owned(),
-        },
-        page_size: 100,
-        cursor: None,
-        sort: vec![SortSpec {
-            column: "grp".to_owned(),
-            direction: SortDirection::Desc,
-        }],
-    };
-    let mut ids = Vec::new();
-    loop {
-        let page = connector.preview_page(ctx, &request).await.unwrap();
-        ids.extend(page.rows.iter().map(|row| match row[0] {
-            CellValue::Int64(id) => id,
-            ref other => panic!("unexpected id: {other:?}"),
-        }));
-        request.cursor = page.next_cursor;
-        if request.cursor.is_none() {
-            break;
+    let mut broken = Vec::new();
+    for table in [
+        "ties",
+        "ties_no_key",
+        "ties_view",
+        "ties_long_text",
+        "ties_letter_case",
+        "ties_float",
+        "ties_json",
+        "ties_point",
+        "ties_nulls",
+        "ties_long_key",
+        "ties_unique_key",
+    ] {
+        for direction in [SortDirection::Asc, SortDirection::Desc] {
+            let mut request = PreviewRequest {
+                table: TableRef {
+                    database_name: "analytics".to_owned(),
+                    schema_name: String::new(),
+                    name: table.to_owned(),
+                },
+                page_size: 100,
+                cursor: None,
+                sort: vec![SortSpec {
+                    column: "grp".to_owned(),
+                    direction,
+                }],
+            };
+            let mut rows = 0;
+            let mut distinct = HashSet::new();
+            loop {
+                let page = connector.preview_page(ctx, &request).await.unwrap();
+                rows += page.rows.len();
+                distinct.extend(page.rows.iter().map(|row| format!("{row:?}")));
+                request.cursor = page.next_cursor;
+                if request.cursor.is_none() {
+                    break;
+                }
+            }
+            if (rows, distinct.len()) != (2048, 2048) {
+                broken.push(format!(
+                    "{table} {direction:?}: {rows} rows, {} distinct",
+                    distinct.len()
+                ));
+            }
         }
     }
     assert!(
-        ids.into_iter().eq(1..=2048),
-        "pages repeat or skip rows with equal sort values"
+        broken.is_empty(),
+        "pages repeat or skip rows with equal sort values: {broken:#?}"
     );
 }
 

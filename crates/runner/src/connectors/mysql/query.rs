@@ -14,10 +14,12 @@ use super::{
 };
 use crate::connectors::{
     CellValue, ConnectorError, MAX_PREVIEW_OFFSET, PageCursor, PreviewPage, PreviewRequest,
-    QueryChunk, QueryRequest, QuerySummary, SortDirection, TruncationReason,
+    QueryChunk, QueryRequest, QuerySummary, SortDirection, SortSpec, TruncationReason,
 };
 
 const STREAM_BATCH_SIZE: usize = 64;
+/// The server compares only the first `max_sort_length` bytes of a text, 1024 by default.
+const MAX_FULLY_SORTED_CHARS: u64 = 255;
 
 pub async fn execute_preview(
     conn: &mut Conn,
@@ -110,9 +112,9 @@ async fn preview_inside_tx(
         ));
     };
 
-    let column_rows: Vec<(String, String)> = conn
+    let column_rows: Vec<(String, String, String, Option<u64>)> = conn
         .exec(
-            "SELECT COLUMN_NAME, COLUMN_KEY
+            "SELECT COLUMN_NAME, COLUMN_KEY, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH
              FROM information_schema.COLUMNS
              WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
              ORDER BY ORDINAL_POSITION",
@@ -121,7 +123,17 @@ async fn preview_inside_tx(
         .await
         .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
 
-    let valid_columns: HashSet<&str> = column_rows.iter().map(|(name, _)| name.as_str()).collect();
+    let columns: Vec<PreviewColumn> = column_rows
+        .into_iter()
+        .map(|(name, key, data_type, max_chars)| PreviewColumn {
+            name,
+            // MySQL also reports a unique index without NULL as `PRI` when there is no primary key.
+            is_key: key == "PRI",
+            is_float: data_type.eq_ignore_ascii_case("float"),
+            max_chars,
+        })
+        .collect();
+    let valid_columns: HashSet<&str> = columns.iter().map(|c| c.name.as_str()).collect();
     let mut order_clauses = Vec::new();
     for spec in &req.sort {
         if !valid_columns.contains(spec.column.as_str()) {
@@ -136,12 +148,7 @@ async fn preview_inside_tx(
         order_clauses.push(format!("{} {dir}", quote_ident(&spec.column)));
     }
 
-    // Rows with equal sort values have no fixed order, so pages need the key as a tiebreaker.
-    for (name, key) in &column_rows {
-        if key == "PRI" && !req.sort.iter().any(|spec| spec.column == *name) {
-            order_clauses.push(format!("{} ASC", quote_ident(name)));
-        }
-    }
+    order_clauses.extend(tiebreakers(&columns, &req.sort));
 
     let order_sql = if order_clauses.is_empty() {
         String::new()
@@ -205,6 +212,50 @@ async fn preview_inside_tx(
         next_cursor,
         total_rows_estimate,
     })
+}
+
+struct PreviewColumn {
+    name: String,
+    is_key: bool,
+    is_float: bool,
+    max_chars: Option<u64>,
+}
+
+/// Rows with equal sort values have no fixed order, so pages would repeat and skip rows. The key
+/// decides between them, or else a digest of the whole row. Only equal rows can then change places.
+fn tiebreakers(columns: &[PreviewColumn], sort: &[SortSpec]) -> Vec<String> {
+    let key: Vec<&PreviewColumn> = columns.iter().filter(|c| c.is_key).collect();
+    if !sort.is_empty() {
+        if key.is_empty() {
+            return vec![row_digest(columns.iter())];
+        }
+        if key
+            .iter()
+            .any(|c| c.max_chars.is_some_and(|max| max > MAX_FULLY_SORTED_CHARS))
+        {
+            return vec![row_digest(key.into_iter())];
+        }
+    }
+    key.into_iter()
+        .filter(|c| !sort.iter().any(|spec| spec.column == c.name))
+        .map(|c| format!("{} ASC", quote_ident(&c.name)))
+        .collect()
+}
+
+/// One short sort key for any number of columns. Sorting by the columns themselves is not enough:
+/// it takes texts for equal that differ only in case or after `max_sort_length` bytes.
+fn row_digest<'a>(columns: impl Iterator<Item = &'a PreviewColumn>) -> String {
+    let digests: Vec<String> = columns
+        .map(|column| {
+            let mut value = quote_ident(&column.name);
+            if column.is_float {
+                // The text of a FLOAT is rounded, the text of a DOUBLE is not.
+                value.push_str(" + 0e0");
+            }
+            format!("COALESCE(SHA2({value}, 256), '-')")
+        })
+        .collect();
+    format!("SHA2(CONCAT_WS(',', {}), 256)", digests.join(", "))
 }
 
 pub async fn execute_query(
