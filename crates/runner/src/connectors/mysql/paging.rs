@@ -199,6 +199,15 @@ pub fn sortable(
     by_key.chain(unique_columns(parts, columns)).collect()
 }
 
+/// One range of the rows of a page: its `WHERE`, its parameters, and the first term of the order
+/// that it needs. The server sorts a range of NULLs when the column of the NULLs stays in it.
+#[derive(Default)]
+pub struct RangeSql {
+    pub where_sql: String,
+    pub params: Vec<Value>,
+    pub order_from: usize,
+}
+
 /// The order of pages that go on by key: the chosen sort, then the key.
 pub struct Keyset<'a> {
     order: Vec<OrderTerm>,
@@ -266,8 +275,8 @@ impl<'a> Keyset<'a> {
             .collect()
     }
 
-    /// The `WHERE` of each range after a marker, with its parameters in the order of the text.
-    pub fn after(&self, token: &str) -> Result<Vec<(String, Vec<Value>)>, ConnectorError> {
+    /// The ranges after a marker, with the parameters in the order of the text.
+    pub fn after(&self, token: &str) -> Result<Vec<RangeSql>, ConnectorError> {
         let values = decode_marker(token, &self.order).ok_or_else(invalid_cursor)?;
         let bound: Vec<Value> = values
             .iter()
@@ -308,13 +317,14 @@ impl<'a> Keyset<'a> {
         });
         Ok(ranges
             .into_iter()
-            .map(|range| {
-                let params = range
+            .map(|range| RangeSql {
+                where_sql: format!(" WHERE {}", range.condition),
+                params: range
                     .terms
                     .iter()
                     .map(|&index| bound[index].clone())
-                    .collect();
-                (format!(" WHERE {}", range.condition), params)
+                    .collect(),
+                order_from: range.order_from,
             })
             .collect())
     }

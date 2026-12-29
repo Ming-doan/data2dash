@@ -191,13 +191,7 @@ async fn preview_inside_tx(
     let ranges = match (&req.cursor, &keyset) {
         (Some(PageCursor::Keyset(token)), Some(keyset)) => keyset.after(token)?,
         (Some(PageCursor::Keyset(_)), None) => return Err(paging::invalid_cursor()),
-        _ => vec![(String::new(), Vec::new())],
-    };
-
-    let order_sql = if order_clauses.is_empty() {
-        String::new()
-    } else {
-        format!(" ORDER BY {}", order_clauses.join(", "))
+        _ => vec![paging::RangeSql::default()],
     };
 
     let table = format!("{}.{}", quote_ident(db_name), quote_ident(table_name));
@@ -237,15 +231,21 @@ async fn preview_inside_tx(
     let mut has_more = false;
     let mut last_key = Vec::new();
 
-    for (where_sql, mut params) in ranges {
+    for range in ranges {
         let wanted = fetch_limit.saturating_sub(rows.len() as u64);
         if has_more || wanted == 0 {
             break;
         }
+        let order_sql = match order_clauses.get(range.order_from..) {
+            Some(clauses) if !clauses.is_empty() => format!(" ORDER BY {}", clauses.join(", ")),
+            _ => String::new(),
+        };
         let sql = format!(
-            "SELECT {} FROM {table} AS t{where_sql}{order_sql} LIMIT ? OFFSET ?",
-            select_exprs.join(", ")
+            "SELECT {} FROM {table} AS t{}{order_sql} LIMIT ? OFFSET ?",
+            select_exprs.join(", "),
+            range.where_sql
         );
+        let mut params = range.params;
         params.push(Value::UInt(wanted));
         params.push(Value::UInt(offset));
 

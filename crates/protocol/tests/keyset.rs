@@ -105,20 +105,48 @@ fn without_row_values_each_range_is_one_piece_of_an_index() {
 }
 
 #[test]
-fn nulls_are_written_out() {
-    let values = [KeyValue::Int(1), KeyValue::Int(2)];
-
-    // NULL comes last in an ascending order here: after a value, the NULLs follow.
+fn the_rows_without_a_value_are_ranges_of_their_own() {
     let order = [term("n", false, true), term("id", false, false)];
-    let (sql, _) = condition(&order, &values, NullOrder::Last, Seek::RowValues);
-    assert_eq!(sql, "(((n > $1 OR n IS NULL)) OR (n = $2 AND id > $3))");
+    let at_value = [KeyValue::Int(1), KeyValue::Int(2)];
     let at_null = [KeyValue::Null, KeyValue::Int(2)];
-    let (sql, _) = condition(&order, &at_null, NullOrder::Last, Seek::RowValues);
-    assert_eq!(sql, "((n IS NULL AND id > $1))");
+    let after = |values: &[KeyValue], nulls| -> Vec<String> {
+        ranges(&order, values, nulls, Seek::RowValues)
+            .into_iter()
+            .map(|(condition, _)| condition)
+            .collect()
+    };
+
+    // NULL comes last in an ascending order here: after the values, the NULLs follow.
+    assert_eq!(
+        after(&at_value, NullOrder::Last),
+        ["(n, id) > ($1, $2)", "n IS NULL"]
+    );
+    assert_eq!(after(&at_null, NullOrder::Last), ["n IS NULL AND id > $1"]);
 
     // And first here: after a NULL, the values follow.
-    let (sql, _) = condition(&order, &at_null, NullOrder::First, Seek::RowValues);
-    assert_eq!(sql, "((n IS NOT NULL) OR (n IS NULL AND id > $1))");
+    assert_eq!(after(&at_value, NullOrder::First), ["(n, id) > ($1, $2)"]);
+    assert_eq!(
+        after(&at_null, NullOrder::First),
+        ["n IS NULL AND id > $1", "n IS NOT NULL"]
+    );
+
+    // All rows of a range without a value need no order by the column.
+    let order_from: Vec<usize> = Condition {
+        columns: &["n".to_owned(), "id".to_owned()],
+        order: &order,
+        values: &at_value,
+        nulls: NullOrder::Last,
+        seek: Seek::Either,
+    }
+    .ranges(|_, _| "?".to_owned())
+    .iter()
+    .map(|range| range.order_from)
+    .collect();
+    assert_eq!(order_from, [0, 1]);
+
+    // The placeholder of a key belongs to its term.
+    let found = ranges(&order, &at_null, NullOrder::First, Seek::Ranges);
+    assert_eq!(found[0].1, [1]);
 }
 
 #[test]

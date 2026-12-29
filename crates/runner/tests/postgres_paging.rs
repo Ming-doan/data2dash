@@ -20,10 +20,16 @@ const PASSWORD: &str = "only-for-this-test";
 const LATE_ROWS: i64 = 40_000;
 /// Where a late page is read: in the middle, and where the values meet the rows without one.
 const LATE_STOPS: [usize; 4] = [9_950, 20_000, 29_950, 39_800];
-/// The most rows that a page of 100 may read.
-const READ_FOR_A_PAGE: u64 = 250;
-const LATE_CASES: [(&str, SortDirection); 2] =
-    [("grp", SortDirection::Asc), ("grp", SortDirection::Desc)];
+/// The most rows that a page of 100 may read, far below a walk from the start. Near the end of a
+/// small table PostgreSQL takes the primary key and reads a few hundred rows, as that costs it
+/// less.
+const READ_FOR_A_PAGE: u64 = 1_200;
+const LATE_CASES: [(&str, SortDirection); 4] = [
+    ("grp", SortDirection::Asc),
+    ("grp", SortDirection::Desc),
+    ("mark", SortDirection::Asc),
+    ("mark", SortDirection::Desc),
+];
 
 struct Postgres {
     _container: Container,

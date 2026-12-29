@@ -188,7 +188,13 @@ mod tests {
         )
         .unwrap();
 
-        for (column, descending) in [("grp", false), ("grp", true)] {
+        let cases = [
+            ("grp", false),
+            ("grp", true),
+            ("mark", false),
+            ("mark", true),
+        ];
+        for (column, descending) in cases {
             let case = format!("{column} descending={descending}");
             let way = if descending { "DESC" } else { "ASC" };
             let expected: Vec<i64> = conn

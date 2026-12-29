@@ -105,6 +105,8 @@ pub struct Range {
     pub condition: String,
     /// The term whose value each placeholder takes, in the order of the text.
     pub terms: Vec<usize>,
+    /// The terms before this one are NULL in every row of the range, so they need no ordering.
+    pub order_from: usize,
 }
 
 /// How a database seeks into an index on several columns.
@@ -128,114 +130,143 @@ pub struct Condition<'a> {
     pub seek: Seek,
 }
 
+/// The placeholder of the value of the term `index`, which `terms` then holds.
+fn bind(
+    placeholder: &mut impl FnMut(usize, usize) -> String,
+    index: usize,
+    terms: &mut Vec<usize>,
+) -> String {
+    let text = placeholder(index, terms.len());
+    terms.push(index);
+    text
+}
+
 impl Condition<'_> {
     /// The rows after the marker, as stretches of the order. A connector reads them one after
     /// another, each in the whole order, until the page is full. `placeholder` gets the term of a
     /// value and the place of the value among those of its range.
+    ///
+    /// Only the first column of the order may hold NULL. Its NULLs are a range of their own: a
+    /// condition that takes them together with the values gives an index no place to start.
     pub fn ranges(&self, mut placeholder: impl FnMut(usize, usize) -> String) -> Vec<Range> {
-        let order = self.order;
-        let plain =
-            order.iter().all(|term| !term.nullable) && !self.values.contains(&KeyValue::Null);
-        let same_direction = order.windows(2).all(|w| w[0].descending == w[1].descending);
-        let row_value = self.seek == Seek::RowValues && same_direction && order.len() > 1 && plain;
-        if !row_value && !(plain && self.seek == Seek::Ranges) {
-            return vec![self.branches(&mut placeholder)];
+        let Some(first) = self.order.first() else {
+            return Vec::new();
+        };
+        let column = &self.columns[0];
+        let alone = |condition: String| Range {
+            condition,
+            terms: Vec::new(),
+            order_from: 0,
+        };
+        if self.values[0] == KeyValue::Null {
+            let mut ranges = self.after(1, &mut placeholder);
+            for range in &mut ranges {
+                range.condition = format!("{column} IS NULL AND {}", range.condition);
+                range.order_from = 1;
+            }
+            if !self.nulls_last(first) {
+                ranges.push(alone(format!("{column} IS NOT NULL")));
+            }
+            ranges
+        } else {
+            let mut ranges = self.after(0, &mut placeholder);
+            if first.nullable && self.nulls_last(first) {
+                ranges.push(Range {
+                    order_from: 1,
+                    ..alone(format!("{column} IS NULL"))
+                });
+            }
+            ranges
         }
-        let columns = self.columns;
-        let compare = |index: usize| if order[index].descending { "<" } else { ">" };
-        if row_value {
-            let values: Vec<String> = (0..order.len()).map(|i| placeholder(i, i)).collect();
-            return vec![Range {
-                condition: format!(
-                    "({}) {} ({})",
-                    columns.join(", "),
-                    compare(0),
-                    values.join(", ")
-                ),
-                terms: (0..order.len()).collect(),
-            }];
-        }
-        // The rows that share most with the marker come first.
-        (0..order.len())
-            .rev()
-            .map(|last| {
-                let parts: Vec<String> = (0..=last)
-                    .map(|index| {
-                        let operator = if index == last { compare(index) } else { "=" };
-                        format!(
-                            "{} {operator} {}",
-                            columns[index],
-                            placeholder(index, index)
-                        )
-                    })
-                    .collect();
-                Range {
-                    condition: parts.join(" AND "),
-                    terms: (0..=last).collect(),
-                }
-            })
-            .collect()
     }
 
-    /// One condition for an order with NULLs.
-    fn branches(&self, placeholder: &mut impl FnMut(usize, usize) -> String) -> Range {
-        let mut terms = Vec::new();
-        let mut bind = |index: usize| {
-            let text = placeholder(index, terms.len());
-            terms.push(index);
-            text
-        };
-        let columns = self.columns;
-        let order = self.order;
-        // A bound on the first column alone lets the database start in the middle of its index.
-        let mut bound = None;
-        if let Some(first) = order.first()
-            && order.len() > 1
-            && self.values[0] != KeyValue::Null
-            && !(first.nullable && self.nulls_last(first))
-        {
-            let compare = if first.descending { "<=" } else { ">=" };
-            bound = Some(format!("{} {compare} {}", columns[0], bind(0)));
+    /// The rows after the values of the terms from `from` on. None of these values is NULL.
+    fn after(
+        &self,
+        from: usize,
+        placeholder: &mut impl FnMut(usize, usize) -> String,
+    ) -> Vec<Range> {
+        let order = &self.order[from..];
+        if order.is_empty() {
+            return Vec::new();
         }
-
-        let mut branches = Vec::new();
-        for (index, term) in order.iter().enumerate() {
-            let is_null = self.values[index] == KeyValue::Null;
-            // Nothing sorts after NULL where NULL comes last.
-            if is_null && self.nulls_last(term) {
-                continue;
-            }
-            let mut parts: Vec<String> = (0..index)
-                .map(|before| match self.values[before] {
-                    KeyValue::Null => format!("{} IS NULL", columns[before]),
-                    _ => format!("{} = {}", columns[before], bind(before)),
+        let columns = self.columns;
+        let ends = from..self.order.len();
+        if order.len() == 1 || self.seek == Seek::Ranges {
+            // The rows that share most with the marker come first.
+            return ends
+                .rev()
+                .map(|last| {
+                    let mut terms = Vec::new();
+                    let condition = self.step(from, last, placeholder, &mut terms);
+                    Range {
+                        condition,
+                        terms,
+                        order_from: 0,
+                    }
                 })
                 .collect();
-            let column = &columns[index];
-            parts.push(if is_null {
-                format!("{column} IS NOT NULL")
-            } else {
-                let compare = if term.descending { "<" } else { ">" };
-                let after = format!("{column} {compare} {}", bind(index));
-                if term.nullable && self.nulls_last(term) {
-                    format!("({after} OR {column} IS NULL)")
-                } else {
-                    after
-                }
-            });
-            branches.push(format!("({})", parts.join(" AND ")));
         }
-
-        let condition = if branches.is_empty() {
-            "1 = 0".to_owned()
+        let mut terms = Vec::new();
+        let same_direction = order.windows(2).all(|w| w[0].descending == w[1].descending);
+        let condition = if self.seek == Seek::RowValues && same_direction {
+            let values: Vec<String> = ends
+                .map(|index| bind(placeholder, index, &mut terms))
+                .collect();
+            format!(
+                "({}) {} ({})",
+                columns[from..].join(", "),
+                self.compare(from),
+                values.join(", ")
+            )
         } else {
-            let any = branches.join(" OR ");
-            match bound {
-                Some(bound) => format!("{bound} AND ({any})"),
-                None => format!("({any})"),
-            }
+            // A bound on the first column alone lets the database start in the middle of its index.
+            let operator = self.compare(from);
+            let value = bind(placeholder, from, &mut terms);
+            let branches: Vec<String> = ends
+                .map(|last| format!("({})", self.step(from, last, placeholder, &mut terms)))
+                .collect();
+            format!(
+                "{} {operator}= {value} AND ({})",
+                columns[from],
+                branches.join(" OR ")
+            )
         };
-        Range { condition, terms }
+        vec![Range {
+            condition,
+            terms,
+            order_from: 0,
+        }]
+    }
+
+    /// `a = x AND b > y`: after the value of `last`, with those from `from` to it unchanged.
+    fn step(
+        &self,
+        from: usize,
+        last: usize,
+        placeholder: &mut impl FnMut(usize, usize) -> String,
+        terms: &mut Vec<usize>,
+    ) -> String {
+        let parts: Vec<String> = (from..=last)
+            .map(|index| {
+                let operator = if index == last {
+                    self.compare(index)
+                } else {
+                    "="
+                };
+                let value = bind(placeholder, index, terms);
+                format!("{} {operator} {value}", self.columns[index])
+            })
+            .collect();
+        parts.join(" AND ")
+    }
+
+    fn compare(&self, index: usize) -> &'static str {
+        if self.order[index].descending {
+            "<"
+        } else {
+            ">"
+        }
     }
 
     fn nulls_last(&self, term: &OrderTerm) -> bool {
