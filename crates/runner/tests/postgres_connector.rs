@@ -2333,3 +2333,63 @@ async fn preview_100_4mb_rows_stays_bounded() {
         "preview_100_4mb_rows_stays_bounded failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn session_styles_ignore_role_defaults_and_rare_arrays_decode_as_arrays() {
+    let pg = PgContainer::start("postgres:19-alpine", None).await;
+    let admin = pg.admin_client().await;
+    let role_pass = "styled-role-pass";
+    admin
+        .batch_execute(&format!(
+            "CREATE ROLE styled_ro WITH LOGIN PASSWORD '{role_pass}'; \
+             GRANT USAGE ON SCHEMA public TO styled_ro; \
+             ALTER ROLE styled_ro SET DateStyle = 'SQL, DMY'; \
+             ALTER ROLE styled_ro SET IntervalStyle = 'postgres_verbose'; \
+             ALTER ROLE styled_ro SET TimeZone = 'Asia/Ho_Chi_Minh';"
+        ))
+        .await
+        .unwrap();
+
+    let cfg = json!({
+        "host": "127.0.0.1",
+        "port": pg.port,
+        "database": "analytics",
+        "username": "styled_ro",
+        "tls_mode": "disable",
+    });
+    let secrets = SecretMap::from_pairs([("password", role_pass)]);
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &cfg,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let connector = PostgresConnector::new();
+    let mut sink = CollectSink::new(ResultLimits::default());
+    let req = QueryRequest {
+        sql: "SELECT \
+              INTERVAL '1 year 2 mons 3 days 04:05:06' AS iv, \
+              ARRAY[INTERVAL '1 day', NULL, INTERVAL '02:00:00'] AS iv_arr, \
+              TIMESTAMPTZ '2026-01-31 13:05:00+07' AS tstz"
+            .to_owned(),
+        params: Vec::new(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
+    };
+    connector.query(&ctx, &req, &mut sink).await.unwrap();
+    assert_eq!(sink.rows.len(), 1);
+    assert_eq!(
+        sink.rows[0][0].to_wire_json(),
+        json!("1 year 2 mons 3 days 04:05:06")
+    );
+    assert_eq!(
+        sink.rows[0][1].to_wire_json(),
+        json!(["1 day", null, "02:00:00"])
+    );
+    assert_eq!(
+        sink.rows[0][2].to_wire_json(),
+        json!("2026-01-31T06:05:00Z")
+    );
+}

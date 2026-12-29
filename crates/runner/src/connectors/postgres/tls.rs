@@ -385,6 +385,10 @@ pub async fn begin_read_only_tx<'a>(
         "SET LOCAL statement_timeout = {timeout_ms}; \
          SET LOCAL standard_conforming_strings = on; \
          SET LOCAL TimeZone = 'UTC'; \
+         SET LOCAL DateStyle = 'ISO, MDY'; \
+         SET LOCAL IntervalStyle = 'postgres'; \
+         SET LOCAL extra_float_digits = 1; \
+         SET LOCAL bytea_output = 'hex'; \
          SET LOCAL client_min_messages = error;"
     );
     tx.batch_execute(&setup_sql)

@@ -5,7 +5,10 @@ use std::{sync::Arc, time::Duration};
 use data2dash_protocol::sources::ConnectorErrorCode;
 use data2dash_sqlguard::Dialect;
 use futures_util::TryStreamExt;
-use tokio_postgres::{Statement, Transaction, types::ToSql};
+use tokio_postgres::{
+    Statement, Transaction,
+    types::{Kind, ToSql, Type},
+};
 
 use super::{
     PostgresConfig, require_password,
@@ -30,6 +33,21 @@ const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn projection_expr(ty: &Type, expr: &str) -> String {
+    if is_directly_decodable(ty) {
+        return expr.to_owned();
+    }
+    let mut base = ty;
+    while let Kind::Domain(inner) = base.kind() {
+        base = inner;
+    }
+    if matches!(base.kind(), Kind::Array(_)) {
+        format!("{expr}::text[]")
+    } else {
+        format!("{expr}::text")
+    }
 }
 
 /// The columns of the primary key, or else of the smallest unique index without NULL. Empty when
@@ -285,14 +303,7 @@ pub async fn preview_page(
         let select_exprs: Vec<String> = probe_stmt
             .columns()
             .iter()
-            .map(|c| {
-                let quoted = quote_ident(c.name());
-                if is_directly_decodable(c.type_()) {
-                    quoted
-                } else {
-                    format!("{quoted}::text")
-                }
-            })
+            .map(|c| projection_expr(c.type_(), &quote_ident(c.name())))
             .collect();
 
         let fetch_limit = i64::from(page_size) + 1;
@@ -595,14 +606,7 @@ async fn prepare_checked_query(
         .columns()
         .iter()
         .enumerate()
-        .map(|(i, c)| {
-            let alias = &aliases[i];
-            if is_directly_decodable(c.type_()) {
-                alias.clone()
-            } else {
-                format!("{alias}::text")
-            }
-        })
+        .map(|(i, c)| projection_expr(c.type_(), &aliases[i]))
         .collect();
 
     let leading_trimmed = checked_sql.len() - checked_sql.trim_start().len();
