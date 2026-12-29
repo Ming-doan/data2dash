@@ -189,31 +189,24 @@ export function AppLayout(props: RouteSectionProps) {
           </>
         }
       />
-      <Show
-        when={showSidebar() && auth?.user()}
-        fallback={
-          <main class="min-w-0">
-            <Errored fallback={(_err, reset) => <ErrorPage onReset={reset} />}>
-              <Loading>{props.children}</Loading>
-            </Errored>
-          </main>
-        }
-      >
-        {(account) => (
-          <div class="flex min-h-0 flex-1 items-stretch">
+      {/* One `main` with and without the sidebar. A page must not be rebuilt when the account
+          arrives, or a click before that is lost. */}
+      <div class="flex min-h-0 flex-1 items-stretch">
+        <Show when={showSidebar() && auth?.user()}>
+          {(account) => (
             <Sidebar
               pathname={props.location.pathname}
               account={account()}
               onLogout={handleLogout}
             />
-            <main class="min-w-0 flex-1">
-              <Errored fallback={(_err, reset) => <ErrorPage onReset={reset} />}>
-                <Loading>{props.children}</Loading>
-              </Errored>
-            </main>
-          </div>
-        )}
-      </Show>
+          )}
+        </Show>
+        <main class="min-w-0 flex-1">
+          <Errored fallback={(_err, reset) => <ErrorPage onReset={reset} />}>
+            <Loading>{props.children}</Loading>
+          </Errored>
+        </main>
+      </div>
       <ToastRegion />
     </div>
   )
