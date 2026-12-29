@@ -1597,6 +1597,17 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
             CREATE TABLE ties_parent (id INT PRIMARY KEY, grp TEXT, n INT);
             CREATE TABLE ties_child () INHERITS (ties_parent);
             INSERT INTO ties_child SELECT 1, grp, id FROM ties;
+
+            -- Above a quarter of the default shared_buffers (128 MB), a scan can start anywhere.
+            CREATE TABLE large_parent (id INT PRIMARY KEY, body TEXT);
+            CREATE TABLE large_child () INHERITS (large_parent);
+            INSERT INTO large_parent SELECT n, repeat('x', 1000) FROM generate_series(1, 45000) n;
+            INSERT INTO large_child VALUES (0, 'child');
+            -- Many rows read for few expected ones: the planner chooses parallel workers.
+            CREATE TABLE many_rows AS SELECT n FROM generate_series(1, 500000) n;
+            CREATE VIEW parallel_view AS
+                SELECT * FROM many_rows WHERE n % 250 = 0 AND n % 2 = 0;
+            ANALYZE many_rows;
             ",
         )
         .await
@@ -1699,7 +1710,7 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
         }
     }
 
-    verify_sorted_preview_has_no_repeats(&connector, &ctx).await;
+    verify_preview_pages_have_no_repeats(&connector, &ctx).await;
 
     let page = preview("span_key", Vec::new()).await.unwrap();
     let spans: Vec<_> = page.rows.iter().map(|r| r[0].to_wire_json()).collect();
@@ -1709,7 +1720,37 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
     );
 }
 
-async fn verify_sorted_preview_has_no_repeats(
+/// Reads all pages and returns the number of rows and of distinct rows.
+async fn page_through(
+    connector: &PostgresConnector,
+    ctx: &ConnectorContext<'_>,
+    table: &str,
+    sort: Vec<SortSpec>,
+) -> (usize, usize) {
+    let mut request = PreviewRequest {
+        table: TableRef {
+            database_name: "analytics".to_owned(),
+            schema_name: "public".to_owned(),
+            name: table.to_owned(),
+        },
+        page_size: 100,
+        cursor: None,
+        sort,
+    };
+    let mut rows = 0;
+    let mut distinct = HashSet::new();
+    loop {
+        let page = connector.preview_page(ctx, &request).await.unwrap();
+        rows += page.rows.len();
+        distinct.extend(page.rows.iter().map(|row| format!("{row:?}")));
+        request.cursor = page.next_cursor;
+        if request.cursor.is_none() {
+            return (rows, distinct.len());
+        }
+    }
+}
+
+async fn verify_preview_pages_have_no_repeats(
     connector: &PostgresConnector,
     ctx: &ConnectorContext<'_>,
 ) {
@@ -1726,47 +1767,37 @@ async fn verify_sorted_preview_has_no_repeats(
         "ties_parent",
     ] {
         for direction in [SortDirection::Asc, SortDirection::Desc] {
-            let mut request = PreviewRequest {
-                table: TableRef {
-                    database_name: "analytics".to_owned(),
-                    schema_name: "public".to_owned(),
-                    name: table.to_owned(),
-                },
-                page_size: 100,
-                cursor: None,
-                sort: vec![SortSpec {
-                    column: "grp".to_owned(),
-                    direction,
-                }],
-            };
-            let mut rows = 0;
-            let mut distinct = HashSet::new();
-            loop {
-                let page = connector.preview_page(ctx, &request).await.unwrap();
-                rows += page.rows.len();
-                distinct.extend(page.rows.iter().map(|row| format!("{row:?}")));
-                request.cursor = page.next_cursor;
-                if request.cursor.is_none() {
-                    break;
-                }
+            let sort = vec![SortSpec {
+                column: "grp".to_owned(),
+                direction,
+            }];
+            let found = page_through(connector, ctx, table, sort).await;
+            if found != (2048, 2048) {
+                broken.push((table, Some(direction), found));
             }
-            if (rows, distinct.len()) != (2048, 2048) {
-                broken.push(format!(
-                    "{table} {direction:?}: {rows} rows, {} distinct",
-                    distinct.len()
-                ));
-            }
+        }
+    }
+    // Without a sort, the order is the one of the scan.
+    for (table, expected) in [("large_parent", 10_100), ("parallel_view", 2_000)] {
+        let found = page_through(connector, ctx, table, Vec::new()).await;
+        if found != (expected, expected) {
+            broken.push((table, None, found));
         }
     }
     assert!(
         broken.is_empty(),
-        "pages repeat or skip rows with equal sort values: {broken:#?}"
+        "pages repeat or skip rows (table, sort, (rows, distinct)): {broken:#?}"
     );
 }
 
 #[tokio::test]
 #[ignore = "requires Docker daemon"]
-async fn errors_hide_row_values_and_preview_sorts_by_native_order_on_postgres_14_and_19() {
+async fn errors_hide_row_values_and_preview_pages_are_stable_on_postgres_14() {
     verify_errors_and_sorting_on_image("postgres:14-alpine").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn errors_hide_row_values_and_preview_pages_are_stable_on_postgres_19() {
     verify_errors_and_sorting_on_image("postgres:19-alpine").await;
 }

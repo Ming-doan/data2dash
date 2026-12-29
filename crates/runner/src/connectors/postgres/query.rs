@@ -118,6 +118,11 @@ pub async fn preview_page(
     let run = async {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let tx = tls::begin_read_only_tx(&mut conn.client, remaining).await?;
+        // Each page is a scan of its own. Scans of a large table start where another one is, so
+        // pages would repeat and skip rows.
+        tx.batch_execute("SET LOCAL synchronize_seqscans = off")
+            .await
+            .map_err(|err| map_driver_error(&err))?;
 
         let meta_row = tx
             .query_opt(
@@ -229,6 +234,11 @@ pub async fn preview_page(
                 .collect();
             format!(" ORDER BY {}", parts.join(", "))
         } else {
+            // Parallel workers return rows in the order they finish. With an order it does not
+            // matter, and they make the sort faster.
+            tx.batch_execute("SET LOCAL max_parallel_workers_per_gather = 0")
+                .await
+                .map_err(|err| map_driver_error(&err))?;
             String::new()
         };
 
