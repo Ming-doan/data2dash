@@ -1,30 +1,52 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Single source of truth for CI integration test groups.
-# Each entry is "<group>:<package>:<test_target>".
+# The integration test groups of CI. Each entry is "<group>:<test_target>".
+# ci.yml makes one job for each group.
 INTEGRATION_GROUPS=(
-  "docker-isolation:data2dash-runner:docker_isolation"
-  "databases:data2dash-runner:postgres_connector"
-  "databases:data2dash-runner:mysql_connector"
-  "databases:data2dash-sqlguard:readonly_db"
-  "server-runner:data2dash-server:runner_container"
-  "server-runner:data2dash-server:runner_install_docker"
-  "server-runner:data2dash-server:runner_network"
-  "ai-program:data2dash-runner:claude_program"
+  "docker-isolation:docker_isolation"
+  "databases:postgres_connector"
+  "databases:mysql_connector"
+  "databases:readonly_db"
+  "server-runner:runner_container"
+  "server-runner:runner_install_docker"
+  "server-runner:runner_network"
+  "ai-program:claude_program"
 )
+
+# The whole workspace, so that cargo picks the same features as the unit test job and can use
+# its cache.
+ignored_tests() {
+  cargo test --workspace --locked "$@" -- --ignored
+}
+
+# Prints the names of the ignored tests of one target and fails when it has none.
+list_target() {
+  local test_name="$1" listed
+  listed=$(ignored_tests --test "$test_name" --list | sed -n 's/: test$//p')
+  if [ -z "$listed" ]; then
+    echo "Error: the test target ${test_name} has no #[ignore] test." >&2
+    return 1
+  fi
+  printf '%s\n' "$listed"
+}
+
+list_groups() {
+  printf '%s\n' "${INTEGRATION_GROUPS[@]%%:*}" | awk '!seen[$0]++' | jq -Rnc '[inputs]'
+}
 
 run_group() {
   local target_group="$1"
   local found=0
-  local entry group pkg test_name
+  local entry group test_name
 
   for entry in "${INTEGRATION_GROUPS[@]}"; do
-    IFS=: read -r group pkg test_name <<< "$entry"
+    IFS=: read -r group test_name <<< "$entry"
     if [ "$group" = "$target_group" ]; then
       found=1
-      echo "::group::cargo test -p ${pkg} --test ${test_name} -- --ignored"
-      cargo test --locked -p "$pkg" --test "$test_name" -- --ignored
+      echo "::group::${test_name}"
+      list_target "$test_name"
+      ignored_tests --test "$test_name"
       echo "::endgroup::"
     fi
   done
@@ -35,28 +57,24 @@ run_group() {
   fi
 }
 
-list_ignored() {
-  grep ': test$' | sed 's/: test$//' | LC_ALL=C sort
-}
-
 check_coverage() {
-  local tmp_all tmp_covered entry group pkg test_name
+  local tmp_all tmp_covered entry group test_name
   tmp_all=$(mktemp)
   tmp_covered=$(mktemp)
   trap 'rm -f "$tmp_all" "$tmp_covered"' RETURN
 
-  cargo test --workspace --locked -- --ignored --list | list_ignored > "$tmp_all"
+  ignored_tests --list | sed -n 's/: test$//p' | LC_ALL=C sort > "$tmp_all"
 
   for entry in "${INTEGRATION_GROUPS[@]}"; do
-    IFS=: read -r group pkg test_name <<< "$entry"
-    cargo test --locked -p "$pkg" --test "$test_name" -- --ignored --list | list_ignored >> "$tmp_covered"
+    IFS=: read -r group test_name <<< "$entry"
+    list_target "$test_name" >> "$tmp_covered"
   done
 
   LC_ALL=C sort -o "$tmp_covered" "$tmp_covered"
 
   if ! diff -u "$tmp_all" "$tmp_covered"; then
     echo "Error: #[ignore] tests in workspace do not match CI integration test groups in .github/scripts/integration-tests.sh." >&2
-    echo "Add any new integration test target to INTEGRATION_GROUPS and, if needed, a new matrix group in .github/workflows/ci.yml." >&2
+    echo "Add any new integration test target to INTEGRATION_GROUPS." >&2
     exit 1
   fi
 
@@ -66,6 +84,9 @@ check_coverage() {
 }
 
 case "${1:-}" in
+  list)
+    list_groups
+    ;;
   run)
     if [ "$#" -ne 2 ]; then
       echo "Usage: $0 run <group>" >&2
@@ -81,7 +102,7 @@ case "${1:-}" in
     check_coverage
     ;;
   *)
-    echo "Usage: $0 {run <group>|check}" >&2
+    echo "Usage: $0 {list|run <group>|check}" >&2
     exit 1
     ;;
 esac
