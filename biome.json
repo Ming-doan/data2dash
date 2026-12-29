@@ -11,7 +11,8 @@
       "**",
       "!crates/server/.sqlx",
       "!crates/server/openapi.json",
-      "!apps/web/src/api/schema.d.ts"
+      "!apps/web/src/api/schema.d.ts",
+      "!crates/runner/sandbox/libs/*.mjs"
     ]
   },
   "formatter": {

@@ -1,6 +1,7 @@
 //! One folder per feature. `docs/protocol.md` says how to add a request kind.
 
 pub mod agents;
+pub mod scripts;
 pub mod sources;
 
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use crate::{
     connectors::{ConnectorRegistry, source_secrets::SourceSecrets},
     identity::Identity,
     projects::ProjectRegistry,
+    scripts::ScriptRunner,
 };
 
 #[derive(Clone)]
@@ -21,6 +23,7 @@ pub struct FeatureContext {
     pub projects: Arc<ProjectRegistry>,
     pub connectors: Arc<ConnectorRegistry>,
     pub agents: Arc<Agents>,
+    pub scripts: Arc<ScriptRunner>,
 }
 
 /// The handlers of all features. One line per feature: `.merge(<name>::handlers(..))`.
@@ -28,4 +31,5 @@ pub fn handlers(context: FeatureContext) -> Handlers {
     Handlers::new()
         .merge(sources::handlers(&context))
         .merge(agents::handlers(&context))
+        .merge(scripts::handlers(&context))
 }

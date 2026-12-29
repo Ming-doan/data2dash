@@ -1170,6 +1170,10 @@ async fn verify_runner_protocol_end_to_end(config: &Value, password: &str) {
             TurnLimits::default(),
             Vec::new(),
         )),
+        scripts: data2dash_runner::scripts::unavailable_for_context(
+            &layout,
+            data2dash_runner::launcher::UserSwitch::CurrentUser,
+        ),
     }));
 
     let (a_tx, mut b_rx) = mpsc::channel(16);

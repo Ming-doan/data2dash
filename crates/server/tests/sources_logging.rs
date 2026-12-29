@@ -128,6 +128,10 @@ async fn source_secrets_never_appear_in_server_database_or_logs(db: PgPool) {
         projects,
         connectors: Arc::new(registry),
         agents: agents(&layout),
+        scripts: data2dash_runner::scripts::unavailable_for_context(
+            &layout,
+            data2dash_runner::launcher::UserSwitch::CurrentUser,
+        ),
     });
     let client = Client {
         timing: FAST,

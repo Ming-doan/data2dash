@@ -23,7 +23,9 @@ use data2dash_runner::{
     launcher::{Launcher, UserSwitch},
     layout::DataLayout,
     logging,
+    net::SafeFetcher,
     projects::ProjectRegistry,
+    scripts::{ScriptRunner, UnavailableQueryExecutor, config_from_env},
     secrets::SecretStore,
     wizard::{self, Failure, config_store::AgentKind},
 };
@@ -129,7 +131,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let switch = helper
         .clone()
         .map_or(UserSwitch::CurrentUser, UserSwitch::Helper);
-    let agents = Arc::new(open_agents(&layout, switch)?);
+    let agents = Arc::new(open_agents(&layout, switch.clone())?);
+    let scripts = Arc::new(ScriptRunner::new(
+        Launcher::new(layout.clone(), switch),
+        config_from_env(),
+        Arc::new(SafeFetcher::system()?),
+        Arc::new(UnavailableQueryExecutor),
+    ));
     let projects = Arc::new(ProjectRegistry::open(&layout, helper)?);
     let mut registry = ConnectorRegistry::new();
     registry.register(Arc::new(MysqlConnector::new()));
@@ -147,6 +155,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         projects,
         connectors,
         agents,
+        scripts,
     });
     let client = Client::new(server, network, credentials, handlers);
 

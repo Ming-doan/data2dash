@@ -11,7 +11,9 @@ pub mod identity;
 pub mod launcher;
 pub mod layout;
 pub mod logging;
+pub mod net;
 pub mod projects;
+pub mod scripts;
 pub mod secrets;
 pub mod wizard;
 

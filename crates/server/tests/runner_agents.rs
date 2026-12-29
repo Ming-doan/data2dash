@@ -244,6 +244,10 @@ fn runner_with_program(
         projects: Arc::new(ProjectRegistry::open(layout, None).unwrap()),
         connectors: Arc::new(ConnectorRegistry::new()),
         agents: Arc::new(agents),
+        scripts: data2dash_runner::scripts::unavailable_for_context(
+            layout,
+            UserSwitch::CurrentUser,
+        ),
     })
 }
 
