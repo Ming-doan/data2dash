@@ -1831,3 +1831,191 @@ async fn errors_hide_row_values_and_preview_pages_are_stable_on_postgres_14() {
 async fn errors_hide_row_values_and_preview_pages_are_stable_on_postgres_19() {
     verify_errors_and_sorting_on_image("postgres:19-alpine").await;
 }
+
+fn read_vm_hwm_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn oversized_and_large_rows_stay_under_100_mib_and_tls_cancel_stops_query() {
+    if let Ok(mode) = std::env::var("D2D_PG_MEM_SUBPROCESS") {
+        let port: u16 = std::env::var("D2D_PG_MEM_PORT").unwrap().parse().unwrap();
+        let ca_pem = std::env::var("D2D_PG_MEM_CA").unwrap();
+        let start_hwm = read_vm_hwm_kib();
+        let connector = PostgresConnector::new();
+        let cfg = json!({
+            "host": "127.0.0.1",
+            "port": port,
+            "database": "analytics",
+            "username": "postgres",
+            "tls_mode": "require",
+            "ca_cert": ca_pem,
+        });
+        let secrets = SecretMap::from_pairs([("password", "admin-test-password-19")]);
+        let ctx = ConnectorContext {
+            project_id: Uuid::now_v7(),
+            source_id: None,
+            config: &cfg,
+            secrets: &secrets,
+            project_dir: None,
+            cancel: CancellationToken::new(),
+        };
+        let mut sink = CollectSink::new(ResultLimits::default());
+        match mode.as_str() {
+            "4mb" => {
+                let req = QueryRequest {
+                    sql: "SELECT repeat('x', 4194304) FROM generate_series(1, 200)".to_owned(),
+                    params: Vec::new(),
+                    timeout: DEFAULT_QUERY_TIMEOUT,
+                };
+                connector.query(&ctx, &req, &mut sink).await.unwrap();
+                assert_eq!(sink.row_count(), 2);
+                assert_eq!(sink.cut(), Some(CutReason::Bytes));
+            }
+            "300mb" => {
+                let req = QueryRequest {
+                    sql: "SELECT repeat('x', 300000000)".to_owned(),
+                    params: Vec::new(),
+                    timeout: DEFAULT_QUERY_TIMEOUT,
+                };
+                let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
+                assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
+            }
+            other => panic!("unknown subprocess mode: {other}"),
+        }
+        let peak_hwm = read_vm_hwm_kib();
+        let delta_kib = peak_hwm.saturating_sub(start_hwm);
+        println!(
+            "pg_mem[{mode}]: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB",
+            start_hwm as f64 / 1024.0,
+            peak_hwm as f64 / 1024.0,
+            delta_kib as f64 / 1024.0,
+        );
+        assert!(
+            delta_kib < 100 * 1024,
+            "PostgreSQL {mode} exceeded 100 MiB delta: {} KiB",
+            delta_kib
+        );
+        return;
+    }
+
+    let pg = PgContainer::start("postgres:19-alpine", Some(&["localhost", "127.0.0.1"])).await;
+    let certs = pg.tls.as_ref().unwrap();
+    let exe = std::env::current_exe().unwrap();
+
+    for mode in ["4mb", "300mb"] {
+        let out = Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "oversized_and_large_rows_stay_under_100_mib_and_tls_cancel_stops_query",
+                "--nocapture",
+            ])
+            .env("D2D_PG_MEM_SUBPROCESS", mode)
+            .env("D2D_PG_MEM_PORT", pg.port.to_string())
+            .env("D2D_PG_MEM_CA", &certs.ca_pem)
+            .output()
+            .expect("spawn memory subprocess");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "subprocess {mode} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        print!("{stdout}");
+    }
+
+    // Verify TLS cancel_query_raw stops the query in pg_stat_activity within 2 seconds.
+    let admin = pg.admin_client().await;
+    let connector = PostgresConnector::new();
+    let cfg = json!({
+        "host": "localhost",
+        "port": pg.port,
+        "database": "analytics",
+        "username": "postgres",
+        "tls_mode": "require",
+        "ca_cert": certs.ca_pem,
+    });
+    let secrets = SecretMap::from_pairs([("password", pg.admin_password.as_str())]);
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &cfg,
+        secrets: &secrets,
+        project_dir: None,
+        cancel,
+    };
+    let marker = "d2d_pg_tls_cancel_marker";
+    let pattern = format!("%{marker}%");
+    let req = QueryRequest {
+        sql: format!(
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 500000000) SELECT count(*), '{marker}' FROM r"
+        ),
+        params: Vec::new(),
+        timeout: DEFAULT_QUERY_TIMEOUT,
+    };
+    let mut sink = CollectSink::new(ResultLimits::default());
+    let query_fut = async {
+        tokio::time::timeout(
+            Duration::from_secs(6),
+            connector.query(&ctx, &req, &mut sink),
+        )
+        .await
+    };
+    let monitor_fut = async {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let active: i64 = admin
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1",
+                    &[&pattern],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if active > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let t0 = Instant::now();
+        cancel_trigger.cancel();
+        t0
+    };
+    let (res, t0) = tokio::join!(query_fut, monitor_fut);
+    assert_eq!(
+        res.unwrap().unwrap_err().code,
+        ConnectorErrorCode::Cancelled
+    );
+    let mut gone = false;
+    while t0.elapsed() < Duration::from_secs(2) {
+        let active: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1",
+                &[&pattern],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if active == 0 {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        gone,
+        "TLS cancel did not stop query in pg_stat_activity within 2s"
+    );
+}

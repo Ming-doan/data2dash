@@ -1,6 +1,7 @@
 //! PostgreSQL connector (`tokio-postgres` + `rustls`), supporting PostgreSQL 14 and newer.
 
 pub mod discovery;
+pub mod frames;
 pub mod query;
 pub mod tls;
 pub mod types;

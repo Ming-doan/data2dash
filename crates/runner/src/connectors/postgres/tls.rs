@@ -13,17 +13,30 @@
 //! Any host that does not satisfy both rules is non-local, must use TLS (`SslMode::Require`), and
 //! verifies both the certificate chain and server hostname with `rustls`.
 
-use std::{io, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use data2dash_protocol::sources::{ConnectorErrorCode, ErrorPosition};
 use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs};
 use rustls_pki_types::{CertificateDer, pem::PemObject};
-use tokio::task::JoinHandle;
-use tokio_postgres::{CancelToken, Client, Config, NoTls, Transaction, config::SslMode};
+use tokio::{net::TcpStream, task::JoinHandle};
+use tokio_postgres::{
+    CancelToken, Client, Config, NoTls, Transaction, config::SslMode, tls::MakeTlsConnect,
+};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use tokio_util::sync::CancellationToken;
 
-use super::{PostgresConfig, TlsMode};
+use super::{
+    PostgresConfig, TlsMode,
+    frames::{FrameGuard, GuardedTlsConnect, MAX_PG_FRAME_BYTES},
+};
 use crate::connectors::ConnectorError;
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -141,18 +154,28 @@ pub async fn resolve_host(
 #[derive(Clone)]
 pub struct PgCancelHandle {
     token: CancelToken,
-    tls: Option<MakeRustlsConnect>,
+    addr: SocketAddr,
+    tls: Option<(ClientConfig, String)>,
 }
 
 impl PgCancelHandle {
     pub async fn cancel(self) {
         let fut = async {
+            let Ok(stream) = TcpStream::connect(self.addr).await else {
+                return;
+            };
+            let _ = stream.set_nodelay(true);
             match self.tls {
-                Some(tls) => {
-                    let _ = self.token.cancel_query(tls).await;
+                Some((tls_cfg, hostname)) => {
+                    let mut maker = MakeRustlsConnect::new(tls_cfg);
+                    let Ok(tls) =
+                        <MakeRustlsConnect as MakeTlsConnect<TcpStream>>::make_tls_connect(
+                            &mut maker, &hostname,
+                        );
+                    let _ = self.token.cancel_query_raw(stream, tls).await;
                 }
                 None => {
-                    let _ = self.token.cancel_query(NoTls).await;
+                    let _ = self.token.cancel_query_raw(stream, NoTls).await;
                 }
             }
         };
@@ -163,6 +186,7 @@ impl PgCancelHandle {
 pub struct PostgresConnection {
     pub client: Client,
     pub cancel_handle: PgCancelHandle,
+    pub rejected: Arc<AtomicUsize>,
     conn_task: JoinHandle<()>,
 }
 
@@ -170,6 +194,25 @@ impl Drop for PostgresConnection {
     fn drop(&mut self) {
         self.conn_task.abort();
     }
+}
+
+async fn connect_tcp(ips: &[IpAddr], port: u16) -> Result<(TcpStream, SocketAddr), ConnectorError> {
+    let mut last_err = None;
+    for &ip in ips {
+        let addr = SocketAddr::new(ip, port);
+        match TcpStream::connect(addr).await {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok((stream, addr));
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let _ = last_err;
+    Err(ConnectorError::new(
+        ConnectorErrorCode::NetworkUnreachable,
+        "could not connect to PostgreSQL server",
+    ))
 }
 
 pub async fn connect(
@@ -204,6 +247,17 @@ pub async fn connect(
         }
     };
 
+    let (tcp_stream, addr) = tokio::select! {
+        res = connect_tcp(&resolved_ips, cfg.port) => res?,
+        () = cancel.cancelled() => return Err(ConnectorError::cancelled()),
+        () = tokio::time::sleep_until(deadline) => {
+            return Err(ConnectorError::new(
+                ConnectorErrorCode::NetworkUnreachable,
+                "timed out connecting to PostgreSQL server",
+            ));
+        }
+    };
+
     let mut pg_cfg = Config::new();
     pg_cfg
         .user(&cfg.username)
@@ -214,31 +268,25 @@ pub async fn connect(
         .application_name("data2dash")
         .connect_timeout(effective_timeout);
 
-    // Pin connection directly to verified resolved IP(s) so there is no second DNS lookup.
-    if resolved_ips.len() == 1 {
-        pg_cfg.hostaddr(resolved_ips[0]);
-    } else {
-        let mut multi_cfg = Config::new();
-        multi_cfg
-            .user(&cfg.username)
-            .password(password)
-            .dbname(&cfg.database)
-            .application_name("data2dash")
-            .connect_timeout(effective_timeout);
-        for ip in resolved_ips {
-            multi_cfg.host(&cfg.host);
-            multi_cfg.hostaddr(ip);
-            multi_cfg.port(cfg.port);
-        }
-        pg_cfg = multi_cfg;
-    }
+    let rejected = Arc::new(AtomicUsize::new(0));
 
     match cfg.tls_mode {
         TlsMode::Require => {
             pg_cfg.ssl_mode(SslMode::Require);
             let tls_cfg = build_client_config(cfg.ca_cert.as_deref())?;
-            let tls = MakeRustlsConnect::new(tls_cfg);
-            let connect_fut = pg_cfg.connect(tls.clone());
+            let mut maker = MakeRustlsConnect::new(tls_cfg.clone());
+            let inner_tls = <MakeRustlsConnect as MakeTlsConnect<TcpStream>>::make_tls_connect(
+                &mut maker, &cfg.host,
+            )
+            .map_err(|_| {
+                ConnectorError::new(
+                    ConnectorErrorCode::TlsError,
+                    "TLS configuration failed for PostgreSQL host",
+                )
+            })?;
+            let guarded_tls =
+                GuardedTlsConnect::new(inner_tls, MAX_PG_FRAME_BYTES, Arc::clone(&rejected));
+            let connect_fut = pg_cfg.connect_raw(tcp_stream, guarded_tls);
             let (client, connection) = tokio::select! {
                 res = connect_fut => res.map_err(|err| map_connect_error(&err))?,
                 () = cancel.cancelled() => return Err(ConnectorError::cancelled()),
@@ -251,7 +299,8 @@ pub async fn connect(
             };
             let cancel_handle = PgCancelHandle {
                 token: client.cancel_token(),
-                tls: Some(tls),
+                addr,
+                tls: Some((tls_cfg, cfg.host.clone())),
             };
             let conn_task = tokio::spawn(async move {
                 let _ = connection.await;
@@ -259,12 +308,15 @@ pub async fn connect(
             Ok(PostgresConnection {
                 client,
                 cancel_handle,
+                rejected,
                 conn_task,
             })
         }
         TlsMode::Disable => {
             pg_cfg.ssl_mode(SslMode::Disable);
-            let connect_fut = pg_cfg.connect(NoTls);
+            let guarded_stream =
+                FrameGuard::new(tcp_stream, MAX_PG_FRAME_BYTES, Arc::clone(&rejected));
+            let connect_fut = pg_cfg.connect_raw(guarded_stream, NoTls);
             let (client, connection) = tokio::select! {
                 res = connect_fut => res.map_err(|err| map_connect_error(&err))?,
                 () = cancel.cancelled() => return Err(ConnectorError::cancelled()),
@@ -277,6 +329,7 @@ pub async fn connect(
             };
             let cancel_handle = PgCancelHandle {
                 token: client.cancel_token(),
+                addr,
                 tls: None,
             };
             let conn_task = tokio::spawn(async move {
@@ -285,6 +338,7 @@ pub async fn connect(
             Ok(PostgresConnection {
                 client,
                 cancel_handle,
+                rejected,
                 conn_task,
             })
         }
@@ -390,6 +444,22 @@ pub fn map_prepare_error(err: &tokio_postgres::Error, sql: &str) -> ConnectorErr
 /// can quote row values, even for class `42` (`email::regclass`).
 pub fn map_execute_error(err: &tokio_postgres::Error, sql: &str) -> ConnectorError {
     map_error(err, Some(sql), false)
+}
+
+/// Maps an execution error while checking whether [`super::frames::FrameGuard`] closed the stream
+/// after refusing an oversized wire message.
+pub fn map_execute_error_with_guard(
+    err: &tokio_postgres::Error,
+    sql: &str,
+    rejected: &AtomicUsize,
+) -> ConnectorError {
+    if err.is_closed() && rejected.load(Ordering::Relaxed) > 0 {
+        return ConnectorError::new(
+            ConnectorErrorCode::RowTooLarge,
+            "PostgreSQL row exceeds the 32 MiB message limit",
+        );
+    }
+    map_execute_error(err, sql)
 }
 
 fn map_error(

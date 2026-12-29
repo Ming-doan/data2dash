@@ -1,14 +1,18 @@
 //! Read-only preview pagination and SQL-guarded streaming query execution for PostgreSQL.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use data2dash_protocol::sources::{ConnectorErrorCode, ErrorPosition};
 use data2dash_sqlguard::{Dialect, ErrorCode as GuardErrorCode, GuardError};
+use futures_util::TryStreamExt;
 use tokio_postgres::{Statement, Transaction, types::ToSql};
 
 use super::{
     PostgresConfig, require_password,
-    tls::{self, DEFAULT_CONNECT_TIMEOUT, map_driver_error, map_execute_error, map_prepare_error},
+    tls::{
+        self, DEFAULT_CONNECT_TIMEOUT, map_driver_error, map_execute_error_with_guard,
+        map_prepare_error,
+    },
     types::{
         BoundParam, canonical_type_for, decode_row_cells, is_directly_decodable,
         numeric_precision_scale,
@@ -20,7 +24,7 @@ use crate::connectors::{
     SortDirection, write_row,
 };
 
-const PORTAL_BATCH_SIZE: usize = 256;
+const PORTAL_BATCH_SIZE: usize = 64;
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn quote_ident(ident: &str) -> String {
@@ -111,9 +115,16 @@ pub async fn preview_page(
     let connect_budget = DEFAULT_CONNECT_TIMEOUT.min(PREVIEW_TIMEOUT);
     let mut conn = tls::connect(&cfg, password, &ctx.cancel, connect_budget).await?;
     let cancel_handle = conn.cancel_handle.clone();
+    let rejected = Arc::clone(&conn.rejected);
 
     let run = async {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ConnectorError::new(
+                ConnectorErrorCode::QueryTimeout,
+                "PostgreSQL preview exceeded timeout",
+            ));
+        }
         let tx = tls::begin_read_only_tx(&mut conn.client, remaining).await?;
         // Each page is a scan of its own. Scans of a large table start where another one is, so
         // pages would repeat and skip rows.
@@ -298,7 +309,7 @@ pub async fn preview_page(
         let raw_rows = tx
             .query(&page_stmt, &[&fetch_limit, &offset_i64])
             .await
-            .map_err(|err| map_execute_error(&err, &page_sql))?;
+            .map_err(|err| map_execute_error_with_guard(&err, &page_sql, &rejected))?;
 
         let has_more_rows = raw_rows.len() > page_size as usize;
         let mut rows = Vec::with_capacity(raw_rows.len().min(page_size as usize));
@@ -374,6 +385,7 @@ pub async fn run_query(
 
     let mut conn = tls::connect(&cfg, password, &ctx.cancel, connect_budget).await?;
     let cancel_handle = conn.cancel_handle.clone();
+    let rejected = Arc::clone(&conn.rejected);
 
     let run = async {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -404,25 +416,28 @@ pub async fn run_query(
         let portal = db_tx
             .bind(&stmt, &bound_refs)
             .await
-            .map_err(|err| map_execute_error(&err, &checked_sql))?;
+            .map_err(|err| map_execute_error_with_guard(&err, &checked_sql, &rejected))?;
 
         sink.columns(result_columns).await?;
 
+        let mut stopped = false;
         'stream: loop {
-            let batch = db_tx
-                .query_portal(&portal, PORTAL_BATCH_SIZE as i32)
+            let stream = db_tx
+                .query_portal_raw(&portal, PORTAL_BATCH_SIZE as i32)
                 .await
-                .map_err(|err| map_execute_error(&err, &checked_sql))?;
+                .map_err(|err| map_execute_error_with_guard(&err, &checked_sql, &rejected))?;
+            tokio::pin!(stream);
 
-            if batch.is_empty() {
-                break;
-            }
-
-            let fetched = batch.len();
-            for row in batch {
+            let mut fetched = 0usize;
+            while let Some(row) = stream
+                .try_next()
+                .await
+                .map_err(|err| map_execute_error_with_guard(&err, &checked_sql, &rejected))?
+            {
+                fetched += 1;
                 let cells = decode_row_cells(&row)?;
                 if sink.row(cells).await? == Flow::Stop {
-                    cancel_handle.clone().cancel().await;
+                    stopped = true;
                     break 'stream;
                 }
             }
@@ -432,12 +447,18 @@ pub async fn run_query(
             }
         }
 
-        drop(portal);
-        let _ = db_tx.rollback().await;
+        if stopped {
+            cancel_handle.clone().cancel().await;
+            drop(portal);
+            drop(db_tx);
+        } else {
+            drop(portal);
+            let _ = db_tx.rollback().await;
+        }
         Ok(())
     };
 
-    tokio::select! {
+    let result = tokio::select! {
         res = run => res,
         () = ctx.cancel.cancelled() => {
             cancel_handle.cancel().await;
@@ -450,7 +471,13 @@ pub async fn run_query(
                 "PostgreSQL query exceeded timeout",
             ))
         }
+    };
+    if let Err(ref err) = result
+        && err.code == ConnectorErrorCode::RowTooLarge
+    {
+        conn.cancel_handle.clone().cancel().await;
     }
+    result
 }
 
 async fn prepare_checked_query(
