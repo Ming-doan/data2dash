@@ -13,10 +13,7 @@ use data2dash_runner::{
     },
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
-    connectors::{
-        ConnectorRegistry, file, mysql::MysqlConnector, postgres::PostgresConnector,
-        source_secrets::SourceSecrets, sqlite::SqliteConnector,
-    },
+    connectors::{built_in, source_secrets::SourceSecrets},
     credentials::StoredCredentials,
     features::{self, FeatureContext},
     files::{Files, store},
@@ -25,7 +22,9 @@ use data2dash_runner::{
     launcher::{Launcher, UserSwitch},
     layout::DataLayout,
     logging,
+    net::SafeFetcher,
     projects::ProjectRegistry,
+    scripts::{ScriptRunner, UnavailableQueryExecutor, config_from_env},
     secrets::SecretStore,
     wizard::{self, Failure, config_store::AgentKind},
     worker::Worker,
@@ -133,19 +132,18 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .clone()
         .map_or(UserSwitch::CurrentUser, UserSwitch::Helper);
     let agents = Arc::new(open_agents(&layout, user_switch.clone())?);
+    let scripts = Arc::new(ScriptRunner::new(
+        Launcher::new(layout.clone(), user_switch.clone()),
+        config_from_env(),
+        Arc::new(SafeFetcher::system()?),
+        Arc::new(UnavailableQueryExecutor),
+    ));
     let projects = Arc::new(ProjectRegistry::open(&layout, helper)?);
     let worker = Arc::new(Worker::new(Launcher::new(layout.clone(), user_switch)));
     let files = Arc::new(Files::new(layout, Arc::clone(&projects), worker));
     files.recover();
     clean_up_every_hour(Arc::clone(&files));
-    let mut connectors = ConnectorRegistry::new();
-    connectors.register(Arc::new(MysqlConnector::new()));
-    connectors.register(Arc::new(PostgresConnector::new()));
-    connectors.register(Arc::new(SqliteConnector::new(Arc::clone(&files))));
-    for connector in file::connectors(&files) {
-        connectors.register(connector);
-    }
-    let connectors = Arc::new(connectors);
+    let connectors = Arc::new(built_in(&files));
 
     let (status_tx, status_rx) = watch::channel(Status::Connecting);
     let _health_server = health_socket
@@ -159,6 +157,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         connectors,
         files,
         agents,
+        scripts,
     });
     let client = Client::new(server, network, credentials, handlers);
 

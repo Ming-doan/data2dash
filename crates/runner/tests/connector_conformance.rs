@@ -8,8 +8,8 @@ use data2dash_protocol::{
     sources::{
         CanonicalType, CheckSourceConfig, ConnectorCategory, ConnectorDescriptor,
         ConnectorErrorCode, DeleteSourceSecret, DiscoverSource, DiscoverSummary, DiscoveredTable,
-        FieldGroup, FieldKind, FieldSpec, ListConnectors, PutSourceSecret, SealedSecret,
-        SourceWarning, TestSource, TestSourceAnswer, secret_aad,
+        FieldGroup, FieldKind, FieldSpec, FileInputSpec, ListConnectors, PutSourceSecret,
+        SealedSecret, SourceWarning, TestSource, TestSourceAnswer, secret_aad,
     },
     transport::Transport,
 };
@@ -81,6 +81,10 @@ fn memory_pair() -> (
         connectors: Arc::new(registry),
         files,
         agents: agents(&layout),
+        scripts: data2dash_runner::scripts::unavailable_for_context(
+            &layout,
+            data2dash_runner::launcher::UserSwitch::CurrentUser,
+        ),
     }));
 
     let (a_tx, mut b_rx) = mpsc::channel(16);
@@ -265,6 +269,11 @@ fn file_form(descriptor: &mut ConnectorDescriptor) {
     };
     descriptor.category = ConnectorCategory::File;
     descriptor.fields = vec![path];
+    descriptor.file_input = Some(FileInputSpec {
+        extensions: vec!["csv".to_owned()],
+        tables: false,
+        import_field: None,
+    });
 }
 
 #[tokio::test]

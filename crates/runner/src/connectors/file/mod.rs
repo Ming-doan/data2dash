@@ -8,7 +8,8 @@ use data2dash_protocol::{
     sources::{
         CanonicalType, CatalogHierarchy, ConnectorCategory, ConnectorDescriptor,
         ConnectorErrorCode, DiscoverSummary, DiscoveredColumn, DiscoveredTable, FieldGroup,
-        FieldKind, FieldSpec, SourceWarning, SqlDialect, TableKind, TestSourceAnswer,
+        FieldKind, FieldSpec, FileInputSpec, SourceWarning, SqlDialect, TableKind,
+        TestSourceAnswer,
     },
     worker::{ColumnInfo, ImportedTable, Job, Param, QueryErrorKind, Reply, Rows, TableFile},
 };
@@ -47,6 +48,15 @@ impl FileKind {
             Self::Excel => "excel",
             Self::Parquet => "parquet",
         }
+    }
+
+    fn extensions(self) -> Vec<String> {
+        let extensions: &[&str] = match self {
+            Self::Csv => &["csv", "tsv"],
+            Self::Excel => &["xlsx"],
+            Self::Parquet => &["parquet"],
+        };
+        extensions.iter().map(|&ending| ending.to_owned()).collect()
     }
 
     const fn takes(self, format: FileFormat) -> bool {
@@ -277,6 +287,13 @@ impl Connector for FileConnector {
                 options: Vec::new(),
             }],
             presets: Vec::new(),
+            connection_url: None,
+            file_input: Some(FileInputSpec {
+                extensions: self.kind.extensions(),
+                tables: true,
+                import_field: None,
+            }),
+            read_only_sql: None,
         }
     }
 

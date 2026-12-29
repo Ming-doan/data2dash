@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod files;
+pub mod scripts;
 pub mod sources;
 
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use crate::{
     files::Files,
     identity::Identity,
     projects::ProjectRegistry,
+    scripts::ScriptRunner,
 };
 
 #[derive(Clone)]
@@ -24,6 +26,7 @@ pub struct FeatureContext {
     pub connectors: Arc<ConnectorRegistry>,
     pub files: Arc<Files>,
     pub agents: Arc<Agents>,
+    pub scripts: Arc<ScriptRunner>,
 }
 
 /// The handlers of all features. One line per feature: `.merge(<name>::handlers(..))`.
@@ -32,4 +35,5 @@ pub fn handlers(context: FeatureContext) -> Handlers {
         .merge(sources::handlers(&context))
         .merge(files::handlers(&context))
         .merge(agents::handlers(&context))
+        .merge(scripts::handlers(&context))
 }

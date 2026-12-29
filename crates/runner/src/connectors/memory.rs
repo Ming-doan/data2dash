@@ -389,6 +389,9 @@ impl Connector for MemoryConnector {
                 field("batch_delay_ms", FieldKind::Number, FieldGroup::Advanced),
             ],
             presets: Vec::new(),
+            connection_url: None,
+            file_input: None,
+            read_only_sql: None,
         }
     }
 

@@ -7,14 +7,30 @@ A connector is the code in the runner for one kind of source, such as a database
 1. Write a type that implements `Connector`, in a folder of its own in `crates/runner/src/connectors/`.
 2. Declare **every** setting in `descriptor()`. The runner refuses settings that are not declared, because a password in an unknown field would reach the database of the server.
 3. Mark passwords with `secret` and the fields that decide where they go with `destination`. See [Where a password may go](#where-a-password-may-go).
-4. Register it in `crates/runner/src/main.rs`.
-5. Add a test that calls `run_conformance_suite` with a `ConformanceFixture`. Every connector must pass it.
+4. Register it in `built_in` in `crates/runner/src/connectors/mod.rs`.
+5. Give its texts to the web app. See [The form in the web app](#the-form-in-the-web-app).
+6. Add a test that calls `run_conformance_suite` with a `ConformanceFixture`. Every connector must pass it.
 
 An error message never contains a password, a token or a value from a row.
 
 A setting can name something that the runner holds, such as an uploaded file. `check_project` checks it before the server stores the settings, so that a source never points at something that is not there.
 
 Pages of a sorted preview never repeat or skip a row. Rows with equal sort values need a second order: a key without NULL, or else a digest of the whole row.
+
+## The form in the web app
+
+The web app builds the screen to add a source from `descriptor()` alone. A new connector needs no code there, only texts.
+
+| Part of the descriptor | On the screen                                                                                                                                                |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `fields`, `presets`    | The form. A secret is sealed in the browser.                                                                                                                 |
+| `connection_url`       | A box to paste a URL with these schemes. It fills `host`, `port`, `database`, `username`, `tls_mode` and the secret. The field that it names is not shown.   |
+| `file_input`           | The choice of a file with these extensions. With `tables`, the user checks the detected tables. With `import_field`, a file of `/data/import` can be chosen. |
+| `read_only_sql`        | Statements that make a user who can only read, with a button to copy them.                                                                                   |
+
+Every key of a label, help text, option, preset and name must have a text in English and Vietnamese. `cargo test -p data2dash-runner --test connector_texts` prints the list for `apps/web/src/features/sources/i18n/connector-keys.json`, and `pnpm --filter @data2dash/web check:i18n` requires the texts. It also requires a text for every `warnings.*` and `connectors.*` key that the code of the runner or the worker writes out, and `<key>_action` for every warning.
+
+The icon comes from `category`. A logo needs a check of the brand rules of its owner first.
 
 ## Where a password may go
 
@@ -78,6 +94,8 @@ When the answer to a new password is missing, it is not known whether the runner
 | One name                    | 1,024 bytes |
 
 Over a limit the discovery ends with `catalog_too_large`, and other broken rules give `invalid_catalog`. The old catalog stays.
+
+The user can leave schemas and tables out: `PUT /api/v1/projects/{project_id}/sources/{source_id}/selection`. The server keeps their names, and a later discovery lists only the chosen ones. A whole schema also takes in the tables that are added to it later. This hides tables in Data2dash and changes no right in the database.
 
 ## The suite
 

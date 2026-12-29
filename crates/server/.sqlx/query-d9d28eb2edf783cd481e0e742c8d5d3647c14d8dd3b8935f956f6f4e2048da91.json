@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT table_selection FROM sources WHERE id = $1 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "table_selection",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "sources",
+            "name": "table_selection"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "d9d28eb2edf783cd481e0e742c8d5d3647c14d8dd3b8935f956f6f4e2048da91"
+}

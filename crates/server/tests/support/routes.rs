@@ -151,6 +151,16 @@ pub const ROUTES: &[(&str, &str, RouteAccess)] = &[
     ),
     (
         "GET",
+        "/api/v1/projects/{project_id}/sources/{source_id}/selection",
+        Project(ManageSources),
+    ),
+    (
+        "PUT",
+        "/api/v1/projects/{project_id}/sources/{source_id}/selection",
+        Project(ManageSources),
+    ),
+    (
+        "GET",
         "/api/v1/projects/{project_id}/sources/{source_id}/schemas",
         Project(BrowseSources),
     ),

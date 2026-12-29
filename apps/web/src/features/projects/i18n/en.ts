@@ -61,12 +61,5 @@ export const projectsEn = {
       sourcesTitle: 'Sources and dashboards',
       sourcesBody: 'Connectors, queries, and dashboards will appear here.',
     },
-    sources: {
-      title: 'Sources',
-      subtitle: 'Manage data connections for {{ name }}.',
-      emptyTitle: 'No sources yet',
-      emptyDescription: 'Database and file connectors will be added in Milestone 2.',
-      projectSettings: 'Project settings',
-    },
   },
 } as const

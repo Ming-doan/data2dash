@@ -13,6 +13,7 @@ pub const EXEC_SPEC_ENV: &str = "D2D_EXEC_SPEC";
 pub enum Role {
     Agent,
     Sandbox { project_id: Uuid, project_gid: u32 },
+    ScriptSandbox { slot: u8 },
 }
 
 /// Process resource limits enforced on child execution.
@@ -74,6 +75,21 @@ impl ResourceLimits {
             ..Self::agent_default()
         }
     }
+
+    /// For untrusted Deno scripts running under `sandbox:sandbox` with no project file access.
+    #[must_use]
+    pub const fn script_sandbox() -> Self {
+        Self {
+            wall_time: Duration::from_secs(60),
+            cpu_seconds: 65,
+            // V8 reserves tens of gigabytes of virtual address space; memory is bounded by
+            // `--max-old-space-size=256` plus the runner's process-group RSS watchdog.
+            memory_bytes: None,
+            max_processes: 128,
+            max_open_files: 128,
+            max_file_bytes: Some(1_048_576),
+        }
+    }
 }
 
 /// High-level specification for launching a child process under a constrained role.
@@ -101,6 +117,14 @@ impl fmt::Debug for LaunchSpec {
     }
 }
 
+/// Kernel filesystem lock applied by `data2dash-exec` when supported by the host kernel.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsLock {
+    pub read_only: Vec<PathBuf>,
+    #[serde(default)]
+    pub require_landlock: bool,
+}
+
 /// JSON payload passed to `data2dash-exec` via `D2D_EXEC_SPEC`.
 #[derive(Serialize, Deserialize)]
 pub struct ExecRequest {
@@ -116,6 +140,8 @@ pub struct ExecRequest {
     pub max_processes: u64,
     pub max_open_files: u64,
     pub max_file_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_lock: Option<FsLock>,
 }
 
 impl fmt::Debug for ExecRequest {

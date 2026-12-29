@@ -157,6 +157,10 @@ async fn start_runner_with(
         connectors: Arc::new(registry),
         files,
         agents: agents(&layout),
+        scripts: data2dash_runner::scripts::unavailable_for_context(
+            &layout,
+            data2dash_runner::launcher::UserSwitch::CurrentUser,
+        ),
     });
     let network = Network {
         proxy: ProxySettings::default(),
@@ -723,6 +727,102 @@ async fn refresh_preserves_user_descriptions_and_ids_while_removing_dropped_item
         orders_still["user_description"],
         "My custom orders description"
     );
+}
+
+#[sqlx::test]
+async fn a_refresh_lists_only_the_chosen_tables(db: PgPool) {
+    let server = start(db.clone()).await;
+    let owner = Owner::new(&server).await;
+    let (runner_id, code) = owner.create().await;
+    let folder = TestFolder::new();
+    let runner = start_connector_runner(&server, &folder, Some(&code)).await;
+    runner_support::known(&server.state, runner_id).await;
+
+    let user = UserClient {
+        token: owner.token.clone(),
+        app: app::router(server.state.clone()),
+        origin: server.state.config.public_origin.clone(),
+    };
+    let project_id = user.create_project("Selection").await;
+    attach_runner(&db, project_id, runner_id).await;
+
+    // One source takes a single table, the other a whole schema.
+    for (name, whole_schema, after_refresh) in [
+        ("One table", false, vec!["orders"]),
+        (
+            "Whole schema",
+            true,
+            vec!["customers", "new_table", "orders"],
+        ),
+    ] {
+        runner.memory.set_schema_version(1);
+        let (status, created) = user
+            .req(
+                Method::POST,
+                &format!("/api/v1/projects/{project_id}/sources"),
+                Some(json!({ "name": name, "kind": "memory", "config": {} })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let source_id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+        wait_discovery(&user, project_id, source_id, "succeeded").await;
+        let source = format!("/api/v1/projects/{project_id}/sources/{source_id}");
+        let selection = format!("{source}/selection");
+
+        let (status, choices) = user.req(Method::GET, &selection, None).await;
+        assert_eq!(status, StatusCode::OK, "{choices}");
+        let id_of = |list: &Value, name: &str| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["name"] == name || item["schema_name"] == name)
+                .unwrap()["id"]
+                .clone()
+        };
+        let chosen = if whole_schema {
+            json!({ "schema_ids": [id_of(&choices["schemas"], "public")] })
+        } else {
+            json!({ "table_ids": [id_of(&choices["tables"], "orders")] })
+        };
+
+        for wrong in [json!({}), json!({ "table_ids": [Uuid::now_v7()] })] {
+            let (status, body) = user.req(Method::PUT, &selection, Some(wrong)).await;
+            assert_eq!(
+                (status, body["code"].as_str()),
+                (StatusCode::BAD_REQUEST, Some("selection_invalid"))
+            );
+        }
+        let (status, body) = user.req(Method::PUT, &selection, Some(chosen)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+        runner.memory.set_schema_version(2);
+        let (status, _) = user
+            .req(Method::POST, &format!("{source}/refresh"), None)
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        wait_discovery(&user, project_id, source_id, "succeeded").await;
+
+        let (_, choices) = user.req(Method::GET, &selection, None).await;
+        let listed: Vec<&str> = choices["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|table| table["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, after_refresh, "{name}");
+
+        sqlx::query("UPDATE sources SET discovery_status = 'running' WHERE id = $1")
+            .bind(source_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let chosen = json!({ "table_ids": [choices["tables"][0]["id"]] });
+        let (status, body) = user.req(Method::PUT, &selection, Some(chosen)).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::CONFLICT, Some("source_not_ready"))
+        );
+    }
 }
 
 #[sqlx::test]

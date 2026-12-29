@@ -14,8 +14,8 @@ use data2dash_protocol::{
     files::{FileFormat, FileStatus},
     sources::{
         CatalogHierarchy, ConnectorCategory, ConnectorDescriptor, ConnectorErrorCode,
-        DiscoverSummary, FieldGroup, FieldKind, FieldSpec, FieldValidation, SourceWarning,
-        SqlDialect, TestSourceAnswer, WarningCode, WarningSeverity,
+        DiscoverSummary, FieldGroup, FieldKind, FieldSpec, FieldValidation, FileInputSpec,
+        SourceWarning, SqlDialect, TestSourceAnswer, WarningCode, WarningSeverity,
     },
     worker::{ColumnInfo, Job, Param, Reply, SqliteCell, SqliteError, SqliteErrorKind},
 };
@@ -348,6 +348,13 @@ impl Connector for SqliteConnector {
                 },
             ],
             presets: Vec::new(),
+            connection_url: None,
+            file_input: Some(FileInputSpec {
+                extensions: vec!["sqlite".to_owned(), "sqlite3".to_owned(), "db".to_owned()],
+                tables: false,
+                import_field: Some("path".to_owned()),
+            }),
+            read_only_sql: None,
         }
     }
 

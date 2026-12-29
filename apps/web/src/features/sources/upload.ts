@@ -7,6 +7,8 @@ export type FileState = components['schemas']['FileState']
 export interface UploadOptions {
   signal?: AbortSignal | undefined
   onProgress?: (storedBytes: number, totalBytes: number) => void
+  /** The runner has a file now, which can be removed when the upload is cancelled. */
+  onCreated?: (fileId: string) => void
   /** Waits before a piece is sent again. */
   delay?: (milliseconds: number) => Promise<void>
 }
@@ -58,13 +60,14 @@ export async function uploadFile(
   file: File,
   options: UploadOptions = {},
 ): Promise<FileState> {
-  const { signal, onProgress, delay = wait } = options
+  const { signal, onProgress, onCreated, delay = wait } = options
   const { data, error, response } = await apiClient.POST('/api/v1/projects/{project_id}/files', {
     params: { path: { project_id: projectId } },
     body: { name: file.name, size: file.size },
     signal: signal ?? null,
   })
   if (!data) throwApiError(response.status, error)
+  onCreated?.(data.file_id)
 
   const stored = new Map(data.pieces.map((piece) => [piece.index, piece.sha256]))
   const count = Math.ceil(file.size / data.piece_bytes)

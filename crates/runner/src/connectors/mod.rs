@@ -12,7 +12,7 @@ pub mod result;
 pub mod source_secrets;
 pub mod sqlite;
 
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use data2dash_protocol::{
@@ -35,7 +35,7 @@ pub use self::result::{
     CollectSink, CutReason, Flow, OverLimit, QueryColumn, ResultLimits, ResultSink, RowBudget,
     cell_from_duckdb_str, map_guard_error, parse_stream_row_line, write_row,
 };
-use crate::projects::ProjectDir;
+use crate::{files::Files, projects::ProjectDir};
 
 pub const MAX_PREVIEW_PAGE_SIZE: u32 = 100;
 pub const MAX_PREVIEW_OFFSET: u64 = 10_000;
@@ -43,6 +43,19 @@ pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_QUERY_TIMEOUT: Duration = Duration::from_secs(300);
 pub const DEFAULT_QUERY_MAX_ROWS: u64 = 10_000;
 pub const DEFAULT_QUERY_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+/// The connectors that the runner offers.
+#[must_use]
+pub fn built_in(files: &Arc<Files>) -> ConnectorRegistry {
+    let mut connectors = ConnectorRegistry::new();
+    connectors.register(Arc::new(mysql::MysqlConnector::new()));
+    connectors.register(Arc::new(postgres::PostgresConnector::new()));
+    connectors.register(Arc::new(sqlite::SqliteConnector::new(Arc::clone(files))));
+    for connector in file::connectors(files) {
+        connectors.register(connector);
+    }
+    connectors
+}
 
 /// Decrypted source secrets held in zeroized memory and always redacted from debug/display output.
 #[derive(Clone, Default, Deserialize)]

@@ -17,6 +17,7 @@ All use HTTPS on port 443. Your data sources come on top, with their own address
 | `api.openai.com`                                                                              | OpenAI models with an API key                 | Always, with Codex and a key       |
 | `chatgpt.com`, `auth.openai.com`                                                              | OpenAI models and sign-in with a ChatGPT plan | Always, with Codex and a plan      |
 | The address of your provider                                                                  | Models of Azure OpenAI or another provider    | Always, with that provider         |
+| Approved website hosts of your scripts                                                        | Script `ctx.fetch`                            | When a script runs, direct HTTPS   |
 
 The browser in which you sign in needs more addresses than the runner. The vendors can change their addresses. [Anthropic keeps a list](https://code.claude.com/docs/en/network-config#network-access-requirements). For Codex the addresses come from its [source code](https://github.com/openai/codex), as checked in December 2026.
 
@@ -33,6 +34,8 @@ Set these variables when you [install the runner](runner-install.md), which stor
 Special characters in the user name or the password are written in percent form, for example `%40` for `@`.
 
 The proxy must allow connections that stay open. The runner sends a sign of life every 25 seconds.
+
+Script `ctx.fetch` calls ignore `HTTPS_PROXY` and connect directly over HTTPS on port 443, because the runner must inspect the resolved IP address of every hop and block private or internal addresses.
 
 ## Databases on the same machine
 

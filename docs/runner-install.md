@@ -9,6 +9,7 @@ A runner works on the machine that you choose. It runs in one Docker container a
 - A pairing code. In the app, open Settings, then Runner, and add a runner. It shows the code and the command for your server. The code works once, for 10 minutes.
 - An account or an API key of Anthropic, OpenAI or another provider.
 - The [outgoing addresses](network.md) must be reachable.
+- On Linux, kernel 5.13 or newer with Landlock enabled is recommended for script isolation. Without Landlock, scripts still run under separate user IDs with zero capabilities and Deno's permission flags so secrets, project files and sibling scripts stay isolated, while Landlock is needed to block Deno's internal file opens (such as source map URLs). Set `D2D_REQUIRE_LANDLOCK=1` to refuse running scripts when Landlock is missing.
 
 ## Install
 
