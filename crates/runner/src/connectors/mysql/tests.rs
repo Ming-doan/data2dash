@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::{
     MysqlConnector, READ_ONLY_USER_SQL,
     config::{MysqlConfig, TlsMode, is_local_host, parse_mysql_url},
-    session::map_driver_error,
+    session::{map_driver_error, without_dialect_modes},
     types::{
         cell_from_mysql, map_discovered_canonical_type, param_to_mysql,
         result_column_canonical_type,
@@ -519,6 +519,63 @@ fn driver_errors_map_to_connector_error_codes_without_secrets() {
         let mapped = map_driver_error(err, cancelled);
         assert_eq!(mapped.code, expected);
     }
+}
+
+#[test]
+fn server_error_text_never_reaches_the_message() {
+    let cases = [
+        (1062, "23000", ConnectorErrorCode::Internal),
+        (1105, "HY000", ConnectorErrorCode::Internal),
+        (1292, "22007", ConnectorErrorCode::Internal),
+        (1690, "22003", ConnectorErrorCode::Internal),
+        (1064, "42000", ConnectorErrorCode::SyntaxError),
+        (1054, "42S22", ConnectorErrorCode::SyntaxError),
+        (1139, "42000", ConnectorErrorCode::SyntaxError),
+        (1142, "42000", ConnectorErrorCode::PermissionDenied),
+        (1045, "28000", ConnectorErrorCode::AuthenticationFailed),
+        (9999, "28000", ConnectorErrorCode::AuthenticationFailed),
+    ];
+    for (code, state, expected) in cases {
+        let mapped = map_driver_error(
+            MysqlError::Server(ServerError {
+                code,
+                message: "Duplicate entry 'rowvalueneedle' for key 'group_key'".to_owned(),
+                state: state.to_owned(),
+            }),
+            false,
+        );
+        assert_eq!(mapped.code, expected, "error {code}");
+        assert!(!mapped.message.contains("rowvalueneedle"), "error {code}");
+        if expected != ConnectorErrorCode::AuthenticationFailed {
+            assert!(mapped.message.contains(&code.to_string()), "error {code}");
+        }
+    }
+}
+
+#[test]
+fn sql_modes_that_change_the_syntax_are_removed() {
+    assert_eq!(
+        without_dialect_modes("ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES"),
+        None
+    );
+    assert_eq!(without_dialect_modes(""), None);
+    assert_eq!(
+        without_dialect_modes(
+            "PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ORACLE,STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES"
+        )
+        .as_deref(),
+        Some("STRICT_TRANS_TABLES")
+    );
+    assert_eq!(without_dialect_modes("ansi_quotes").as_deref(), Some(""));
+}
+
+#[test]
+fn float_keeps_its_shortest_decimal_text() {
+    let col = Column::new(ColumnType::MYSQL_TYPE_FLOAT);
+    assert_eq!(
+        cell_from_mysql(&col, Value::Float(0.1)).unwrap(),
+        CellValue::Float64(0.1)
+    );
 }
 
 fn mysql_packet(seq: u8, payload: &[u8]) -> Vec<u8> {

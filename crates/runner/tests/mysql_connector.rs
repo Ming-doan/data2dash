@@ -22,9 +22,14 @@ use data2dash_protocol::{
 use data2dash_runner::{
     connectors::{
         CellValue, Connector, ConnectorContext, ConnectorError, ConnectorRegistry, DiscoverSink,
-        PreviewRequest, QueryLimits, QueryParam, QueryRequest, SecretMap, TableRef,
+        PreviewRequest, QueryChunk, QueryLimits, QueryParam, QueryRequest, SecretMap,
+        SortDirection, SortSpec, TableRef,
         conformance::{BadCredentials, ConformanceFixture, run_conformance_suite},
-        mysql::{MysqlConnector, session::open_readonly_session},
+        mysql::{
+            MysqlConnector,
+            config::MysqlConfig,
+            session::{map_driver_error, open_readonly_session},
+        },
         source_secrets::SourceSecrets,
     },
     features::{self, FeatureContext},
@@ -49,7 +54,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("d2d-20-{tag}-{}", Uuid::now_v7().simple()));
+        let dir = std::env::temp_dir().join(format!("d2d-mysql-{tag}-{}", Uuid::now_v7().simple()));
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         Self(dir)
@@ -117,12 +122,6 @@ fn generate_tls_bundle(tag: &str) -> TlsBundle {
 }
 
 fn pick_test_port() -> u16 {
-    for port in 19750u16..=19799 {
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
-            drop(listener);
-            return port;
-        }
-    }
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.local_addr().unwrap().port()
 }
@@ -132,6 +131,7 @@ struct MysqlContainer {
     port: u16,
     tls: TlsBundle,
     root_password: String,
+    is_mariadb: bool,
 }
 
 impl Drop for MysqlContainer {
@@ -145,7 +145,7 @@ impl Drop for MysqlContainer {
 impl MysqlContainer {
     async fn start(image: &str) -> Self {
         let tag = image.replace([':', '/', '.'], "-");
-        let name = format!("d2d-20-{tag}-{}", Uuid::now_v7().simple());
+        let name = format!("d2d-mysql-{tag}-{}", Uuid::now_v7().simple());
         let port = pick_test_port();
         let tls = generate_tls_bundle(&tag);
         let root_password = "testrootpw".to_owned();
@@ -192,6 +192,7 @@ impl MysqlContainer {
             port,
             tls,
             root_password,
+            is_mariadb,
         };
         container.wait_ready().await;
         container
@@ -360,6 +361,27 @@ impl MysqlContainer {
         .await
         .unwrap();
 
+        // More rows than one page, all with the same sort value
+        let ties: Vec<String> = (1..=2048).map(|i| format!("({i}, 'same')")).collect();
+        for sql in [
+            "CREATE TABLE analytics.ties (id INT PRIMARY KEY, grp VARCHAR(8) NOT NULL)".to_owned(),
+            format!("INSERT INTO analytics.ties VALUES {}", ties.join(",")),
+        ] {
+            conn.query_drop(sql).await.unwrap();
+        }
+
+        if !self.is_mariadb {
+            conn.query_drop(
+                "CREATE TABLE analytics.functional_index (
+                    id INT PRIMARY KEY,
+                    name VARCHAR(20),
+                    INDEX idx_lower_name ((LOWER(name)))
+                )",
+            )
+            .await
+            .unwrap();
+        }
+
         // Read-only user, wildcard writer, role writer, and superuser
         for sql in [
             "CREATE USER 'd2d_ro'@'%' IDENTIFIED BY 'testpass1'",
@@ -374,6 +396,8 @@ impl MysqlContainer {
             "GRANT 'writer_role' TO 'd2d_role'@'%'",
             "CREATE USER 'd2d_super'@'%' IDENTIFIED BY 'testpass4'",
             "GRANT ALL PRIVILEGES ON *.* TO 'd2d_super'@'%' WITH GRANT OPTION",
+            "CREATE USER 'd2d_global_ro'@'%' IDENTIFIED BY 'testpass5'",
+            "GRANT SELECT ON *.* TO 'd2d_global_ro'@'%'",
         ] {
             conn.query_drop(sql)
                 .await
@@ -741,8 +765,7 @@ async fn verify_image(image: &str) {
     assert!(super_codes.contains(&WarningCode::WriteRights));
 
     // 6. Verify read-only session & transaction even with sqlguard off (using d2d_super!)
-    let super_parsed =
-        data2dash_runner::connectors::mysql::config::MysqlConfig::parse(&super_cfg).unwrap();
+    let super_parsed = MysqlConfig::parse(&super_cfg).unwrap();
     let (mut ro_session, _) = open_readonly_session(
         super_parsed.build_opts("testpass4").unwrap(),
         Duration::from_secs(10),
@@ -836,8 +859,223 @@ async fn verify_image(image: &str) {
     );
     let _ = admin.disconnect().await;
 
+    verify_functional_index(&c, &sink.0);
+    verify_sorted_preview_has_no_repeats(&connector, &ctx_ro).await;
+    verify_errors_hide_row_values(&connector, &ctx_ro, c.is_mariadb).await;
+    verify_timeout_setting_limits_queries(&connector, &ctx_ro, &fixture.slow_query_sql).await;
+    verify_global_select_has_no_warning(&connector, &c).await;
+    if c.is_mariadb && !image.contains("10.6") {
+        verify_public_grant_warns(&connector, &c).await;
+    }
+    verify_server_sql_mode_does_not_change_the_syntax(&connector, &c, &ctx_ro).await;
+
     // 9. Run the full runner feature over the protocol Peer (HPKE sealed secret -> TestSource -> DiscoverSource)
     verify_runner_protocol_end_to_end(&ro_config, "testpass1").await;
+}
+
+fn verify_functional_index(c: &MysqlContainer, tables: &[DiscoveredTable]) {
+    if c.is_mariadb {
+        return;
+    }
+    let table = tables
+        .iter()
+        .find(|t| t.name == "functional_index")
+        .unwrap();
+    assert_eq!(table.columns.len(), 2);
+    assert!(!table.columns[1].is_indexed, "only the expression has one");
+}
+
+async fn verify_sorted_preview_has_no_repeats(
+    connector: &MysqlConnector,
+    ctx: &ConnectorContext<'_>,
+) {
+    let mut request = PreviewRequest {
+        table: TableRef {
+            database_name: "analytics".to_owned(),
+            schema_name: String::new(),
+            name: "ties".to_owned(),
+        },
+        page_size: 100,
+        cursor: None,
+        sort: vec![SortSpec {
+            column: "grp".to_owned(),
+            direction: SortDirection::Desc,
+        }],
+    };
+    let mut ids = Vec::new();
+    loop {
+        let page = connector.preview_page(ctx, &request).await.unwrap();
+        ids.extend(page.rows.iter().map(|row| match row[0] {
+            CellValue::Int64(id) => id,
+            ref other => panic!("unexpected id: {other:?}"),
+        }));
+        request.cursor = page.next_cursor;
+        if request.cursor.is_none() {
+            break;
+        }
+    }
+    assert!(
+        ids.into_iter().eq(1..=2048),
+        "pages repeat or skip rows with equal sort values"
+    );
+}
+
+async fn run_query(
+    connector: &MysqlConnector,
+    ctx: &ConnectorContext<'_>,
+    sql: &str,
+) -> Result<Vec<Vec<CellValue>>, ConnectorError> {
+    let (tx, mut rx) = mpsc::channel::<QueryChunk>(8);
+    let request = QueryRequest {
+        sql: sql.to_owned(),
+        params: Vec::new(),
+        limits: QueryLimits::default(),
+    };
+    let collect = async {
+        let mut rows = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            rows.extend(chunk.rows);
+        }
+        rows
+    };
+    let (result, rows) = tokio::join!(connector.query(ctx, &request, tx), collect);
+    result.map(|_| rows)
+}
+
+async fn verify_errors_hide_row_values(
+    connector: &MysqlConnector,
+    ctx: &ConnectorContext<'_>,
+    is_mariadb: bool,
+) {
+    // The guard refuses this function, so the query goes straight to the server.
+    let opts = MysqlConfig::parse(ctx.config)
+        .unwrap()
+        .build_opts(ctx.secrets.get("password").unwrap())
+        .unwrap();
+    let (mut session, _) = open_readonly_session(opts, Duration::from_secs(10), &ctx.cancel)
+        .await
+        .unwrap();
+    let raw = session
+        .query_drop(
+            "SELECT EXTRACTVALUE(1, CONCAT('~',
+                (SELECT payload FROM analytics.large_items WHERE id = 1)))",
+        )
+        .await
+        .unwrap_err();
+    assert!(raw.to_string().contains("item-"), "{raw}");
+    let mut errors = vec![(map_driver_error(raw, false), "1105")];
+    session.disconnect().await.unwrap();
+
+    if is_mariadb {
+        let duplicate = "SELECT COUNT(*), CONCAT(a.payload, FLOOR(RAND(0) * 2)) x
+            FROM analytics.large_items a JOIN analytics.large_items b ON 1 = 1 GROUP BY x";
+        let err = run_query(connector, ctx, duplicate).await.unwrap_err();
+        errors.push((err, "1062"));
+    }
+    for (err, number) in errors {
+        assert_eq!(err.code, ConnectorErrorCode::Internal, "{err:?}");
+        assert!(err.message.contains(number), "{err:?}");
+        assert!(!err.message.contains("item-"), "{err:?}");
+    }
+}
+
+async fn verify_timeout_setting_limits_queries(
+    connector: &MysqlConnector,
+    ctx: &ConnectorContext<'_>,
+    slow_sql: &str,
+) {
+    let mut config = ctx.config.clone();
+    config["query_timeout_secs"] = json!(1);
+    let ctx = ConnectorContext {
+        project_id: ctx.project_id,
+        source_id: ctx.source_id,
+        config: &config,
+        secrets: ctx.secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let started = Instant::now();
+    let err = run_query(connector, &ctx, slow_sql).await.unwrap_err();
+    assert_eq!(err.code, ConnectorErrorCode::QueryTimeout);
+    assert!(started.elapsed() < Duration::from_secs(15));
+}
+
+async fn warning_codes(
+    connector: &MysqlConnector,
+    config: &Value,
+    password: &str,
+) -> Vec<WarningCode> {
+    let secrets = SecretMap::from_pairs([("password", password)]);
+    let answer = connector
+        .test_connection(&ConnectorContext {
+            project_id: Uuid::now_v7(),
+            source_id: None,
+            config,
+            secrets: &secrets,
+            project_dir: None,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+    answer.warnings.into_iter().map(|w| w.code).collect()
+}
+
+async fn verify_global_select_has_no_warning(connector: &MysqlConnector, c: &MysqlContainer) {
+    for database in [Some("analytics"), None] {
+        let config = tls_config(c, "d2d_global_ro", database);
+        assert_eq!(warning_codes(connector, &config, "testpass5").await, []);
+    }
+}
+
+async fn verify_public_grant_warns(connector: &MysqlConnector, c: &MysqlContainer) {
+    let config = tls_config(c, "d2d_ro", Some("analytics"));
+    let mut root = c.root_conn().await;
+    root.query_drop("GRANT INSERT ON analytics.* TO PUBLIC")
+        .await
+        .unwrap();
+    assert_eq!(
+        warning_codes(connector, &config, "testpass1").await,
+        [WarningCode::WriteRights]
+    );
+    root.query_drop("REVOKE INSERT ON analytics.* FROM PUBLIC")
+        .await
+        .unwrap();
+    assert_eq!(warning_codes(connector, &config, "testpass1").await, []);
+    root.disconnect().await.unwrap();
+}
+
+async fn verify_server_sql_mode_does_not_change_the_syntax(
+    connector: &MysqlConnector,
+    c: &MysqlContainer,
+    ctx: &ConnectorContext<'_>,
+) {
+    let mut root = c.root_conn().await;
+    let original: String = root
+        .query_first("SELECT @@GLOBAL.sql_mode")
+        .await
+        .unwrap()
+        .unwrap();
+    root.query_drop("SET GLOBAL sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES'")
+        .await
+        .unwrap();
+    let rows = run_query(
+        connector,
+        ctx,
+        r#"SELECT "name", 'a\nb' FROM analytics.customers WHERE id = 1"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        [[
+            CellValue::Text("name".to_owned()),
+            CellValue::Text("a\nb".to_owned())
+        ]]
+    );
+    root.exec_drop("SET GLOBAL sql_mode = ?", (original,))
+        .await
+        .unwrap();
+    root.disconnect().await.unwrap();
 }
 
 async fn verify_runner_protocol_end_to_end(config: &Value, password: &str) {
