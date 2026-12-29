@@ -12,6 +12,8 @@ A connector is the code in the runner for one kind of source, such as a database
 
 An error message never contains a password, a token or a value from a row.
 
+A setting can name something that the runner holds, such as an uploaded file. `check_project` checks it before the server stores the settings, so that a source never points at something that is not there.
+
 Pages of a sorted preview never repeat or skip a row. Rows with equal sort values need a second order: a key without NULL, or else a digest of the whole row.
 
 ## Where a password may go

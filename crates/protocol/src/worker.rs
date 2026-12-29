@@ -1,0 +1,124 @@
+//! What the runner and its worker process say to each other: one job as JSON on the standard input
+//! of the worker, and one reply as JSON on its standard output. The paths are chosen by the runner
+//! and never come from a user.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    files::{FileError, FileFormat, Preview, ReadOptions, TableChoice},
+    sources::CanonicalType,
+};
+
+/// A converted table of a file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableFile {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// A bound value of a query.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Param {
+    Null,
+    Boolean(bool),
+    Int64(i64),
+    Float64(f64),
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+/// An uploaded file and how to read it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Source {
+    pub input: PathBuf,
+    pub format: FileFormat,
+    /// The name of a table of a file that has no sheets.
+    pub name: String,
+    pub options: ReadOptions,
+    /// The tables of the file that this one replaces. Their names and chosen types are kept.
+    pub previous: Vec<ImportedTable>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "job", rename_all = "snake_case")]
+pub enum Job {
+    /// Reads a file and tells which tables it would give.
+    Preview(Source),
+    /// Writes one Parquet file for each table into `out`.
+    Import { source: Source, out: PathBuf },
+    /// One page of a converted table.
+    Page {
+        table: TableFile,
+        offset: u64,
+        limit: u32,
+        /// Columns, and whether each is descending.
+        sort: Vec<(String, bool)>,
+    },
+    /// SQL over converted tables. Each table is a view with its name.
+    Query {
+        tables: Vec<TableFile>,
+        sql: String,
+        params: Vec<Param>,
+        max_rows: usize,
+        max_bytes: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JobRequest {
+    /// The only folder that the worker may write to.
+    pub work: PathBuf,
+    /// Memory that DuckDB may use.
+    pub memory_bytes: u64,
+    #[serde(flatten)]
+    pub job: Job,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnInfo {
+    pub name: String,
+    pub data_type: String,
+    pub canonical_type: CanonicalType,
+}
+
+/// A table that an import wrote.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedTable {
+    pub name: String,
+    /// The name of the Parquet file in the output folder.
+    pub file: String,
+    pub row_count: u64,
+    pub columns: Vec<ColumnInfo>,
+    /// How it was read, so that a replacement can be read in the same way.
+    pub choice: TableChoice,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rows {
+    pub columns: Vec<ColumnInfo>,
+    /// Each value as text, so that no number loses precision.
+    pub rows: Vec<Vec<Option<String>>>,
+    pub bytes: u64,
+    pub cut: Option<Cut>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cut {
+    Rows,
+    Bytes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reply {
+    Preview(Preview),
+    Imported(Vec<ImportedTable>),
+    Rows(Rows),
+    /// The file cannot be read as asked.
+    File(FileError),
+    /// DuckDB refused a query. The message holds no value of a row.
+    Query(String),
+}

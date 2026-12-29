@@ -21,6 +21,7 @@ use data2dash_runner::{
     connectors::{ConnectorRegistry, source_secrets::SourceSecrets},
     credentials::StoredCredentials,
     features::{self, FeatureContext},
+    files::Files,
     launcher::{Launcher, UserSwitch, spec::ResourceLimits},
     layout::DataLayout,
     projects::ProjectRegistry,
@@ -238,11 +239,14 @@ fn runner_with_program(
         TurnLimits::default(),
         vec![(AgentKind::Claude, Arc::new(claude))],
     );
+    let projects = Arc::new(ProjectRegistry::open(layout, None).unwrap());
+    let files = Files::for_tests(layout, &projects);
     features::handlers(FeatureContext {
         identity: credentials.identity_arc(),
         source_secrets: Arc::new(SourceSecrets::new(secrets)),
-        projects: Arc::new(ProjectRegistry::open(layout, None).unwrap()),
+        projects,
         connectors: Arc::new(ConnectorRegistry::new()),
+        files,
         agents: Arc::new(agents),
         scripts: data2dash_runner::scripts::unavailable_for_context(
             layout,

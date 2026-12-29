@@ -9,11 +9,13 @@ use std::{
 
 use data2dash_protocol::{
     CallError, Handlers, Item, Peer,
+    files::{FileFormat, ReadOptions},
     identity::{Base64, Challenge, Paired},
     limits::Timing,
     message::{Auth, Message, Welcome, encode},
     scripts::{RunScript, ScriptErrorCode, ScriptEvent},
     transport::{CloseReason, Frame, Transport, TransportError},
+    worker::{Job, JobRequest, Reply, Source, TableFile},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json, value::to_raw_value};
@@ -905,6 +907,139 @@ fn init_layout_resists_planted_symlinks_and_locks_agent_parent() {
         "non-dir refusal test failed: stderr={}",
         String::from_utf8_lossy(&non_dir_test.stderr)
     );
+}
+
+/// One job of the worker, started as the runner starts it.
+fn run_worker(container: &str, gid: u32, work: &str, job: Job) -> Reply {
+    let request = JobRequest {
+        work: work.into(),
+        memory_bytes: 256 * 1024 * 1024,
+        job,
+    };
+    let request = serde_json::to_string(&request).unwrap();
+    let spec = json!({
+        "uid": 10003,
+        "gid": gid,
+        "umask": 0o027,
+        "program": "/usr/local/bin/data2dash-worker",
+        "args": [],
+        "cwd": work,
+        "env": [],
+        "cpu_seconds": 60,
+        "memory_bytes": 4_u64 << 30,
+        "max_processes": 4096,
+        "max_open_files": 512,
+        "max_file_bytes": 1_u64 << 30,
+    });
+    let out = docker_exec(
+        container,
+        &format!(
+            "D2D_EXEC_SPEC='{spec}' /usr/local/libexec/data2dash-exec run <<'JOB'\n{request}\nJOB"
+        ),
+    );
+    assert!(
+        out.status.success(),
+        "{}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn the_worker_reads_the_files_of_its_project_as_the_sandbox_user() {
+    let vol = VolumeGuard::new("worker");
+    let name = format!("d2d-16-worker-{}", Uuid::now_v7().simple());
+    let _guard = start_runner_container(
+        &name,
+        &vol,
+        &[
+            "-e",
+            "D2D_SERVER_URL=http://127.0.0.1:9",
+            "-e",
+            "D2D_PAIRING_CODE=7Q2M-0XKD-93TB",
+        ],
+    );
+    wait_for_runner_init(&name);
+
+    let (proj_a, proj_b) = (Uuid::now_v7(), Uuid::now_v7());
+    let root = "/var/lib/data2dash/projects";
+    let file = |project| format!("{root}/{project}/data/files/a.csv");
+    let work = format!("{root}/{proj_a}/work/job");
+    let setup = docker_exec(
+        &name,
+        &format!(
+            "set -eu
+             for project in '{proj_a} 20000' '{proj_b} 20001'; do
+               set -- $project
+               /usr/local/libexec/data2dash-exec prepare-project /var/lib/data2dash $1 $2
+               mkdir -m 0750 {root}/$1/data/files
+               printf 'code\\n007\\n' > {root}/$1/data/files/a.csv
+               chmod 0640 {root}/$1/data/files/a.csv
+             done
+             test \"$(stat -c '%a %g' {file_a})\" = '640 20000'
+             mkdir -m 0750 {work}
+             mkdir {work}/out {work}/tmp
+             chmod 0770 {work}/out {work}/tmp",
+            file_a = file(proj_a),
+        ),
+    );
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+
+    let source = Source {
+        input: file(proj_a).into(),
+        format: FileFormat::Csv,
+        name: "a".to_owned(),
+        options: ReadOptions::default(),
+        previous: Vec::new(),
+    };
+    let job = Job::Import {
+        source,
+        out: format!("{work}/out").into(),
+    };
+    let reply = run_worker(&name, 20000, &work, job);
+    let Reply::Imported(tables) = reply else {
+        panic!("not imported: {reply:?}");
+    };
+    // The runner can read what the sandbox user wrote.
+    let copy = docker_exec(
+        &name,
+        &format!("cp {work}/out/{} {root}/{proj_a}/data/", tables[0].file),
+    );
+    assert!(
+        copy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&copy.stderr)
+    );
+
+    let query = |sql: String| Job::Query {
+        tables: vec![TableFile {
+            name: "a".to_owned(),
+            path: format!("{work}/out/{}", tables[0].file).into(),
+        }],
+        sql,
+        params: Vec::new(),
+        max_rows: 10,
+        max_bytes: 1024,
+    };
+    let reply = run_worker(&name, 20000, &work, query("SELECT code FROM a".to_owned()));
+    let Reply::Rows(rows) = reply else {
+        panic!("no rows: {reply:?}");
+    };
+    assert_eq!(rows.rows, [[Some("007".to_owned())]]);
+    for sql in [
+        format!("SELECT * FROM read_csv('{}')", file(proj_b)),
+        "SELECT * FROM read_text('/var/lib/data2dash/secrets/secrets.key')".to_owned(),
+        "SELECT * FROM read_csv('http://127.0.0.1:9/a.csv')".to_owned(),
+    ] {
+        let reply = run_worker(&name, 20000, &work, query(sql.clone()));
+        assert!(matches!(reply, Reply::Query(_)), "{sql}: {reply:?}");
+    }
 }
 
 /// Docker mounts a folder of the host as it is, so the helper must not take over a wrong one.

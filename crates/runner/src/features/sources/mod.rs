@@ -113,6 +113,10 @@ async fn handle_check_config(
     connector
         .validate_config(&req.config)
         .map_err(config_failure)?;
+    let project_dir = context.projects.get(req.project_id).ok().flatten();
+    connector
+        .check_project(&req.config, project_dir.as_ref(), req.source_id)
+        .map_err(config_failure)?;
     if let Some(source_id) = req.source_id {
         let binding = SecretBinding::new(req.project_id, &descriptor, &req.config);
         context
@@ -198,6 +202,7 @@ async fn handle_delete_secret(
     context: &FeatureContext,
     req: DeleteSourceSecret,
 ) -> Result<DeleteSourceSecretAnswer, Failure> {
+    context.files.release_source(req.source_id)?;
     let deleted = context
         .source_secrets
         .delete(req.source_id)

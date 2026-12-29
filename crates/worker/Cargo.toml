@@ -9,3 +9,27 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+calamine.workspace = true
+csv.workspace = true
+data2dash-protocol = { path = "../protocol" }
+duckdb.workspace = true
+encoding_rs.workspace = true
+icu_normalizer.workspace = true
+serde_json.workspace = true
+zip.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+libc.workspace = true
+rustix.workspace = true
+seccompiler.workspace = true
+
+[dev-dependencies]
+data2dash-runner = { path = "../runner", features = ["test-support"] }
+rust_xlsxwriter.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true

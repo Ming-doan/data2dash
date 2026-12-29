@@ -160,6 +160,26 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.discovery_interrupted')
     case 'description_too_long':
       return t('errors.description_too_long')
+    case 'file_name_invalid':
+      return t('errors.file_name_invalid')
+    case 'unsupported_format':
+      return t('errors.unsupported_format')
+    case 'file_empty':
+      return t('errors.file_empty')
+    case 'file_too_large':
+      return t('errors.file_too_large')
+    case 'piece_invalid':
+      return t('errors.piece_invalid')
+    case 'piece_checksum_mismatch':
+      return t('errors.piece_checksum_mismatch')
+    case 'too_many_uploads':
+      return t('errors.too_many_uploads')
+    case 'upload_incomplete':
+      return t('errors.upload_incomplete')
+    case 'file_busy':
+      return t('errors.file_busy')
+    case 'file_in_use':
+      return t('errors.file_in_use')
     case 'network_error':
       return t('errors.network_error')
     default:
