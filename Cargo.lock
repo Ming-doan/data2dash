@@ -653,6 +653,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.27",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -3208,6 +3209,7 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "futures-util",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]

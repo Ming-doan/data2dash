@@ -28,7 +28,7 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(20);
 const READ_LIMIT: Duration = Duration::from_secs(60);
 const WRITE_LIMIT: Duration = Duration::from_secs(300);
 
-pub(super) struct Installer<'a> {
+pub struct Installer<'a> {
     layout: &'a DataLayout,
     launcher: &'a Launcher,
     http: reqwest::Client,
