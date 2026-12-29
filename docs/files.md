@@ -1,6 +1,6 @@
 # Files
 
-A CSV, TSV, Excel (`.xlsx`) or Parquet file becomes a source. The file stays on the runner. The server keeps nothing of it and writes no part of it to disk.
+A CSV, TSV, Excel (`.xlsx`), Parquet or SQLite (`.sqlite`, `.sqlite3`, `.db`) file becomes a source. The file stays on the runner. The server keeps nothing of it and writes no part of it to disk.
 
 ## From a file to a source
 
@@ -12,6 +12,8 @@ All paths start with `/api/v1/projects/{project_id}`, and all need the right to 
 4. To correct them, send `preview` again with `options`: the delimiter, the encoding, or the tables with their range, header row and column types.
 5. `POST /files/{file_id}/import` with the same `options`. The status `ready` says that the file is converted.
 6. `POST /sources` with `kind` `csv` (also for TSV), `excel` or `parquet`, and `config` `{"file_id": "..."}`.
+
+For SQLite files (`.sqlite`, `.sqlite3`, `.db`), stop after step 2 and create the source directly with `kind` `sqlite` and `config` `{"file_id": "..."}`. SQLite files are read directly in the sandboxed worker without converting to Parquet.
 
 After a cut upload, step 1 with the same name and size gives the same file and the pieces that are stored. The web code for this is `apps/web/src/features/sources/upload.ts`.
 
@@ -58,3 +60,5 @@ Every read of a file happens in `data2dash-worker`, a new process for each job. 
 - The job goes in as JSON on standard input, and one reply comes out. The types are in `crates/protocol/src/worker.rs`.
 - Before it reads anything, it locks itself: no socket (seccomp), and only the files of the job (Landlock, on kernels that have it). DuckDB has external access, extensions and changes of its configuration switched off.
 - It can write only in the folder of its job, below `work/jobs/`. The runner copies the results into `data/`, where the sandbox user can only read.
+- A worker that reads a SQLite file has 512 MiB of address space, and SQLite itself may hold 256 MiB of it. A query that needs more ends with a memory error.
+- A table that needs a collation or a function of the program that wrote the file is listed with the warning `sqlite_needs_application`. Some previews and queries of it can fail. The other tables work.

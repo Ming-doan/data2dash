@@ -1,6 +1,7 @@
 import { For, Show } from 'solid-js'
 import { Button } from '../../components'
 import { useI18n } from '../../i18n/context'
+import { AgentStatusCard } from './AgentStatusCard'
 import type { Runner } from './api'
 import { RunnerBanner } from './RunnerBanner'
 import { RunnerStatusBadge } from './RunnerStatusBadge'
@@ -100,6 +101,11 @@ export function RunnerRow(props: RunnerRowProps) {
           </dd>
         </div>
       </dl>
+
+      {/* Only a connected runner can answer. The banner below says what to do with the others. */}
+      <Show when={props.runner.status === 'online' && !props.signingIn}>
+        <AgentStatusCard runnerId={props.runner.id} />
+      </Show>
 
       {/* The guide says what to do then. Starting the runner would be the wrong step. */}
       <Show when={!(props.signingIn && props.runner.status === 'offline')}>

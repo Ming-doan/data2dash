@@ -12,11 +12,89 @@ use data2dash_protocol::{
 use crate::{
     engine,
     error::{JobError, Result},
-    sandbox,
+    sandbox, sqlite,
 };
 
 /// Does one job. The process is locked already.
 pub fn run(request: &JobRequest) -> Reply {
+    match &request.job {
+        Job::SqliteTest {
+            path,
+            expected_id,
+            timeout_ms,
+            ..
+        } => {
+            let timeout = sqlite::clamped_timeout(*timeout_ms);
+            return sqlite::reply_or_error(
+                sqlite::test_connection(path, *expected_id, request.memory_bytes, timeout),
+                Reply::SqliteTest,
+            );
+        }
+        Job::SqliteDiscover {
+            path,
+            expected_id,
+            timeout_ms,
+            ..
+        } => {
+            let timeout = sqlite::clamped_timeout(*timeout_ms);
+            return sqlite::reply_or_error(
+                sqlite::discover(path, *expected_id, request.memory_bytes, timeout),
+                Reply::SqliteDiscovered,
+            );
+        }
+        Job::SqlitePage {
+            path,
+            expected_id,
+            table,
+            offset,
+            limit,
+            sort,
+            timeout_ms,
+            ..
+        } => {
+            let timeout = sqlite::clamped_timeout(*timeout_ms);
+            return sqlite::reply_or_error(
+                sqlite::preview_page(
+                    path,
+                    *expected_id,
+                    table,
+                    *offset,
+                    *limit,
+                    sort,
+                    request.memory_bytes,
+                    timeout,
+                ),
+                Reply::SqliteRows,
+            );
+        }
+        Job::SqliteQuery {
+            path,
+            expected_id,
+            sql,
+            params,
+            max_rows,
+            max_bytes,
+            timeout_ms,
+            ..
+        } => {
+            let timeout = sqlite::clamped_timeout(*timeout_ms);
+            return sqlite::reply_or_error(
+                sqlite::query(
+                    path,
+                    *expected_id,
+                    sql,
+                    params,
+                    *max_rows,
+                    *max_bytes,
+                    request.memory_bytes,
+                    timeout,
+                ),
+                Reply::SqliteRows,
+            );
+        }
+        _ => {}
+    }
+
     match dispatch(request) {
         Ok(reply) => reply,
         Err(JobError::File(error)) => Reply::File(error),
@@ -61,6 +139,10 @@ fn dispatch(request: &JobRequest) -> Result<Reply> {
             };
             rows::query(&connection, tables, sql, params, limits).map(Reply::Rows)
         }
+        Job::SqliteTest { .. }
+        | Job::SqliteDiscover { .. }
+        | Job::SqlitePage { .. }
+        | Job::SqliteQuery { .. } => unreachable!("handled above"),
     }
 }
 

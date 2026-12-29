@@ -71,7 +71,7 @@ export function IconButton(props: IconButtonProps) {
       onOpenChange={tooltip.setOpen}
       placement={props.tooltipPlacement ?? 'top'}
       openDelay={150}
-      closeDelay={0}
+      closeDelay={tooltip.closeDelay()}
     >
       <KobalteTooltip.Trigger
         {...(rest as Record<string, unknown>)}

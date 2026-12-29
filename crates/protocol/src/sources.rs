@@ -553,3 +553,33 @@ impl Request for DiscoverSource {
         None
     }
 }
+
+/// Lists SQLite database files inside the runner's `/data/import` directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListImportFiles {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportFileEntry {
+    pub path: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListImportFilesAnswer {
+    pub folder_missing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_key: Option<String>,
+    pub files: Vec<ImportFileEntry>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+impl Request for ListImportFiles {
+    const KIND: &'static str = "sources.list_import_files";
+    type Event = Never;
+    type Answer = ListImportFilesAnswer;
+
+    fn idempotency_key(&self) -> Option<Uuid> {
+        None
+    }
+}

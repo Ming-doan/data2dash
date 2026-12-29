@@ -1,0 +1,642 @@
+//! SQLite connector: runs all SQLite file parsing and queries inside `data2dash-worker` as the
+//! sandbox user. Supports both #21 uploaded files (`file_id`) and read-only `/data/import` files
+//! (`path`).
+
+pub mod import_dir;
+
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use data2dash_protocol::{
+    files::{FileFormat, FileStatus},
+    sources::{
+        CatalogHierarchy, ConnectorCategory, ConnectorDescriptor, ConnectorErrorCode,
+        DiscoverSummary, ErrorPosition, FieldGroup, FieldKind, FieldSpec, FieldValidation,
+        SourceWarning, SqlDialect, TestSourceAnswer, WarningCode, WarningSeverity,
+    },
+    worker::{Cut, Job, Param, Reply, SqliteCell, SqliteError, SqliteErrorKind},
+};
+use data2dash_sqlguard::{Dialect, ErrorCode as GuardErrorCode, GuardError};
+use futures_util::future::BoxFuture;
+use serde_json::Value;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use self::import_dir::{resolve_import_path, validate_relative_path};
+use super::{
+    CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, MAX_PREVIEW_OFFSET,
+    PageCursor, PreviewPage, PreviewRequest, QueryChunk, QueryParam, QueryRequest, QuerySummary,
+    ResultColumn, SortDirection, TruncationReason,
+};
+use crate::{
+    files::{Files, store},
+    projects::ProjectDir,
+    worker::{JobDir, WorkerError},
+};
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(120);
+const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
+const CHUNK_ROWS: usize = 500;
+
+pub struct SqliteConnector {
+    files: Arc<Files>,
+    import_dir: PathBuf,
+}
+
+impl SqliteConnector {
+    #[must_use]
+    pub fn new(files: Arc<Files>) -> Self {
+        let import_dir = files.import_dir().to_path_buf();
+        Self { files, import_dir }
+    }
+
+    #[must_use]
+    pub fn with_import_dir(files: Arc<Files>, import_dir: PathBuf) -> Self {
+        Self { files, import_dir }
+    }
+
+    fn resolve_target(
+        &self,
+        config: &Value,
+        project_dir: Option<&ProjectDir>,
+        project_id: Uuid,
+    ) -> Result<(ResolvedTarget, Option<ProjectDir>), ConnectorError> {
+        let source = SqliteSource::parse(config)?;
+        match source {
+            SqliteSource::Upload(file_id) => {
+                let project = project_dir.ok_or_else(not_found_upload)?;
+                let state = store::load(project, file_id)
+                    .map_err(|_| internal("cannot read the state of the uploaded file"))?
+                    .filter(|state| {
+                        state.format == FileFormat::Sqlite && state.status == FileStatus::Uploaded
+                    })
+                    .ok_or_else(not_found_upload)?;
+                let path = store::original(project, &state);
+                Ok((
+                    ResolvedTarget {
+                        path,
+                        sidecars: Vec::new(),
+                        expected_id: None,
+                        uploaded_file: Some(file_id),
+                    },
+                    None,
+                ))
+            }
+            SqliteSource::Import(rel_path) => {
+                let resolved = resolve_import_path(&self.import_dir, &rel_path)?;
+                let ensured = match project_dir {
+                    Some(_) => None,
+                    None => Some(
+                        self.files
+                            .ensure_project(project_id)
+                            .map_err(|failure| internal(failure.message))?,
+                    ),
+                };
+                Ok((
+                    ResolvedTarget {
+                        path: resolved.path,
+                        sidecars: resolved.sidecars,
+                        expected_id: Some((resolved.dev, resolved.ino)),
+                        uploaded_file: None,
+                    },
+                    ensured,
+                ))
+            }
+        }
+    }
+
+    async fn run_job(
+        &self,
+        ctx: &ConnectorContext<'_>,
+        project: &ProjectDir,
+        job: Job,
+        wall_time: Duration,
+    ) -> Result<Reply, ConnectorError> {
+        let dir = JobDir::create(project).map_err(|_| internal("cannot prepare the job"))?;
+        match self
+            .files
+            .worker()
+            .run(project, &dir, job, wall_time, &ctx.cancel)
+            .await
+        {
+            Ok(Reply::SqliteError(err)) => Err(map_worker_sqlite_error(err)),
+            Ok(reply) => Ok(reply),
+            Err(WorkerError::Cancelled) => Err(ConnectorError::cancelled()),
+            Err(WorkerError::Timeout) => Err(ConnectorError::new(
+                ConnectorErrorCode::QueryTimeout,
+                "the SQLite operation took too long",
+            )),
+            Err(WorkerError::OutOfMemory) => {
+                Err(internal("the SQLite operation needed too much memory"))
+            }
+            Err(WorkerError::Failed(reason)) => {
+                tracing::warn!(reason, "a SQLite worker job did not finish");
+                Err(ConnectorError::new(
+                    ConnectorErrorCode::CorruptedFile,
+                    "the SQLite worker stopped unexpectedly",
+                ))
+            }
+        }
+    }
+}
+
+enum SqliteSource {
+    Upload(Uuid),
+    Import(String),
+}
+
+impl SqliteSource {
+    fn parse(config: &Value) -> Result<Self, ConnectorError> {
+        let Some(obj) = config.as_object() else {
+            return Err(ConnectorError::invalid_config(
+                "SQLite config must be a JSON object",
+            ));
+        };
+
+        let file_id_raw = non_empty_opt(obj.get("file_id"), "file_id")?;
+        let path_raw = non_empty_opt(obj.get("path"), "path")?;
+
+        match (file_id_raw, path_raw) {
+            (Some(id_str), None) => {
+                let id = Uuid::parse_str(id_str).map_err(|_| {
+                    ConnectorError::invalid_config("file_id must be the id of an uploaded file")
+                })?;
+                Ok(Self::Upload(id))
+            }
+            (None, Some(path)) => {
+                validate_relative_path(path)?;
+                Ok(Self::Import(path.to_owned()))
+            }
+            (Some(_), Some(_)) => Err(ConnectorError::invalid_config(
+                "choose either an uploaded file_id or a /data/import path, not both",
+            )),
+            (None, None) => Err(ConnectorError::invalid_config(
+                "either file_id or path is required",
+            )),
+        }
+    }
+}
+
+fn non_empty_opt<'a>(
+    value: Option<&'a Value>,
+    name: &str,
+) -> Result<Option<&'a str>, ConnectorError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(s) = value.as_str() else {
+        return Err(ConnectorError::invalid_config(format!(
+            "{name} must be a string"
+        )));
+    };
+    if s.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(s))
+}
+
+struct ResolvedTarget {
+    path: PathBuf,
+    sidecars: Vec<PathBuf>,
+    expected_id: Option<(u64, u64)>,
+    uploaded_file: Option<Uuid>,
+}
+
+fn not_found_upload() -> ConnectorError {
+    ConnectorError::invalid_config("the uploaded SQLite file does not exist")
+}
+
+fn internal(message: impl Into<String>) -> ConnectorError {
+    ConnectorError::new(ConnectorErrorCode::Internal, message)
+}
+
+fn wal_warning() -> SourceWarning {
+    SourceWarning {
+        code: WarningCode::Custom("sqlite_wal_without_sidecars".to_owned()),
+        severity: WarningSeverity::Warning,
+        message_key: "connectors.sqlite.warnings.wal_without_sidecars".to_owned(),
+        details: None,
+    }
+}
+
+fn map_worker_sqlite_error(err: SqliteError) -> ConnectorError {
+    let (code, hint) = match err.kind {
+        SqliteErrorKind::NotSqlite => (
+            ConnectorErrorCode::CorruptedFile,
+            Some("connectors.sqlite.errors.not_sqlite"),
+        ),
+        SqliteErrorKind::Encrypted => (
+            ConnectorErrorCode::Unsupported,
+            Some("connectors.sqlite.errors.encrypted"),
+        ),
+        SqliteErrorKind::Truncated => (
+            ConnectorErrorCode::CorruptedFile,
+            Some("connectors.sqlite.errors.truncated"),
+        ),
+        SqliteErrorKind::Damaged => (
+            ConnectorErrorCode::CorruptedFile,
+            Some("connectors.sqlite.errors.damaged"),
+        ),
+        SqliteErrorKind::WalMissingSidecar => (
+            ConnectorErrorCode::CorruptedFile,
+            Some("connectors.sqlite.errors.wal_missing_sidecar"),
+        ),
+        SqliteErrorKind::Busy => (
+            ConnectorErrorCode::Internal,
+            Some("connectors.sqlite.errors.busy"),
+        ),
+        SqliteErrorKind::TableNotFound => (ConnectorErrorCode::TableNotFound, None),
+        SqliteErrorKind::InvalidConfig => (ConnectorErrorCode::InvalidConfig, None),
+        SqliteErrorKind::SyntaxError => (ConnectorErrorCode::SyntaxError, None),
+        SqliteErrorKind::ReadOnlyViolation => (ConnectorErrorCode::ReadOnlyViolation, None),
+        SqliteErrorKind::Timeout => (ConnectorErrorCode::QueryTimeout, None),
+        SqliteErrorKind::OutOfMemory => (ConnectorErrorCode::Internal, None),
+        SqliteErrorKind::TooLarge => (ConnectorErrorCode::CatalogTooLarge, None),
+        SqliteErrorKind::PathNotAllowed => (ConnectorErrorCode::PathNotAllowed, None),
+    };
+    let mut out = ConnectorError::new(code, err.message);
+    if let Some(hint_key) = hint {
+        out = out.with_hint(hint_key);
+    }
+    out
+}
+
+fn map_guard_error(err: GuardError) -> ConnectorError {
+    let code = match err.code {
+        GuardErrorCode::EmptyQuery | GuardErrorCode::TokenizeError | GuardErrorCode::ParseError => {
+            ConnectorErrorCode::SyntaxError
+        }
+        _ => ConnectorErrorCode::ReadOnlyViolation,
+    };
+    let line = u32::try_from(err.line).unwrap_or(u32::MAX);
+    let column = u32::try_from(err.column).unwrap_or(u32::MAX);
+    ConnectorError::new(code, err.detail)
+        .with_position(ErrorPosition { line, column })
+        .with_hint(err.message_key)
+}
+
+fn cell_from_sqlite(cell: SqliteCell) -> CellValue {
+    match cell {
+        SqliteCell::Null => CellValue::Null,
+        SqliteCell::Int64(n) => CellValue::Int64(n),
+        SqliteCell::Float64(f) => CellValue::Float64(f),
+        SqliteCell::Text(s) => CellValue::Text(s),
+        SqliteCell::Bytes(b) => CellValue::Bytes(b),
+    }
+}
+
+fn param_to_worker(param: &QueryParam) -> Param {
+    match param {
+        QueryParam::Null => Param::Null,
+        QueryParam::Boolean(b) => Param::Boolean(*b),
+        QueryParam::Int64(n) => Param::Int64(*n),
+        QueryParam::Float64(f) => Param::Float64(*f),
+        QueryParam::Text(s) => Param::Text(s.clone()),
+        QueryParam::Bytes(b) => Param::Bytes(b.clone()),
+    }
+}
+
+fn timeout_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+impl Connector for SqliteConnector {
+    fn descriptor(&self) -> ConnectorDescriptor {
+        ConnectorDescriptor {
+            kind: "sqlite".to_owned(),
+            display_name_key: "connectors.sqlite.name".to_owned(),
+            description_key: "connectors.sqlite.description".to_owned(),
+            category: ConnectorCategory::Database,
+            dialect: Some(SqlDialect::Sqlite),
+            hierarchy: CatalogHierarchy::TableOnly,
+            supports_preview: true,
+            supports_query: true,
+            fields: vec![
+                FieldSpec {
+                    key: "file_id".to_owned(),
+                    label_key: "connectors.fields.file_id".to_owned(),
+                    help_key: Some("connectors.sqlite.fields.file_id_help".to_owned()),
+                    placeholder: None,
+                    kind: FieldKind::FilePath,
+                    group: FieldGroup::Connection,
+                    required: false,
+                    secret: false,
+                    destination: false,
+                    default_value: None,
+                    validation: None,
+                    options: Vec::new(),
+                },
+                FieldSpec {
+                    key: "path".to_owned(),
+                    label_key: "connectors.sqlite.fields.path".to_owned(),
+                    help_key: Some("connectors.sqlite.fields.path_help".to_owned()),
+                    placeholder: Some("analytics.sqlite".to_owned()),
+                    kind: FieldKind::Text,
+                    group: FieldGroup::Connection,
+                    required: false,
+                    secret: false,
+                    destination: false,
+                    default_value: None,
+                    validation: Some(FieldValidation {
+                        min: None,
+                        max: None,
+                        max_length: Some(1024),
+                        pattern: None,
+                    }),
+                    options: Vec::new(),
+                },
+            ],
+            presets: Vec::new(),
+        }
+    }
+
+    fn validate_config(&self, config: &Value) -> Result<(), ConnectorError> {
+        SqliteSource::parse(config).map(|_| ())
+    }
+
+    fn static_warnings(&self, _config: &Value) -> Vec<SourceWarning> {
+        Vec::new()
+    }
+
+    fn check_project(
+        &self,
+        config: &Value,
+        project: Option<&ProjectDir>,
+        source_id: Option<Uuid>,
+    ) -> Result<(), ConnectorError> {
+        let source = SqliteSource::parse(config)?;
+        match source {
+            SqliteSource::Upload(file_id) => {
+                let project = project.ok_or_else(not_found_upload)?;
+                let state = store::load(project, file_id)
+                    .map_err(|_| internal("cannot read the state of the uploaded file"))?
+                    .filter(|state| {
+                        state.format == FileFormat::Sqlite && state.status == FileStatus::Uploaded
+                    })
+                    .ok_or_else(not_found_upload)?;
+                if let Some(source_id) = source_id {
+                    self.files
+                        .hold(project, state.file_id, source_id)
+                        .map_err(|failure| internal(failure.message))?;
+                }
+                Ok(())
+            }
+            SqliteSource::Import(rel_path) => {
+                let _ = resolve_import_path(&self.import_dir, &rel_path)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn test_connection<'a>(
+        &'a self,
+        ctx: &'a ConnectorContext<'a>,
+    ) -> BoxFuture<'a, Result<TestSourceAnswer, ConnectorError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let (target, ensured) =
+                self.resolve_target(ctx.config, ctx.project_dir, ctx.project_id)?;
+            let project = ctx
+                .project_dir
+                .or(ensured.as_ref())
+                .ok_or_else(|| internal("project directory is unavailable"))?;
+
+            let job = Job::SqliteTest {
+                path: target.path,
+                sidecars: target.sidecars,
+                expected_id: target.expected_id,
+                timeout_ms: timeout_ms(TEST_TIMEOUT),
+            };
+            let Reply::SqliteTest(info) = self.run_job(ctx, project, job, TEST_TIMEOUT).await?
+            else {
+                return Err(internal("unexpected reply from SQLite worker"));
+            };
+
+            let mut warnings = Vec::new();
+            if info.wal_without_sidecars {
+                warnings.push(wal_warning());
+            }
+
+            Ok(TestSourceAnswer {
+                ok: true,
+                server_version: Some(info.sqlite_version),
+                latency_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+                warnings,
+                error: None,
+            })
+        })
+    }
+
+    fn discover<'a>(
+        &'a self,
+        ctx: &'a ConnectorContext<'a>,
+        sink: &'a mut dyn DiscoverSink,
+    ) -> BoxFuture<'a, Result<DiscoverSummary, ConnectorError>> {
+        Box::pin(async move {
+            let (target, ensured) =
+                self.resolve_target(ctx.config, ctx.project_dir, ctx.project_id)?;
+            let project = ctx
+                .project_dir
+                .or(ensured.as_ref())
+                .ok_or_else(|| internal("project directory is unavailable"))?;
+
+            if let (Some(file_id), Some(source_id)) = (target.uploaded_file, ctx.source_id) {
+                self.files
+                    .claim(project, file_id, source_id)
+                    .map_err(|failure| internal(failure.message))?;
+            }
+
+            let job = Job::SqliteDiscover {
+                path: target.path,
+                sidecars: target.sidecars,
+                expected_id: target.expected_id,
+                timeout_ms: timeout_ms(DISCOVER_TIMEOUT),
+            };
+            let Reply::SqliteDiscovered(discovery) =
+                self.run_job(ctx, project, job, DISCOVER_TIMEOUT).await?
+            else {
+                return Err(internal("unexpected reply from SQLite worker"));
+            };
+
+            let table_count = discovery.tables.len() as u64;
+            let mut column_count = 0u64;
+            for table in discovery.tables {
+                if ctx.cancel.is_cancelled() {
+                    return Err(ConnectorError::cancelled());
+                }
+                column_count += table.columns.len() as u64;
+                sink.push_table(table).await?;
+            }
+
+            let mut warnings = discovery.warnings;
+            if discovery.wal_without_sidecars {
+                warnings.push(wal_warning());
+            }
+
+            Ok(DiscoverSummary {
+                schema_count: 1,
+                table_count,
+                column_count,
+                warnings,
+            })
+        })
+    }
+
+    fn preview_page<'a>(
+        &'a self,
+        ctx: &'a ConnectorContext<'a>,
+        req: &'a PreviewRequest,
+    ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
+        Box::pin(async move {
+            if !req.table.database_name.is_empty() || !req.table.schema_name.is_empty() {
+                return Err(ConnectorError::new(
+                    ConnectorErrorCode::TableNotFound,
+                    "requested table was not found",
+                ));
+            }
+            let offset = match &req.cursor {
+                None => 0,
+                Some(PageCursor::Offset(offset)) if *offset <= MAX_PREVIEW_OFFSET => *offset,
+                Some(_) => return Err(ConnectorError::invalid_config("invalid page cursor")),
+            };
+            let page_size = req.clamped_page_size();
+
+            let (target, ensured) =
+                self.resolve_target(ctx.config, ctx.project_dir, ctx.project_id)?;
+            let project = ctx
+                .project_dir
+                .or(ensured.as_ref())
+                .ok_or_else(|| internal("project directory is unavailable"))?;
+
+            let sort = req
+                .sort
+                .iter()
+                .map(|s| (s.column.clone(), s.direction == SortDirection::Desc))
+                .collect();
+
+            let job = Job::SqlitePage {
+                path: target.path,
+                sidecars: target.sidecars,
+                expected_id: target.expected_id,
+                table: req.table.name.clone(),
+                offset,
+                limit: page_size,
+                sort,
+                timeout_ms: timeout_ms(PAGE_TIMEOUT),
+            };
+            let Reply::SqliteRows(rows) = self.run_job(ctx, project, job, PAGE_TIMEOUT).await?
+            else {
+                return Err(internal("unexpected reply from SQLite worker"));
+            };
+
+            let columns = rows
+                .columns
+                .into_iter()
+                .map(|col| ResultColumn {
+                    name: col.name,
+                    data_type: col.data_type,
+                    canonical_type: col.canonical_type,
+                })
+                .collect();
+            let decoded_rows: Vec<Vec<CellValue>> = rows
+                .rows
+                .into_iter()
+                .map(|row| row.into_iter().map(cell_from_sqlite).collect())
+                .collect();
+            let next_offset = offset + decoded_rows.len() as u64;
+            let next_cursor = (rows.has_more && next_offset <= MAX_PREVIEW_OFFSET)
+                .then_some(PageCursor::Offset(next_offset));
+
+            Ok(PreviewPage {
+                columns,
+                rows: decoded_rows,
+                next_cursor,
+                total_rows_estimate: rows.row_estimate,
+            })
+        })
+    }
+
+    fn query<'a>(
+        &'a self,
+        ctx: &'a ConnectorContext<'a>,
+        req: &'a QueryRequest,
+        tx: mpsc::Sender<QueryChunk>,
+    ) -> BoxFuture<'a, Result<QuerySummary, ConnectorError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let checked =
+                data2dash_sqlguard::check(&req.sql, Dialect::Sqlite).map_err(map_guard_error)?;
+
+            let (target, ensured) =
+                self.resolve_target(ctx.config, ctx.project_dir, ctx.project_id)?;
+            let project = ctx
+                .project_dir
+                .or(ensured.as_ref())
+                .ok_or_else(|| internal("project directory is unavailable"))?;
+
+            let timeout = req.limits.clamped_timeout();
+            let job = Job::SqliteQuery {
+                path: target.path,
+                sidecars: target.sidecars,
+                expected_id: target.expected_id,
+                sql: checked.sql().to_owned(),
+                params: req.params.iter().map(param_to_worker).collect(),
+                max_rows: req.limits.max_rows,
+                max_bytes: req.limits.max_bytes,
+                timeout_ms: timeout_ms(timeout),
+            };
+            let Reply::SqliteRows(result) = self.run_job(ctx, project, job, timeout).await? else {
+                return Err(internal("unexpected reply from SQLite worker"));
+            };
+
+            let columns: Vec<ResultColumn> = result
+                .columns
+                .into_iter()
+                .map(|col| ResultColumn {
+                    name: col.name,
+                    data_type: col.data_type,
+                    canonical_type: col.canonical_type,
+                })
+                .collect();
+            let row_count = result.rows.len() as u64;
+            let mut cells: Vec<Vec<CellValue>> = result
+                .rows
+                .into_iter()
+                .map(|row| row.into_iter().map(cell_from_sqlite).collect())
+                .collect();
+
+            let summary = QuerySummary {
+                row_count,
+                bytes_sent: result.bytes,
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                truncated: result.cut.map(|cut| match cut {
+                    Cut::Rows => TruncationReason::RowLimit,
+                    Cut::Bytes => TruncationReason::ByteLimit,
+                }),
+            };
+
+            let mut first = Some(columns);
+            while first.is_some() || !cells.is_empty() {
+                let rest = cells.split_off(cells.len().min(CHUNK_ROWS));
+                let chunk = QueryChunk {
+                    columns: first.take(),
+                    rows: std::mem::replace(&mut cells, rest),
+                };
+                tx.send(chunk)
+                    .await
+                    .map_err(|_| ConnectorError::cancelled())?;
+            }
+
+            Ok(summary)
+        })
+    }
+}

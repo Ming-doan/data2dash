@@ -34,7 +34,7 @@ use uuid::Uuid;
 
 use crate::{
     runner_support::{
-        FAST, TestServer, known,
+        TestServer, known,
         pairing::{Owner, start},
     },
     support::{self, folder::TestFolder},
@@ -128,10 +128,7 @@ async fn run_runner(server: &TestServer, folder: &TestFolder, code: &PairingCode
         proxy: ProxySettings::default(),
         trust: Trust::only(RootCertStore::empty()),
     };
-    let client = Client {
-        timing: FAST,
-        ..Client::new(address, network, credentials, handlers)
-    };
+    let client = Client::new(address, network, credentials, handlers);
     let stop = CancellationToken::new();
     let (sender, mut status) = watch::channel(Status::Connecting);
     tokio::spawn(client.run(sender, stop.clone()));
