@@ -30,6 +30,7 @@ export const exploreEn = {
       binaryCut: 'binary · more than {{ size }} bytes',
       cut: 'cut',
       cutLong: 'This value was cut. Only its start is shown.',
+      copiedCut: 'Copied (cut value)',
     },
     rows: {
       title: 'Table',

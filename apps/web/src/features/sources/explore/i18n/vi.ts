@@ -33,6 +33,7 @@ export const exploreVi: MatchDictionary<typeof exploreEn> = {
       binaryCut: 'nhị phân · hơn {{ size }} byte',
       cut: 'bị cắt',
       cutLong: 'Giá trị này đã bị cắt. Chỉ hiện phần đầu.',
+      copiedCut: 'Đã sao chép (giá trị bị cắt)',
     },
     rows: {
       title: 'Bảng',

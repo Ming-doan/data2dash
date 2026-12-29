@@ -190,6 +190,28 @@ describe('the rows of a table', () => {
     expect(writeText).toHaveBeenCalledWith('9223372036854775807')
   })
 
+  it('says that a copy of a cut cell holds only a part', async () => {
+    vi.stubGlobal('navigator', {
+      ...navigator,
+      language: 'en',
+      clipboard: { writeText: async () => {} },
+    })
+    server()
+    close = openPage(OPEN_ORDERS)
+    await until(() => cells().length === 8)
+    const announced = () =>
+      [...document.querySelectorAll('[role="status"]')].map((status) => status.textContent)
+
+    // The last cell of the second row is cut.
+    cells()[7]?.focus()
+    press(cells()[7], 'c', { ctrlKey: true })
+    await until(() => announced().includes('Copied (cut value)'))
+
+    cells()[0]?.focus()
+    press(cells()[0], 'c', { ctrlKey: true })
+    await until(() => announced().includes('Copied'))
+  })
+
   it('pages by the marker and sorts only an indexed column', async () => {
     const fake = server()
     close = openPage(OPEN_ORDERS)

@@ -184,6 +184,9 @@ export function TableViewer(props: {
             loading={rows.state().loading}
             empty={<EmptyState title={t('explore.rows.empty')} class="border-0" />}
             copyable
+            copiedText={(row, column) =>
+              row.cut.has(columns().indexOf(column)) ? t('explore.cell.copiedCut') : undefined
+            }
             rowRange={rowRange()}
             columnRange={columnRange()}
             onScrollToCell={scrollToCell}
