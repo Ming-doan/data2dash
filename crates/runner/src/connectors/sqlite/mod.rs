@@ -17,7 +17,7 @@ use data2dash_protocol::{
         DiscoverSummary, FieldGroup, FieldKind, FieldSpec, FieldValidation, FileInputSpec,
         SourceWarning, SqlDialect, TestSourceAnswer, WarningCode, WarningSeverity,
     },
-    worker::{ColumnInfo, Job, Param, Reply, SqliteCell, SqliteError, SqliteErrorKind},
+    worker::{ColumnInfo, Job, Param, Reply, SqliteError, SqliteErrorKind},
 };
 use data2dash_sqlguard::Dialect;
 use futures_util::future::BoxFuture;
@@ -26,9 +26,9 @@ use uuid::Uuid;
 
 use self::import_dir::{resolve_import_path, validate_relative_path};
 use super::{
-    CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow, MAX_PREVIEW_OFFSET,
-    PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam, QueryRequest, ResultColumn,
-    ResultSink, SortDirection, map_guard_error, validate_json_row_line,
+    CollectSink, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow,
+    MAX_PREVIEW_OFFSET, PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam,
+    QueryRequest, ResultColumn, ResultSink, SortDirection, map_guard_error, validate_json_row_line,
 };
 use crate::{
     files::{Files, store},
@@ -269,16 +269,6 @@ fn map_worker_sqlite_error(err: SqliteError) -> ConnectorError {
         out = out.with_hint(hint_key);
     }
     out
-}
-
-fn cell_from_sqlite(cell: SqliteCell) -> CellValue {
-    match cell {
-        SqliteCell::Null => CellValue::Null,
-        SqliteCell::Int64(n) => CellValue::Int64(n),
-        SqliteCell::Float64(f) => CellValue::Float64(f),
-        SqliteCell::Text(s) => CellValue::Text(s),
-        SqliteCell::Bytes(b) => CellValue::Bytes(b),
-    }
 }
 
 fn param_to_worker(param: &QueryParam) -> Param {
@@ -528,16 +518,36 @@ impl Connector for SqliteConnector {
                 expected_id: target.expected_id,
                 table: req.table.name.clone(),
                 offset,
-                limit: page_size,
+                limit: page_size.saturating_add(1),
                 sort,
                 timeout_ms: timeout_ms(PAGE_TIMEOUT),
             };
-            let Reply::SqliteRows(rows) = self.run_job(ctx, project, job, PAGE_TIMEOUT).await?
-            else {
-                return Err(internal("unexpected reply from SQLite worker"));
-            };
+            let mut sink = CollectSink::for_preview(page_size);
+            let mut row_estimate = None;
+            let mut stopped_by_oversized_next = false;
+            match self
+                .run_stream_job(
+                    ctx,
+                    project,
+                    job,
+                    PAGE_TIMEOUT,
+                    &mut sink,
+                    &mut row_estimate,
+                )
+                .await
+            {
+                Ok(()) => {}
+                Err(err)
+                    if err.code == ConnectorErrorCode::RowTooLarge && !sink.rows.is_empty() =>
+                {
+                    stopped_by_oversized_next = true;
+                }
+                Err(err) => return Err(err),
+            }
 
-            let columns = rows
+            let next_offset = offset + sink.rows.len() as u64;
+            let has_more = sink.cut().is_some() || stopped_by_oversized_next;
+            let columns = sink
                 .columns
                 .into_iter()
                 .map(|col| ResultColumn {
@@ -546,20 +556,14 @@ impl Connector for SqliteConnector {
                     canonical_type: col.canonical_type,
                 })
                 .collect();
-            let decoded_rows: Vec<Vec<CellValue>> = rows
-                .rows
-                .into_iter()
-                .map(|row| row.into_iter().map(cell_from_sqlite).collect())
-                .collect();
-            let next_offset = offset + decoded_rows.len() as u64;
-            let next_cursor = (rows.has_more && next_offset <= MAX_PREVIEW_OFFSET)
+            let next_cursor = (has_more && next_offset <= MAX_PREVIEW_OFFSET)
                 .then_some(PageCursor::Offset(next_offset));
 
             Ok(PreviewPage {
                 columns,
-                rows: decoded_rows,
+                rows: sink.rows,
                 next_cursor,
-                total_rows_estimate: rows.row_estimate,
+                total_rows_estimate: row_estimate,
             })
         })
     }
@@ -582,7 +586,6 @@ impl Connector for SqliteConnector {
                 .ok_or_else(|| internal("project directory is unavailable"))?;
 
             let timeout = req.clamped_timeout();
-            let dir = JobDir::create(project).map_err(|_| internal("cannot prepare the job"))?;
             let job = Job::SqliteQuery {
                 path: target.path,
                 sidecars: target.sidecars,
@@ -591,54 +594,75 @@ impl Connector for SqliteConnector {
                 params: req.params.iter().map(param_to_worker).collect(),
                 timeout_ms: timeout_ms(timeout),
             };
-            let mut handler = SqliteStreamHandler {
-                column_count: 0,
-                sink,
-            };
-            match self
-                .files
-                .worker()
-                .run_stream(project, &dir, job, timeout, &ctx.cancel, &mut handler)
+            let mut unused_estimate = None;
+            self.run_stream_job(ctx, project, job, timeout, sink, &mut unused_estimate)
                 .await
-            {
-                Ok(()) => Ok(()),
-                Err(StreamFailure::Sink(err)) => Err(err),
-                Err(StreamFailure::RowTooLarge) => Err(ConnectorError::new(
-                    ConnectorErrorCode::RowTooLarge,
-                    "a single row exceeds the maximum byte limit",
-                )),
-                Err(StreamFailure::SqliteError(err)) => Err(map_worker_sqlite_error(err)),
-                Err(StreamFailure::Worker(WorkerError::Cancelled)) => {
-                    Err(ConnectorError::cancelled())
-                }
-                Err(StreamFailure::Worker(WorkerError::Timeout)) => Err(ConnectorError::new(
-                    ConnectorErrorCode::QueryTimeout,
-                    "the SQLite operation took too long",
-                )),
-                Err(StreamFailure::Worker(WorkerError::OutOfMemory)) => {
-                    Err(internal("the SQLite operation needed too much memory"))
-                }
-                Err(StreamFailure::Worker(WorkerError::Failed(reason))) => {
-                    tracing::warn!(reason, "a SQLite worker query did not finish");
-                    Err(ConnectorError::new(
-                        ConnectorErrorCode::CorruptedFile,
-                        "the SQLite worker stopped unexpectedly",
-                    ))
-                }
-                Err(StreamFailure::QueryError { .. }) | Err(StreamFailure::FileError(_)) => Err(
-                    ConnectorError::new(ConnectorErrorCode::Internal, "unexpected worker reply"),
-                ),
-            }
         })
+    }
+}
+
+impl SqliteConnector {
+    async fn run_stream_job(
+        &self,
+        ctx: &ConnectorContext<'_>,
+        project: &ProjectDir,
+        job: Job,
+        timeout: Duration,
+        sink: &mut dyn ResultSink,
+        row_estimate: &mut Option<u64>,
+    ) -> Result<(), ConnectorError> {
+        let dir = JobDir::create(project).map_err(|_| internal("cannot prepare the job"))?;
+        let mut handler = SqliteStreamHandler {
+            column_count: 0,
+            row_estimate,
+            sink,
+        };
+        match self
+            .files
+            .worker()
+            .run_stream(project, &dir, job, timeout, &ctx.cancel, &mut handler)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(StreamFailure::Sink(err)) => Err(err),
+            Err(StreamFailure::RowTooLarge) => Err(ConnectorError::new(
+                ConnectorErrorCode::RowTooLarge,
+                "a single row exceeds the maximum byte limit",
+            )),
+            Err(StreamFailure::SqliteError(err)) => Err(map_worker_sqlite_error(err)),
+            Err(StreamFailure::Worker(WorkerError::Cancelled)) => Err(ConnectorError::cancelled()),
+            Err(StreamFailure::Worker(WorkerError::Timeout)) => Err(ConnectorError::new(
+                ConnectorErrorCode::QueryTimeout,
+                "the SQLite operation took too long",
+            )),
+            Err(StreamFailure::Worker(WorkerError::OutOfMemory)) => {
+                Err(internal("the SQLite operation needed too much memory"))
+            }
+            Err(StreamFailure::Worker(WorkerError::Failed(reason))) => {
+                tracing::warn!(reason, "a SQLite worker query did not finish");
+                Err(ConnectorError::new(
+                    ConnectorErrorCode::CorruptedFile,
+                    "the SQLite worker stopped unexpectedly",
+                ))
+            }
+            Err(StreamFailure::QueryError { .. }) | Err(StreamFailure::FileError(_)) => Err(
+                ConnectorError::new(ConnectorErrorCode::Internal, "unexpected worker reply"),
+            ),
+        }
     }
 }
 
 struct SqliteStreamHandler<'a> {
     column_count: usize,
+    row_estimate: &'a mut Option<u64>,
     sink: &'a mut dyn ResultSink,
 }
 
 impl StreamHandler for SqliteStreamHandler<'_> {
+    fn on_row_estimate(&mut self, estimate: Option<u64>) {
+        *self.row_estimate = estimate;
+    }
+
     fn on_columns<'a>(
         &'a mut self,
         columns: Vec<ColumnInfo>,

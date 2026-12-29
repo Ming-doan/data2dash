@@ -6,12 +6,11 @@ use std::sync::Arc;
 use data2dash_protocol::{
     files::{FileErrorCode, FileFormat},
     sources::{
-        CanonicalType, CatalogHierarchy, ConnectorCategory, ConnectorDescriptor,
-        ConnectorErrorCode, DiscoverSummary, DiscoveredColumn, DiscoveredTable, FieldGroup,
-        FieldKind, FieldSpec, FileInputSpec, SourceWarning, SqlDialect, TableKind,
-        TestSourceAnswer,
+        CatalogHierarchy, ConnectorCategory, ConnectorDescriptor, ConnectorErrorCode,
+        DiscoverSummary, DiscoveredColumn, DiscoveredTable, FieldGroup, FieldKind, FieldSpec,
+        FileInputSpec, SourceWarning, SqlDialect, TableKind, TestSourceAnswer,
     },
-    worker::{ColumnInfo, ImportedTable, Job, Param, QueryErrorKind, Reply, Rows, TableFile},
+    worker::{ColumnInfo, ImportedTable, Job, Param, QueryErrorKind, TableFile},
 };
 use data2dash_sqlguard::Dialect;
 use futures_util::future::BoxFuture;
@@ -19,9 +18,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow, MAX_PREVIEW_OFFSET,
-    PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam, QueryRequest, ResultColumn,
-    ResultSink, SortDirection, TableRef, cell_from_duckdb_str, map_guard_error,
+    CollectSink, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow,
+    MAX_PREVIEW_OFFSET, PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam,
+    QueryRequest, ResultColumn, ResultSink, SortDirection, TableRef, map_guard_error,
     validate_json_row_line,
 };
 use crate::{
@@ -128,43 +127,88 @@ impl FileConnector {
         })
     }
 
-    async fn run(
+    async fn run_stream_job(
         &self,
         ctx: &ConnectorContext<'_>,
         project: &ProjectDir,
         job: Job,
         wall_time: std::time::Duration,
-    ) -> Result<Rows, ConnectorError> {
+        sink: &mut dyn ResultSink,
+    ) -> Result<(), ConnectorError> {
         let dir = JobDir::create(project).map_err(|_| internal("cannot prepare the job"))?;
-        let reply = self
+        let mut handler = FileStreamHandler {
+            column_count: 0,
+            sink,
+        };
+        let res = self
             .files
             .worker()
-            .run(project, &dir, job, wall_time, &ctx.cancel)
+            .run_stream(project, &dir, job, wall_time, &ctx.cancel, &mut handler)
             .await;
-        match reply {
-            Ok(Reply::Rows(rows)) => Ok(rows),
-            Ok(Reply::Query(message)) => Err(ConnectorError::new(
-                ConnectorErrorCode::SyntaxError,
-                message,
+        match res {
+            Ok(()) => Ok(()),
+            Err(StreamFailure::Sink(err)) => Err(err),
+            Err(StreamFailure::RowTooLarge)
+            | Err(StreamFailure::QueryError {
+                kind: QueryErrorKind::RowTooLarge,
+                ..
+            }) => Err(ConnectorError::new(
+                ConnectorErrorCode::RowTooLarge,
+                "a single row exceeds the maximum byte limit",
             )),
-            Ok(Reply::Unsupported(message)) => Err(ConnectorError::new(
-                ConnectorErrorCode::Unsupported,
+            Err(StreamFailure::QueryError {
+                kind: QueryErrorKind::Value,
                 message,
-            )),
-            Ok(Reply::File(error)) if error.code == FileErrorCode::WorkerOutOfMemory => {
+                position,
+            }) => {
+                let mut err = ConnectorError::new(ConnectorErrorCode::ValueError, message);
+                if let Some(pos) = position {
+                    err = err.with_position(pos);
+                }
+                Err(err)
+            }
+            Err(StreamFailure::QueryError {
+                kind: QueryErrorKind::Unsupported,
+                message,
+                position,
+            }) => {
+                let mut err = ConnectorError::new(ConnectorErrorCode::Unsupported, message);
+                if let Some(pos) = position {
+                    err = err.with_position(pos);
+                }
+                Err(err)
+            }
+            Err(StreamFailure::QueryError {
+                kind: QueryErrorKind::Syntax,
+                message,
+                position,
+            }) => {
+                let mut err = ConnectorError::new(ConnectorErrorCode::SyntaxError, message);
+                if let Some(pos) = position {
+                    err = err.with_position(pos);
+                }
+                Err(err)
+            }
+            Err(StreamFailure::FileError(error))
+                if error.code == FileErrorCode::WorkerOutOfMemory =>
+            {
                 Err(internal("the query needs too much memory"))
             }
-            Ok(_) => Err(ConnectorError::new(
-                ConnectorErrorCode::CorruptedFile,
-                "the imported data cannot be read",
-            )),
-            Err(WorkerError::Cancelled) => Err(ConnectorError::cancelled()),
-            Err(WorkerError::Timeout) => Err(ConnectorError::new(
+            Err(StreamFailure::FileError(_)) | Err(StreamFailure::SqliteError(_)) => {
+                Err(ConnectorError::new(
+                    ConnectorErrorCode::CorruptedFile,
+                    "the imported data cannot be read",
+                ))
+            }
+            Err(StreamFailure::Worker(WorkerError::Cancelled)) => Err(ConnectorError::cancelled()),
+            Err(StreamFailure::Worker(WorkerError::Timeout)) => Err(ConnectorError::new(
                 ConnectorErrorCode::QueryTimeout,
                 "the query took too long",
             )),
-            Err(WorkerError::OutOfMemory) => Err(internal("the query needs too much memory")),
-            Err(WorkerError::Failed(reason)) => {
+            Err(StreamFailure::Worker(WorkerError::OutOfMemory)) => {
+                Err(internal("the query needs too much memory"))
+            }
+            Err(StreamFailure::Worker(WorkerError::Failed(reason))) => {
                 tracing::warn!(reason, "a query of a file did not finish");
                 Err(internal("the query failed"))
             }
@@ -201,36 +245,6 @@ fn discovered(kind: FileKind, table: &ImportedTable) -> DiscoveredTable {
             .collect(),
         foreign_keys: Vec::new(),
     }
-}
-
-fn columns(rows: &Rows) -> Vec<ResultColumn> {
-    rows.columns
-        .iter()
-        .map(|column| ResultColumn {
-            name: column.name.clone(),
-            data_type: column.data_type.clone(),
-            canonical_type: column.canonical_type,
-        })
-        .collect()
-}
-
-/// The worker answers with text. A value that does not parse stays text.
-fn cell(canonical_type: CanonicalType, text: Option<String>) -> CellValue {
-    match text {
-        Some(text) => cell_from_duckdb_str(canonical_type, text),
-        None => CellValue::Null,
-    }
-}
-
-fn cells(columns: &[ResultColumn], rows: Vec<Vec<Option<String>>>) -> Vec<Vec<CellValue>> {
-    rows.into_iter()
-        .map(|row| {
-            row.into_iter()
-                .zip(columns)
-                .map(|(value, column)| cell(column.canonical_type, value))
-                .collect()
-        })
-        .collect()
 }
 
 fn param(param: &QueryParam) -> Param {
@@ -396,16 +410,37 @@ impl Connector for FileConnector {
             let job = Job::Page {
                 table: ready.files[index].clone(),
                 offset,
-                limit: page_size,
+                limit: page_size.saturating_add(1),
                 sort,
             };
-            let rows = self.run(ctx, ready.project, job, PAGE_TIMEOUT).await?;
-            let next = offset + rows.rows.len() as u64;
-            let more = next < table.row_count && !rows.rows.is_empty();
-            let columns = columns(&rows);
+            let mut sink = CollectSink::for_preview(page_size);
+            let mut stopped_by_oversized_next = false;
+            match self
+                .run_stream_job(ctx, ready.project, job, PAGE_TIMEOUT, &mut sink)
+                .await
+            {
+                Ok(()) => {}
+                Err(err)
+                    if err.code == ConnectorErrorCode::RowTooLarge && !sink.rows.is_empty() =>
+                {
+                    stopped_by_oversized_next = true;
+                }
+                Err(err) => return Err(err),
+            }
+            let next = offset + sink.rows.len() as u64;
+            let more = sink.cut().is_some() || stopped_by_oversized_next;
+            let columns = sink
+                .columns
+                .into_iter()
+                .map(|col| ResultColumn {
+                    name: col.name,
+                    data_type: col.data_type,
+                    canonical_type: col.canonical_type,
+                })
+                .collect();
             Ok(PreviewPage {
-                rows: cells(&columns, rows.rows),
                 columns,
+                rows: sink.rows,
                 next_cursor: (more && next <= MAX_PREVIEW_OFFSET)
                     .then_some(PageCursor::Offset(next)),
                 total_rows_estimate: Some(table.row_count),
@@ -423,99 +458,13 @@ impl Connector for FileConnector {
             let sql =
                 data2dash_sqlguard::check(&req.sql, Dialect::DuckDb).map_err(map_guard_error)?;
             let ready = self.open(ctx.config, ctx.project_dir)?;
-            let dir =
-                JobDir::create(ready.project).map_err(|_| internal("cannot prepare the job"))?;
             let job = Job::Query {
                 tables: ready.files,
                 sql: sql.sql().to_owned(),
                 params: req.params.iter().map(param).collect(),
             };
-            let mut handler = FileStreamHandler {
-                column_count: 0,
-                sink,
-            };
-            let res = self
-                .files
-                .worker()
-                .run_stream(
-                    ready.project,
-                    &dir,
-                    job,
-                    req.clamped_timeout(),
-                    &ctx.cancel,
-                    &mut handler,
-                )
-                .await;
-            match res {
-                Ok(()) => Ok(()),
-                Err(StreamFailure::Sink(err)) => Err(err),
-                Err(StreamFailure::RowTooLarge)
-                | Err(StreamFailure::QueryError {
-                    kind: QueryErrorKind::RowTooLarge,
-                    ..
-                }) => Err(ConnectorError::new(
-                    ConnectorErrorCode::RowTooLarge,
-                    "a single row exceeds the maximum byte limit",
-                )),
-                Err(StreamFailure::QueryError {
-                    kind: QueryErrorKind::Value,
-                    message,
-                    position,
-                }) => {
-                    let mut err = ConnectorError::new(ConnectorErrorCode::ValueError, message);
-                    if let Some(pos) = position {
-                        err = err.with_position(pos);
-                    }
-                    Err(err)
-                }
-                Err(StreamFailure::QueryError {
-                    kind: QueryErrorKind::Unsupported,
-                    message,
-                    position,
-                }) => {
-                    let mut err = ConnectorError::new(ConnectorErrorCode::Unsupported, message);
-                    if let Some(pos) = position {
-                        err = err.with_position(pos);
-                    }
-                    Err(err)
-                }
-                Err(StreamFailure::QueryError {
-                    kind: QueryErrorKind::Syntax,
-                    message,
-                    position,
-                }) => {
-                    let mut err = ConnectorError::new(ConnectorErrorCode::SyntaxError, message);
-                    if let Some(pos) = position {
-                        err = err.with_position(pos);
-                    }
-                    Err(err)
-                }
-                Err(StreamFailure::FileError(error))
-                    if error.code == FileErrorCode::WorkerOutOfMemory =>
-                {
-                    Err(internal("the query needs too much memory"))
-                }
-                Err(StreamFailure::FileError(_)) | Err(StreamFailure::SqliteError(_)) => {
-                    Err(ConnectorError::new(
-                        ConnectorErrorCode::CorruptedFile,
-                        "the imported data cannot be read",
-                    ))
-                }
-                Err(StreamFailure::Worker(WorkerError::Cancelled)) => {
-                    Err(ConnectorError::cancelled())
-                }
-                Err(StreamFailure::Worker(WorkerError::Timeout)) => Err(ConnectorError::new(
-                    ConnectorErrorCode::QueryTimeout,
-                    "the query took too long",
-                )),
-                Err(StreamFailure::Worker(WorkerError::OutOfMemory)) => {
-                    Err(internal("the query needs too much memory"))
-                }
-                Err(StreamFailure::Worker(WorkerError::Failed(reason))) => {
-                    tracing::warn!(reason, "a query of a file did not finish");
-                    Err(internal("the query failed"))
-                }
-            }
+            self.run_stream_job(ctx, ready.project, job, req.clamped_timeout(), sink)
+                .await
         })
     }
 }

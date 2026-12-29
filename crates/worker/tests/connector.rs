@@ -15,8 +15,8 @@ use data2dash_protocol::{
 };
 use data2dash_runner::{
     connectors::{
-        CollectSink, Connector, ConnectorContext, DEFAULT_QUERY_TIMEOUT, PreviewRequest,
-        QueryParam, QueryRequest, ResultLimits, SecretMap, TableRef,
+        CollectSink, Connector, ConnectorContext, DEFAULT_QUERY_TIMEOUT, PageCursor,
+        PreviewRequest, QueryParam, QueryRequest, ResultLimits, SecretMap, TableRef,
         conformance::{
             ConformanceFixture, assert_query_error_never_leaks_row_value, run_conformance_suite,
         },
@@ -228,7 +228,10 @@ async fn first_column(runner: &Runner, project_id: Uuid, file: Uuid) -> Vec<Valu
         .preview_page(&context(&config, &secrets, &project), &request)
         .await
         .unwrap();
-    page.rows.iter().map(|row| row[0].to_wire_json()).collect()
+    page.all_json_rows()
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect()
 }
 
 /// The choice of the first column of the orders.
@@ -560,7 +563,7 @@ async fn parquet_preview_and_query_use_one_exact_type_path() {
         .await
         .unwrap();
     assert_eq!(page.rows.len(), 1);
-    let preview_json: Vec<Value> = page.rows[0].iter().map(|c| c.to_wire_json()).collect();
+    let preview_json = page.row_json_values(0);
 
     let expected = vec![
         json!("infinity"),
@@ -855,6 +858,239 @@ async fn duckdb_large_lists_structs_maps_nulls_and_empty_texts_stay_bounded() {
         assert!(
             out.status.success(),
             "DuckDB subprocess {mode} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn parquet_preview_oversized_row_reports_row_too_large_never_empty_or_eof() {
+    let runner = Runner::new();
+    let project_id = Uuid::now_v7();
+    let folder = Folder::new();
+    let pq = runner.connector("parquet");
+    let secrets = SecretMap::empty();
+
+    // Case 1: 3 rows where row 2 is 9 MiB (fits in the shared 10 MiB RowBudget, unlike the old 8 MiB PAGE_BYTES).
+    let path_9m = folder.path().join("nine_mb.parquet");
+    duckdb::Connection::open_in_memory()
+        .unwrap()
+        .execute_batch(&format!(
+            "COPY (
+                SELECT 1 AS id, 'a' AS body
+                UNION ALL SELECT 2 AS id, repeat('x', 9437184) AS body
+                UNION ALL SELECT 3 AS id, 'c' AS body
+             ) TO '{}' (FORMAT parquet)",
+            path_9m.display()
+        ))
+        .unwrap();
+    let file_9m = runner
+        .imported(
+            project_id,
+            "nine_mb.parquet",
+            &std::fs::read(&path_9m).unwrap(),
+        )
+        .await;
+    let project = runner.dir(project_id);
+    let cfg_9m = json!({ "file_id": file_9m });
+    let ctx_9m = context(&cfg_9m, &secrets, &project);
+    let page_9m = pq
+        .preview_page(
+            &ctx_9m,
+            &PreviewRequest {
+                table: table("nine_mb"),
+                page_size: 10,
+                cursor: None,
+                sort: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        page_9m.rows.len(),
+        3,
+        "9 MiB row must fit in 10 MiB RowBudget"
+    );
+    assert_eq!(page_9m.next_cursor, None);
+
+    // Case 2: 3 rows where row 2 is 11 MiB (exceeds 10 MiB RowBudget).
+    let path_11m = folder.path().join("eleven_mb.parquet");
+    duckdb::Connection::open_in_memory()
+        .unwrap()
+        .execute_batch(&format!(
+            "COPY (
+                SELECT 1 AS id, 'a' AS body
+                UNION ALL SELECT 2 AS id, repeat('x', 11534336) AS body
+                UNION ALL SELECT 3 AS id, 'c' AS body
+             ) TO '{}' (FORMAT parquet)",
+            path_11m.display()
+        ))
+        .unwrap();
+    let file_11m = runner
+        .imported(
+            project_id,
+            "eleven_mb.parquet",
+            &std::fs::read(&path_11m).unwrap(),
+        )
+        .await;
+    let cfg_11m = json!({ "file_id": file_11m });
+    let ctx_11m = context(&cfg_11m, &secrets, &project);
+
+    let page1 = pq
+        .preview_page(
+            &ctx_11m,
+            &PreviewRequest {
+                table: table("eleven_mb"),
+                page_size: 10,
+                cursor: None,
+                sort: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page1.rows.len(), 1);
+    assert_eq!(page1.next_cursor, Some(PageCursor::Offset(1)));
+
+    let err_page2 = pq
+        .preview_page(
+            &ctx_11m,
+            &PreviewRequest {
+                table: table("eleven_mb"),
+                page_size: 10,
+                cursor: page1.next_cursor,
+                sort: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("page starting on an 11 MiB row must fail with RowTooLarge, never look empty");
+    assert_eq!(
+        err_page2.code,
+        ConnectorErrorCode::RowTooLarge,
+        "{err_page2:?}"
+    );
+
+    // Case 3: first row is 11 MiB -> must return RowTooLarge, never look like an empty file.
+    let path_first = folder.path().join("first_11m.parquet");
+    duckdb::Connection::open_in_memory()
+        .unwrap()
+        .execute_batch(&format!(
+            "COPY (SELECT 1 AS id, repeat('x', 11534336) AS body) TO '{}' (FORMAT parquet)",
+            path_first.display()
+        ))
+        .unwrap();
+    let file_first = runner
+        .imported(
+            project_id,
+            "first_11m.parquet",
+            &std::fs::read(&path_first).unwrap(),
+        )
+        .await;
+    let cfg_first = json!({ "file_id": file_first });
+    let ctx_first = context(&cfg_first, &secrets, &project);
+    let err_first = pq
+        .preview_page(
+            &ctx_first,
+            &PreviewRequest {
+                table: table("first_11m"),
+                page_size: 10,
+                cursor: None,
+                sort: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("first row > 10 MiB must return RowTooLarge");
+    assert_eq!(
+        err_first.code,
+        ConnectorErrorCode::RowTooLarge,
+        "{err_first:?}"
+    );
+}
+
+#[tokio::test]
+async fn parquet_preview_nested_lists_stay_bounded_without_cell_trees() {
+    if let (Ok(mode), Ok(pq_path)) = (
+        std::env::var("D2D_PARQUET_PREVIEW_MEM_SUBPROCESS"),
+        std::env::var("D2D_PARQUET_PREVIEW_MEM_PATH"),
+    ) {
+        let runner = Runner::new();
+        let project_id = Uuid::now_v7();
+        let bytes = std::fs::read(&pq_path).unwrap();
+        let file = runner.imported(project_id, "nested.parquet", &bytes).await;
+        let project = runner.dir(project_id);
+        let config = json!({ "file_id": file });
+        let secrets = SecretMap::empty();
+        let pq = runner.connector("parquet");
+        let ctx = context(&config, &secrets, &project);
+
+        let start_kib = read_vm_hwm_kib();
+        let page = pq
+            .preview_page(
+                &ctx,
+                &PreviewRequest {
+                    table: table("nested"),
+                    page_size: 10,
+                    cursor: None,
+                    sort: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let peak_kib = read_vm_hwm_kib();
+        let delta_kib = peak_kib.saturating_sub(start_kib);
+        println!(
+            "parquet_preview_mem[{mode}]: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB rows={}",
+            start_kib as f64 / 1024.0,
+            peak_kib as f64 / 1024.0,
+            delta_kib as f64 / 1024.0,
+            page.rows.len(),
+        );
+        assert_eq!(page.rows.len(), 1);
+        assert!(
+            delta_kib < 60 * 1024,
+            "{mode}: runner delta exceeded 60 MiB: {delta_kib} KiB"
+        );
+        return;
+    }
+
+    let folder = Folder::new();
+    let exe = std::env::current_exe().unwrap();
+    for (mode, sql) in [
+        (
+            "nested_7d_400k",
+            "SELECT list([[[[[[[1]]]]]]]) AS v FROM range(400000)",
+        ),
+        (
+            "singleton_1_3m",
+            "SELECT list([1]) AS v FROM range(1300000)",
+        ),
+        (
+            "triple_450k",
+            "SELECT list([[1,2,3]]) AS v FROM range(450000)",
+        ),
+    ] {
+        let pq_path = folder.path().join(format!("{mode}.parquet"));
+        duckdb::Connection::open_in_memory()
+            .unwrap()
+            .execute_batch(&format!(
+                "COPY ({sql}) TO '{}' (FORMAT parquet)",
+                pq_path.display()
+            ))
+            .unwrap();
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "parquet_preview_nested_lists_stay_bounded_without_cell_trees",
+                "--nocapture",
+            ])
+            .env("D2D_PARQUET_PREVIEW_MEM_SUBPROCESS", mode)
+            .env("D2D_PARQUET_PREVIEW_MEM_PATH", &pq_path)
+            .output()
+            .expect("spawn parquet preview memory subprocess");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        print!("{stdout}");
+        assert!(
+            out.status.success(),
+            "parquet preview subprocess {mode} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
 }

@@ -12,9 +12,10 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 
 use super::{
-    CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow, JsonRowWriter,
-    MAX_PREVIEW_OFFSET, PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam,
-    QueryRequest, ResultColumn, ResultSink,
+    CellValue, Connector, ConnectorContext, ConnectorError, DEFAULT_QUERY_MAX_BYTES, DiscoverSink,
+    Flow, JsonRowWriter, MAX_PREVIEW_OFFSET, OverLimit, PageCursor, PreviewPage, PreviewRequest,
+    QueryColumn, QueryParam, QueryRequest, ResultColumn, ResultLimits, ResultSink, RowBudget,
+    write_row,
 };
 
 /// In-memory connector used exclusively for tests and the shared conformance suite.
@@ -508,15 +509,27 @@ impl Connector for MemoryConnector {
             let total = 25u64;
             let limit = u64::from(req.clamped_page_size());
             let end = (offset + limit).min(total);
-            let rows = (offset..end)
-                .map(|idx| {
-                    vec![
-                        CellValue::Int64((idx + 1) as i64),
-                        CellValue::Text(format!("row-{idx}")),
-                    ]
-                })
-                .collect();
-            let next_cursor = (end < total).then_some(PageCursor::Offset(end));
+            let mut budget = RowBudget::new(ResultLimits {
+                max_rows: limit,
+                max_bytes: DEFAULT_QUERY_MAX_BYTES,
+                over: OverLimit::Cut,
+            });
+            let mut rows = Vec::with_capacity((end - offset) as usize);
+            let mut line = Vec::new();
+            for idx in offset..end {
+                let cells = [
+                    CellValue::Int64((idx + 1) as i64),
+                    CellValue::Text(format!("row-{idx}")),
+                ];
+                let cap = budget.row_byte_cap();
+                write_row(&cells, &mut line, cap)?;
+                if budget.admit(line.len() as u64)? == Flow::Stop {
+                    break;
+                }
+                rows.push(line.clone());
+            }
+            let next = offset + rows.len() as u64;
+            let next_cursor = (next < total).then_some(PageCursor::Offset(next));
             Ok(PreviewPage {
                 columns: vec![
                     ResultColumn {

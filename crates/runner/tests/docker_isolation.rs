@@ -919,7 +919,10 @@ fn run_worker(container: &str, gid: u32, work: &str, job: Job) -> Reply {
         job,
     };
     let is_streaming = request.job.is_streaming();
-    let is_sqlite = matches!(request.job, Job::SqliteQuery { .. });
+    let is_sqlite = matches!(
+        request.job,
+        Job::SqlitePage { .. } | Job::SqliteQuery { .. }
+    );
     let request = serde_json::to_string(&request).unwrap();
     let spec = json!({
         "uid": 10003,

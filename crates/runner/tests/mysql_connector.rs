@@ -23,7 +23,7 @@ use data2dash_protocol::{
 use data2dash_runner::{
     agents::{Agents, Chats, TurnLimits},
     connectors::{
-        CellValue, CollectSink, Connector, ConnectorContext, ConnectorError, ConnectorRegistry,
+        CollectSink, Connector, ConnectorContext, ConnectorError, ConnectorRegistry,
         DEFAULT_QUERY_TIMEOUT, DiscoverSink, PreviewRequest, QueryParam, QueryRequest,
         ResultLimits, SecretMap, SortDirection, SortSpec, TableRef,
         conformance::{
@@ -707,20 +707,12 @@ async fn verify_image(image: &str) {
         .await
         .unwrap();
     assert_eq!(preview.rows.len(), 1);
-    assert_eq!(preview.rows[0][1], CellValue::Uint64(u64::MAX));
-    assert_eq!(
-        preview.rows[0][4],
-        CellValue::Timestamp("0000-00-00T00:00:00".to_owned())
-    );
-    assert_eq!(
-        preview.rows[0][5],
-        CellValue::TimestampTz("2026-01-31T06:05:00.5Z".to_owned())
-    );
-    assert_eq!(preview.rows[0][6].to_wire_json(), json!(0.1));
-    assert_eq!(
-        preview.rows[0][13],
-        CellValue::Time("123:45:06.789".to_owned())
-    );
+    let preview_row = preview.row_json_values(0);
+    assert_eq!(preview_row[1], json!("18446744073709551615"));
+    assert_eq!(preview_row[4], json!("0000-00-00T00:00:00"));
+    assert_eq!(preview_row[5], json!("2026-01-31T06:05:00.5Z"));
+    assert_eq!(preview_row[6], json!(0.1));
+    assert_eq!(preview_row[13], json!("123:45:06.789"));
 
     // 4. Verify TLS verification fails on wrong CA and wrong hostname (no silent fallback)
     let mut wrong_ca_cfg = ro_config.clone();
@@ -1610,7 +1602,10 @@ async fn preview_100_4mb_rows_stays_bounded() {
             .unwrap_or(0)
     };
 
-    if let Ok(port_str) = std::env::var("D2D_MYSQL_PREVIEW_MEM_PORT") {
+    if let (Ok(port_str), Ok(mode)) = (
+        std::env::var("D2D_MYSQL_PREVIEW_MEM_PORT"),
+        std::env::var("D2D_MYSQL_PREVIEW_MEM_MODE"),
+    ) {
         let port: u16 = port_str.parse().unwrap();
         let ca_pem = std::env::var("D2D_MYSQL_PREVIEW_MEM_CA").unwrap();
         let start_hwm = read_hwm();
@@ -1634,40 +1629,106 @@ async fn preview_100_4mb_rows_stays_bounded() {
             cancel: CancellationToken::new(),
         };
         let connector = MysqlConnector::new();
-        let page = connector
-            .preview_page(
-                &ctx,
-                &PreviewRequest {
-                    table: TableRef {
-                        database_name: "analytics".to_owned(),
-                        schema_name: String::new(),
-                        name: "big_preview".to_owned(),
-                    },
-                    page_size: 100,
-                    cursor: None,
-                    sort: Vec::new(),
-                },
-            )
-            .await
-            .unwrap();
-        let peak_hwm = read_hwm();
-        let delta_kib = peak_hwm.saturating_sub(start_hwm);
-        println!(
-            "mysql_preview_4mb: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB rows={}",
-            start_hwm as f64 / 1024.0,
-            peak_hwm as f64 / 1024.0,
-            delta_kib as f64 / 1024.0,
-            page.rows.len(),
-        );
-        assert_eq!(page.rows.len(), 2);
-        assert_eq!(
-            page.next_cursor,
-            Some(data2dash_runner::connectors::PageCursor::Offset(2))
-        );
-        assert!(
-            delta_kib < 100 * 1024,
-            "MySQL 100x4MB preview exceeded 100 MiB delta: {delta_kib} KiB"
-        );
+        match mode.as_str() {
+            "preview_4mb" => {
+                let page = connector
+                    .preview_page(
+                        &ctx,
+                        &PreviewRequest {
+                            table: TableRef {
+                                database_name: "analytics".to_owned(),
+                                schema_name: String::new(),
+                                name: "big_preview".to_owned(),
+                            },
+                            page_size: 100,
+                            cursor: None,
+                            sort: Vec::new(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let peak_hwm = read_hwm();
+                let delta_kib = peak_hwm.saturating_sub(start_hwm);
+                println!(
+                    "mysql_mem[preview_4mb]: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB rows={}",
+                    start_hwm as f64 / 1024.0,
+                    peak_hwm as f64 / 1024.0,
+                    delta_kib as f64 / 1024.0,
+                    page.rows.len(),
+                );
+                assert_eq!(page.rows.len(), 2);
+                assert_eq!(
+                    page.next_cursor,
+                    Some(data2dash_runner::connectors::PageCursor::Offset(2))
+                );
+                assert!(
+                    delta_kib < 100 * 1024,
+                    "MySQL 100x4MB preview exceeded 100 MiB delta: {delta_kib} KiB"
+                );
+            }
+            "preview_31mb" => {
+                let err = connector
+                    .preview_page(
+                        &ctx,
+                        &PreviewRequest {
+                            table: TableRef {
+                                database_name: "analytics".to_owned(),
+                                schema_name: String::new(),
+                                name: "row_31mb".to_owned(),
+                            },
+                            page_size: 10,
+                            cursor: None,
+                            sort: Vec::new(),
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                let peak_hwm = read_hwm();
+                let delta_kib = peak_hwm.saturating_sub(start_hwm);
+                println!(
+                    "mysql_mem[preview_31mb]: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB err={:?}",
+                    start_hwm as f64 / 1024.0,
+                    peak_hwm as f64 / 1024.0,
+                    delta_kib as f64 / 1024.0,
+                    err.code,
+                );
+                assert_eq!(err.code, ConnectorErrorCode::RowTooLarge, "{err:?}");
+                assert!(
+                    delta_kib < 128 * 1024,
+                    "MySQL 31MB preview exceeded 128 MiB delta: {delta_kib} KiB"
+                );
+            }
+            "query_31mb" => {
+                let mut sink = CollectSink::new(ResultLimits::default());
+                let err = connector
+                    .query(
+                        &ctx,
+                        &QueryRequest {
+                            sql: "SELECT id, body FROM analytics.row_31mb".to_owned(),
+                            params: Vec::new(),
+                            timeout: DEFAULT_QUERY_TIMEOUT,
+                        },
+                        &mut sink,
+                    )
+                    .await
+                    .unwrap_err();
+                let peak_hwm = read_hwm();
+                let delta_kib = peak_hwm.saturating_sub(start_hwm);
+                println!(
+                    "mysql_mem[query_31mb]: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB err={:?}",
+                    start_hwm as f64 / 1024.0,
+                    peak_hwm as f64 / 1024.0,
+                    delta_kib as f64 / 1024.0,
+                    err.code,
+                );
+                assert_eq!(err.code, ConnectorErrorCode::RowTooLarge, "{err:?}");
+                assert!(
+                    delta_kib < 128 * 1024,
+                    "MySQL 31MB query exceeded 128 MiB delta: {delta_kib} KiB"
+                );
+            }
+            other => panic!("unknown MySQL memory mode: {other}"),
+        }
         return;
     }
 
@@ -1684,25 +1745,34 @@ async fn preview_100_4mb_rows_stays_bounded() {
     )
     .await
     .unwrap();
+    root.query_drop("CREATE TABLE analytics.row_31mb (id INT PRIMARY KEY, body LONGTEXT)")
+        .await
+        .unwrap();
+    root.query_drop("INSERT INTO analytics.row_31mb VALUES (1, REPEAT('x', 32505856))")
+        .await
+        .unwrap();
     let _ = root.disconnect().await;
 
     let exe = std::env::current_exe().unwrap();
-    let out = Command::new(&exe)
-        .args([
-            "--ignored",
-            "--exact",
-            "preview_100_4mb_rows_stays_bounded",
-            "--nocapture",
-        ])
-        .env("D2D_MYSQL_PREVIEW_MEM_PORT", c.port.to_string())
-        .env("D2D_MYSQL_PREVIEW_MEM_CA", &c.tls.ca_pem)
-        .output()
-        .expect("spawn mysql preview memory subprocess");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    print!("{stdout}");
-    assert!(
-        out.status.success(),
-        "preview_100_4mb_rows_stays_bounded failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
+    for mode in ["preview_4mb", "preview_31mb", "query_31mb"] {
+        let out = Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "preview_100_4mb_rows_stays_bounded",
+                "--nocapture",
+            ])
+            .env("D2D_MYSQL_PREVIEW_MEM_PORT", c.port.to_string())
+            .env("D2D_MYSQL_PREVIEW_MEM_CA", &c.tls.ca_pem)
+            .env("D2D_MYSQL_PREVIEW_MEM_MODE", mode)
+            .output()
+            .expect("spawn mysql preview memory subprocess");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        print!("{stdout}");
+        assert!(
+            out.status.success(),
+            "preview_100_4mb_rows_stays_bounded[{mode}] failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
 }

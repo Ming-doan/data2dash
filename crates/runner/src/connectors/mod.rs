@@ -33,8 +33,7 @@ use zeroize::Zeroizing;
 pub use self::registry::ConnectorRegistry;
 pub use self::result::{
     CollectSink, CutReason, Flow, JsonRowWriter, OverLimit, QueryColumn, ResultLimits, ResultSink,
-    RowBudget, RowBudgetExceeded, cell_from_duckdb_str, map_guard_error, validate_json_row_line,
-    write_row,
+    RowBudget, RowBudgetExceeded, map_guard_error, validate_json_row_line, write_row,
 };
 use crate::{files::Files, projects::ProjectDir};
 
@@ -215,12 +214,33 @@ impl CellValue {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreviewPage {
     pub columns: Vec<ResultColumn>,
-    pub rows: Vec<Vec<CellValue>>,
+    /// Compact JSON array lines ending with `\n` (`[cell0,cell1,...]\n`), matching the wire
+    /// format produced by [`Connector::query`] and bounded by one [`RowBudget`].
+    pub rows: Vec<Vec<u8>>,
     pub next_cursor: Option<PageCursor>,
     pub total_rows_estimate: Option<u64>,
+}
+
+impl PreviewPage {
+    /// Parses a single stored JSON row line into JSON values (for test assertions).
+    #[must_use]
+    pub fn row_json_values(&self, index: usize) -> Vec<Value> {
+        let trimmed = self.rows[index]
+            .strip_suffix(b"\n")
+            .unwrap_or(&self.rows[index]);
+        serde_json::from_slice(trimmed).expect("stored preview row line must be valid JSON array")
+    }
+
+    /// Parses all stored JSON row lines into JSON values (for test assertions).
+    #[must_use]
+    pub fn all_json_rows(&self) -> Vec<Vec<Value>> {
+        (0..self.rows.len())
+            .map(|i| self.row_json_values(i))
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

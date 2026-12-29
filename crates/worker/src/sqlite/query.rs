@@ -4,8 +4,7 @@ use std::{collections::HashSet, io::Write, path::Path, time::Duration};
 
 use base64::{display::Base64Display, prelude::BASE64_STANDARD};
 use data2dash_protocol::worker::{
-    ColumnInfo, MAX_STREAM_LINE_BYTES, Param, SqliteError, SqliteErrorKind, SqliteRows, StreamEnd,
-    StreamHeader,
+    ColumnInfo, MAX_STREAM_LINE_BYTES, Param, SqliteError, SqliteErrorKind, StreamEnd, StreamHeader,
 };
 use rusqlite::{Connection, Statement, params_from_iter, types::ValueRef};
 use serde::{Serialize, Serializer, ser::SerializeSeq};
@@ -15,18 +14,15 @@ use super::{
     open::{OpenMode, with_opened},
     sqlite_error,
     types::{
-        ErrorStage, PREVIEW_MAX_CELL_BYTES, PREVIEW_TEXT_TRUNCATE_BYTES, canonical_type, copy_row,
+        ErrorStage, PREVIEW_MAX_CELL_BYTES, PREVIEW_TEXT_TRUNCATE_BYTES, canonical_type,
         format_declared_type, map_sqlite_error, map_sqlite_query_error, param_to_sqlite,
-        quote_ident, shorten_preview_cell, wire_header_json_bytes,
+        quote_ident,
     },
 };
 use crate::stream::{BoundedLineWriter, RowWriteError, write_control_line};
 
-const PAGE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_REPLY_JSON_BYTES: usize = 30 * 1024 * 1024;
-
 #[allow(clippy::too_many_arguments)]
-pub fn preview_page(
+pub fn stream_page(
     path: &Path,
     expected_id: Option<(u64, u64)>,
     table_name: &str,
@@ -35,24 +31,31 @@ pub fn preview_page(
     sort: &[(String, bool)],
     memory_bytes: u64,
     timeout: Duration,
-) -> Result<SqliteRows, SqliteError> {
-    with_opened(
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    let outcome = with_opened(
         path,
         expected_id,
         memory_bytes,
         timeout,
         OpenMode::Discover,
-        |opened| read_page(&opened.conn, table_name, offset, limit, sort),
-    )
+        |opened| stream_page_inner(&opened.conn, table_name, offset, limit, sort, out),
+    );
+    match outcome {
+        Ok(Ok(())) => write_control_line(out, &StreamEnd::Ok {}),
+        Ok(Err(io_err)) => Err(io_err),
+        Err(error) => write_control_line(out, &StreamEnd::SqliteError { error }),
+    }
 }
 
-fn read_page(
+fn stream_page_inner(
     conn: &Connection,
     table_name: &str,
     offset: u64,
     limit: u32,
     sort: &[(String, bool)],
-) -> Result<SqliteRows, SqliteError> {
+    out: &mut dyn Write,
+) -> Result<std::io::Result<()>, SqliteError> {
     let mut table_warnings = Vec::new();
     let tables = list_tables(conn, &mut table_warnings)?;
     let Some(entry) = tables.into_iter().find(|t| t.name == table_name) else {
@@ -129,7 +132,7 @@ fn read_page(
         })
         .collect();
 
-    let limit_i64 = i64::from(limit).saturating_add(1);
+    let limit_i64 = i64::from(limit);
     let offset_i64 = i64::try_from(offset).map_err(|_| {
         sqlite_error(
             SqliteErrorKind::InvalidConfig,
@@ -155,44 +158,21 @@ fn read_page(
             canonical_type: c.canonical_type,
         })
         .collect();
-    let reply_cap = MAX_REPLY_JSON_BYTES.saturating_sub(wire_header_json_bytes(&columns));
-
-    let mut rows_cursor = stmt
-        .query([limit_i64, offset_i64])
-        .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
-
-    let mut rows = Vec::new();
-    let mut bytes = 0;
-    let mut has_more = false;
-    let max_rows = limit as usize;
-
-    while let Some(row) = rows_cursor
-        .next()
-        .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?
-    {
-        if rows.len() >= max_rows {
-            has_more = true;
-            break;
-        }
-        let budget = PAGE_BYTES.min(reply_cap) - bytes;
-        let Some((cells, row_bytes)) = copy_row(row, columns.len(), budget, shorten_preview_cell)
-            .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?
-        else {
-            has_more = true;
-            break;
-        };
-        bytes += row_bytes;
-        rows.push(cells);
+    let width = columns.len();
+    if let Err(io_err) = write_control_line(
+        out,
+        &StreamHeader {
+            columns,
+            row_estimate,
+        },
+    ) {
+        return Ok(Err(io_err));
     }
 
-    Ok(SqliteRows {
-        columns,
-        rows,
-        bytes: bytes as u64,
-        cut: None,
-        has_more,
-        row_estimate,
-    })
+    let rows_cursor = stmt
+        .query([limit_i64, offset_i64])
+        .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
+    stream_cursor_rows(rows_cursor, width, out)
 }
 
 pub fn stream_query(
@@ -242,15 +222,28 @@ fn stream_rows_inner(
 
     let columns = columns_from_stmt(&stmt);
     let width = columns.len();
-    if let Err(io_err) = write_control_line(out, &StreamHeader { columns }) {
+    if let Err(io_err) = write_control_line(
+        out,
+        &StreamHeader {
+            columns,
+            row_estimate: None,
+        },
+    ) {
         return Ok(Err(io_err));
     }
 
     let sqlite_params: Vec<_> = params.iter().map(param_to_sqlite).collect();
-    let mut rows_cursor = stmt
+    let rows_cursor = stmt
         .query(params_from_iter(sqlite_params))
         .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
+    stream_cursor_rows(rows_cursor, width, out)
+}
 
+fn stream_cursor_rows(
+    mut rows_cursor: rusqlite::Rows<'_>,
+    width: usize,
+    out: &mut dyn Write,
+) -> Result<std::io::Result<()>, SqliteError> {
     let mut line_writer = BoundedLineWriter::new();
     while let Some(row) = rows_cursor
         .next()

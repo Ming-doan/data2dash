@@ -23,7 +23,7 @@ use data2dash_runner::connectors::{
     postgres::{
         PostgresConfig, PostgresConnector, READ_ONLY_ROLE_SQL,
         tls::{char_offset_to_position, is_syntactically_local_host, resolve_host},
-        types::{decode_array, decode_numeric},
+        types::{PgWriteError, decode_numeric, write_pg_array_to_json},
     },
 };
 use futures_util::future::BoxFuture;
@@ -245,8 +245,12 @@ fn crafted_array_header_with_two_billion_elements_fails_without_allocating() {
     raw.extend_from_slice(&23i32.to_be_bytes()); // elem_oid = INT4
     raw.extend_from_slice(&i32::MAX.to_be_bytes()); // dim_len = 2^31 - 1
     raw.extend_from_slice(&1i32.to_be_bytes()); // lower_bound = 1
-    let err = decode_array(&tokio_postgres::types::Type::INT4, &raw).unwrap_err();
-    assert!(err.to_string().contains("truncated"), "{err}");
+    let mut out = Vec::new();
+    let mut writer =
+        data2dash_runner::connectors::JsonRowWriter::begin(&mut out, 1024 * 1024).unwrap();
+    let err =
+        write_pg_array_to_json(&tokio_postgres::types::Type::INT4, &raw, &mut writer).unwrap_err();
+    assert_eq!(err, PgWriteError::Decode);
 }
 
 #[test]
@@ -838,7 +842,7 @@ async fn run_full_suite_for_image(image: &str, expected_major_prefix: &str) {
         .unwrap();
     assert_eq!(preview.columns.len(), 2);
     assert_eq!(preview.rows.len(), 1);
-    assert_eq!(preview.rows[0][1].to_wire_json(), json!("visible"));
+    assert_eq!(preview.row_json_values(0)[1], json!("visible"));
 }
 
 #[tokio::test]
@@ -1074,18 +1078,19 @@ async fn verify_types_on_image(image: &str) {
         .await
         .unwrap();
     assert_eq!(preview.rows.len(), 1);
+    let preview_row = preview.row_json_values(0);
     let flt4_idx = preview
         .columns
         .iter()
         .position(|c| c.name == "flt4")
         .unwrap();
-    assert_eq!(preview.rows[0][flt4_idx].to_wire_json(), json!(0.1));
+    assert_eq!(preview_row[flt4_idx], json!(0.1));
     let flt8_idx = preview
         .columns
         .iter()
         .position(|c| c.name == "flt8_inf")
         .unwrap();
-    assert_eq!(preview.rows[0][flt8_idx].to_wire_json(), json!("Infinity"));
+    assert_eq!(preview_row[flt8_idx], json!("Infinity"));
 }
 
 #[tokio::test]
@@ -1733,7 +1738,11 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
             )
             .await
             .unwrap();
-            let ids: Vec<_> = page.rows.iter().map(|r| r[0].to_wire_json()).collect();
+            let ids: Vec<_> = page
+                .all_json_rows()
+                .into_iter()
+                .map(|r| r[0].clone())
+                .collect();
             assert_eq!(
                 ids,
                 expected.map(|id: i32| json!(id.to_string())),
@@ -1745,7 +1754,11 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
     verify_preview_pages_have_no_repeats(&connector, &ctx).await;
 
     let page = preview("span_key", Vec::new()).await.unwrap();
-    let spans: Vec<_> = page.rows.iter().map(|r| r[0].to_wire_json()).collect();
+    let spans: Vec<_> = page
+        .all_json_rows()
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect();
     assert_eq!(
         spans,
         [json!("9 days"), json!("20 days"), json!("100 days")]
@@ -2290,7 +2303,10 @@ async fn lost_client_ends_the_query_within_2_s() {
 #[tokio::test]
 #[ignore = "requires Docker daemon"]
 async fn preview_100_4mb_rows_stays_bounded() {
-    if let Ok(port_str) = std::env::var("D2D_PG_PREVIEW_MEM_PORT") {
+    if let (Ok(port_str), Ok(mode)) = (
+        std::env::var("D2D_PG_PREVIEW_MEM_PORT"),
+        std::env::var("D2D_PG_PREVIEW_MEM_MODE"),
+    ) {
         let port: u16 = port_str.parse().unwrap();
         let password = std::env::var("D2D_PG_PREVIEW_MEM_PASS").unwrap();
         let start_hwm = read_vm_hwm_kib();
@@ -2311,11 +2327,19 @@ async fn preview_100_4mb_rows_stays_bounded() {
             project_dir: None,
             cancel: CancellationToken::new(),
         };
+        let table_name = match mode.as_str() {
+            "4mb" => "big_preview",
+            "arr_6d_93" => "arr_6d_preview",
+            "arr_2d_100" => "arr_2d_preview",
+            "real_300k" => "real_300k_preview",
+            "mat_512x512" => "mat_512_preview",
+            other => panic!("unknown PG preview mode: {other}"),
+        };
         let req = PreviewRequest {
             table: TableRef {
                 database_name: "analytics".to_owned(),
                 schema_name: "public".to_owned(),
-                name: "big_preview".to_owned(),
+                name: table_name.to_owned(),
             },
             page_size: 100,
             cursor: None,
@@ -2325,17 +2349,36 @@ async fn preview_100_4mb_rows_stays_bounded() {
         let peak_hwm = read_vm_hwm_kib();
         let delta_kib = peak_hwm.saturating_sub(start_hwm);
         println!(
-            "pg_preview_4mb: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB rows={}",
+            "pg_preview[{mode}]: start={:.1}MiB peak={:.1}MiB delta={:.1}MiB rows={}",
             start_hwm as f64 / 1024.0,
             peak_hwm as f64 / 1024.0,
             delta_kib as f64 / 1024.0,
             page.rows.len(),
         );
-        assert_eq!(page.rows.len(), 2);
-        assert_eq!(page.next_cursor, Some(PageCursor::Offset(2)));
+        match mode.as_str() {
+            "4mb" => {
+                assert_eq!(page.rows.len(), 2);
+                assert_eq!(page.next_cursor, Some(PageCursor::Offset(2)));
+            }
+            "arr_6d_93" => {
+                assert!(!page.rows.is_empty());
+            }
+            "arr_2d_100" => {
+                assert!(!page.rows.is_empty());
+            }
+            "real_300k" => {
+                assert_eq!(page.rows.len(), 100);
+                assert_eq!(page.next_cursor, None);
+            }
+            "mat_512x512" => {
+                assert_eq!(page.rows.len(), 1);
+                assert_eq!(page.next_cursor, None);
+            }
+            _ => unreachable!(),
+        }
         assert!(
-            delta_kib < 128 * 1024,
-            "PostgreSQL 100x4MB preview exceeded 128 MiB delta: {delta_kib} KiB"
+            delta_kib < 100 * 1024,
+            "PostgreSQL preview[{mode}] exceeded 100 MiB delta: {delta_kib} KiB"
         );
         return;
     }
@@ -2345,30 +2388,41 @@ async fn preview_100_4mb_rows_stays_bounded() {
     admin
         .batch_execute(
             "CREATE TABLE big_preview(id INT PRIMARY KEY, body TEXT); \
-             INSERT INTO big_preview SELECT i, repeat('x', 4194304) FROM generate_series(1, 105) AS i;",
+             INSERT INTO big_preview SELECT i, repeat('x', 4194304) FROM generate_series(1, 105) AS i; \
+             CREATE TABLE arr_6d_preview(id INT PRIMARY KEY, v INT[]); \
+             INSERT INTO arr_6d_preview SELECT i, array_fill(1, ARRAY[8000,1,1,1,1,1]) FROM generate_series(1, 93) AS i; \
+             CREATE TABLE arr_2d_preview(id INT PRIMARY KEY, v INT[]); \
+             INSERT INTO arr_2d_preview SELECT i, array_fill(1, ARRAY[16000,1]) FROM generate_series(1, 100) AS i; \
+             CREATE TABLE real_300k_preview(id INT PRIMARY KEY, v REAL[]); \
+             INSERT INTO real_300k_preview SELECT i, CASE WHEN i = 50 THEN array_fill(1.5::real, ARRAY[300000]) ELSE ARRAY[1.0::real] END FROM generate_series(1, 100) AS i; \
+             CREATE TABLE mat_512_preview(id INT PRIMARY KEY, v INT[]); \
+             INSERT INTO mat_512_preview VALUES (1, array_fill(1, ARRAY[512,512]));",
         )
         .await
         .unwrap();
 
     let exe = std::env::current_exe().unwrap();
-    let out = Command::new(&exe)
-        .args([
-            "--ignored",
-            "--exact",
-            "preview_100_4mb_rows_stays_bounded",
-            "--nocapture",
-        ])
-        .env("D2D_PG_PREVIEW_MEM_PORT", pg.port.to_string())
-        .env("D2D_PG_PREVIEW_MEM_PASS", pg.admin_password.as_str())
-        .output()
-        .expect("spawn preview memory subprocess");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    print!("{stdout}");
-    assert!(
-        out.status.success(),
-        "preview_100_4mb_rows_stays_bounded failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
+    for mode in ["4mb", "arr_6d_93", "arr_2d_100", "real_300k", "mat_512x512"] {
+        let out = Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "preview_100_4mb_rows_stays_bounded",
+                "--nocapture",
+            ])
+            .env("D2D_PG_PREVIEW_MEM_PORT", pg.port.to_string())
+            .env("D2D_PG_PREVIEW_MEM_PASS", pg.admin_password.as_str())
+            .env("D2D_PG_PREVIEW_MEM_MODE", mode)
+            .output()
+            .expect("spawn preview memory subprocess");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        print!("{stdout}");
+        assert!(
+            out.status.success(),
+            "preview_100_4mb_rows_stays_bounded[{mode}] failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
 }
 
 #[tokio::test]

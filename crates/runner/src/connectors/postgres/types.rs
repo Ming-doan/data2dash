@@ -19,43 +19,11 @@ use tokio_postgres::{
 use uuid::Uuid;
 
 use super::tls::map_driver_error;
-use crate::connectors::{
-    CellValue, ConnectorError, JsonRowWriter, QueryParam, RowBudgetExceeded, result::MAX_LINE_BYTES,
-};
+use crate::connectors::{ConnectorError, JsonRowWriter, QueryParam, RowBudgetExceeded};
 
 const UNIX_EPOCH_PG_OFFSET_DAYS: i64 = 10_957;
 const USECS_PER_DAY: i64 = 86_400_000_000;
-const MAX_ARRAY_MEM_BYTES: usize = 96 * 1024 * 1024;
-const MAX_PREVIEW_ARRAY_NODES: usize = 256 * 1024;
-
-#[derive(Debug)]
-pub struct ArrayTooLargeError;
-
-impl std::fmt::Display for ArrayTooLargeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PostgreSQL array exceeds the maximum row byte limit")
-    }
-}
-
-impl StdError for ArrayTooLargeError {}
-
-fn min_elem_json_bytes(elem_ty: &Type, wire_len: usize) -> usize {
-    match elem_ty.kind() {
-        Kind::Domain(base) => min_elem_json_bytes(base, wire_len),
-        Kind::Array(_) => 2,
-        Kind::Enum(_) => 2usize.saturating_add(wire_len),
-        _ => match *elem_ty {
-            Type::BOOL => 4,
-            Type::INT2 | Type::INT4 | Type::INT8 | Type::OID | Type::FLOAT4 | Type::FLOAT8 => 3,
-            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::XML | Type::UNKNOWN => {
-                2usize.saturating_add(wire_len)
-            }
-            Type::BYTEA => 2usize.saturating_add((wire_len / 3).saturating_mul(4)),
-            _ if elem_ty.name() == "citext" => 2usize.saturating_add(wire_len),
-            _ => 2,
-        },
-    }
-}
+const MAX_PG_ARRAY_DIMS: i32 = 6;
 
 #[must_use]
 pub fn canonical_type_for(ty: &Type) -> CanonicalType {
@@ -176,8 +144,8 @@ impl<'a> FromSql<'a> for RawPgCell<'a> {
     }
 }
 
-#[derive(Debug)]
-enum PgWriteError {
+#[derive(Debug, PartialEq, Eq)]
+pub enum PgWriteError {
     Budget,
     Decode,
 }
@@ -365,7 +333,7 @@ fn write_pg_value_to_json(
 
 /// Streams a PostgreSQL binary array of up to 6 dimensions straight into `writer` with O(1) stack
 /// space, counting every bracket, comma, quote, and element against the row byte budget.
-fn write_pg_array_to_json(
+pub fn write_pg_array_to_json(
     elem_ty: &Type,
     raw: &[u8],
     writer: &mut JsonRowWriter<'_>,
@@ -416,6 +384,11 @@ fn write_pg_array_to_json(
     let max_possible_elems = (raw.len() - header_end) / 4;
     if total_elems > max_possible_elems {
         return Err(PgWriteError::Decode);
+    }
+    // Every JSON array item requires at least 2 bytes (value + separator/closing bracket),
+    // so refuse impossible counts before allocating any output buffer growth.
+    if total_elems.saturating_mul(2) > writer.remaining() {
+        return Err(PgWriteError::Budget);
     }
 
     let mut coords = [0usize; 6];
@@ -470,96 +443,6 @@ fn write_pg_array_to_json(
         }
     }
     Ok(())
-}
-
-pub fn decode_row_cells(row: &Row) -> Result<Vec<CellValue>, ConnectorError> {
-    let mut cells = Vec::with_capacity(row.len());
-    for idx in 0..row.len() {
-        let cell = row
-            .try_get::<_, DecodedCell>(idx)
-            .map_err(|err| map_driver_error(&err))?;
-        cells.push(cell.0);
-    }
-    Ok(cells)
-}
-
-struct DecodedCell(CellValue);
-
-impl<'a> FromSql<'a> for DecodedCell {
-    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
-        decode_value(ty, raw).map(DecodedCell)
-    }
-
-    fn from_sql_null(_ty: &Type) -> Result<Self, Box<dyn StdError + Sync + Send>> {
-        Ok(DecodedCell(CellValue::Null))
-    }
-
-    fn accepts(_ty: &Type) -> bool {
-        true
-    }
-}
-
-fn decode_value(mut ty: &Type, raw: &[u8]) -> Result<CellValue, Box<dyn StdError + Sync + Send>> {
-    while let Kind::Domain(base) = ty.kind() {
-        ty = base;
-    }
-    match ty.kind() {
-        Kind::Enum(_) => {
-            let text = std::str::from_utf8(raw)?.to_owned();
-            return Ok(CellValue::Text(text));
-        }
-        Kind::Array(elem) => return decode_array(elem, raw),
-        _ => {}
-    }
-
-    match *ty {
-        Type::BOOL => Ok(CellValue::Boolean(bool::from_sql(ty, raw)?)),
-        Type::INT2 => Ok(CellValue::Int64(i64::from(i16::from_sql(ty, raw)?))),
-        Type::INT4 => Ok(CellValue::Int64(i64::from(i32::from_sql(ty, raw)?))),
-        Type::INT8 => Ok(CellValue::Int64(i64::from_sql(ty, raw)?)),
-        Type::OID => Ok(CellValue::Int64(i64::from(u32::from_sql(ty, raw)?))),
-        Type::CHAR => {
-            let v = i8::from_sql(ty, raw)?;
-            if v == 0 {
-                Ok(CellValue::Text(String::new()))
-            } else {
-                Ok(CellValue::Text(char::from(v as u8).to_string()))
-            }
-        }
-        Type::FLOAT4 => Ok(CellValue::Float64(widen_float(f32::from_sql(ty, raw)?))),
-        Type::FLOAT8 => Ok(CellValue::Float64(f64::from_sql(ty, raw)?)),
-        Type::NUMERIC => Ok(CellValue::Decimal(decode_numeric(raw)?)),
-        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::XML | Type::UNKNOWN => {
-            Ok(CellValue::Text(String::from_sql(ty, raw)?))
-        }
-        Type::DATE => Ok(CellValue::Date(decode_date(raw)?)),
-        Type::TIME => Ok(CellValue::Time(decode_time(raw)?)),
-        Type::TIMETZ => Ok(CellValue::Time(decode_timetz(raw)?)),
-        Type::TIMESTAMP => Ok(CellValue::Timestamp(decode_timestamp(raw)?)),
-        Type::TIMESTAMPTZ => Ok(CellValue::TimestampTz(decode_timestamptz(raw)?)),
-        Type::UUID => Ok(CellValue::Uuid(Uuid::from_sql(ty, raw)?)),
-        Type::JSON => {
-            let text = std::str::from_utf8(raw)?.to_owned();
-            Ok(CellValue::JsonRaw(text))
-        }
-        Type::JSONB => {
-            if raw.first() != Some(&1) {
-                return Err("unsupported jsonb binary format version".into());
-            }
-            let text = std::str::from_utf8(&raw[1..])?.to_owned();
-            Ok(CellValue::JsonRaw(text))
-        }
-        Type::BYTEA => Ok(CellValue::Bytes(Vec::<u8>::from_sql(ty, raw)?)),
-        Type::INET | Type::CIDR => Ok(CellValue::Text(decode_inet(raw, *ty == Type::CIDR)?)),
-        Type::MACADDR => Ok(CellValue::Text(decode_mac(raw, 6)?)),
-        Type::BIT | Type::VARBIT => Ok(CellValue::Text(decode_bit(raw)?)),
-        _ if ty.name() == "citext" => Ok(CellValue::Text(std::str::from_utf8(raw)?.to_owned())),
-        _ if ty.name() == "macaddr8" => Ok(CellValue::Text(decode_mac(raw, 8)?)),
-        _ => match std::str::from_utf8(raw) {
-            Ok(text) => Ok(CellValue::Text(text.to_owned())),
-            Err(_) => Err("unsupported binary PostgreSQL type".into()),
-        },
-    }
 }
 
 /// Decodes PostgreSQL binary `NUMERIC` into a full-precision decimal string (`NaN`, `Infinity`,
@@ -822,134 +705,6 @@ fn decode_bit(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
     Ok(out)
 }
 
-const MAX_PG_ARRAY_DIMS: i32 = 6;
-
-pub fn decode_array(
-    elem_ty: &Type,
-    raw: &[u8],
-) -> Result<CellValue, Box<dyn StdError + Sync + Send>> {
-    if raw.len() < 12 {
-        return Err("invalid array header".into());
-    }
-    let ndim = i32::from_be_bytes(raw[0..4].try_into()?);
-    if !(0..=MAX_PG_ARRAY_DIMS).contains(&ndim) {
-        return Err("invalid array dimensions".into());
-    }
-    let ndim = ndim as usize;
-    if ndim == 0 {
-        return Ok(CellValue::Array(Vec::new()));
-    }
-    let header_end = 12usize
-        .checked_add(ndim.checked_mul(8).ok_or("array header overflow")?)
-        .ok_or("array header overflow")?;
-    if raw.len() < header_end {
-        return Err("truncated array dimension header".into());
-    }
-    let mut dims = Vec::with_capacity(ndim);
-    let mut total_elems: usize = 1;
-    for d in 0..ndim {
-        let offset = 12 + d * 8;
-        let dim_len = i32::from_be_bytes(raw[offset..offset + 4].try_into()?);
-        if dim_len < 0 {
-            return Err("negative array dimension length".into());
-        }
-        let dim_len = dim_len as usize;
-        total_elems = total_elems
-            .checked_mul(dim_len)
-            .ok_or("array dimension overflow")?;
-        dims.push(dim_len);
-    }
-
-    // Every element needs at least a 4-byte length prefix in `raw`, so refuse crafted headers
-    // naming millions/billions of items before reserving any memory.
-    let max_possible_elems = (raw.len() - header_end) / 4;
-    if total_elems > max_possible_elems {
-        return Err("truncated array payload".into());
-    }
-
-    if total_elems.saturating_mul(std::mem::size_of::<CellValue>()) > MAX_ARRAY_MEM_BYTES {
-        return Err(Box::new(ArrayTooLargeError));
-    }
-
-    // Count all inner array container nodes too so high-dimensional `[3000000,1,1,1,1,1]`
-    // payloads never allocate millions of nested `Vec`s in preview paths.
-    let mut total_nodes = total_elems;
-    let mut prefix_prod = 1usize;
-    for &d in dims.iter().take(dims.len().saturating_sub(1)) {
-        prefix_prod = prefix_prod.saturating_mul(d);
-        total_nodes = total_nodes.saturating_add(prefix_prod);
-    }
-    if total_nodes > MAX_PREVIEW_ARRAY_NODES {
-        return Err(Box::new(ArrayTooLargeError));
-    }
-
-    // Pre-scan element lengths with zero heap allocation so NULLs (`null,` = 5 bytes) and
-    // scalar items exceeding MAX_LINE_BYTES fail before reserving `Vec<CellValue>`.
-    let mut scan_pos = header_end;
-    let mut min_json_bytes: usize = 2;
-    for idx in 0..total_elems {
-        if scan_pos + 4 > raw.len() {
-            return Err("truncated array element length".into());
-        }
-        let len = i32::from_be_bytes(raw[scan_pos..scan_pos + 4].try_into()?);
-        scan_pos += 4;
-        let sep = usize::from(idx > 0);
-        if len < 0 {
-            min_json_bytes = min_json_bytes.saturating_add(sep + 4);
-        } else {
-            let len = len as usize;
-            if scan_pos + len > raw.len() {
-                return Err("truncated array element data".into());
-            }
-            scan_pos += len;
-            min_json_bytes = min_json_bytes.saturating_add(sep + min_elem_json_bytes(elem_ty, len));
-        }
-        if min_json_bytes > MAX_LINE_BYTES {
-            return Err(Box::new(ArrayTooLargeError));
-        }
-    }
-
-    let mut pos = header_end;
-    let mut flat = Vec::with_capacity(total_elems);
-    for _ in 0..total_elems {
-        if pos + 4 > raw.len() {
-            return Err("truncated array element length".into());
-        }
-        let len = i32::from_be_bytes(raw[pos..pos + 4].try_into()?);
-        pos += 4;
-        if len < 0 {
-            flat.push(CellValue::Null);
-            continue;
-        }
-        let len = len as usize;
-        if pos + len > raw.len() {
-            return Err("truncated array element data".into());
-        }
-        let cell = decode_value(elem_ty, &raw[pos..pos + len])?;
-        pos += len;
-        flat.push(cell);
-    }
-
-    if dims.len() == 1 {
-        return Ok(CellValue::Array(flat));
-    }
-    if dims.contains(&0) {
-        return Ok(CellValue::Array(Vec::new()));
-    }
-
-    let mut current = flat;
-    for &dim_len in dims.iter().skip(1).rev() {
-        let groups = current.len() / dim_len;
-        let mut next = Vec::with_capacity(groups);
-        let mut iter = current.into_iter();
-        for _ in 0..groups {
-            next.push(CellValue::Array(iter.by_ref().take(dim_len).collect()));
-        }
-        current = next;
-    }
-    Ok(CellValue::Array(current))
-}
-
 /// Wrapper implementing [`ToSql`] for [`QueryParam`] according to the prepared PostgreSQL
 /// parameter type.
 #[derive(Debug)]
@@ -1181,18 +936,6 @@ fn encode_numeric_from_str(
 mod tests {
     use super::*;
 
-    fn read_vm_hwm_kib() -> usize {
-        std::fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|s| {
-                s.lines()
-                    .find(|l| l.starts_with("VmHWM:"))
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .and_then(|v| v.parse().ok())
-            })
-            .unwrap_or(0)
-    }
-
     #[test]
     fn array_8m_nulls_fails_before_allocating() {
         let count = 8_000_000usize;
@@ -1204,17 +947,19 @@ mod tests {
         raw.extend_from_slice(&1i32.to_be_bytes()); // lower_bound
         raw.resize(20 + count * 4, 0xFF); // 8,000,000 * (-1i32) NULLs
 
-        let start_kib = read_vm_hwm_kib();
-        let err = decode_array(&Type::INT4, &raw).unwrap_err();
-        let delta_kib = read_vm_hwm_kib().saturating_sub(start_kib);
+        let mut out = Vec::new();
+        let mut writer = JsonRowWriter::begin(&mut out, 10 * 1024 * 1024).unwrap();
+        let err = write_pg_array_to_json(&Type::INT4, &raw, &mut writer).unwrap_err();
+        assert_eq!(err, PgWriteError::Budget);
         assert!(
-            delta_kib < 16 * 1024,
-            "decode_array allocated {delta_kib} KiB before rejecting oversized null array: {err}"
+            out.capacity() <= 64,
+            "write_pg_array_to_json grew output buffer to {} bytes before rejecting oversized null array",
+            out.capacity()
         );
     }
 
     #[test]
-    fn array_over_six_dimensions_is_rejected() {
+    fn array_over_six_dimensions_is_rejected_and_large_300k_and_512x512_succeed() {
         let ndim = 7usize;
         let mut raw = Vec::with_capacity(12 + ndim * 8 + 4);
         raw.extend_from_slice(&(ndim as i32).to_be_bytes());
@@ -1227,13 +972,16 @@ mod tests {
         raw.extend_from_slice(&4i32.to_be_bytes());
         raw.extend_from_slice(&42i32.to_be_bytes());
 
-        let err = decode_array(&Type::INT4, &raw).unwrap_err();
-        assert!(
-            err.to_string().contains("dimensions"),
-            "unexpected error for >6 dimensions: {err}"
+        let mut out = Vec::new();
+        let mut writer = JsonRowWriter::begin(&mut out, 10 * 1024 * 1024).unwrap();
+        let err = write_pg_array_to_json(&Type::INT4, &raw, &mut writer).unwrap_err();
+        assert_eq!(
+            err,
+            PgWriteError::Decode,
+            "unexpected error for >6 dimensions"
         );
 
-        // 2x3 matrix reshapes iteratively into nested rows.
+        // 2x3 matrix encodes iteratively into nested JSON arrays.
         let mut mat = Vec::new();
         mat.extend_from_slice(&2i32.to_be_bytes());
         mat.extend_from_slice(&0i32.to_be_bytes());
@@ -1246,21 +994,30 @@ mod tests {
             mat.extend_from_slice(&4i32.to_be_bytes());
             mat.extend_from_slice(&v.to_be_bytes());
         }
-        assert_eq!(
-            decode_array(&Type::INT4, &mat).unwrap(),
-            CellValue::Array(vec![
-                CellValue::Array(vec![
-                    CellValue::Int64(1),
-                    CellValue::Int64(2),
-                    CellValue::Int64(3)
-                ]),
-                CellValue::Array(vec![
-                    CellValue::Int64(4),
-                    CellValue::Int64(5),
-                    CellValue::Int64(6)
-                ]),
-            ])
-        );
+        let mut out = Vec::new();
+        let mut writer = JsonRowWriter::begin(&mut out, 1024).unwrap();
+        writer.begin_cell().unwrap();
+        write_pg_array_to_json(&Type::INT4, &mat, &mut writer).unwrap();
+        let line = writer.finish().unwrap();
+        assert_eq!(line, b"[[[\"1\",\"2\",\"3\"],[\"4\",\"5\",\"6\"]]]\n");
+
+        // N6: 300,000 real[] items (~1.2 MB JSON) and 512x512 int4[][] (262,144 items) succeed
+        // without any artificial per-array node cap.
+        let real_300k = build_pg_array_payload(&[300_000], 700, Some(&1.0f32.to_be_bytes()));
+        let mut out = Vec::new();
+        let mut writer = JsonRowWriter::begin(&mut out, 10 * 1024 * 1024).unwrap();
+        writer.begin_cell().unwrap();
+        write_pg_array_to_json(&Type::FLOAT4, &real_300k, &mut writer).unwrap();
+        let line = writer.finish().unwrap();
+        assert!(line.len() < 2 * 1024 * 1024);
+
+        let mat_512 = build_pg_array_payload(&[512, 512], 23, Some(&1i32.to_be_bytes()));
+        let mut out = Vec::new();
+        let mut writer = JsonRowWriter::begin(&mut out, 10 * 1024 * 1024).unwrap();
+        writer.begin_cell().unwrap();
+        write_pg_array_to_json(&Type::INT4, &mat_512, &mut writer).unwrap();
+        let line = writer.finish().unwrap();
+        assert!(line.len() < 2 * 1024 * 1024);
     }
 
     #[test]

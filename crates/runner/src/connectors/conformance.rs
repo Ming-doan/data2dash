@@ -312,8 +312,7 @@ async fn preview_page_paginates_without_duplicates_and_respects_page_size(
             "page exceeded requested page_size=2: {}",
             page.rows.len()
         );
-        for row in page.rows {
-            let wire: Vec<Value> = row.iter().map(|cell| cell.to_wire_json()).collect();
+        for wire in page.all_json_rows() {
             assert!(
                 !seen_rows.contains(&wire),
                 "duplicate preview row: {wire:?}"

@@ -241,8 +241,9 @@ impl Worker {
         serde_json::from_slice(&reply).map_err(|_| WorkerError::Failed("bad reply".to_owned()))
     }
 
-    /// Runs a streaming query job (`Job::Query` or `Job::SqliteQuery`), reading stdout line by
-    /// line below [`MAX_STREAM_LINE_BYTES`] and killing the worker as soon as `handler` stops.
+    /// Runs a streaming query or preview job (`Job::Page`, `Job::Query`, `Job::SqlitePage`, or
+    /// `Job::SqliteQuery`), reading stdout line by line below [`MAX_STREAM_LINE_BYTES`] and
+    /// killing the worker as soon as `handler` stops.
     pub async fn run_stream(
         &self,
         project: &ProjectDir,
@@ -253,8 +254,10 @@ impl Worker {
         handler: &mut dyn StreamHandler,
     ) -> Result<(), StreamFailure> {
         let (slots, process_memory) = match job {
-            Job::Query { .. } => (&self.light, PROCESS_MEMORY_BYTES),
-            Job::SqliteQuery { .. } => (&self.light, SQLITE_PROCESS_MEMORY_BYTES),
+            Job::Page { .. } | Job::Query { .. } => (&self.light, PROCESS_MEMORY_BYTES),
+            Job::SqlitePage { .. } | Job::SqliteQuery { .. } => {
+                (&self.light, SQLITE_PROCESS_MEMORY_BYTES)
+            }
             _ => {
                 return Err(StreamFailure::Worker(WorkerError::Failed(
                     "job does not stream".to_owned(),
@@ -389,6 +392,8 @@ pub trait StreamHandler: Send {
         columns: Vec<ColumnInfo>,
     ) -> BoxFuture<'a, Result<(), ConnectorError>>;
 
+    fn on_row_estimate(&mut self, _estimate: Option<u64>) {}
+
     fn row_byte_cap(&self) -> usize {
         MAX_STREAM_LINE_BYTES
     }
@@ -439,12 +444,41 @@ impl<'de> Deserialize<'de> for FirstStreamLine {
                 let Some(first_key) = map.next_key::<String>()? else {
                     return Err(de::Error::missing_field("columns"));
                 };
-                if first_key == "columns" {
-                    let columns: Vec<ColumnInfo> = map.next_value()?;
-                    if let Some(extra) = map.next_key::<String>()? {
-                        return Err(de::Error::unknown_field(&extra, &["columns"]));
+                if first_key == "columns" || first_key == "row_estimate" {
+                    let mut columns: Option<Vec<ColumnInfo>> = None;
+                    let mut row_estimate: Option<Option<u64>> = None;
+                    let mut key = first_key;
+                    loop {
+                        match key.as_str() {
+                            "columns" => {
+                                if columns.is_some() {
+                                    return Err(de::Error::duplicate_field("columns"));
+                                }
+                                columns = Some(map.next_value()?);
+                            }
+                            "row_estimate" => {
+                                if row_estimate.is_some() {
+                                    return Err(de::Error::duplicate_field("row_estimate"));
+                                }
+                                row_estimate = Some(map.next_value()?);
+                            }
+                            other => {
+                                return Err(de::Error::unknown_field(
+                                    other,
+                                    &["columns", "row_estimate"],
+                                ));
+                            }
+                        }
+                        let Some(next) = map.next_key::<String>()? else {
+                            break;
+                        };
+                        key = next;
                     }
-                    return Ok(FirstStreamLine::Header(StreamHeader { columns }));
+                    let columns = columns.ok_or_else(|| de::Error::missing_field("columns"))?;
+                    return Ok(FirstStreamLine::Header(StreamHeader {
+                        columns,
+                        row_estimate: row_estimate.flatten(),
+                    }));
                 }
 
                 // Must be a StreamEnd: stream fields without untagged Content buffering.
@@ -674,6 +708,7 @@ async fn drive_stream(
     }
     match serde_json::from_slice::<FirstStreamLine>(&line_buf) {
         Ok(FirstStreamLine::Header(header)) => {
+            handler.on_row_estimate(header.row_estimate);
             handler
                 .on_columns(header.columns)
                 .await
@@ -1142,11 +1177,14 @@ mod tests {
         );
     }
 
+    static HOSTILE_MEM_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     async fn assert_hostile_control_bounded<F, Fut>(name: &str, writer_fn: F)
     where
         F: FnOnce(tokio::io::DuplexStream) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
+        let _guard = HOSTILE_MEM_LOCK.lock().await;
         let start_kib = read_vm_hwm_kib();
         let (writer, reader) = tokio::io::duplex(64 * 1024);
         let feed = tokio::spawn(writer_fn(writer));
@@ -1233,6 +1271,7 @@ mod tests {
 
     #[tokio::test]
     async fn hostile_worker_one_array_cell_31_mib_of_nested_singletons_stays_bounded() {
+        let _guard = HOSTILE_MEM_LOCK.lock().await;
         let start_kib = read_vm_hwm_kib();
         let (mut writer, reader) = tokio::io::duplex(64 * 1024);
         let feed = tokio::spawn(async move {
@@ -1297,6 +1336,7 @@ mod tests {
         assert!(matches!(err, StreamFailure::Sink(_)), "got {err:?}");
 
         // 2. Many empty texts and many NULLs just under 32 MiB stay bounded without value trees.
+        let _guard = HOSTILE_MEM_LOCK.lock().await;
         for (label, elem) in [("many_empty_texts", "\"\","), ("many_nulls", "null,")] {
             let start_kib = read_vm_hwm_kib();
             let elem_owned = elem.to_owned();

@@ -18,8 +18,8 @@ use super::{
         map_prepare_error_shifted,
     },
     types::{
-        BoundParam, canonical_type_for, decode_row_cells, decode_row_to_json,
-        is_directly_decodable, numeric_precision_scale,
+        BoundParam, canonical_type_for, decode_row_to_json, is_directly_decodable,
+        numeric_precision_scale,
     },
 };
 use crate::connectors::{
@@ -367,8 +367,7 @@ pub async fn preview_page(
                         if budget.admit(row_line_buf.len() as u64)? == Flow::Stop {
                             break 'preview;
                         }
-                        let cells = decode_row_cells(&row)?;
-                        rows.push(cells);
+                        rows.push(row_line_buf.clone());
                         if batch_size == 1 && row_line_buf.len() < 64 * 1024 {
                             batch_size = 16;
                         }

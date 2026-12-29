@@ -23,8 +23,8 @@ use data2dash_protocol::{
 };
 use data2dash_runner::{
     connectors::{
-        CellValue, CollectSink as QueryCollectSink, Connector, ConnectorContext, ConnectorError,
-        CutReason, DEFAULT_QUERY_TIMEOUT, DiscoverSink, PreviewRequest, QueryParam, QueryRequest,
+        CollectSink as QueryCollectSink, Connector, ConnectorContext, ConnectorError, CutReason,
+        DEFAULT_QUERY_TIMEOUT, DiscoverSink, PreviewRequest, QueryParam, QueryRequest,
         ResultLimits, SecretMap, SortDirection, SortSpec, TableRef,
         conformance::{
             ConformanceFixture, assert_query_error_never_leaks_row_value, run_conformance_suite,
@@ -491,41 +491,26 @@ async fn handles_loose_types_64bit_ints_dates_blobs_vietnamese_emoji_and_quoting
         .unwrap();
 
     assert_eq!(page.rows.len(), 3);
+    let rows = page.all_json_rows();
     // Mixed types in one column
-    assert_eq!(page.rows[0][1], CellValue::Int64(42));
-    assert_eq!(
-        page.rows[1][1],
-        CellValue::Text("text in int/any col".to_owned())
-    );
-    assert_eq!(page.rows[2][1], CellValue::Float64(12.75));
+    assert_eq!(rows[0][1], json!("42"));
+    assert_eq!(rows[1][1], json!("text in int/any col"));
+    assert_eq!(rows[2][1], json!(12.75));
 
     // 64-bit integers preserved verbatim in wire JSON
-    assert_eq!(page.rows[0][2].to_wire_json(), json!("9223372036854775807"));
-    assert_eq!(
-        page.rows[1][2].to_wire_json(),
-        json!("-9223372036854775808")
-    );
+    assert_eq!(rows[0][2], json!("9223372036854775807"));
+    assert_eq!(rows[1][2], json!("-9223372036854775808"));
 
     // Dates as text and numbers
-    assert_eq!(page.rows[0][3], CellValue::Text("2026-12-29".to_owned()));
-    assert_eq!(page.rows[0][4], CellValue::Int64(1_766_998_591));
+    assert_eq!(rows[0][3], json!("2026-12-29"));
+    assert_eq!(rows[0][4], json!("1766998591"));
 
     // Blobs
-    assert_eq!(
-        page.rows[0][5],
-        CellValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF])
-    );
-    assert_eq!(page.rows[0][5].to_wire_json(), json!("3q2+7w=="));
+    assert_eq!(rows[0][5], json!("3q2+7w=="));
 
     // Vietnamese & emoji
-    assert_eq!(
-        page.rows[0][6],
-        CellValue::Text("Xin chào Việt Nam 🇻🇳".to_owned())
-    );
-    assert_eq!(
-        page.rows[1][6],
-        CellValue::Text("Phở bò Hà Nội 📊".to_owned())
-    );
+    assert_eq!(rows[0][6], json!("Xin chào Việt Nam 🇻🇳"));
+    assert_eq!(rows[1][6], json!("Phở bò Hà Nội 📊"));
 }
 
 #[tokio::test]
@@ -675,8 +660,7 @@ async fn sorted_preview_on_view_and_without_rowid_uses_unique_tiebreaker() {
                 )
                 .await
                 .unwrap();
-            for row in page.rows {
-                let wire: Vec<Value> = row.iter().map(CellValue::to_wire_json).collect();
+            for wire in page.all_json_rows() {
                 assert!(!seen.contains(&wire), "duplicate row in {tbl}: {wire:?}");
                 seen.push(wire);
             }
@@ -1030,7 +1014,7 @@ async fn previews_empty_col_view_wide_1200_col_view_and_nocase_mixed_ties() {
         )
         .await
         .unwrap();
-    assert_eq!(p1.rows, vec![vec![CellValue::Int64(1)]]);
+    assert_eq!(p1.all_json_rows(), vec![vec![json!("1")]]);
 
     let p2 = h
         .connector
@@ -1070,13 +1054,21 @@ async fn previews_empty_col_view_wide_1200_col_view_and_nocase_mixed_ties() {
             )
             .await
             .unwrap();
-        for row in page.rows {
-            assert!(!seen.contains(&row), "duplicate tie row: {row:?}");
-            seen.push(row);
-        }
+        seen.extend(page.all_json_rows());
         cursor = page.next_cursor;
     }
+    assert_eq!(cursor, None);
     assert_eq!(seen.len(), 5);
+    assert_eq!(
+        seen,
+        vec![
+            vec![json!("a"), json!("1")],
+            vec![json!("A"), json!(1.0)],
+            vec![json!("a"), json!("1")],
+            vec![json!("A"), json!("1.5")],
+            vec![json!("a"), json!(null)],
+        ]
+    );
 }
 
 #[tokio::test]

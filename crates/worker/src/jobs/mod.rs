@@ -43,33 +43,8 @@ pub fn run(request: &JobRequest) -> Reply {
                 Reply::SqliteDiscovered,
             );
         }
-        Job::SqlitePage {
-            path,
-            expected_id,
-            table,
-            offset,
-            limit,
-            sort,
-            timeout_ms,
-            ..
-        } => {
-            let timeout = sqlite::clamped_timeout(*timeout_ms);
-            return sqlite::reply_or_error(
-                sqlite::preview_page(
-                    path,
-                    *expected_id,
-                    table,
-                    *offset,
-                    *limit,
-                    sort,
-                    request.memory_bytes,
-                    timeout,
-                ),
-                Reply::SqliteRows,
-            );
-        }
-        Job::Query { .. } | Job::SqliteQuery { .. } => {
-            unreachable!("use run_stream for query jobs")
+        Job::Page { .. } | Job::Query { .. } | Job::SqlitePage { .. } | Job::SqliteQuery { .. } => {
+            unreachable!("use run_stream for query and preview jobs")
         }
         _ => {}
     }
@@ -86,10 +61,33 @@ pub fn run(request: &JobRequest) -> Reply {
     }
 }
 
-/// Executes a streaming query job (`Job::Query` or `Job::SqliteQuery`), writing NDJSON lines
-/// directly to `out`.
+/// Executes a streaming query or preview job (`Job::Page`, `Job::Query`, `Job::SqlitePage`, or
+/// `Job::SqliteQuery`), writing NDJSON lines directly to `out`.
 pub fn run_stream(request: &JobRequest, out: &mut dyn io::Write) -> io::Result<()> {
     match &request.job {
+        Job::SqlitePage {
+            path,
+            expected_id,
+            table,
+            offset,
+            limit,
+            sort,
+            timeout_ms,
+            ..
+        } => {
+            let timeout = sqlite::clamped_timeout(*timeout_ms);
+            sqlite::stream_page(
+                path,
+                *expected_id,
+                table,
+                *offset,
+                *limit,
+                sort,
+                request.memory_bytes,
+                timeout,
+                out,
+            )
+        }
         Job::SqliteQuery {
             path,
             expected_id,
@@ -108,6 +106,33 @@ pub fn run_stream(request: &JobRequest, out: &mut dyn io::Write) -> io::Result<(
                 timeout,
                 out,
             )
+        }
+        Job::Page {
+            table,
+            offset,
+            limit,
+            sort,
+        } => {
+            let inputs = sandbox::inputs(&request.job);
+            match engine::open(&request.work, request.memory_bytes, &inputs).map_err(JobError::from)
+            {
+                Ok(connection) => rows::stream_page(&connection, table, *offset, *limit, sort, out),
+                Err(JobError::File(error)) => {
+                    write_control_line(out, &StreamEnd::FileError { error })
+                }
+                Err(JobError::Query {
+                    kind,
+                    message,
+                    position,
+                }) => write_control_line(
+                    out,
+                    &StreamEnd::QueryError {
+                        kind,
+                        message,
+                        position,
+                    },
+                ),
+            }
         }
         Job::Query {
             tables,
@@ -135,7 +160,7 @@ pub fn run_stream(request: &JobRequest, out: &mut dyn io::Write) -> io::Result<(
                 ),
             }
         }
-        _ => unreachable!("run_stream only supports streaming query jobs"),
+        _ => unreachable!("run_stream only supports streaming query and preview jobs"),
     }
 }
 
@@ -157,13 +182,8 @@ fn dispatch(request: &JobRequest) -> Result<Reply> {
             share(out, &imported)?;
             Ok(Reply::Imported(imported))
         }
-        Job::Page {
-            table,
-            offset,
-            limit,
-            sort,
-        } => rows::page(&connection, table, *offset, *limit, sort).map(Reply::Rows),
-        Job::Query { .. }
+        Job::Page { .. }
+        | Job::Query { .. }
         | Job::SqliteTest { .. }
         | Job::SqliteDiscover { .. }
         | Job::SqlitePage { .. }

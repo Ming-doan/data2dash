@@ -113,7 +113,13 @@ impl Job {
     /// Returns `true` when this job streams NDJSON lines on stdout instead of one JSON [`Reply`].
     #[must_use]
     pub const fn is_streaming(&self) -> bool {
-        matches!(self, Self::Query { .. } | Self::SqliteQuery { .. })
+        matches!(
+            self,
+            Self::Page { .. }
+                | Self::Query { .. }
+                | Self::SqlitePage { .. }
+                | Self::SqliteQuery { .. }
+        )
     }
 }
 
@@ -247,11 +253,13 @@ pub const MAX_STREAM_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum size in bytes of a worker stream header or end control line.
 pub const MAX_STREAM_CONTROL_LINE_BYTES: usize = 512 * 1024;
 
-/// First line emitted by a streaming query job when result columns are determined.
+/// First line emitted by a streaming query or preview job when result columns are determined.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StreamHeader {
     pub columns: Vec<ColumnInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_estimate: Option<u64>,
 }
 
 /// Final control line emitted by a streaming query job after rows or upon failure.

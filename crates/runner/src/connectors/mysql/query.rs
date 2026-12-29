@@ -10,14 +10,13 @@ use super::{
     config::MysqlConfig,
     session::{KillOnDrop, SessionInfo, disconnect_clean, map_driver_error, map_query_error},
     types::{
-        cell_from_mysql, decode_mysql_row_to_json, param_to_mysql, query_column_from_mysql,
-        result_column_from_mysql,
+        decode_mysql_row_to_json, param_to_mysql, query_column_from_mysql, result_column_from_mysql,
     },
 };
 use crate::connectors::{
-    CellValue, ConnectorError, DEFAULT_QUERY_MAX_BYTES, Flow, MAX_PREVIEW_OFFSET, OverLimit,
-    PageCursor, PreviewPage, PreviewRequest, QueryRequest, ResultLimits, ResultSink, RowBudget,
-    SortDirection, SortSpec, map_guard_error,
+    ConnectorError, DEFAULT_QUERY_MAX_BYTES, Flow, MAX_PREVIEW_OFFSET, OverLimit, PageCursor,
+    PreviewPage, PreviewRequest, QueryRequest, ResultLimits, ResultSink, RowBudget, SortDirection,
+    SortSpec, map_guard_error,
 };
 
 /// The server compares only the first `max_sort_length` bytes of a text, 1024 by default.
@@ -217,7 +216,7 @@ async fn preview_inside_tx(
         .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
 
     let mut columns = Vec::new();
-    let mut rows: Vec<Vec<CellValue>> = Vec::new();
+    let mut rows: Vec<Vec<u8>> = Vec::new();
     let mut budget = RowBudget::new(ResultLimits {
         max_rows: u64::from(page_size),
         max_bytes: DEFAULT_QUERY_MAX_BYTES,
@@ -260,13 +259,7 @@ async fn preview_inside_tx(
                         stopped_early = true;
                         break;
                     }
-                    let raw_cols = row.columns();
-                    let values = row.unwrap();
-                    let mut cells = Vec::with_capacity(values.len());
-                    for (col, val) in raw_cols.iter().zip(values) {
-                        cells.push(cell_from_mysql(col, val)?);
-                    }
-                    rows.push(cells);
+                    rows.push(row_line_buf.clone());
                 }
             }
         }

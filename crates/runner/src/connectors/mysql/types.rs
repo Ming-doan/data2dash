@@ -5,8 +5,7 @@ use mysql_async::{
 };
 
 use crate::connectors::{
-    CellValue, ConnectorError, JsonRowWriter, QueryColumn, QueryParam, ResultColumn,
-    RowBudgetExceeded,
+    ConnectorError, JsonRowWriter, QueryColumn, QueryParam, ResultColumn, RowBudgetExceeded,
 };
 
 const BINARY_CHARSET_ID: u16 = 63;
@@ -213,15 +212,6 @@ pub fn query_column_from_mysql(col: &Column) -> QueryColumn {
     }
 }
 
-fn decode_utf8(bytes: Vec<u8>) -> Result<String, ConnectorError> {
-    String::from_utf8(bytes).map_err(|_| {
-        ConnectorError::new(
-            data2dash_protocol::sources::ConnectorErrorCode::Internal,
-            "received non-UTF-8 text value from server",
-        )
-    })
-}
-
 fn decode_utf8_ref(bytes: &[u8]) -> Result<&str, ConnectorError> {
     std::str::from_utf8(bytes).map_err(|_| {
         ConnectorError::new(
@@ -347,7 +337,7 @@ pub fn decode_mysql_row_to_json(
     }
 }
 
-fn write_mysql_value_to_json(
+pub(crate) fn write_mysql_value_to_json(
     col: &Column,
     value: &Value,
     writer: &mut JsonRowWriter<'_>,
@@ -500,157 +490,6 @@ fn write_mysql_fallback(
             writer.write_str(&format_time(*neg, *days, *hours, *mins, *secs, *micros))
         }
     })
-}
-
-pub fn cell_from_mysql(col: &Column, value: Value) -> Result<CellValue, ConnectorError> {
-    if matches!(value, Value::NULL) {
-        return Ok(CellValue::Null);
-    }
-
-    let canonical = result_column_canonical_type(col);
-    match canonical {
-        CanonicalType::Uint64 => {
-            if col.column_type() == ColumnType::MYSQL_TYPE_BIT {
-                return match value {
-                    Value::Bytes(bytes) => match bit_bytes_to_u64(&bytes) {
-                        Some(v) => Ok(CellValue::Uint64(v)),
-                        None => Ok(CellValue::Bytes(bytes)),
-                    },
-                    Value::UInt(u) => Ok(CellValue::Uint64(u)),
-                    Value::Int(i) => Ok(CellValue::Uint64(i as u64)),
-                    other => fallback_cell(other),
-                };
-            }
-            match value {
-                Value::UInt(u) => Ok(CellValue::Uint64(u)),
-                Value::Int(i) => Ok(CellValue::Uint64(i as u64)),
-                Value::Bytes(bytes) => {
-                    let s = decode_utf8(bytes)?;
-                    let parsed = s.trim().parse::<u64>().map_err(|_| {
-                        ConnectorError::new(
-                            data2dash_protocol::sources::ConnectorErrorCode::Internal,
-                            "invalid unsigned integer value from server",
-                        )
-                    })?;
-                    Ok(CellValue::Uint64(parsed))
-                }
-                other => fallback_cell(other),
-            }
-        }
-        CanonicalType::Int64 => match value {
-            Value::Int(i) => Ok(CellValue::Int64(i)),
-            Value::UInt(u) => match i64::try_from(u) {
-                Ok(i) => Ok(CellValue::Int64(i)),
-                Err(_) => Ok(CellValue::Uint64(u)),
-            },
-            Value::Bytes(bytes) => {
-                let s = decode_utf8(bytes)?;
-                let parsed = s.trim().parse::<i64>().map_err(|_| {
-                    ConnectorError::new(
-                        data2dash_protocol::sources::ConnectorErrorCode::Internal,
-                        "invalid integer value from server",
-                    )
-                })?;
-                Ok(CellValue::Int64(parsed))
-            }
-            other => fallback_cell(other),
-        },
-        CanonicalType::Float64 => match value {
-            Value::Float(f) => Ok(CellValue::Float64(widen_float(f))),
-            Value::Double(d) => Ok(CellValue::Float64(d)),
-            Value::Int(i) => Ok(CellValue::Float64(i as f64)),
-            Value::UInt(u) => Ok(CellValue::Float64(u as f64)),
-            Value::Bytes(bytes) => {
-                let s = decode_utf8(bytes)?;
-                let parsed = s.trim().parse::<f64>().map_err(|_| {
-                    ConnectorError::new(
-                        data2dash_protocol::sources::ConnectorErrorCode::Internal,
-                        "invalid float value from server",
-                    )
-                })?;
-                Ok(CellValue::Float64(parsed))
-            }
-            other => fallback_cell(other),
-        },
-        CanonicalType::Decimal => match value {
-            Value::Bytes(bytes) => Ok(CellValue::Decimal(decode_utf8(bytes)?)),
-            Value::Int(i) => Ok(CellValue::Decimal(i.to_string())),
-            Value::UInt(u) => Ok(CellValue::Decimal(u.to_string())),
-            Value::Float(f) => Ok(CellValue::Decimal(format_decimal_float(widen_float(f)))),
-            Value::Double(d) => Ok(CellValue::Decimal(format_decimal_float(d))),
-            other => fallback_cell(other),
-        },
-        CanonicalType::Date => match value {
-            Value::Date(y, m, d, _, _, _, _) => Ok(CellValue::Date(format_date(y, m, d))),
-            Value::Bytes(bytes) => Ok(CellValue::Date(decode_utf8(bytes)?)),
-            other => fallback_cell(other),
-        },
-        CanonicalType::Time => match value {
-            Value::Time(neg, days, hours, mins, secs, micros) => Ok(CellValue::Time(format_time(
-                neg, days, hours, mins, secs, micros,
-            ))),
-            Value::Bytes(bytes) => Ok(CellValue::Time(trim_trailing_fraction(&decode_utf8(
-                bytes,
-            )?))),
-            other => fallback_cell(other),
-        },
-        CanonicalType::Timestamp => match value {
-            Value::Date(y, m, d, h, min, s, micros) => Ok(CellValue::Timestamp(format_datetime(
-                y, m, d, h, min, s, micros,
-            ))),
-            Value::Bytes(bytes) => Ok(CellValue::Timestamp(normalize_datetime_text(
-                &decode_utf8(bytes)?,
-                "",
-            ))),
-            other => fallback_cell(other),
-        },
-        CanonicalType::TimestampTz => match value {
-            Value::Date(y, m, d, h, min, s, micros) => {
-                let mut formatted = format_datetime(y, m, d, h, min, s, micros);
-                formatted.push('Z');
-                Ok(CellValue::TimestampTz(formatted))
-            }
-            Value::Bytes(bytes) => Ok(CellValue::TimestampTz(normalize_datetime_text(
-                &decode_utf8(bytes)?,
-                "Z",
-            ))),
-            other => fallback_cell(other),
-        },
-        CanonicalType::Json => match value {
-            Value::Bytes(bytes) => Ok(CellValue::JsonRaw(decode_utf8(bytes)?)),
-            other => fallback_cell(other),
-        },
-        CanonicalType::Binary => match value {
-            Value::Bytes(bytes) => Ok(CellValue::Bytes(bytes)),
-            other => fallback_cell(other),
-        },
-        CanonicalType::Text
-        | CanonicalType::Uuid
-        | CanonicalType::Boolean
-        | CanonicalType::Array
-        | CanonicalType::Unknown => fallback_cell(value),
-    }
-}
-
-fn fallback_cell(value: Value) -> Result<CellValue, ConnectorError> {
-    match value {
-        Value::NULL => Ok(CellValue::Null),
-        Value::Bytes(bytes) => match String::from_utf8(bytes) {
-            Ok(s) => Ok(CellValue::Text(s)),
-            Err(err) => Ok(CellValue::Bytes(err.into_bytes())),
-        },
-        Value::Int(i) => Ok(CellValue::Int64(i)),
-        Value::UInt(u) => Ok(CellValue::Uint64(u)),
-        Value::Float(f) => Ok(CellValue::Float64(widen_float(f))),
-        Value::Double(d) => Ok(CellValue::Float64(d)),
-        Value::Date(y, m, d, 0, 0, 0, 0) => Ok(CellValue::Date(format_date(y, m, d))),
-        Value::Date(y, m, d, h, min, s, micros) => Ok(CellValue::Timestamp(format_datetime(
-            y, m, d, h, min, s, micros,
-        ))),
-        Value::Time(neg, days, hours, mins, secs, micros) => Ok(CellValue::Time(format_time(
-            neg, days, hours, mins, secs, micros,
-        ))),
-    }
 }
 
 pub fn param_to_mysql(param: &QueryParam) -> Result<Value, ConnectorError> {

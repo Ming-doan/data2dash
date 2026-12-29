@@ -20,14 +20,14 @@ use super::{
     config::{MysqlConfig, TlsMode, is_local_host, parse_mysql_url},
     session::{map_driver_error, map_query_error, without_dialect_modes},
     types::{
-        cell_from_mysql, map_discovered_canonical_type, param_to_mysql, query_column_from_mysql,
-        result_column_canonical_type,
+        map_discovered_canonical_type, param_to_mysql, query_column_from_mysql,
+        result_column_canonical_type, write_mysql_value_to_json,
     },
     warnings::{PrivilegeFindings, inspect_grant_line, mysql_like_match},
 };
 use crate::connectors::{
-    CellValue, CollectSink, Connector, ConnectorContext, DEFAULT_QUERY_TIMEOUT, QueryParam,
-    QueryRequest, ResultLimits, SecretMap, check_fields,
+    CollectSink, Connector, ConnectorContext, DEFAULT_QUERY_TIMEOUT, QueryParam, QueryRequest,
+    ResultLimits, SecretMap, check_fields,
 };
 
 fn test_ca_pem() -> String {
@@ -181,6 +181,19 @@ fn localhost_tls_rule_requires_tls_for_remote_hosts_and_warns_when_disabled_loca
     );
 }
 
+fn encode_mysql_json(col: &Column, value: Value) -> serde_json::Value {
+    let mut buf = Vec::new();
+    let mut writer = crate::connectors::JsonRowWriter::begin(&mut buf, 1024 * 1024).unwrap();
+    writer.begin_cell().unwrap();
+    write_mysql_value_to_json(col, &value, &mut writer)
+        .unwrap()
+        .unwrap();
+    let line = writer.finish().unwrap();
+    let mut arr: Vec<serde_json::Value> =
+        serde_json::from_slice(line.strip_suffix(b"\n").unwrap_or(line)).unwrap();
+    arr.pop().unwrap()
+}
+
 #[test]
 fn type_mapping_and_cell_conversion_cover_all_special_mysql_types() {
     // 1. Unsigned 64-bit
@@ -195,12 +208,12 @@ fn type_mapping_and_cell_conversion_cover_all_special_mysql_types() {
         CanonicalType::Uint64
     );
     assert_eq!(
-        cell_from_mysql(&col_u64, Value::UInt(u64::MAX)).unwrap(),
-        CellValue::Uint64(u64::MAX)
+        encode_mysql_json(&col_u64, Value::UInt(u64::MAX)),
+        json!("18446744073709551615")
     );
     assert_eq!(
-        cell_from_mysql(&col_u64, Value::Bytes(b"18446744073709551615".to_vec())).unwrap(),
-        CellValue::Uint64(u64::MAX)
+        encode_mysql_json(&col_u64, Value::Bytes(b"18446744073709551615".to_vec())),
+        json!("18446744073709551615")
     );
 
     // 2. Decimal
@@ -210,37 +223,36 @@ fn type_mapping_and_cell_conversion_cover_all_special_mysql_types() {
     );
     let col_dec = Column::new(ColumnType::MYSQL_TYPE_NEWDECIMAL);
     assert_eq!(
-        cell_from_mysql(
+        encode_mysql_json(
             &col_dec,
             Value::Bytes(b"12345678901234567890.9876543210".to_vec())
-        )
-        .unwrap(),
-        CellValue::Decimal("12345678901234567890.9876543210".to_owned())
+        ),
+        json!("12345678901234567890.9876543210")
     );
 
     // 3. Zero dates
     let col_date = Column::new(ColumnType::MYSQL_TYPE_DATE);
     assert_eq!(
-        cell_from_mysql(&col_date, Value::Date(0, 0, 0, 0, 0, 0, 0)).unwrap(),
-        CellValue::Date("0000-00-00".to_owned())
+        encode_mysql_json(&col_date, Value::Date(0, 0, 0, 0, 0, 0, 0)),
+        json!("0000-00-00")
     );
     let col_dt = Column::new(ColumnType::MYSQL_TYPE_DATETIME);
     assert_eq!(
-        cell_from_mysql(&col_dt, Value::Date(0, 0, 0, 0, 0, 0, 0)).unwrap(),
-        CellValue::Timestamp("0000-00-00T00:00:00".to_owned())
+        encode_mysql_json(&col_dt, Value::Date(0, 0, 0, 0, 0, 0, 0)),
+        json!("0000-00-00T00:00:00")
     );
     assert_eq!(
-        cell_from_mysql(&col_dt, Value::Date(2026, 1, 31, 13, 5, 0, 500_000)).unwrap(),
-        CellValue::Timestamp("2026-01-31T13:05:00.5".to_owned())
+        encode_mysql_json(&col_dt, Value::Date(2026, 1, 31, 13, 5, 0, 500_000)),
+        json!("2026-01-31T13:05:00.5")
     );
     let col_ts = Column::new(ColumnType::MYSQL_TYPE_TIMESTAMP);
     assert_eq!(
-        cell_from_mysql(&col_ts, Value::Date(0, 0, 0, 0, 0, 0, 0)).unwrap(),
-        CellValue::TimestampTz("0000-00-00T00:00:00Z".to_owned())
+        encode_mysql_json(&col_ts, Value::Date(0, 0, 0, 0, 0, 0, 0)),
+        json!("0000-00-00T00:00:00Z")
     );
     assert_eq!(
-        cell_from_mysql(&col_ts, Value::Date(2026, 1, 31, 6, 5, 0, 0)).unwrap(),
-        CellValue::TimestampTz("2026-01-31T06:05:00Z".to_owned())
+        encode_mysql_json(&col_ts, Value::Date(2026, 1, 31, 6, 5, 0, 0)),
+        json!("2026-01-31T06:05:00Z")
     );
 
     // 4. BIT
@@ -250,12 +262,12 @@ fn type_mapping_and_cell_conversion_cover_all_special_mysql_types() {
     );
     let col_bit = Column::new(ColumnType::MYSQL_TYPE_BIT);
     assert_eq!(
-        cell_from_mysql(&col_bit, Value::Bytes(vec![0xAA])).unwrap(),
-        CellValue::Uint64(170)
+        encode_mysql_json(&col_bit, Value::Bytes(vec![0xAA])),
+        json!("170")
     );
     assert_eq!(
-        cell_from_mysql(&col_bit, Value::Bytes(vec![0xFF; 8])).unwrap(),
-        CellValue::Uint64(u64::MAX)
+        encode_mysql_json(&col_bit, Value::Bytes(vec![0xFF; 8])),
+        json!("18446744073709551615")
     );
 
     // 5. JSON
@@ -265,12 +277,11 @@ fn type_mapping_and_cell_conversion_cover_all_special_mysql_types() {
     );
     let col_json = Column::new(ColumnType::MYSQL_TYPE_JSON);
     assert_eq!(
-        cell_from_mysql(
+        encode_mysql_json(
             &col_json,
             Value::Bytes(r#"{"city":"Hà Nội","n":12345678901234567890.123}"#.as_bytes().to_vec())
-        )
-        .unwrap(),
-        CellValue::JsonRaw(r#"{"city":"Hà Nội","n":12345678901234567890.123}"#.to_owned())
+        ),
+        json!(r#"{"city":"Hà Nội","n":12345678901234567890.123}"#)
     );
 
     // 6. ENUM & SET
@@ -287,16 +298,16 @@ fn type_mapping_and_cell_conversion_cover_all_special_mysql_types() {
         .with_character_set(45);
     assert_eq!(result_column_canonical_type(&col_enum), CanonicalType::Text);
     assert_eq!(
-        cell_from_mysql(&col_enum, Value::Bytes(b"active".to_vec())).unwrap(),
-        CellValue::Text("active".to_owned())
+        encode_mysql_json(&col_enum, Value::Bytes(b"active".to_vec())),
+        json!("active")
     );
     let col_set = Column::new(ColumnType::MYSQL_TYPE_STRING)
         .with_flags(ColumnFlags::SET_FLAG)
         .with_character_set(45);
     assert_eq!(result_column_canonical_type(&col_set), CanonicalType::Text);
     assert_eq!(
-        cell_from_mysql(&col_set, Value::Bytes(b"read,write".to_vec())).unwrap(),
-        CellValue::Text("read,write".to_owned())
+        encode_mysql_json(&col_set, Value::Bytes(b"read,write".to_vec())),
+        json!("read,write")
     );
 
     // 7. YEAR
@@ -306,23 +317,23 @@ fn type_mapping_and_cell_conversion_cover_all_special_mysql_types() {
     );
     let col_year = Column::new(ColumnType::MYSQL_TYPE_YEAR);
     assert_eq!(
-        cell_from_mysql(&col_year, Value::Int(2026)).unwrap(),
-        CellValue::Int64(2026)
+        encode_mysql_json(&col_year, Value::Int(2026)),
+        json!("2026")
     );
     assert_eq!(
-        cell_from_mysql(&col_year, Value::Bytes(b"0000".to_vec())).unwrap(),
-        CellValue::Int64(0)
+        encode_mysql_json(&col_year, Value::Bytes(b"0000".to_vec())),
+        json!("0")
     );
 
     // 8. TIME over 24 hours & negative
     let col_time = Column::new(ColumnType::MYSQL_TYPE_TIME);
     assert_eq!(
-        cell_from_mysql(&col_time, Value::Time(false, 5, 3, 45, 6, 0)).unwrap(),
-        CellValue::Time("123:45:06".to_owned())
+        encode_mysql_json(&col_time, Value::Time(false, 5, 3, 45, 6, 0)),
+        json!("123:45:06")
     );
     assert_eq!(
-        cell_from_mysql(&col_time, Value::Time(true, 34, 22, 59, 59, 123456)).unwrap(),
-        CellValue::Time("-838:59:59.123456".to_owned())
+        encode_mysql_json(&col_time, Value::Time(true, 34, 22, 59, 59, 123456)),
+        json!("-838:59:59.123456")
     );
 
     // 9. utf8mb4 with Vietnamese and emoji (including utf8mb4_bin with BINARY_FLAG!)
@@ -334,12 +345,11 @@ fn type_mapping_and_cell_conversion_cover_all_special_mysql_types() {
         CanonicalType::Text
     );
     assert_eq!(
-        cell_from_mysql(
+        encode_mysql_json(
             &col_utf8_bin,
             Value::Bytes("Phở bò Hà Nội 🍜🚀🎉".as_bytes().to_vec())
-        )
-        .unwrap(),
-        CellValue::Text("Phở bò Hà Nội 🍜🚀🎉".to_owned())
+        ),
+        json!("Phở bò Hà Nội 🍜🚀🎉")
     );
 
     // 10. Binary (charset 63)
@@ -353,8 +363,8 @@ fn type_mapping_and_cell_conversion_cover_all_special_mysql_types() {
         CanonicalType::Binary
     );
     assert_eq!(
-        cell_from_mysql(&col_bin, Value::Bytes(vec![0x00, 0xFF, 0x80, 0xFE])).unwrap(),
-        CellValue::Bytes(vec![0x00, 0xFF, 0x80, 0xFE])
+        encode_mysql_json(&col_bin, Value::Bytes(vec![0x00, 0xFF, 0x80, 0xFE])),
+        json!("AP+A/g==")
     );
 
     // Parameters reject non-finite floats
@@ -582,10 +592,7 @@ fn sql_modes_that_change_the_syntax_are_removed() {
 #[test]
 fn float_keeps_its_shortest_decimal_text() {
     let col = Column::new(ColumnType::MYSQL_TYPE_FLOAT);
-    assert_eq!(
-        cell_from_mysql(&col, Value::Float(0.1)).unwrap(),
-        CellValue::Float64(0.1)
-    );
+    assert_eq!(encode_mysql_json(&col, Value::Float(0.1)), json!(0.1));
 }
 
 fn mysql_packet(seq: u8, payload: &[u8]) -> Vec<u8> {

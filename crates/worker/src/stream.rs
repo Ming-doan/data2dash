@@ -31,20 +31,6 @@ impl BoundedLineWriter {
         self.overflowed = false;
     }
 
-    pub(crate) fn reset_with_limit(&mut self, max_bytes: usize) {
-        self.buf.clear();
-        self.max_bytes = max_bytes;
-        self.overflowed = false;
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.buf.len()
-    }
-
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        &self.buf
-    }
-
     pub(crate) fn push_bytes(&mut self, data: &[u8]) -> std::result::Result<(), RowWriteError> {
         // Reserve 1 byte for the trailing `\n`.
         if self.buf.len().saturating_add(data.len()) >= self.max_bytes {

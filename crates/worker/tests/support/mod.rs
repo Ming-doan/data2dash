@@ -41,7 +41,7 @@ impl Folder {
     }
 
     pub fn run(&self, job: Job) -> Reply {
-        let is_sqlite_query = matches!(job, Job::SqliteQuery { .. });
+        let is_sqlite = matches!(job, Job::SqlitePage { .. } | Job::SqliteQuery { .. });
         let is_streaming = job.is_streaming();
         let request = JobRequest {
             work: self.0.join("work"),
@@ -66,7 +66,7 @@ impl Folder {
         if !is_streaming {
             return serde_json::from_slice(&output.stdout).unwrap();
         }
-        collect_stream_reply(&output.stdout, is_sqlite_query)
+        collect_stream_reply(&output.stdout, is_sqlite)
     }
 
     pub fn preview(&self, source: Source) -> Preview {
@@ -202,7 +202,7 @@ fn collect_stream_reply(bytes: &[u8], is_sqlite: bool) -> Reply {
                     bytes: bytes.len() as u64,
                     cut: None,
                     has_more: false,
-                    row_estimate: None,
+                    row_estimate: header.row_estimate,
                 }),
                 StreamEnd::Ok {} => Reply::Rows(Rows {
                     columns: header.columns,

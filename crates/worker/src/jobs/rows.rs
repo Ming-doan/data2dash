@@ -10,7 +10,7 @@ use base64::{Engine as _, prelude::BASE64_STANDARD};
 use data2dash_protocol::{
     files::FileErrorCode,
     sources::{CanonicalType, ErrorPosition},
-    worker::{ColumnInfo, Cut, Param, QueryErrorKind, Rows, StreamEnd, StreamHeader, TableFile},
+    worker::{ColumnInfo, Param, QueryErrorKind, StreamEnd, StreamHeader, TableFile},
 };
 use duckdb::{
     Connection, Statement,
@@ -43,26 +43,20 @@ use crate::{
     stream::{BoundedLineWriter, RowWriteError, write_control_line},
 };
 
-pub struct Limits {
-    pub rows: usize,
-    pub bytes: usize,
-}
-
-/// A page is at most this large.
-const PAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_NESTING_DEPTH: usize = 32;
 const NANOS_PER_SEC: i128 = 1_000_000_000;
 const NANOS_PER_DAY: i128 = 86_400 * NANOS_PER_SEC;
 /// Unix epoch (1970-01-01) expressed as days since 0000-03-01 in Howard Hinnant's algorithm.
 const UNIX_TO_CIVIL_OFFSET: i64 = 719_468;
 
-pub fn page(
+pub fn stream_page(
     connection: &Connection,
     table: &TableFile,
     offset: u64,
     limit: u32,
     sort: &[(String, bool)],
-) -> Result<Rows> {
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
     let order: Vec<String> = sort
         .iter()
         .map(|(column, descending)| {
@@ -79,11 +73,23 @@ pub fn page(
         "SELECT * FROM read_parquet({}) {order} LIMIT {limit} OFFSET {offset}",
         path_literal(&table.path)
     );
-    let limits = Limits {
-        rows: limit as usize,
-        bytes: PAGE_BYTES,
-    };
-    execute_page(connection, &sql, &[], limits)
+    match prepare_and_stream_sql(connection, &sql, &[], out) {
+        Ok(Some(io_err)) => Err(io_err),
+        Ok(None) => Ok(()),
+        Err(JobError::File(error)) => write_control_line(out, &StreamEnd::FileError { error }),
+        Err(JobError::Query {
+            kind,
+            message,
+            position,
+        }) => write_control_line(
+            out,
+            &StreamEnd::QueryError {
+                kind,
+                message,
+                position,
+            },
+        ),
+    }
 }
 
 pub fn stream_query(
@@ -425,16 +431,31 @@ fn prepare_and_stream(
 ) -> Result<Option<std::io::Error>> {
     prepare_views(connection, tables)?;
     let params = convert_params(params);
-    let mut prepared = prepare_typed_query(connection, sql, &params)?;
+    prepare_and_stream_sql(connection, sql, &params, out)
+}
+
+fn prepare_and_stream_sql(
+    connection: &Connection,
+    sql: &str,
+    params: &[Value],
+    out: &mut dyn Write,
+) -> Result<Option<std::io::Error>> {
+    let mut prepared = prepare_typed_query(connection, sql, params)?;
 
     let batches = prepared
         .stmt
-        .stream_arrow(params_from_iter(params))
+        .stream_arrow(params_from_iter(params.iter().cloned()))
         .map_err(|err| refused(sql, err))?;
     let mut columns = columns_from_schema(&batches.get_schema());
     apply_column_metadata(&mut columns, prepared.restored_names, prepared.overrides);
 
-    if let Err(err) = write_control_line(out, &StreamHeader { columns }) {
+    if let Err(err) = write_control_line(
+        out,
+        &StreamHeader {
+            columns,
+            row_estimate: None,
+        },
+    ) {
         return Ok(Some(err));
     }
 
@@ -479,98 +500,6 @@ fn prepare_and_stream(
         return Ok(Some(io_err));
     }
     Ok(None)
-}
-
-fn execute_page(
-    connection: &Connection,
-    sql: &str,
-    params: &[Value],
-    limits: Limits,
-) -> Result<Rows> {
-    let mut prepared = prepare_typed_query(connection, sql, params)?;
-    let batches = prepared
-        .stmt
-        .stream_arrow(params_from_iter(params.iter().cloned()))
-        .map_err(|err| refused(sql, err))?;
-    let mut columns = columns_from_schema(&batches.get_schema());
-    apply_column_metadata(&mut columns, prepared.restored_names, prepared.overrides);
-
-    let mut result = Rows {
-        columns,
-        rows: Vec::new(),
-        bytes: 0,
-        cut: None,
-    };
-    let mut cell_buf = BoundedLineWriter::with_limit(limits.bytes.saturating_add(1));
-
-    for batch in batches {
-        let batch = batch.map_err(|err| refused(sql, err))?;
-        for row in 0..batch.num_rows() {
-            if result.rows.len() >= limits.rows {
-                result.cut = Some(Cut::Rows);
-                return Ok(result);
-            }
-            let remaining = limits.bytes.saturating_sub(result.bytes as usize);
-            let mut row_bytes = 2usize; // `[` and `]`
-            let mut values = Vec::with_capacity(batch.num_columns());
-            let mut row_exceeded = false;
-
-            for (idx, column) in batch.columns().iter().enumerate() {
-                if idx > 0 {
-                    row_bytes = row_bytes.saturating_add(1);
-                }
-                if column.is_null(row) {
-                    row_bytes = row_bytes.saturating_add(4);
-                    if row_bytes > remaining {
-                        row_exceeded = true;
-                        break;
-                    }
-                    values.push(None);
-                    continue;
-                }
-
-                cell_buf.reset_with_limit(remaining.saturating_sub(row_bytes).saturating_add(1));
-                match write_arrow_cell(column.as_ref(), row, 0, false, &mut cell_buf) {
-                    Ok(()) => {}
-                    Err(RowWriteError::RowTooLarge) => {
-                        row_exceeded = true;
-                        break;
-                    }
-                    Err(RowWriteError::Unsupported(msg)) => {
-                        return Err(unsupported_type_error(msg));
-                    }
-                    Err(RowWriteError::Io(err)) => {
-                        return Err(unsupported_type_error(err.to_string()));
-                    }
-                }
-                row_bytes = row_bytes.saturating_add(cell_buf.len());
-                if row_bytes > remaining {
-                    row_exceeded = true;
-                    break;
-                }
-
-                let cell_bytes = cell_buf.as_bytes();
-                let cell_str = if cell_bytes.starts_with(b"\"") {
-                    serde_json::from_slice::<String>(cell_bytes).map_err(|_| {
-                        unsupported_type_error("cannot decode formatted preview cell")
-                    })?
-                } else {
-                    std::str::from_utf8(cell_bytes)
-                        .map_err(|_| unsupported_type_error("invalid UTF-8 in preview cell"))?
-                        .to_owned()
-                };
-                values.push(Some(cell_str));
-            }
-
-            if row_exceeded {
-                result.cut = Some(Cut::Bytes);
-                return Ok(result);
-            }
-            result.bytes += row_bytes as u64;
-            result.rows.push(values);
-        }
-    }
-    Ok(result)
 }
 
 /// Sink for streaming JSON bytes into a bounded row buffer without intermediate value trees.

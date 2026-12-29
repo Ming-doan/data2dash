@@ -299,6 +299,12 @@ impl<'a> JsonRowWriter<'a> {
     }
 
     #[inline]
+    #[must_use]
+    pub fn remaining(&self) -> usize {
+        self.max_bytes.saturating_sub(self.out.len())
+    }
+
+    #[inline]
     pub fn push_byte(&mut self, byte: u8) -> Result<(), RowBudgetExceeded> {
         if self.out.len() >= self.max_bytes {
             return Err(RowBudgetExceeded);
@@ -671,101 +677,6 @@ impl<'de> Visitor<'de> for CellShapeSeed {
     }
 }
 
-/// Converts a single DuckDB preview cell string into its typed [`CellValue`].
-#[must_use]
-pub fn cell_from_duckdb_str(canonical_type: CanonicalType, text: String) -> CellValue {
-    match canonical_type {
-        CanonicalType::Boolean => text.parse().map(CellValue::Boolean).ok(),
-        CanonicalType::Int64 => text.parse().map(CellValue::Int64).ok(),
-        CanonicalType::Uint64 => text.parse().map(CellValue::Uint64).ok(),
-        CanonicalType::Float64 => text.parse().map(CellValue::Float64).ok(),
-        CanonicalType::Decimal => return CellValue::Decimal(text),
-        CanonicalType::Uuid => uuid::Uuid::parse_str(&text).map(CellValue::Uuid).ok(),
-        CanonicalType::Date => return CellValue::Date(text),
-        CanonicalType::Time => return CellValue::Time(text),
-        CanonicalType::Timestamp => return CellValue::Timestamp(text),
-        CanonicalType::TimestampTz => return CellValue::TimestampTz(text),
-        CanonicalType::Json => return CellValue::JsonRaw(text),
-        CanonicalType::Binary => BASE64_STANDARD.decode(&text).map(CellValue::Bytes).ok(),
-        CanonicalType::Array => parse_preview_array_cell(text.as_bytes()).ok(),
-        _ => None,
-    }
-    .unwrap_or(CellValue::Text(text))
-}
-
-fn parse_preview_array_cell(bytes: &[u8]) -> Result<CellValue, String> {
-    let mut de = serde_json::Deserializer::from_slice(bytes);
-    let cell = PreviewArraySeed { depth: 0 }
-        .deserialize(&mut de)
-        .map_err(|err| err.to_string())?;
-    de.end().map_err(|err| err.to_string())?;
-    Ok(cell)
-}
-
-struct PreviewArraySeed {
-    depth: u8,
-}
-
-impl<'de> DeserializeSeed<'de> for PreviewArraySeed {
-    type Value = CellValue;
-
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for PreviewArraySeed {
-    type Value = CellValue;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a preview JSON array cell")
-    }
-
-    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(CellValue::Null)
-    }
-
-    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
-        Ok(CellValue::Boolean(v))
-    }
-
-    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-        Ok(CellValue::Int64(v))
-    }
-
-    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-        Ok(CellValue::Uint64(v))
-    }
-
-    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-        Ok(CellValue::Float64(v))
-    }
-
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-        Ok(CellValue::Text(v.to_owned()))
-    }
-
-    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-        Ok(CellValue::Text(v))
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        if self.depth >= MAX_JSON_ROW_DEPTH {
-            return Err(de::Error::custom("nested array exceeds depth limit"));
-        }
-        let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(PreviewArraySeed {
-            depth: self.depth + 1,
-        })? {
-            items.push(item);
-        }
-        Ok(CellValue::Array(items))
-    }
-}
-
 /// Maps a [`GuardError`] consistently across every SQL-capable connector.
 #[must_use]
 pub fn map_guard_error(err: GuardError) -> ConnectorError {
@@ -790,6 +701,7 @@ pub struct CollectSink {
     pub columns_calls: usize,
     pub rows: Vec<Vec<u8>>,
     pub budget: RowBudget,
+    enforce_column_limit: bool,
 }
 
 impl CollectSink {
@@ -800,6 +712,25 @@ impl CollectSink {
             columns_calls: 0,
             rows: Vec::new(),
             budget: RowBudget::new(limits),
+            enforce_column_limit: true,
+        }
+    }
+
+    /// Creates a preview sink using the shared [`RowBudget`] (`page_size` rows,
+    /// [`DEFAULT_QUERY_MAX_BYTES`] bytes, [`OverLimit::Cut`]) while allowing wide catalog tables
+    /// or views with more than [`MAX_QUERY_COLUMNS`] columns.
+    #[must_use]
+    pub fn for_preview(page_size: u32) -> Self {
+        Self {
+            columns: Vec::new(),
+            columns_calls: 0,
+            rows: Vec::new(),
+            budget: RowBudget::new(ResultLimits {
+                max_rows: u64::from(page_size),
+                max_bytes: DEFAULT_QUERY_MAX_BYTES,
+                over: OverLimit::Cut,
+            }),
+            enforce_column_limit: false,
         }
     }
 
@@ -846,7 +777,9 @@ impl ResultSink for CollectSink {
                     "columns reported more than once",
                 ));
             }
-            check_columns(&columns)?;
+            if self.enforce_column_limit {
+                check_columns(&columns)?;
+            }
             self.columns = columns;
             Ok(())
         })

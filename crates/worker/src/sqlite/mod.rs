@@ -10,7 +10,7 @@ use std::time::Duration;
 use data2dash_protocol::worker::{Reply, SqliteError, SqliteErrorKind};
 
 pub use discover::{discover, test_connection};
-pub use query::{preview_page, stream_query};
+pub use query::{stream_page, stream_query};
 
 pub(crate) type SqliteResult<T> = Result<T, SqliteError>;
 
