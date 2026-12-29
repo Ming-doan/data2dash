@@ -17,6 +17,7 @@ data2dash-protocol = { path = "../protocol" }
 duckdb.workspace = true
 encoding_rs.workspace = true
 icu_normalizer.workspace = true
+rusqlite.workspace = true
 serde_json.workspace = true
 zip.workspace = true
 

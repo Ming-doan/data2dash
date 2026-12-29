@@ -21,6 +21,7 @@ use crate::state::AppState;
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(routes::list_connectors))
+        .routes(routes!(routes::list_import_files))
         .routes(routes!(routes::test_transient_source))
         .routes(routes!(routes::list_sources, routes::create_source))
         .routes(routes!(

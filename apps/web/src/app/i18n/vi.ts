@@ -144,7 +144,7 @@ export const shellVi: MatchDictionary<typeof shellEn> = {
     discovery_interrupted: 'Việc đọc các bảng bị gián đoạn. Hãy làm mới nguồn.',
     description_too_long: 'Hãy nhập mô tả tối đa 2.000 ký tự.',
     file_name_invalid: 'Tên tệp không hợp lệ. Hãy đổi tên tệp.',
-    unsupported_format: 'Chỉ thêm được tệp .csv, .tsv, .xlsx và .parquet.',
+    unsupported_format: 'Chỉ thêm được tệp .csv, .tsv, .xlsx, .parquet, .sqlite, .sqlite3 và .db.',
     file_empty: 'Tệp đang trống.',
     file_too_large: 'Tệp lớn hơn 200 MB.',
     piece_invalid: 'Một phần tải lên chưa đủ. Hãy thử lại.',

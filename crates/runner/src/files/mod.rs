@@ -13,6 +13,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
@@ -43,10 +44,13 @@ const UNFINISHED_SECONDS: u64 = 24 * 60 * 60;
 /// A file that no source uses for this long is removed.
 const UNUSED_SECONDS: u64 = 7 * 24 * 60 * 60;
 
+const DEFAULT_IMPORT_DIR: &str = "/data/import";
+
 pub struct Files {
     layout: DataLayout,
     projects: Arc<ProjectRegistry>,
     worker: Arc<Worker>,
+    import_dir: PathBuf,
     /// Held while a state is read and written again.
     changes: Mutex<()>,
     /// The files with a preview or an import, so that deleting one stops its worker.
@@ -74,13 +78,28 @@ fn project_failure(error: &ProjectError) -> Failure {
 impl Files {
     #[must_use]
     pub fn new(layout: DataLayout, projects: Arc<ProjectRegistry>, worker: Arc<Worker>) -> Self {
+        let import_dir = std::env::var_os("D2D_IMPORT_DIR")
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| PathBuf::from(DEFAULT_IMPORT_DIR), PathBuf::from);
         Self {
             layout,
             projects,
             worker,
+            import_dir,
             changes: Mutex::new(()),
             running: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[must_use]
+    pub fn with_import_dir(mut self, import_dir: PathBuf) -> Self {
+        self.import_dir = import_dir;
+        self
+    }
+
+    #[must_use]
+    pub fn import_dir(&self) -> &Path {
+        &self.import_dir
     }
 
     /// With workers that run as the user of the test.
@@ -95,6 +114,12 @@ impl Files {
     #[must_use]
     pub fn worker(&self) -> &Worker {
         &self.worker
+    }
+
+    pub fn ensure_project(&self, project_id: Uuid) -> Result<ProjectDir, Failure> {
+        self.projects
+            .ensure(project_id)
+            .map_err(|error| project_failure(&error))
     }
 
     fn project(&self, project_id: Uuid) -> Result<ProjectDir, Failure> {
@@ -127,7 +152,7 @@ impl Files {
         let Some(format) = FileFormat::from_name(name) else {
             return Err(Failure::new(
                 FileErrorCode::UnsupportedFormat.as_str(),
-                "only .csv, .tsv, .xlsx and .parquet files are read",
+                "only .csv, .tsv, .xlsx, .parquet, .sqlite, .sqlite3 and .db files are read",
             ));
         };
         if size == 0 {

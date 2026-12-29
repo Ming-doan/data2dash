@@ -105,6 +105,11 @@ pub const ROUTES: &[(&str, &str, RouteAccess)] = &[
         Project(ManageSources),
     ),
     (
+        "GET",
+        "/api/v1/projects/{project_id}/import-files",
+        Project(ManageSources),
+    ),
+    (
         "POST",
         "/api/v1/projects/{project_id}/sources/test",
         Project(ManageSources),
