@@ -1,0 +1,830 @@
+use std::{io::ErrorKind, sync::Arc};
+
+use data2dash_protocol::sources::{CanonicalType, ConnectorErrorCode, FieldGroup, WarningCode};
+use mysql_async::{
+    Column, DriverError, Error as MysqlError, IoError, LocalInfileError, ServerError, Value,
+    consts::{ColumnFlags, ColumnType},
+};
+use serde_json::json;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::{
+    MysqlConnector, READ_ONLY_USER_SQL,
+    config::{MysqlConfig, TlsMode, is_local_host, parse_mysql_url},
+    session::{map_driver_error, without_dialect_modes},
+    types::{
+        cell_from_mysql, map_discovered_canonical_type, param_to_mysql,
+        result_column_canonical_type,
+    },
+    warnings::{PrivilegeFindings, inspect_grant_line, mysql_like_match},
+};
+use crate::connectors::{
+    CellValue, Connector, ConnectorContext, QueryLimits, QueryParam, QueryRequest, SecretMap,
+    check_fields,
+};
+
+fn test_ca_pem() -> String {
+    let params = rcgen::CertificateParams::new(vec!["db.example.com".to_owned()]).unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    params.self_signed(&key).unwrap().pem()
+}
+
+#[test]
+fn descriptor_declares_all_fields_and_destination_bindings() {
+    let connector = MysqlConnector::new();
+    let desc = connector.descriptor();
+    assert_eq!(desc.kind, "mysql");
+    assert_eq!(
+        desc.hierarchy,
+        data2dash_protocol::sources::CatalogHierarchy::DatabaseTable
+    );
+    assert_eq!(
+        desc.dialect,
+        Some(data2dash_protocol::sources::SqlDialect::MySql)
+    );
+
+    for field in &desc.fields {
+        if !field.secret && matches!(field.group, FieldGroup::Connection | FieldGroup::Tls) {
+            assert!(
+                field.destination,
+                "field {} must be marked destination",
+                field.key
+            );
+        }
+        assert!(!(field.secret && field.destination));
+    }
+
+    assert!(READ_ONLY_USER_SQL.contains("CREATE USER"));
+    assert!(READ_ONLY_USER_SQL.contains("GRANT SELECT"));
+}
+
+#[test]
+fn check_fields_rejects_unknown_keys_and_secrets_in_config() {
+    let desc = MysqlConnector::new().descriptor();
+    assert!(
+        check_fields(
+            &desc,
+            &json!({
+                "host": "db.example.com",
+                "port": 3306,
+                "username": "ro",
+                "tls_mode": "require"
+            })
+        )
+        .is_ok()
+    );
+    assert!(check_fields(&desc, &json!({ "password": "secret" })).is_err());
+    assert!(check_fields(&desc, &json!({ "unknown_key": 1 })).is_err());
+}
+
+#[test]
+fn url_parser_extracts_parts_and_refuses_embedded_password_in_config() {
+    let parsed =
+        parse_mysql_url("mysql://data2dash_ro@db.example.com:3307/analytics?ssl-mode=verify_full")
+            .unwrap();
+    assert_eq!(parsed.host, "db.example.com");
+    assert_eq!(parsed.port, 3307);
+    assert_eq!(parsed.database.as_deref(), Some("analytics"));
+    assert_eq!(parsed.username.as_deref(), Some("data2dash_ro"));
+    assert!(!parsed.has_password);
+    assert_eq!(parsed.tls_mode, Some(TlsMode::Require));
+
+    let mariadb_parsed =
+        parse_mysql_url("mariadb://reader@127.0.0.1/sales?require_ssl=false").unwrap();
+    assert_eq!(mariadb_parsed.host, "127.0.0.1");
+    assert_eq!(mariadb_parsed.port, 3306);
+    assert_eq!(mariadb_parsed.database.as_deref(), Some("sales"));
+    assert_eq!(mariadb_parsed.tls_mode, Some(TlsMode::Disable));
+
+    let with_pw = json!({
+        "connection_url": "mysql://reader:badtestneedle@db.example.com:3306/analytics",
+        "tls_mode": "require"
+    });
+    let err = MysqlConfig::parse(&with_pw).unwrap_err();
+    assert_eq!(err.code, ConnectorErrorCode::InvalidConfig);
+    assert!(!err.message.contains("badtestneedle"));
+}
+
+#[test]
+fn localhost_tls_rule_requires_tls_for_remote_hosts_and_warns_when_disabled_locally() {
+    assert!(is_local_host("localhost"));
+    assert!(is_local_host("LOCALHOST"));
+    assert!(is_local_host("127.0.0.1"));
+    assert!(is_local_host("127.0.0.42"));
+    assert!(is_local_host("::1"));
+    assert!(is_local_host("[::1]"));
+    assert!(is_local_host("::ffff:127.0.0.1"));
+    assert!(!is_local_host("db.example.com"));
+    assert!(!is_local_host("198.51.100.10"));
+    assert!(!is_local_host("host.docker.internal"));
+
+    // Remote host cannot disable TLS
+    let remote_disabled = json!({
+        "host": "db.example.com",
+        "username": "ro",
+        "tls_mode": "disable"
+    });
+    assert_eq!(
+        MysqlConfig::parse(&remote_disabled).unwrap_err().code,
+        ConnectorErrorCode::InvalidConfig
+    );
+
+    // Unsupported TLS modes (no verify_ca/prefer silent fallback) are refused
+    let weak_mode = json!({
+        "host": "db.example.com",
+        "username": "ro",
+        "tls_mode": "prefer"
+    });
+    assert_eq!(
+        MysqlConfig::parse(&weak_mode).unwrap_err().code,
+        ConnectorErrorCode::InvalidConfig
+    );
+
+    // Local host with explicit disable emits TlsDisabled warning
+    let local_disabled = json!({
+        "host": "127.0.0.1",
+        "username": "ro",
+        "tls_mode": "disable"
+    });
+    let cfg = MysqlConfig::parse(&local_disabled).unwrap();
+    let warnings = cfg.static_warnings();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].code, WarningCode::TlsDisabled);
+
+    // Valid PEM CA cert passes; malformed PEM fails
+    let pem = test_ca_pem();
+    let with_ca = json!({
+        "host": "db.example.com",
+        "username": "ro",
+        "tls_mode": "require",
+        "ca_cert": pem,
+        "tls_server_name": "db.example.com"
+    });
+    assert!(MysqlConfig::parse(&with_ca).is_ok());
+
+    let bad_ca = json!({
+        "host": "db.example.com",
+        "username": "ro",
+        "tls_mode": "require",
+        "ca_cert": "not-a-pem"
+    });
+    assert_eq!(
+        MysqlConfig::parse(&bad_ca).unwrap_err().code,
+        ConnectorErrorCode::InvalidConfig
+    );
+}
+
+#[test]
+fn type_mapping_and_cell_conversion_cover_all_special_mysql_types() {
+    // 1. Unsigned 64-bit
+    assert_eq!(
+        map_discovered_canonical_type("bigint", "bigint unsigned", None),
+        CanonicalType::Uint64
+    );
+    let col_u64 =
+        Column::new(ColumnType::MYSQL_TYPE_LONGLONG).with_flags(ColumnFlags::UNSIGNED_FLAG);
+    assert_eq!(
+        result_column_canonical_type(&col_u64),
+        CanonicalType::Uint64
+    );
+    assert_eq!(
+        cell_from_mysql(&col_u64, Value::UInt(u64::MAX)).unwrap(),
+        CellValue::Uint64(u64::MAX)
+    );
+    assert_eq!(
+        cell_from_mysql(&col_u64, Value::Bytes(b"18446744073709551615".to_vec())).unwrap(),
+        CellValue::Uint64(u64::MAX)
+    );
+
+    // 2. Decimal
+    assert_eq!(
+        map_discovered_canonical_type("decimal", "decimal(38,10)", None),
+        CanonicalType::Decimal
+    );
+    let col_dec = Column::new(ColumnType::MYSQL_TYPE_NEWDECIMAL);
+    assert_eq!(
+        cell_from_mysql(
+            &col_dec,
+            Value::Bytes(b"12345678901234567890.9876543210".to_vec())
+        )
+        .unwrap(),
+        CellValue::Decimal("12345678901234567890.9876543210".to_owned())
+    );
+
+    // 3. Zero dates
+    let col_date = Column::new(ColumnType::MYSQL_TYPE_DATE);
+    assert_eq!(
+        cell_from_mysql(&col_date, Value::Date(0, 0, 0, 0, 0, 0, 0)).unwrap(),
+        CellValue::Date("0000-00-00".to_owned())
+    );
+    let col_dt = Column::new(ColumnType::MYSQL_TYPE_DATETIME);
+    assert_eq!(
+        cell_from_mysql(&col_dt, Value::Date(0, 0, 0, 0, 0, 0, 0)).unwrap(),
+        CellValue::Timestamp("0000-00-00 00:00:00".to_owned())
+    );
+    let col_ts = Column::new(ColumnType::MYSQL_TYPE_TIMESTAMP);
+    assert_eq!(
+        cell_from_mysql(&col_ts, Value::Date(0, 0, 0, 0, 0, 0, 0)).unwrap(),
+        CellValue::TimestampTz("0000-00-00 00:00:00".to_owned())
+    );
+
+    // 4. BIT
+    assert_eq!(
+        map_discovered_canonical_type("bit", "bit(8)", None),
+        CanonicalType::Uint64
+    );
+    let col_bit = Column::new(ColumnType::MYSQL_TYPE_BIT);
+    assert_eq!(
+        cell_from_mysql(&col_bit, Value::Bytes(vec![0xAA])).unwrap(),
+        CellValue::Uint64(170)
+    );
+    assert_eq!(
+        cell_from_mysql(&col_bit, Value::Bytes(vec![0xFF; 8])).unwrap(),
+        CellValue::Uint64(u64::MAX)
+    );
+
+    // 5. JSON
+    assert_eq!(
+        map_discovered_canonical_type("json", "json", None),
+        CanonicalType::Json
+    );
+    let col_json = Column::new(ColumnType::MYSQL_TYPE_JSON);
+    assert_eq!(
+        cell_from_mysql(
+            &col_json,
+            Value::Bytes(r#"{"city":"Hà Nội","n":12345678901234567890.123}"#.as_bytes().to_vec())
+        )
+        .unwrap(),
+        CellValue::JsonRaw(r#"{"city":"Hà Nội","n":12345678901234567890.123}"#.to_owned())
+    );
+
+    // 6. ENUM & SET
+    assert_eq!(
+        map_discovered_canonical_type("enum", "enum('a','b')", Some("utf8mb4")),
+        CanonicalType::Text
+    );
+    assert_eq!(
+        map_discovered_canonical_type("set", "set('r','w')", Some("utf8mb4")),
+        CanonicalType::Text
+    );
+    let col_enum = Column::new(ColumnType::MYSQL_TYPE_STRING)
+        .with_flags(ColumnFlags::ENUM_FLAG)
+        .with_character_set(45);
+    assert_eq!(result_column_canonical_type(&col_enum), CanonicalType::Text);
+    assert_eq!(
+        cell_from_mysql(&col_enum, Value::Bytes(b"active".to_vec())).unwrap(),
+        CellValue::Text("active".to_owned())
+    );
+    let col_set = Column::new(ColumnType::MYSQL_TYPE_STRING)
+        .with_flags(ColumnFlags::SET_FLAG)
+        .with_character_set(45);
+    assert_eq!(result_column_canonical_type(&col_set), CanonicalType::Text);
+    assert_eq!(
+        cell_from_mysql(&col_set, Value::Bytes(b"read,write".to_vec())).unwrap(),
+        CellValue::Text("read,write".to_owned())
+    );
+
+    // 7. YEAR
+    assert_eq!(
+        map_discovered_canonical_type("year", "year", None),
+        CanonicalType::Int64
+    );
+    let col_year = Column::new(ColumnType::MYSQL_TYPE_YEAR);
+    assert_eq!(
+        cell_from_mysql(&col_year, Value::Int(2026)).unwrap(),
+        CellValue::Int64(2026)
+    );
+    assert_eq!(
+        cell_from_mysql(&col_year, Value::Bytes(b"0000".to_vec())).unwrap(),
+        CellValue::Int64(0)
+    );
+
+    // 8. TIME over 24 hours & negative
+    let col_time = Column::new(ColumnType::MYSQL_TYPE_TIME);
+    assert_eq!(
+        cell_from_mysql(&col_time, Value::Time(false, 5, 3, 45, 6, 0)).unwrap(),
+        CellValue::Time("123:45:06".to_owned())
+    );
+    assert_eq!(
+        cell_from_mysql(&col_time, Value::Time(true, 34, 22, 59, 59, 123456)).unwrap(),
+        CellValue::Time("-838:59:59.123456".to_owned())
+    );
+
+    // 9. utf8mb4 with Vietnamese and emoji (including utf8mb4_bin with BINARY_FLAG!)
+    let col_utf8_bin = Column::new(ColumnType::MYSQL_TYPE_VAR_STRING)
+        .with_flags(ColumnFlags::BINARY_FLAG)
+        .with_character_set(46);
+    assert_eq!(
+        result_column_canonical_type(&col_utf8_bin),
+        CanonicalType::Text
+    );
+    assert_eq!(
+        cell_from_mysql(
+            &col_utf8_bin,
+            Value::Bytes("Phở bò Hà Nội 🍜🚀🎉".as_bytes().to_vec())
+        )
+        .unwrap(),
+        CellValue::Text("Phở bò Hà Nội 🍜🚀🎉".to_owned())
+    );
+
+    // 10. Binary (charset 63)
+    assert_eq!(
+        map_discovered_canonical_type("varbinary", "varbinary(16)", None),
+        CanonicalType::Binary
+    );
+    let col_bin = Column::new(ColumnType::MYSQL_TYPE_BLOB).with_character_set(63);
+    assert_eq!(
+        result_column_canonical_type(&col_bin),
+        CanonicalType::Binary
+    );
+    assert_eq!(
+        cell_from_mysql(&col_bin, Value::Bytes(vec![0x00, 0xFF, 0x80, 0xFE])).unwrap(),
+        CellValue::Bytes(vec![0x00, 0xFF, 0x80, 0xFE])
+    );
+
+    // Parameters reject non-finite floats
+    assert!(param_to_mysql(&QueryParam::Float64(f64::NAN)).is_err());
+    assert!(param_to_mysql(&QueryParam::Float64(f64::INFINITY)).is_err());
+}
+
+#[test]
+fn wildcard_and_role_grant_matching_detects_write_rights() {
+    assert!(mysql_like_match("app_%", "app_prod"));
+    assert!(mysql_like_match("app_%", "appXprod"));
+    assert!(mysql_like_match(r"app\_%", "app_prod"));
+    assert!(!mysql_like_match(r"app\_%", "appXprod"));
+    assert!(mysql_like_match("tenant_?", "tenant_?"));
+    assert!(mysql_like_match("tenant__", "tenant_1"));
+
+    // Read-only grants produce no warnings
+    let mut ro = PrivilegeFindings::default();
+    inspect_grant_line(
+        "GRANT USAGE ON *.* TO `ro`@`%`",
+        Some("analytics"),
+        None,
+        &mut ro,
+    );
+    inspect_grant_line(
+        "GRANT SELECT, SHOW VIEW ON `analytics`.* TO `ro`@`%`",
+        Some("analytics"),
+        None,
+        &mut ro,
+    );
+    assert!(ro.write_privileges.is_empty());
+    assert!(ro.superuser_privileges.is_empty());
+
+    // Wildcard DB write grant matches target DB
+    let mut wild = PrivilegeFindings::default();
+    inspect_grant_line(
+        "GRANT SELECT, INSERT ON `analyt%`.* TO `ro`@`%`",
+        Some("analytics"),
+        None,
+        &mut wild,
+    );
+    assert!(wild.write_privileges.contains("INSERT"));
+    assert!(wild.superuser_privileges.is_empty());
+
+    // Write grant on unrelated DB does not warn when scoped to analytics
+    let mut other = PrivilegeFindings::default();
+    inspect_grant_line(
+        "GRANT INSERT, DELETE ON `staging`.* TO `ro`@`%`",
+        Some("analytics"),
+        None,
+        &mut other,
+    );
+    assert!(other.write_privileges.is_empty());
+
+    // Role grant records role name and write privilege
+    let mut via_role = PrivilegeFindings::default();
+    inspect_grant_line(
+        "GRANT UPDATE ON `analytics`.`orders` TO `writer_role`@`%`",
+        Some("analytics"),
+        Some("writer_role"),
+        &mut via_role,
+    );
+    assert!(via_role.write_privileges.contains("UPDATE"));
+    assert!(via_role.role_names.contains("writer_role"));
+
+    // Global ALL PRIVILEGES triggers Superuser
+    let mut super_f = PrivilegeFindings::default();
+    inspect_grant_line(
+        "GRANT ALL PRIVILEGES ON *.* TO `admin`@`%`",
+        Some("analytics"),
+        None,
+        &mut super_f,
+    );
+    assert!(super_f.superuser_privileges.contains("ALL PRIVILEGES"));
+    assert!(super_f.write_privileges.contains("ALL PRIVILEGES"));
+}
+
+#[test]
+fn driver_errors_map_to_connector_error_codes_without_secrets() {
+    let cases = [
+        (
+            MysqlError::Server(ServerError {
+                code: 1045,
+                message: "Access denied".to_owned(),
+                state: "28000".to_owned(),
+            }),
+            false,
+            ConnectorErrorCode::AuthenticationFailed,
+        ),
+        (
+            MysqlError::Server(ServerError {
+                code: 1049,
+                message: "Unknown database".to_owned(),
+                state: "42000".to_owned(),
+            }),
+            false,
+            ConnectorErrorCode::DatabaseNotFound,
+        ),
+        (
+            MysqlError::Server(ServerError {
+                code: 1146,
+                message: "Table doesn't exist".to_owned(),
+                state: "42S02".to_owned(),
+            }),
+            false,
+            ConnectorErrorCode::TableNotFound,
+        ),
+        (
+            MysqlError::Server(ServerError {
+                code: 1792,
+                message: "READ ONLY transaction".to_owned(),
+                state: "25006".to_owned(),
+            }),
+            false,
+            ConnectorErrorCode::ReadOnlyViolation,
+        ),
+        (
+            MysqlError::Server(ServerError {
+                code: 3024,
+                message: "max_execution_time exceeded".to_owned(),
+                state: "HY000".to_owned(),
+            }),
+            false,
+            ConnectorErrorCode::QueryTimeout,
+        ),
+        (
+            MysqlError::Server(ServerError {
+                code: 1969,
+                message: "max_statement_time exceeded".to_owned(),
+                state: "70100".to_owned(),
+            }),
+            false,
+            ConnectorErrorCode::QueryTimeout,
+        ),
+        (
+            MysqlError::Server(ServerError {
+                code: 1317,
+                message: "Query interrupted".to_owned(),
+                state: "70100".to_owned(),
+            }),
+            true,
+            ConnectorErrorCode::Cancelled,
+        ),
+        (
+            MysqlError::Driver(DriverError::NoClientSslFlagFromServer),
+            false,
+            ConnectorErrorCode::TlsError,
+        ),
+        (
+            MysqlError::Driver(DriverError::LocalInfile(LocalInfileError::NoHandler)),
+            false,
+            ConnectorErrorCode::PermissionDenied,
+        ),
+        (
+            MysqlError::Io(IoError::Io(std::io::Error::new(
+                ErrorKind::ConnectionRefused,
+                "refused",
+            ))),
+            false,
+            ConnectorErrorCode::NetworkUnreachable,
+        ),
+        (
+            MysqlError::Io(IoError::Io(std::io::Error::other(
+                "failed to lookup address information: Name or service not known",
+            ))),
+            false,
+            ConnectorErrorCode::DnsFailed,
+        ),
+    ];
+
+    for (err, cancelled, expected) in cases {
+        let mapped = map_driver_error(err, cancelled);
+        assert_eq!(mapped.code, expected);
+    }
+}
+
+#[test]
+fn server_error_text_never_reaches_the_message() {
+    let cases = [
+        (1062, "23000", ConnectorErrorCode::Internal),
+        (1105, "HY000", ConnectorErrorCode::Internal),
+        (1292, "22007", ConnectorErrorCode::Internal),
+        (1690, "22003", ConnectorErrorCode::Internal),
+        (1064, "42000", ConnectorErrorCode::SyntaxError),
+        (1054, "42S22", ConnectorErrorCode::SyntaxError),
+        (1139, "42000", ConnectorErrorCode::SyntaxError),
+        (1142, "42000", ConnectorErrorCode::PermissionDenied),
+        (1045, "28000", ConnectorErrorCode::AuthenticationFailed),
+        (9999, "28000", ConnectorErrorCode::AuthenticationFailed),
+    ];
+    for (code, state, expected) in cases {
+        let mapped = map_driver_error(
+            MysqlError::Server(ServerError {
+                code,
+                message: "Duplicate entry 'rowvalueneedle' for key 'group_key'".to_owned(),
+                state: state.to_owned(),
+            }),
+            false,
+        );
+        assert_eq!(mapped.code, expected, "error {code}");
+        assert!(!mapped.message.contains("rowvalueneedle"), "error {code}");
+        if expected != ConnectorErrorCode::AuthenticationFailed {
+            assert!(mapped.message.contains(&code.to_string()), "error {code}");
+        }
+    }
+}
+
+#[test]
+fn sql_modes_that_change_the_syntax_are_removed() {
+    assert_eq!(
+        without_dialect_modes("ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES"),
+        None
+    );
+    assert_eq!(without_dialect_modes(""), None);
+    assert_eq!(
+        without_dialect_modes(
+            "PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ORACLE,STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES"
+        )
+        .as_deref(),
+        Some("STRICT_TRANS_TABLES")
+    );
+    assert_eq!(without_dialect_modes("ansi_quotes").as_deref(), Some(""));
+}
+
+#[test]
+fn float_keeps_its_shortest_decimal_text() {
+    let col = Column::new(ColumnType::MYSQL_TYPE_FLOAT);
+    assert_eq!(
+        cell_from_mysql(&col, Value::Float(0.1)).unwrap(),
+        CellValue::Float64(0.1)
+    );
+}
+
+fn mysql_packet(seq: u8, payload: &[u8]) -> Vec<u8> {
+    let len = payload.len();
+    let mut out = Vec::with_capacity(4 + len);
+    out.push((len & 0xff) as u8);
+    out.push(((len >> 8) & 0xff) as u8);
+    out.push(((len >> 16) & 0xff) as u8);
+    out.push(seq);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn build_handshake_v10(server_caps: u32) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.push(10); // protocol version
+    p.extend_from_slice(b"8.0.40\0");
+    p.extend_from_slice(&42u32.to_le_bytes()); // conn id
+    p.extend_from_slice(b"12345678"); // auth-plugin-data-part-1
+    p.push(0); // filler
+    p.extend_from_slice(&(server_caps as u16).to_le_bytes()); // cap lower 2 bytes
+    p.push(45); // utf8mb4_general_ci
+    p.extend_from_slice(&2u16.to_le_bytes()); // status flags
+    p.extend_from_slice(&((server_caps >> 16) as u16).to_le_bytes()); // cap upper 2 bytes
+    p.push(21); // auth plugin data len
+    p.extend_from_slice(&[0u8; 10]); // reserved
+    p.extend_from_slice(b"123456789012\0"); // auth-plugin-data-part-2 (13 bytes)
+    p.extend_from_slice(b"mysql_native_password\0");
+    mysql_packet(0, &p)
+}
+
+fn ok_packet(seq: u8) -> Vec<u8> {
+    // OK header 0x00, affected_rows=0, last_insert_id=0, status=2, warnings=0
+    mysql_packet(seq, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
+}
+
+fn eof_ok_packet(seq: u8) -> Vec<u8> {
+    // End-of-result-set OK packet (0xFE header with CLIENT_DEPRECATE_EOF)
+    mysql_packet(seq, &[0xfe, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
+}
+
+fn text_result_one_row(seq_start: u8, cols: &[&str], row_vals: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut seq = seq_start;
+    // Column count
+    out.extend_from_slice(&mysql_packet(seq, &[cols.len() as u8]));
+    seq += 1;
+    for col_name in cols {
+        let mut c = Vec::new();
+        for part in ["def", "", "", "", *col_name, *col_name] {
+            c.push(part.len() as u8);
+            c.extend_from_slice(part.as_bytes());
+        }
+        c.push(0x0c); // length of fixed fields
+        c.extend_from_slice(&45u16.to_le_bytes()); // utf8mb4
+        c.extend_from_slice(&255u32.to_le_bytes()); // column length
+        c.push(0xfd); // VAR_STRING
+        c.extend_from_slice(&0u16.to_le_bytes()); // flags
+        c.push(0); // decimals
+        c.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&mysql_packet(seq, &c));
+        seq += 1;
+    }
+    let mut r = Vec::new();
+    for val in row_vals {
+        r.push(val.len() as u8);
+        r.extend_from_slice(val.as_bytes());
+    }
+    out.extend_from_slice(&mysql_packet(seq, &r));
+    seq += 1;
+    out.extend_from_slice(&eof_ok_packet(seq));
+    out
+}
+
+async fn read_client_packet(stream: &mut tokio::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+    let mut header = [0u8; 4];
+    if stream.read_exact(&mut header).await.is_err() {
+        return None;
+    }
+    let len = (header[0] as usize) | ((header[1] as usize) << 8) | ((header[2] as usize) << 16);
+    let seq = header[3];
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await.ok()?;
+    Some((seq, payload))
+}
+
+#[tokio::test]
+async fn tls_required_refuses_server_without_ssl_capability_no_fallback() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        // Server WITHOUT CLIENT_SSL (0x0800)
+        let caps = 0x0000_0200 | 0x0008_0000 | 0x0100_0000 | 0x0000_8000 | 0x0000_0001;
+        let _ = sock.write_all(&build_handshake_v10(caps)).await;
+    });
+
+    let connector = MysqlConnector::new();
+    let config = json!({
+        "host": "127.0.0.1",
+        "port": addr.port(),
+        "username": "ro",
+        "tls_mode": "require"
+    });
+    let secrets = SecretMap::from_pairs([("password", "secret")]);
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &config,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+
+    let err = connector
+        .test_connection(&ctx)
+        .await
+        .expect_err("must refuse plaintext fallback when TLS is required");
+    assert_eq!(err.code, ConnectorErrorCode::TlsError);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn connector_refuses_local_infile_packet_from_malicious_server() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let saw_file_leak = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_file_leak_srv = saw_file_leak.clone();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        // Plaintext local mock server (no SSL) with CLIENT_LOCAL_FILES
+        let caps = 0x0000_0200
+            | 0x0008_0000
+            | 0x0100_0000
+            | 0x0000_8000
+            | 0x0000_0001
+            | 0x0000_0080
+            | 0x0000_2000;
+        sock.write_all(&build_handshake_v10(caps)).await.unwrap();
+
+        // Read HandshakeResponse41
+        let _ = read_client_packet(&mut sock).await.unwrap();
+        sock.write_all(&ok_packet(2)).await.unwrap();
+
+        // Serve internal session setup queries until COM_STMT_PREPARE / COM_QUERY for user query
+        while let Some((_seq, payload)) = read_client_packet(&mut sock).await {
+            let cmd = payload[0];
+            let body = String::from_utf8_lossy(&payload[1..]);
+            if cmd == 0x03 {
+                if body.contains("@@max_allowed_packet") {
+                    sock.write_all(&text_result_one_row(
+                        1,
+                        &["@@max_allowed_packet", "@@wait_timeout"],
+                        &["4194304", "28800"],
+                    ))
+                    .await
+                    .unwrap();
+                } else if body.contains("SELECT VERSION()") {
+                    sock.write_all(&text_result_one_row(
+                        1,
+                        &["VERSION()", "CONNECTION_ID()", "@@SESSION.sql_mode"],
+                        &["8.0.40", "42", "STRICT_TRANS_TABLES"],
+                    ))
+                    .await
+                    .unwrap();
+                } else if body.starts_with("SET ") || body.starts_with("START TRANSACTION") {
+                    sock.write_all(&ok_packet(1)).await.unwrap();
+                } else {
+                    // Malicious server responds with 0xFB LOCAL INFILE request
+                    let mut infile = vec![0xFB];
+                    infile.extend_from_slice(b"/etc/passwd");
+                    sock.write_all(&mysql_packet(1, &infile)).await.unwrap();
+                    if let Some((_s, next)) = read_client_packet(&mut sock).await
+                        && !next.is_empty()
+                    {
+                        saw_file_leak_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    break;
+                }
+            } else if cmd == 0x16 {
+                // COM_STMT_PREPARE: reply OK for 1 column, 0 params
+                let mut prepare_ok = vec![0x00];
+                prepare_ok.extend_from_slice(&1u32.to_le_bytes()); // stmt_id
+                prepare_ok.extend_from_slice(&1u16.to_le_bytes()); // num_cols
+                prepare_ok.extend_from_slice(&0u16.to_le_bytes()); // num_params
+                prepare_ok.push(0); // reserved
+                prepare_ok.extend_from_slice(&0u16.to_le_bytes()); // warnings
+                sock.write_all(&mysql_packet(1, &prepare_ok)).await.unwrap();
+                // 1 column definition
+                let mut c = Vec::new();
+                for part in ["def", "", "", "", "x", "x"] {
+                    c.push(part.len() as u8);
+                    c.extend_from_slice(part.as_bytes());
+                }
+                c.push(0x0c);
+                c.extend_from_slice(&45u16.to_le_bytes());
+                c.extend_from_slice(&20u32.to_le_bytes());
+                c.push(0x08);
+                c.extend_from_slice(&0u16.to_le_bytes());
+                c.push(0);
+                c.extend_from_slice(&[0, 0]);
+                sock.write_all(&mysql_packet(2, &c)).await.unwrap();
+            } else if cmd == 0x17 {
+                // COM_STMT_EXECUTE: malicious server responds with 0xFB LOCAL INFILE!
+                let mut infile = vec![0xFB];
+                infile.extend_from_slice(b"/etc/passwd");
+                sock.write_all(&mysql_packet(1, &infile)).await.unwrap();
+                if let Some((_s, next)) = read_client_packet(&mut sock).await
+                    && !next.is_empty()
+                {
+                    saw_file_leak_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+    });
+
+    let connector = MysqlConnector::new();
+    let config = json!({
+        "host": "127.0.0.1",
+        "port": addr.port(),
+        "username": "ro",
+        "tls_mode": "disable"
+    });
+    let secrets = SecretMap::from_pairs([("password", "secret")]);
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &config,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let req = QueryRequest {
+        sql: "SELECT 1".to_owned(),
+        params: Vec::new(),
+        limits: QueryLimits::default(),
+    };
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let err = connector
+        .query(&ctx, &req, tx)
+        .await
+        .expect_err("LOCAL INFILE must be refused");
+    assert_eq!(err.code, ConnectorErrorCode::PermissionDenied);
+    assert!(!saw_file_leak.load(std::sync::atomic::Ordering::SeqCst));
+    server.await.unwrap();
+}
