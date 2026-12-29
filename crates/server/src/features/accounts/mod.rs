@@ -94,6 +94,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
 
     OpenApiRouter::new()
         .routes(routes!(login::me, settings::update_me))
+        .routes(routes!(settings::deletion_preview))
         .routes(routes!(
             sessions::list_sessions,
             sessions::end_other_sessions

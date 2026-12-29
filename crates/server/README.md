@@ -50,6 +50,7 @@ All routes but the callback are under `/api/v1/auth`. The OpenAPI file has the e
 | `POST /reset-password`  | no    | Sets the new password and ends all sessions                 |
 | `GET /me`               | yes   | The logged-in account                                       |
 | `PATCH /me`             | yes   | Changes the display name, language or theme                 |
+| `GET /account`          | yes   | Says what deleting the account cannot remove                |
 | `DELETE /account`       | yes   | Deletes the account and all of its data                     |
 | `POST /password`        | yes   | Changes the password and ends all other sessions            |
 | `GET /sessions`         | yes   | Lists the sessions                                          |
@@ -92,7 +93,7 @@ All routes need a login. A runner of another account answers `404`. How a runner
 | `DELETE /api/v1/runners/{id}`            | Revokes it: disconnects it at once and never lets it back in                |
 | `POST /api/v1/runners/{id}/pairing-code` | Makes a new code for a runner that is not paired. The old one stops working |
 
-Whoever deletes an account calls `state.runners.disconnect_account(..)` after its rows are gone.
+Whoever deletes an account asks its runners to delete their passwords after its rows are gone, then calls `state.runners.disconnect_account(..)`.
 
 ## Requests that change data
 

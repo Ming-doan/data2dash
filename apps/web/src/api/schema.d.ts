@@ -45,7 +45,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** What to tell the user before the account is deleted. */
+        get: operations["deletion_preview"];
         put?: never;
         post?: never;
         /** Permanently deletes the logged-in account and all of its data. */
@@ -735,6 +736,11 @@ export interface components {
             /** @description Must match the project's current name. */
             confirm_name: string;
         };
+        /** @description What deleting the account cannot remove. */
+        DeletionPreview: {
+            /** @description A runner that is not connected holds passwords of sources. */
+            offline_secrets: boolean;
+        };
         DiscoveryAccepted: {
             /** Format: uuid */
             source_id: string;
@@ -972,6 +978,8 @@ export interface components {
             /** @description 1 to 80 characters after trimming. Send `null` or an empty string to clear. */
             display_name?: string | null;
             language?: components["schemas"]["LanguagePreference"] | null;
+            /** @description Save `language` and `theme` only where the account has no choice yet. */
+            only_if_unset?: boolean;
             theme?: components["schemas"]["ThemePreference"] | null;
         };
         UpdateDescription: {
@@ -1046,6 +1054,33 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["About"];
+                };
+            };
+        };
+    };
+    deletion_preview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeletionPreview"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
                 };
             };
         };

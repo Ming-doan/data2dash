@@ -73,6 +73,30 @@
       }
     },
     "/api/v1/auth/account": {
+      "get": {
+        "summary": "What to tell the user before the account is deleted.",
+        "operationId": "deletion_preview",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletionPreview"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
       "delete": {
         "summary": "Permanently deletes the logged-in account and all of its data.",
         "operationId": "delete_account",
@@ -2208,6 +2232,19 @@
           }
         }
       },
+      "DeletionPreview": {
+        "type": "object",
+        "description": "What deleting the account cannot remove.",
+        "required": [
+          "offline_secrets"
+        ],
+        "properties": {
+          "offline_secrets": {
+            "type": "boolean",
+            "description": "A runner that is not connected holds passwords of sources."
+          }
+        }
+      },
       "DiscoveryAccepted": {
         "type": "object",
         "required": [
@@ -3012,6 +3049,10 @@
                 "type": "null"
               }
             ]
+          },
+          "only_if_unset": {
+            "type": "boolean",
+            "description": "Save `language` and `theme` only where the account has no choice yet."
           },
           "theme": {
             "oneOf": [

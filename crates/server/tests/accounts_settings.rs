@@ -170,6 +170,37 @@ async fn personal_settings_persist_and_follow_new_sessions(db: PgPool) {
     assert_eq!(noop.status(), StatusCode::OK);
     assert_eq!(support::json(noop).await, initial);
 
+    // A choice taken from a browser fills only what is missing.
+    let other = new_address();
+    api.account(&other, PASSWORD).await;
+    let other_session = api.login(&other, PASSWORD).await;
+    for (body, language, theme) in [
+        (
+            json!({ "only_if_unset": true, "theme": "dark" }),
+            json!(null),
+            "dark",
+        ),
+        (
+            json!({ "only_if_unset": true, "language": "vi", "theme": "light" }),
+            json!("vi"),
+            "dark",
+        ),
+    ] {
+        let res = api
+            .request(
+                Method::PATCH,
+                "/api/v1/auth/me",
+                Some(&other_session),
+                Some(body),
+            )
+            .await;
+        let saved = support::json(res).await;
+        assert_eq!(
+            (&saved["language"], &saved["theme"]),
+            (&language, &json!(theme))
+        );
+    }
+
     // Invalid display name is refused.
     for bad in [&"a".repeat(81), "bad\nname", "bad\0name"] {
         let res = api
@@ -210,6 +241,17 @@ async fn personal_settings_persist_and_follow_new_sessions(db: PgPool) {
 
     let me_second = support::json(api.get("/api/v1/auth/me", &second_cookie).await).await;
     assert_eq!(me_second, updated);
+
+    // A choice taken from a browser does not replace a saved one.
+    let adopted = api
+        .request(
+            Method::PATCH,
+            "/api/v1/auth/me",
+            Some(&second_cookie),
+            Some(json!({ "only_if_unset": true, "language": "en", "theme": "light" })),
+        )
+        .await;
+    assert_eq!(support::json(adopted).await, updated);
 
     // Clearing display_name via blank string sets it back to null.
     let cleared = api

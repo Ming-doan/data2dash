@@ -16,6 +16,20 @@ A runner belongs to one account. It proves this with a key that never leaves its
 | The runner was revoked                                 | It can never come back                                    | Create a new runner and start with an empty data folder                                            |
 | `identity.json` or `runner.json` is damaged or missing | The runner cannot prove who it is                         | Bring the file back from a copy, or revoke the runner and pair again                               |
 
+## Passwords after you delete your account
+
+The server asks each runner that is connected to delete the passwords of its sources. It waits 5 seconds for all of them together. A runner that is offline or does not answer keeps its passwords, encrypted, and the server cannot reach it later.
+
+To remove them, delete the data of that runner. With Docker, look up the name of the volume first, then remove the container and the volume:
+
+```sh
+docker inspect <container> --format '{{range .Mounts}}{{.Name}} {{end}}'
+docker rm -f <container>
+docker volume rm <volume>
+```
+
+Without Docker, stop the runner and delete the folder in `D2D_DATA_DIR`. This also removes everything else the runner stored.
+
 ## What the fingerprint protects against
 
 The fingerprint stands for both public keys of the runner. The app shows the one for the keys on the server, and the log shows the one for the keys in the data folder.
@@ -130,7 +144,7 @@ A runner that is killed while it writes can leave a draft, with a private key in
 - **Revoke:** the server first writes it to the database, then closes the connection. A runner that is in the middle of its login is checked again after the server knows its connection.
 - **Rows of revoked runners:** a runner that never paired is deleted. The row of a paired one stays until the account is deleted, on purpose: it is how the server knows the keys and refuses them forever. Such a row is small, and each one needs a new code and a real pairing.
 - **Two connections with the same keys:** the new one replaces the old one. If the program that was replaced comes back, both are alive. Then the list says `connected_twice` for five minutes, and so does the event for the browser.
-- **Deleting an account** deletes its runners from the table. Whoever does it calls `Runners::disconnect_account` afterwards. The call ends the open connections, and the check after the login refuses the rest. Run both in a task of their own, as `revoke_runner` does, because a browser that leaves cancels its request.
+- **Deleting an account** deletes its runners from the table. Whoever does it then asks the connected ones to delete their [passwords](#passwords-after-you-delete-your-account), and calls `Runners::disconnect_account` last. The call ends the open connections, and the check after the login refuses the rest. Run both in a task of their own, as `revoke_runner` does, because a browser that leaves cancels its request.
 
 ## Guessing a code
 

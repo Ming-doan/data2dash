@@ -147,6 +147,7 @@ pub async fn update_account_settings(
     display_name: Option<Option<&str>>,
     language: Option<&str>,
     theme: Option<&str>,
+    only_if_unset: bool,
 ) -> Result<Option<AccountSettingsRow>, sqlx::Error> {
     let set_display_name = display_name.is_some();
     let display_name_value = display_name.flatten();
@@ -154,15 +155,16 @@ pub async fn update_account_settings(
         AccountSettingsRow,
         "UPDATE users
          SET display_name = CASE WHEN $2 THEN $3 ELSE display_name END,
-             language = COALESCE($4, language),
-             theme = COALESCE($5, theme)
+             language = CASE WHEN $6 THEN COALESCE(language, $4) ELSE COALESCE($4, language) END,
+             theme = CASE WHEN $6 THEN COALESCE(theme, $5) ELSE COALESCE($5, theme) END
          WHERE id = $1
          RETURNING id, email, display_name, language, theme",
         user_id,
         set_display_name,
         display_name_value,
         language,
-        theme
+        theme,
+        only_if_unset
     )
     .fetch_optional(db)
     .await

@@ -32,6 +32,7 @@ const ROUTES: &[(&str, &str, Access)] = &[
     ("POST", "/api/v1/auth/reset-password", Public),
     ("GET", "/api/v1/auth/me", LoggedIn),
     ("PATCH", "/api/v1/auth/me", LoggedIn),
+    ("GET", "/api/v1/auth/account", LoggedIn),
     ("DELETE", "/api/v1/auth/account", LoggedIn),
     ("POST", "/api/v1/auth/password", LoggedIn),
     ("GET", "/api/v1/auth/sessions", LoggedIn),

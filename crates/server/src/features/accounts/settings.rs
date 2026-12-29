@@ -13,6 +13,7 @@ use super::{
 };
 use crate::{
     error::{ApiError, ErrorBody},
+    features::sources,
     http::client_ip::ClientIp,
     state::AppState,
 };
@@ -86,6 +87,9 @@ pub struct UpdateAccount {
     display_name: Option<Option<String>>,
     language: Option<LanguagePreference>,
     theme: Option<ThemePreference>,
+    /// Save `language` and `theme` only where the account has no choice yet.
+    #[serde(default)]
+    only_if_unset: bool,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -95,6 +99,13 @@ pub struct DeleteAccount {
     /// Required when the account has a password. One without has to have logged in within the
     /// last 10 minutes.
     password: Option<String>,
+}
+
+/// What deleting the account cannot remove.
+#[derive(Serialize, ToSchema)]
+pub struct DeletionPreview {
+    /// A runner that is not connected holds passwords of sources.
+    offline_secrets: bool,
 }
 
 /// Updates the logged-in user's display name, language, or theme.
@@ -141,12 +152,30 @@ pub(super) async fn update_me(
             display_name.as_ref().map(|value| value.as_deref()),
             language,
             theme,
+            body.only_if_unset,
         )
         .await?
         .ok_or_else(|| ApiError::from_status(StatusCode::NOT_FOUND))?;
         Account::from(row)
     };
     Ok(Json(account))
+}
+
+/// What to tell the user before the account is deleted.
+#[utoipa::path(
+    get,
+    path = "/api/v1/auth/account",
+    responses((status = OK, body = DeletionPreview), (status = "4XX", body = ErrorBody)),
+)]
+pub(super) async fn deletion_preview(
+    State(state): State<AppState>,
+    user: CurrentUser,
+) -> Result<Json<DeletionPreview>, ApiError> {
+    let secrets = sources::held_secrets(&state.db, user.id).await?;
+    let offline_secrets = secrets
+        .iter()
+        .any(|secret| state.runners.get(secret.runner_id).is_none());
+    Ok(Json(DeletionPreview { offline_secrets }))
 }
 
 /// Permanently deletes the logged-in account and all of its data.
@@ -179,14 +208,19 @@ pub(super) async fn delete_account(
         .spawn(async move {
             let mut tx = task_state.db.begin().await?;
             let ended = queries::delete_sessions(&mut *tx, user_id, None).await?;
+            // Read before the rows go by cascade.
+            sources::lock_runners(&mut tx, user_id).await?;
+            let secrets = sources::held_secrets(&mut *tx, user_id).await?;
             let removed = queries::delete_user(&mut *tx, user_id, stored_hash.as_deref()).await?;
             if !removed {
                 return Ok::<_, sqlx::Error>(false);
             }
             tx.commit().await?;
 
-            task_state.accounts.session_ends.announce(ended);
+            sources::delete_secrets_of_account(&task_state, secrets).await;
             task_state.runners.disconnect_account(user_id);
+            // Last, so that the browser which asked keeps its socket until it has the answer.
+            task_state.accounts.session_ends.announce(ended);
             Ok(true)
         })
         .await
