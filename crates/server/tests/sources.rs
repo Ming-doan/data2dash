@@ -30,6 +30,7 @@ use data2dash_runner::{
     },
     credentials::StoredCredentials,
     features::{self, FeatureContext},
+    files::Files,
     identity::IdentityFiles,
     layout::DataLayout,
     projects::ProjectRegistry,
@@ -146,12 +147,14 @@ async fn start_runner_with(
     let memory = Arc::new(MemoryConnector::new());
     let mut registry = ConnectorRegistry::new();
     registry.register(memory.clone());
+    let files = Files::for_tests(&layout, &projects);
 
     let handlers = handlers(FeatureContext {
         identity,
         source_secrets: Arc::new(SourceSecrets::new(secrets.clone())),
         projects,
         connectors: Arc::new(registry),
+        files,
     });
     let network = Network {
         proxy: ProxySettings::default(),

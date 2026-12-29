@@ -12,6 +12,8 @@ A connector is the code in the runner for one kind of source, such as a database
 
 An error message never contains a password, a token or a value from a row.
 
+A setting can name something that the runner holds, such as an uploaded file. `check_project` checks it before the server stores the settings, so that a source never points at something that is not there.
+
 ## Where a password may go
 
 The browser encrypts a password for the runner. But the server chooses the settings of each request, and it is not trusted to choose where the password goes. So the browser seals the password **together with its destination**, and the runner stores both.

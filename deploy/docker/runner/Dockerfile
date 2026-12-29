@@ -5,6 +5,11 @@ WORKDIR /app
 
 ENV SQLX_OFFLINE=true
 
+# DuckDB is built from its source, which is C++.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends g++ && \
+    rm -rf /var/lib/apt/lists/*
+
 COPY rust-toolchain.toml ./
 RUN rustup toolchain install --no-self-update --profile minimal
 
@@ -14,11 +19,13 @@ COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/app/target \
-    cargo build --release --locked -p data2dash-runner --bin data2dash-runner --bin data2dash-exec && \
+    cargo build --release --locked -p data2dash-runner -p data2dash-worker \
+        --bin data2dash-runner --bin data2dash-exec --bin data2dash-worker && \
     mkdir -p /usr/local/libexec && \
     cp target/release/data2dash-runner /usr/local/bin/data2dash-runner && \
     cp target/release/data2dash-exec /usr/local/libexec/data2dash-exec && \
-    strip /usr/local/bin/data2dash-runner /usr/local/libexec/data2dash-exec
+    cp target/release/data2dash-worker /usr/local/bin/data2dash-worker && \
+    strip /usr/local/bin/data2dash-runner /usr/local/libexec/data2dash-exec /usr/local/bin/data2dash-worker
 
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime
 
@@ -33,6 +40,8 @@ RUN apt-get update && \
 
 COPY --from=rust-builder /usr/local/bin/data2dash-runner /usr/local/bin/data2dash-runner
 COPY --from=rust-builder /usr/local/libexec/data2dash-exec /usr/local/libexec/data2dash-exec
+# The sandbox user runs it, so it is open to everyone. It can do nothing that its user cannot.
+COPY --from=rust-builder --chmod=0755 /usr/local/bin/data2dash-worker /usr/local/bin/data2dash-worker
 
 RUN chown root:d2d /usr/local/bin/data2dash-runner /usr/local/libexec/data2dash-exec && \
     chmod 0750 /usr/local/bin/data2dash-runner /usr/local/libexec/data2dash-exec && \

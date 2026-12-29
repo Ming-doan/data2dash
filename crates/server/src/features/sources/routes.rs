@@ -127,7 +127,7 @@ fn map_call_error(err: CallError) -> ApiError {
     ApiError::from(err)
 }
 
-async fn require_project_runner(
+pub(crate) async fn require_project_runner(
     state: &AppState,
     project_id: Uuid,
     owner_id: Uuid,

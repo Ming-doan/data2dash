@@ -9,6 +9,7 @@ mod types;
 
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+pub(crate) use self::routes::require_project_runner;
 pub use self::{
     deletions::{flush_one_deletion, flush_pending_deletions},
     discovery::Sources,

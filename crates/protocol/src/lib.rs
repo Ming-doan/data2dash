@@ -2,6 +2,7 @@
 //! use for it. `docs/protocol.md` describes the contract.
 
 pub mod catalog;
+pub mod files;
 pub mod handshake;
 pub mod identity;
 pub mod limits;
@@ -11,6 +12,7 @@ pub mod request;
 pub mod sources;
 pub mod transport;
 pub mod version;
+pub mod worker;
 
 mod chunk;
 

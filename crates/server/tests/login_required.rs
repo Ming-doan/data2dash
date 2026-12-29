@@ -113,6 +113,32 @@ const ROUTES: &[(&str, &str, Access)] = &[
         "/api/v1/projects/{project_id}/sources/{source_id}/columns/{column_id}",
         LoggedIn,
     ),
+    ("POST", "/api/v1/projects/{project_id}/files", LoggedIn),
+    (
+        "GET",
+        "/api/v1/projects/{project_id}/files/{file_id}",
+        LoggedIn,
+    ),
+    (
+        "DELETE",
+        "/api/v1/projects/{project_id}/files/{file_id}",
+        LoggedIn,
+    ),
+    (
+        "PUT",
+        "/api/v1/projects/{project_id}/files/{file_id}/pieces/{index}",
+        LoggedIn,
+    ),
+    (
+        "POST",
+        "/api/v1/projects/{project_id}/files/{file_id}/preview",
+        LoggedIn,
+    ),
+    (
+        "POST",
+        "/api/v1/projects/{project_id}/files/{file_id}/import",
+        LoggedIn,
+    ),
     ("GET", "/ws/app", LoggedIn),
     ("GET", "/ws/runner", Public),
 ];

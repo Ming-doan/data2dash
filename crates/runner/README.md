@@ -36,7 +36,7 @@ The runner stops with an error when trying again cannot help, for example after 
 - `secrets/secrets.key`, `secrets/secrets.db`: master key and encrypted secret store (`d2d`, `0600`).
 - `state/projects.db`: project UUID to Linux GID mapping (`d2d`, `0600`).
 - `agent/`: AI CLI binaries (`bin/`), OAuth home (`home/`), scratch (`tmp/`), and read-only working directory (`empty/`).
-- `projects/<uuid>/`: per-project read-only `data/` (`0750`) and writable `work/` (`2770`).
+- `projects/<uuid>/`: per-project `data/` (`2750`), which the sandbox user can only read, and writable `work/` (`2770`).
 
 ## Folders
 
@@ -44,6 +44,7 @@ The runner stops with an error when trying again cannot help, for example after 
 - `connect`: the way to the server, with proxy and TLS.
 - `credentials`: pairing and the proof of identity.
 - `features`: one folder for each feature with its request handlers.
+- `files`: uploaded files, see [files](../../docs/files.md).
 - `health`: local Unix socket health server and `health` subcommand.
 - `identity`: the keys and their files.
 - `launcher`: child process isolation, limits, and process-group termination.
@@ -51,3 +52,4 @@ The runner stops with an error when trying again cannot help, for example after 
 - `logging`: structured logging with secret redaction.
 - `projects`: persistent per-project GID allocation.
 - `secrets`: XChaCha20-Poly1305 SQLite secret store.
+- `worker`: runs `data2dash-worker` as the sandbox user of a project.

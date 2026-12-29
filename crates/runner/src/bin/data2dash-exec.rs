@@ -295,16 +295,17 @@ fn cmd_prepare_project(data_dir: &Path, project_uuid: &str, gid_str: &str) -> Re
     let root_fd = open_dir_nofollow(rustix::fs::CWD, data_dir)?;
     let projects_fd = ensure_subdir(&root_fd, "projects", 0o711, d2d_uid, d2d_gid)?;
     let proj_fd = ensure_subdir(&projects_fd, &uuid, 0o750, d2d_uid, proj_gid)?;
+    // Setgid on both: what the runner writes in `data/` belongs to the project, so that its
+    // sandbox user can read it.
     let data_fd = ensure_subdir(&proj_fd, "data", 0o750, d2d_uid, proj_gid)?;
-    drop(data_fd);
-
     let work_fd = ensure_subdir(&proj_fd, "work", 0o770, d2d_uid, proj_gid)?;
     // Match effective GID to proj_gid so Linux fchmod preserves S_ISGID without CAP_FSETID.
     set_thread_res_gid(None, Some(proj_gid), None)
         .map_err(|e| format!("set egid {gid_raw}: {e}"))?;
-    let chmod_res = fchmod(&work_fd, Mode::from_raw_mode(0o2770));
+    let chmod_res = fchmod(&data_fd, Mode::from_raw_mode(0o2750))
+        .and_then(|()| fchmod(&work_fd, Mode::from_raw_mode(0o2770)));
     let restore_res = set_thread_res_gid(None, Some(d2d_gid), None);
-    chmod_res.map_err(|e| format!("chmod work 2770: {e}"))?;
+    chmod_res.map_err(|e| format!("set the group bit of data and work: {e}"))?;
     restore_res.map_err(|e| format!("restore egid: {e}"))?;
 
     Ok(())

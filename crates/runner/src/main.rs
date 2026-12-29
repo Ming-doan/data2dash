@@ -3,20 +3,24 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
+    time::Duration,
 };
 
 use data2dash_runner::{
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
-    connectors::{ConnectorRegistry, source_secrets::SourceSecrets},
+    connectors::{ConnectorRegistry, file, source_secrets::SourceSecrets},
     credentials::StoredCredentials,
     features::{self, FeatureContext},
+    files::{Files, store},
     health::{HealthServer, HealthState, check_health},
     identity::IdentityFiles,
+    launcher::{Launcher, UserSwitch},
     layout::DataLayout,
     logging,
     projects::ProjectRegistry,
     secrets::SecretStore,
+    worker::Worker,
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
@@ -79,8 +83,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let health_socket = optional("D2D_HEALTH_SOCKET").map(PathBuf::from);
 
     let layout = DataLayout::init(Path::new(&folder), helper.as_deref())?;
-    let files = IdentityFiles::open(layout.root())?;
-    let credentials = StoredCredentials::load(&server, files, code.as_deref())?;
+    let identity_files = IdentityFiles::open(layout.root())?;
+    let credentials = StoredCredentials::load(&server, identity_files, code.as_deref())?;
     let fingerprint = credentials.identity().public().fingerprint();
     tracing::info!(
         fingerprint,
@@ -90,8 +94,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let identity = credentials.identity_arc();
     let secrets = Arc::new(SecretStore::open(&layout.secrets_dir())?);
     let source_secrets = Arc::new(SourceSecrets::new(secrets));
-    let projects = Arc::new(ProjectRegistry::open(&layout, helper)?);
-    let connectors = Arc::new(ConnectorRegistry::new());
+    let projects = Arc::new(ProjectRegistry::open(&layout, helper.clone())?);
+    let user_switch = helper.map_or(UserSwitch::CurrentUser, UserSwitch::Helper);
+    let worker = Arc::new(Worker::new(Launcher::new(layout.clone(), user_switch)));
+    let files = Arc::new(Files::new(layout, Arc::clone(&projects), worker));
+    files.recover();
+    clean_up_every_hour(Arc::clone(&files));
+    let mut connectors = ConnectorRegistry::new();
+    for connector in file::connectors(&files) {
+        connectors.register(connector);
+    }
+    let connectors = Arc::new(connectors);
 
     let (status_tx, status_rx) = watch::channel(Status::Connecting);
     let _health_server = health_socket
@@ -103,6 +116,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         source_secrets,
         projects,
         connectors,
+        files,
     });
     let client = Client::new(server, network, credentials, handlers);
 
@@ -120,4 +134,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
     client.run(status_tx, stop).await?;
     tracing::info!("stopped");
     Ok(())
+}
+
+fn clean_up_every_hour(files: Arc<Files>) {
+    tokio::spawn(async move {
+        let mut hour = tokio::time::interval(Duration::from_secs(60 * 60));
+        loop {
+            hour.tick().await;
+            files.clean_up(store::now());
+        }
+    });
 }

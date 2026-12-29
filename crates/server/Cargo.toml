@@ -18,7 +18,7 @@ workspace = true
 [dependencies]
 argon2.workspace = true
 axum = { workspace = true, features = ["ws"] }
-data2dash-protocol = { path = "../protocol" }
+data2dash-protocol = { path = "../protocol", features = ["openapi"] }
 futures-util.workspace = true
 getrandom.workspace = true
 governor.workspace = true
