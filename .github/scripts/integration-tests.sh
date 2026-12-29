@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Single source of truth for CI integration test groups.
 # Each entry is "<group>:<package>:<test_target>".
-GROUPS=(
+INTEGRATION_GROUPS=(
   "docker-isolation:data2dash-runner:docker_isolation"
   "databases:data2dash-runner:postgres_connector"
   "databases:data2dash-runner:mysql_connector"
@@ -19,7 +19,7 @@ run_group() {
   local found=0
   local entry group pkg test_name
 
-  for entry in "${GROUPS[@]}"; do
+  for entry in "${INTEGRATION_GROUPS[@]}"; do
     IFS=: read -r group pkg test_name <<< "$entry"
     if [ "$group" = "$target_group" ]; then
       found=1
@@ -47,7 +47,7 @@ check_coverage() {
 
   cargo test --workspace --locked -- --ignored --list | list_ignored > "$tmp_all"
 
-  for entry in "${GROUPS[@]}"; do
+  for entry in "${INTEGRATION_GROUPS[@]}"; do
     IFS=: read -r group pkg test_name <<< "$entry"
     cargo test --locked -p "$pkg" --test "$test_name" -- --ignored --list | list_ignored >> "$tmp_covered"
   done
@@ -56,7 +56,7 @@ check_coverage() {
 
   if ! diff -u "$tmp_all" "$tmp_covered"; then
     echo "Error: #[ignore] tests in workspace do not match CI integration test groups in .github/scripts/integration-tests.sh." >&2
-    echo "Add any new integration test target to GROUPS and, if needed, a new matrix group in .github/workflows/ci.yml." >&2
+    echo "Add any new integration test target to INTEGRATION_GROUPS and, if needed, a new matrix group in .github/workflows/ci.yml." >&2
     exit 1
   fi
 
