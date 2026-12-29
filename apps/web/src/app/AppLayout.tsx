@@ -14,6 +14,7 @@ import {
 } from '../components'
 import type { UpdateAccountInput } from '../features/auth/api'
 import { useOptionalAuth } from '../features/auth/context'
+import { notifyProjectsChanged } from '../features/projects/projectEvents'
 import { type Locale, useI18n } from '../i18n/context'
 import { type ThemePreference, useTheme } from '../theme/context'
 import { ErrorPage } from './ErrorPage'
@@ -45,6 +46,11 @@ export function AppLayout(props: RouteSectionProps) {
 
   onSettled(() => {
     void auth?.ensureLoaded()
+    return liveSocket.subscribe((message) => {
+      if (message.type === 'project_access_changed' || message.type === 'project_members_changed') {
+        notifyProjectsChanged()
+      }
+    })
   })
 
   createEffect(

@@ -21,6 +21,9 @@ describe('ProjectsPage', () => {
         name: body.name ?? 'Amber Beacon',
         gradient_seed: '0123456789abcdef0123456789abcdef',
         runner_id: null,
+        role: 'owner',
+        owner_name: 'Ada Lovelace',
+        member_count: 1,
         created_at: '2026-12-28T21:00:00Z',
         updated_at: '2026-12-28T21:00:00Z',
       }

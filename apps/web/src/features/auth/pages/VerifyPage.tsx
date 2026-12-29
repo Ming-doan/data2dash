@@ -3,7 +3,7 @@ import { createMemo, createSignal, Show } from 'solid-js'
 import { ApiRequestError, translateApiError } from '../../../api/errors'
 import { Button } from '../../../components'
 import { useI18n } from '../../../i18n/context'
-import { type Account, clearPendingEmail, verifyEmail } from '../api'
+import { type Account, clearPendingEmail, readPendingInviteToken, verifyEmail } from '../api'
 import { AuthAlert } from '../components/AuthAlert'
 import { AuthLayout } from '../components/AuthLayout'
 import { PasswordInput } from '../components/PasswordInput'
@@ -85,6 +85,10 @@ export default function VerifyPage() {
     }
   }
 
+  const continueHref = () => {
+    const inviteToken = readPendingInviteToken()
+    return inviteToken ? `/invite#token=${encodeURIComponent(inviteToken)}` : '/app'
+  }
   const handleLogout = async () => {
     if (loggingOut()) return
     setLoggingOut(true)
@@ -132,7 +136,12 @@ export default function VerifyPage() {
               <p class="m-0 pt-1 text-xs text-text-muted">{t('auth.verify.notYouHint')}</p>
             </div>
             <div class="flex flex-col gap-2.5">
-              <Button variant="primary" fullWidth href="/app" data-testid="verify-continue">
+              <Button
+                variant="primary"
+                fullWidth
+                href={continueHref()}
+                data-testid="verify-continue"
+              >
                 {t('auth.actions.continueApp')}
               </Button>
               <Button

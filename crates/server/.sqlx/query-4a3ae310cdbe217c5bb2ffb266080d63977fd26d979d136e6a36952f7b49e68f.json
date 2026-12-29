@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO project_members (id, project_id, user_id, role)\n         VALUES ($1, $2, $3, $4)\n         ON CONFLICT (project_id, user_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4a3ae310cdbe217c5bb2ffb266080d63977fd26d979d136e6a36952f7b49e68f"
+}

@@ -79,7 +79,7 @@ function fakeServer(options: {
         return json(account)
       }
       case 'GET /api/v1/auth/account':
-        return json({ offline_secrets: false })
+        return json({ offline_secrets: false, shared_projects: [] })
       case 'POST /api/v1/auth/login':
       case 'POST /api/v1/auth/verify':
         loggedIn = true

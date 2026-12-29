@@ -88,6 +88,13 @@ export const shellEn = {
     reauthentication_required: 'Confirm that it is you: enter your password, or log in again.',
     last_login_method: 'This is your only way to log in. Add another one first.',
     forbidden: 'You do not have permission to do this.',
+    already_a_member: 'This person is already a member of the project.',
+    invitation_already_pending: 'An invitation is already pending for this email address.',
+    project_member_limit_reached: 'This project has reached its member limit.',
+    too_many_invitations: 'This project has too many pending invitations.',
+    owner_role_fixed: 'The project owner cannot be changed or removed.',
+    invitation_email_mismatch:
+      'This invitation was sent to a different email address. Sign in with the invited email address.',
     project_name_invalid: 'Enter a project name with 1 to 80 characters.',
     project_name_mismatch: 'The typed name does not match the project name.',
     runner_not_found: 'That runner was not found.',

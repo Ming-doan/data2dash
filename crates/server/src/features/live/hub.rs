@@ -5,9 +5,11 @@ use std::{
 
 use axum::extract::ws::{Message, Utf8Bytes};
 use serde::Serialize;
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::outbox::Outbox;
+use crate::features::projects::{ProjectPermission, allowed_project_recipients};
 
 type Browsers = HashMap<Uuid, HashMap<Uuid, Outbox>>;
 
@@ -38,6 +40,51 @@ impl Hub {
         let text = Utf8Bytes::from(text);
         for outbox in browsers.values() {
             outbox.push(Message::Text(text.clone()));
+        }
+    }
+
+    /// Sends a project-scoped event only to connected browsers of members whose current role
+    /// grants `permission`. Fails closed if the membership check fails.
+    pub async fn publish_project(
+        &self,
+        db: &PgPool,
+        project_id: Uuid,
+        permission: ProjectPermission,
+        event: &impl Serialize,
+    ) {
+        let connected_accounts: Vec<Uuid> = {
+            let browsers = self.lock();
+            if browsers.is_empty() {
+                return;
+            }
+            browsers.keys().copied().collect()
+        };
+        let recipients = match allowed_project_recipients(
+            db,
+            project_id,
+            &connected_accounts,
+            permission,
+        )
+        .await
+        {
+            Ok(recipients) => recipients,
+            Err(error) => {
+                tracing::warn!(%error, %project_id, "failed to resolve project event recipients");
+                return;
+            }
+        };
+        if recipients.is_empty() {
+            return;
+        }
+        let text = serde_json::to_string(event).expect("events can be written as JSON");
+        let text = Utf8Bytes::from(text);
+        let browsers = self.lock();
+        for account_id in recipients {
+            if let Some(open) = browsers.get(&account_id) {
+                for outbox in open.values() {
+                    outbox.push(Message::Text(text.clone()));
+                }
+            }
         }
     }
 

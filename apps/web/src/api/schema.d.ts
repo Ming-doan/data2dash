@@ -333,6 +333,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/invitations/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Accepts a project invitation for the logged-in user's verified email address. */
+        post: operations["accept_invitation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects": {
         parameters: {
             query?: never;
@@ -480,6 +497,127 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/invitations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists unexpired pending invitations for the project owner. */
+        get: operations["list_invitations"];
+        put?: never;
+        /** Creates a pending invitation and emails a 7-day link to the address. */
+        post: operations["create_invitation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/invitations/{invitation_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Withdraws a pending invitation so its link can no longer be used. */
+        delete: operations["withdraw_invitation"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/invitations/{invitation_id}/resend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rotates an unexpired invitation's token, extends its 7-day expiry, and resends the email. */
+        post: operations["resend_invitation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/leave": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Lets a non-owner member leave a shared project. */
+        post: operations["leave_project"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists project members. Email addresses are included only when the caller is the owner. */
+        get: operations["list_members"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/members/log": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists recent membership changes for the project owner. */
+        get: operations["list_member_log"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/members/{member_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Removes a non-owner member from the project. */
+        delete: operations["remove_member"];
+        options?: never;
+        head?: never;
+        /** Changes a non-owner member's role (`editor` or `viewer`). */
+        patch: operations["change_member_role"];
         trace?: never;
     };
     "/api/v1/projects/{project_id}/sources": {
@@ -784,6 +922,14 @@ export interface components {
             name: string;
             version: string;
         };
+        AcceptInvitation: {
+            token: string;
+        };
+        AcceptedInvitation: {
+            /** Format: uuid */
+            project_id: string;
+            role: components["schemas"]["ProjectRole"];
+        };
         Account: {
             display_name: string | null;
             email: string;
@@ -852,6 +998,9 @@ export interface components {
             last_column: number;
             /** Format: int32 */
             last_row: number;
+        };
+        ChangeMemberRole: {
+            role: components["schemas"]["InviteRole"];
         };
         ColumnChoice: {
             /**
@@ -932,6 +1081,10 @@ export interface components {
             /** Format: int64 */
             size: number;
         };
+        CreateInvitation: {
+            email: string;
+            role: components["schemas"]["InviteRole"];
+        };
         CreateProject: {
             /** @description 1 to 80 characters after trimming. Omit to generate a random adjective-noun name. */
             name?: string | null;
@@ -971,6 +1124,8 @@ export interface components {
         DeletionPreview: {
             /** @description A runner that is not connected holds passwords of sources. */
             offline_secrets: boolean;
+            /** @description Shared projects owned by this account that will be deleted with it. */
+            shared_projects: components["schemas"]["SharedProjectSummary"][];
         };
         DiscoveryAccepted: {
             /** Format: uuid */
@@ -1062,6 +1217,8 @@ export interface components {
             provider: components["schemas"]["Provider"];
         };
         /** @enum {string} */
+        InviteRole: "editor" | "viewer";
+        /** @enum {string} */
         LanguagePreference: "en" | "vi";
         LinkRequest: {
             /** @description The path of the web app to open afterwards, also after a failure. Default `/app`. */
@@ -1073,6 +1230,23 @@ export interface components {
             identities: components["schemas"]["Identity"][];
             /** @description Whether the account has a password. One without can get it with `forgot-password`. */
             password: boolean;
+        };
+        /** @enum {string} */
+        MemberAction: "invited" | "invitation_resent" | "invitation_withdrawn" | "joined" | "role_changed" | "removed" | "left";
+        MemberEvent: {
+            action: components["schemas"]["MemberAction"];
+            actor_email: string | null;
+            actor_former: boolean;
+            actor_name: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            new_role: components["schemas"]["ProjectRole"] | null;
+            old_role: components["schemas"]["ProjectRole"] | null;
+            target_email: string | null;
+            target_former: boolean;
+            target_name: string | null;
         };
         /** @description Shown once. The server keeps only a hash. */
         NewPairingCode: {
@@ -1108,12 +1282,40 @@ export interface components {
             gradient_seed: string;
             /** Format: uuid */
             id: string;
+            /** Format: int64 */
+            member_count: number;
             name: string;
+            owner_name: string | null;
+            role: components["schemas"]["ProjectRole"];
             /** Format: uuid */
             runner_id: string | null;
             /** Format: date-time */
             updated_at: string;
         };
+        ProjectInvitation: {
+            /** Format: date-time */
+            created_at: string;
+            email: string;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uuid */
+            id: string;
+            role: components["schemas"]["InviteRole"];
+        };
+        ProjectMember: {
+            /** Format: date-time */
+            created_at: string;
+            display_name: string | null;
+            /** @description Visible only to the project owner. `null` for editors and viewers. */
+            email: string | null;
+            /** Format: uuid */
+            id: string;
+            role: components["schemas"]["ProjectRole"];
+            /** Format: uuid */
+            user_id: string;
+        };
+        /** @enum {string} */
+        ProjectRole: "owner" | "editor" | "viewer";
         /** @enum {string} */
         Provider: "google" | "github";
         Providers: {
@@ -1203,6 +1405,14 @@ export interface components {
             last_used_at: string;
             /** @description What the browser said it is when it logged in. */
             user_agent: string;
+        };
+        /** @description A shared project owned by the account that will be deleted with it. */
+        SharedProjectSummary: {
+            /** Format: uuid */
+            id: string;
+            /** Format: int64 */
+            member_count: number;
+            name: string;
         };
         /** @description The top left corner of a sheet, so that the user can choose a range and a header row. */
         SheetHead: {
@@ -1955,6 +2165,37 @@ export interface operations {
             };
         };
     };
+    accept_invitation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AcceptInvitation"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AcceptedInvitation"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     list_projects: {
         parameters: {
             query?: never;
@@ -2319,6 +2560,273 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["FileState"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_invitations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInvitation"][];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    create_invitation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateInvitation"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInvitation"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    withdraw_invitation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                invitation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    resend_invitation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                invitation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInvitation"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    leave_project: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_members: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectMember"][];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_member_log: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemberEvent"][];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    remove_member: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                member_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    change_member_role: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                member_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChangeMemberRole"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectMember"];
                 };
             };
             "4XX": {

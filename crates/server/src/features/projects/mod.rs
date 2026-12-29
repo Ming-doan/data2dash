@@ -7,7 +7,13 @@ mod words;
 
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-pub use self::access::{ProjectAccess, ProjectPermission, ProjectRole, require_project_access};
+pub use self::{
+    access::{
+        ProjectAccess, ProjectAccessChangedEvent, ProjectMembersChangedEvent, ProjectPermission,
+        ProjectRole, allowed_project_recipients, require_project_access,
+    },
+    queries::{SharedProjectRow, list_shared_owned_projects},
+};
 use crate::state::AppState;
 
 /// Project endpoints, all behind the login gate.

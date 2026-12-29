@@ -1,17 +1,33 @@
-import { useNavigate } from '@solidjs/router'
-import { createSignal, Show } from 'solid-js'
+import { useLocation, useNavigate, useSearchParams } from '@solidjs/router'
+import { createMemo, createSignal, Show } from 'solid-js'
 import { ApiRequestError, translateApiError } from '../../../api/errors'
 import { Button, Input } from '../../../components'
 import { useI18n } from '../../../i18n/context'
-import { registerEmail, savePendingEmail } from '../api'
+import { registerEmail, savePendingEmail, savePendingInviteToken } from '../api'
 import { AuthAlert } from '../components/AuthAlert'
 import { AuthLayout } from '../components/AuthLayout'
 import { OAuthButtons } from '../components/OAuthButtons'
-import { validateEmail } from '../validation'
+import { parseHashToken, safeNextPath, validateEmail } from '../validation'
 
 export default function RegisterPage() {
   const { t, locale } = useI18n()
   const navigate = useNavigate()
+  const location = useLocation()
+  const [searchParams] = useSearchParams<{ next?: string }>()
+
+  const nextPath = createMemo(() => safeNextPath(searchParams.next))
+  const inviteHash = createMemo(() => {
+    const token = parseHashToken(location.hash)
+    if (token) {
+      savePendingInviteToken(token)
+      return `#token=${encodeURIComponent(token)}`
+    }
+    return ''
+  })
+  const loginHref = createMemo(() => {
+    const next = searchParams.next ? `?next=${encodeURIComponent(nextPath())}` : ''
+    return `/login${next}${inviteHash()}`
+  })
 
   const [email, setEmail] = createSignal('')
   const [emailError, setEmailError] = createSignal<string | undefined>()
@@ -39,7 +55,7 @@ export default function RegisterPage() {
     try {
       await registerEmail(trimmedEmail, locale())
       savePendingEmail({ email: trimmedEmail, mode: 'register' })
-      navigate('/check-email?type=register')
+      navigate(`/check-email?type=register${inviteHash()}`)
     } catch (err) {
       if (err instanceof ApiRequestError && err.code === 'invalid_email') {
         setEmailError(translateApiError(t, err))
@@ -92,12 +108,12 @@ export default function RegisterPage() {
         </Button>
       </form>
 
-      <OAuthButtons next="/app" disabled={submitting()} onError={setFormError} />
+      <OAuthButtons next={nextPath()} disabled={submitting()} onError={setFormError} />
 
       <p class="m-0 border-t border-border pt-4 text-sm text-text-muted">
         {t('auth.register.hasAccount')}{' '}
         <a
-          href="/login"
+          href={loginHref()}
           class="font-medium text-accent-fg no-underline hover:underline"
           data-testid="login-link"
         >

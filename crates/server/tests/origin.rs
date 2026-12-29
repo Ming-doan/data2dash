@@ -58,7 +58,7 @@ async fn requests_from_elsewhere_are_refused(db: PgPool) {
     assert!(writes.len() >= 10, "{writes:?}");
 
     for (index, (method, path)) in writes.into_iter().enumerate() {
-        let peer = format!("2001:db8:{index:x}::1");
+        let peer = format!("198.51.100.{}", (index % 250) + 1);
         for origin in [None, Some("https://evil.example.com"), Some("null")] {
             let mut request = Request::builder().method(method.clone()).uri(&path);
             if let Some(origin) = origin {
