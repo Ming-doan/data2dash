@@ -12,7 +12,10 @@ use data2dash_runner::{
     },
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
-    connectors::{ConnectorRegistry, postgres::PostgresConnector, source_secrets::SourceSecrets},
+    connectors::{
+        ConnectorRegistry, mysql::MysqlConnector, postgres::PostgresConnector,
+        source_secrets::SourceSecrets,
+    },
     credentials::StoredCredentials,
     features::{self, FeatureContext},
     health::{HealthServer, HealthState, check_health},
@@ -129,6 +132,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let agents = Arc::new(open_agents(&layout, switch)?);
     let projects = Arc::new(ProjectRegistry::open(&layout, helper)?);
     let mut registry = ConnectorRegistry::new();
+    registry.register(Arc::new(MysqlConnector::new()));
     registry.register(Arc::new(PostgresConnector::new()));
     let connectors = Arc::new(registry);
 

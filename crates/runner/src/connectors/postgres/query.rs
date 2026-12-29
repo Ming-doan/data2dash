@@ -30,6 +30,61 @@ fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
+/// The columns of the primary key, or else of the smallest unique index without NULL. Empty when
+/// nothing tells all rows apart, as for a view or a table with rows in child tables.
+async fn find_row_key(tx: &Transaction<'_>, table_oid: u32) -> Result<Vec<String>, ConnectorError> {
+    let row = tx
+        .query_opt(
+            "SELECT array_agg(a.attname::text ORDER BY u.ord)
+             FROM pg_index i
+             JOIN pg_class c ON c.oid = i.indrelid
+             CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS u(attnum, ord)
+             LEFT JOIN pg_attribute a
+               ON a.attrelid = i.indrelid AND a.attnum = u.attnum AND a.attnum > 0
+             WHERE i.indrelid = $1
+               AND i.indisunique
+               AND i.indisvalid
+               AND i.indpred IS NULL
+               AND NOT (c.relkind = 'r' AND c.relhassubclass)
+               AND u.ord <= i.indnkeyatts
+             GROUP BY i.indexrelid, i.indisprimary, i.indnkeyatts
+             HAVING bool_and(
+                 a.attnum IS NOT NULL
+                 AND a.attnotnull
+                 -- PostgreSQL 18 and newer can have a NOT NULL that old rows break.
+                 AND NOT EXISTS (
+                     SELECT FROM pg_constraint n
+                     WHERE n.conrelid = $1
+                       AND n.contype = 'n'
+                       AND n.conkey = ARRAY[a.attnum]
+                       AND NOT n.convalidated
+                 )
+                 AND (
+                     has_table_privilege(current_user, $1, 'SELECT')
+                     OR has_column_privilege(current_user, $1, a.attnum, 'SELECT')
+                 )
+             )
+             ORDER BY i.indisprimary DESC, i.indnkeyatts, i.indexrelid
+             LIMIT 1",
+            &[&table_oid],
+        )
+        .await
+        .map_err(|err| map_driver_error(&err))?;
+    Ok(row.map_or_else(Vec::new, |row| row.get(0)))
+}
+
+/// One short sort key for all columns, also for types without an order such as `json`.
+fn row_digest(columns: &[String]) -> String {
+    let columns: Vec<String> = columns
+        .iter()
+        .map(|column| format!("t.{}", quote_ident(column)))
+        .collect();
+    format!(
+        "sha256(convert_to(ROW({})::text, getdatabaseencoding()))",
+        columns.join(", ")
+    )
+}
+
 pub async fn preview_page(
     ctx: &ConnectorContext<'_>,
     req: &PreviewRequest,
@@ -63,6 +118,11 @@ pub async fn preview_page(
     let run = async {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let tx = tls::begin_read_only_tx(&mut conn.client, remaining).await?;
+        // Each page is a scan of its own. Scans of a large table start where another one is, so
+        // pages would repeat and skip rows.
+        tx.batch_execute("SET LOCAL synchronize_seqscans = off")
+            .await
+            .map_err(|err| map_driver_error(&err))?;
 
         let meta_row = tx
             .query_opt(
@@ -141,27 +201,7 @@ pub async fn preview_page(
             }
         }
 
-        let pk_rows = tx
-            .query(
-                "SELECT a.attname
-                 FROM pg_index i
-                 CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS u(attnum, ord)
-                 JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = u.attnum
-                 WHERE i.indrelid = $1
-                   AND i.indisprimary
-                   AND i.indisvalid
-                   AND u.ord <= i.indnkeyatts
-                   AND (
-                       has_table_privilege(current_user, $1, 'SELECT')
-                       OR has_column_privilege(current_user, $1, a.attnum, 'SELECT')
-                   )
-                 ORDER BY u.ord",
-                &[&table_oid],
-            )
-            .await
-            .map_err(|err| map_driver_error(&err))?;
-
-        let pk_cols: Vec<String> = pk_rows.iter().map(|r| r.get(0)).collect();
+        let key_cols = find_row_key(&tx, table_oid).await?;
         // `t.` sorts by the table column. A bare name would mean the output column, which can be the
         // `::text` form of it.
         let order_clause = if !req.sort.is_empty() {
@@ -176,19 +216,29 @@ pub async fn preview_page(
                     format!("t.{} {dir}", quote_ident(&s.column))
                 })
                 .collect();
-            for pk_col in &pk_cols {
-                if !req.sort.iter().any(|s| &s.column == pk_col) {
-                    parts.push(format!("t.{} ASC", quote_ident(pk_col)));
+            // Rows with equal sort values have no fixed order, so pages would repeat and skip rows.
+            // The key decides between them, or else a digest of the whole row.
+            if key_cols.is_empty() {
+                parts.push(row_digest(&col_names));
+            }
+            for key_col in &key_cols {
+                if !req.sort.iter().any(|s| &s.column == key_col) {
+                    parts.push(format!("t.{} ASC", quote_ident(key_col)));
                 }
             }
             format!(" ORDER BY {}", parts.join(", "))
-        } else if !pk_cols.is_empty() {
-            let parts: Vec<String> = pk_cols
+        } else if !key_cols.is_empty() {
+            let parts: Vec<String> = key_cols
                 .iter()
                 .map(|c| format!("t.{} ASC", quote_ident(c)))
                 .collect();
             format!(" ORDER BY {}", parts.join(", "))
         } else {
+            // Parallel workers return rows in the order they finish. With an order it does not
+            // matter, and they make the sort faster.
+            tx.batch_execute("SET LOCAL max_parallel_workers_per_gather = 0")
+                .await
+                .map_err(|err| map_driver_error(&err))?;
             String::new()
         };
 

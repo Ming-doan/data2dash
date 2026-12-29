@@ -4,6 +4,7 @@
 pub mod conformance;
 #[cfg(any(test, feature = "test-support"))]
 pub mod memory;
+pub mod mysql;
 pub mod postgres;
 pub mod registry;
 pub mod source_secrets;

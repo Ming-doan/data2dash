@@ -1,6 +1,7 @@
 //! Unit and Dockerized PostgreSQL 14 & 19 integration tests for the PostgreSQL connector.
 
 use std::{
+    collections::HashSet,
     net::TcpListener,
     path::PathBuf,
     process::Command,
@@ -1578,6 +1579,35 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
                 (3, 20, '20 days', '[20,21)');
             CREATE TABLE span_key (span INTERVAL PRIMARY KEY);
             INSERT INTO span_key VALUES ('100 days'), ('9 days'), ('20 days');
+
+            CREATE TABLE ties (id INT PRIMARY KEY, grp TEXT NOT NULL);
+            INSERT INTO ties SELECT n, 'group-' || n % 2 FROM generate_series(1, 2048) n;
+            CREATE TABLE ties_no_key AS SELECT grp, id AS n FROM ties;
+            CREATE VIEW ties_view AS SELECT * FROM ties_no_key;
+            CREATE TABLE ties_json AS SELECT grp, json_build_object('n', id) AS j FROM ties;
+            CREATE TABLE ties_point AS SELECT grp, point(id, 1) AS p FROM ties;
+            CREATE TABLE ties_unique_key (grp TEXT, a INT NOT NULL, b INT NOT NULL, UNIQUE (a, b));
+            INSERT INTO ties_unique_key SELECT grp, 1, id FROM ties;
+            CREATE TABLE ties_nulls (grp TEXT, a INT UNIQUE, b INT);
+            INSERT INTO ties_nulls SELECT grp, NULL, id FROM ties;
+            CREATE TABLE ties_partial_key (grp TEXT, a INT NOT NULL, b INT);
+            CREATE UNIQUE INDEX ON ties_partial_key (a) WHERE b < 0;
+            INSERT INTO ties_partial_key SELECT grp, 1, id FROM ties;
+            -- The key of a parent does not cover the rows of its children.
+            CREATE TABLE ties_parent (id INT PRIMARY KEY, grp TEXT, n INT);
+            CREATE TABLE ties_child () INHERITS (ties_parent);
+            INSERT INTO ties_child SELECT 1, grp, id FROM ties;
+
+            -- Above a quarter of the default shared_buffers (128 MB), a scan can start anywhere.
+            CREATE TABLE large_parent (id INT PRIMARY KEY, body TEXT);
+            CREATE TABLE large_child () INHERITS (large_parent);
+            INSERT INTO large_parent SELECT n, repeat('x', 1000) FROM generate_series(1, 45000) n;
+            INSERT INTO large_child VALUES (0, 'child');
+            -- Many rows read for few expected ones: the planner chooses parallel workers.
+            CREATE TABLE many_rows AS SELECT n FROM generate_series(1, 500000) n;
+            CREATE VIEW parallel_view AS
+                SELECT * FROM many_rows WHERE n % 250 = 0 AND n % 2 = 0;
+            ANALYZE many_rows;
             ",
         )
         .await
@@ -1680,6 +1710,8 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
         }
     }
 
+    verify_preview_pages_have_no_repeats(&connector, &ctx).await;
+
     let page = preview("span_key", Vec::new()).await.unwrap();
     let spans: Vec<_> = page.rows.iter().map(|r| r[0].to_wire_json()).collect();
     assert_eq!(
@@ -1688,9 +1720,84 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
     );
 }
 
+/// Reads all pages and returns the number of rows and of distinct rows.
+async fn page_through(
+    connector: &PostgresConnector,
+    ctx: &ConnectorContext<'_>,
+    table: &str,
+    sort: Vec<SortSpec>,
+) -> (usize, usize) {
+    let mut request = PreviewRequest {
+        table: TableRef {
+            database_name: "analytics".to_owned(),
+            schema_name: "public".to_owned(),
+            name: table.to_owned(),
+        },
+        page_size: 100,
+        cursor: None,
+        sort,
+    };
+    let mut rows = 0;
+    let mut distinct = HashSet::new();
+    loop {
+        let page = connector.preview_page(ctx, &request).await.unwrap();
+        rows += page.rows.len();
+        distinct.extend(page.rows.iter().map(|row| format!("{row:?}")));
+        request.cursor = page.next_cursor;
+        if request.cursor.is_none() {
+            return (rows, distinct.len());
+        }
+    }
+}
+
+async fn verify_preview_pages_have_no_repeats(
+    connector: &PostgresConnector,
+    ctx: &ConnectorContext<'_>,
+) {
+    let mut broken = Vec::new();
+    for table in [
+        "ties",
+        "ties_no_key",
+        "ties_view",
+        "ties_json",
+        "ties_point",
+        "ties_unique_key",
+        "ties_nulls",
+        "ties_partial_key",
+        "ties_parent",
+    ] {
+        for direction in [SortDirection::Asc, SortDirection::Desc] {
+            let sort = vec![SortSpec {
+                column: "grp".to_owned(),
+                direction,
+            }];
+            let found = page_through(connector, ctx, table, sort).await;
+            if found != (2048, 2048) {
+                broken.push((table, Some(direction), found));
+            }
+        }
+    }
+    // Without a sort, the order is the one of the scan.
+    for (table, expected) in [("large_parent", 10_100), ("parallel_view", 2_000)] {
+        let found = page_through(connector, ctx, table, Vec::new()).await;
+        if found != (expected, expected) {
+            broken.push((table, None, found));
+        }
+    }
+    assert!(
+        broken.is_empty(),
+        "pages repeat or skip rows (table, sort, (rows, distinct)): {broken:#?}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires Docker daemon"]
-async fn errors_hide_row_values_and_preview_sorts_by_native_order_on_postgres_14_and_19() {
+async fn errors_hide_row_values_and_preview_pages_are_stable_on_postgres_14() {
     verify_errors_and_sorting_on_image("postgres:14-alpine").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn errors_hide_row_values_and_preview_pages_are_stable_on_postgres_19() {
     verify_errors_and_sorting_on_image("postgres:19-alpine").await;
 }
