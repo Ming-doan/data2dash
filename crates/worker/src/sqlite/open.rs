@@ -1,14 +1,12 @@
 //! Safe inspection and hardened read-only opening of untrusted SQLite files.
 
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{self, Read},
     os::unix::fs::{MetadataExt as _, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -21,13 +19,14 @@ use rusqlite::{
     limits::Limit,
 };
 
-use super::sqlite_error;
+use super::{SqliteResult, sqlite_error};
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const HEADER_INSPECT_BYTES: usize = 4096;
 const JOURNAL_HEADER_INSPECT_BYTES: usize = 28;
 const MIN_HEAP_LIMIT_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_HEAP_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
+/// The most that SQLite holds. The runner gives the whole process twice as much.
+const MAX_HEAP_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 const QUERY_MAX_LENGTH_BYTES: i32 = 16 * 1024 * 1024;
 const PREVIEW_DISCOVER_MAX_LENGTH_BYTES: i32 = 128 * 1024 * 1024;
 const PROGRESS_STEP_INTERVAL: i32 = 10_000;
@@ -109,6 +108,7 @@ pub(crate) const ALLOWED_SQLITE_FUNCTIONS: &[&str] = &[
     "printf",
     "quote",
     "random",
+    "randomblob",
     "rank",
     "replace",
     "round",
@@ -134,6 +134,7 @@ pub(crate) const ALLOWED_SQLITE_FUNCTIONS: &[&str] = &[
     "unixepoch",
     "unlikely",
     "upper",
+    "zeroblob",
 ];
 
 /// Built-in SQLite functions explicitly audited and refused in sandboxed connections.
@@ -142,14 +143,12 @@ pub(crate) const DENIED_SQLITE_FUNCTIONS: &[&str] = &[
     "changes",
     "last_insert_rowid",
     "load_extension",
-    "randomblob",
     "sqlite_compileoption_get",
     "sqlite_compileoption_used",
     "sqlite_log",
     "sqlite_source_id",
     "sqlite_version",
     "total_changes",
-    "zeroblob",
 ];
 
 /// Eponymous table-valued built-ins not listed in `pragma_function_list`.
@@ -191,17 +190,40 @@ pub struct OpenedSqlite {
     pub conn: Connection,
     pub wal_without_sidecars: bool,
     pub file_len: u64,
-    timed_out: Arc<AtomicBool>,
+    deadline: Instant,
     _interrupt_guard: InterruptGuard,
 }
 
 impl OpenedSqlite {
+    /// Whether the time is over. A statement can fail then as if a rule had refused it, so ask
+    /// this before taking a failure for anything else.
     pub fn timed_out(&self) -> bool {
-        self.timed_out.load(Ordering::Relaxed)
+        Instant::now() >= self.deadline
     }
 }
 
-pub fn inspect_and_open(
+/// Opens the file and does `work` on it. Once the time is over the answer is the time limit,
+/// whatever `work` returns: a failure is not a refusal then, and a list can lack what failed.
+pub fn with_opened<T>(
+    path: &Path,
+    expected_id: Option<(u64, u64)>,
+    memory_bytes: u64,
+    timeout: Duration,
+    mode: OpenMode,
+    work: impl FnOnce(&OpenedSqlite) -> SqliteResult<T>,
+) -> SqliteResult<T> {
+    let opened = inspect_and_open(path, expected_id, memory_bytes, timeout, mode)?;
+    let result = work(&opened);
+    if opened.timed_out() {
+        return Err(sqlite_error(
+            SqliteErrorKind::Timeout,
+            "the query took too long",
+        ));
+    }
+    result
+}
+
+fn inspect_and_open(
     path: &Path,
     expected_id: Option<(u64, u64)>,
     memory_bytes: u64,
@@ -240,20 +262,14 @@ pub fn inspect_and_open(
     }
     .map_err(|err| super::types::map_sqlite_error(&err, super::types::ErrorStage::Open))?;
 
-    let timed_out = Arc::new(AtomicBool::new(false));
-    let interrupt_guard = harden_connection(
-        &mut conn,
-        memory_bytes,
-        timeout,
-        mode,
-        Arc::clone(&timed_out),
-    )?;
+    let deadline = Instant::now() + timeout;
+    let interrupt_guard = harden_connection(&mut conn, memory_bytes, deadline, mode)?;
 
     Ok(OpenedSqlite {
         conn,
         wal_without_sidecars: inspected.wal_without_sidecars,
         file_len: inspected.file_len,
-        timed_out,
+        deadline,
         _interrupt_guard: interrupt_guard,
     })
 }
@@ -568,9 +584,8 @@ fn sqlite_file_uri(path: &Path, query: &str) -> Result<String, SqliteError> {
 fn harden_connection(
     conn: &mut Connection,
     memory_bytes: u64,
-    timeout: Duration,
+    deadline: Instant,
     mode: OpenMode,
-    timed_out: Arc<AtomicBool>,
 ) -> Result<InterruptGuard, SqliteError> {
     let internal = |_| {
         sqlite_error(
@@ -627,56 +642,41 @@ fn harden_connection(
         conn.set_limit(limit, value).map_err(internal)?;
     }
 
-    let deadline = Instant::now() + timeout;
-    let timed_out_progress = Arc::clone(&timed_out);
     conn.progress_handler(
         PROGRESS_STEP_INTERVAL,
-        Some(move || {
-            if Instant::now() >= deadline {
-                timed_out_progress.store(true, Ordering::Relaxed);
-                true
-            } else {
-                false
-            }
-        }),
+        Some(move || Instant::now() >= deadline),
     )
     .map_err(internal)?;
 
-    // Also interrupt prepare() and single long C calls via sqlite3_interrupt when `timeout` expires.
+    // Also interrupt prepare() and single long C calls via sqlite3_interrupt at the deadline.
     let interrupt = conn.get_interrupt_handle();
     let state = Arc::new((Mutex::new(false), Condvar::new()));
     let state_bg = Arc::clone(&state);
-    let timed_out_bg = Arc::clone(&timed_out);
     let thread = thread::spawn(move || {
         let (lock, cvar) = &*state_bg;
         if let Ok(mut done) = lock.lock() {
             while !*done {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    timed_out_bg.store(true, Ordering::Relaxed);
                     interrupt.interrupt();
                     break;
                 }
-                let (guard, timeout_res) = match cvar.wait_timeout(done, remaining) {
-                    Ok(res) => res,
+                done = match cvar.wait_timeout(done, remaining) {
+                    Ok((guard, _)) => guard,
                     Err(_) => break,
                 };
-                done = guard;
-                if timeout_res.timed_out() && !*done {
-                    timed_out_bg.store(true, Ordering::Relaxed);
-                    interrupt.interrupt();
-                    break;
-                }
             }
         }
     });
 
+    // Read before the authorizer is on, which refuses this pragma.
+    let registered = registered_functions(conn).map_err(internal)?;
     conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+        // Refusing is the only way to stop a prepare from here. `with_opened` tells it apart.
         if Instant::now() >= deadline {
-            timed_out.store(true, Ordering::Relaxed);
             return Authorization::Deny;
         }
-        authorize(ctx, mode)
+        authorize(ctx, mode, &registered)
     }))
     .map_err(internal)?;
 
@@ -686,13 +686,24 @@ fn harden_connection(
     })
 }
 
-fn authorize(ctx: AuthContext<'_>, mode: OpenMode) -> Authorization {
+fn registered_functions(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
+    conn.prepare("SELECT lower(name) FROM pragma_function_list")?
+        .query_map([], |row| row.get(0))?
+        .collect()
+}
+
+fn authorize(ctx: AuthContext<'_>, mode: OpenMode, registered: &HashSet<String>) -> Authorization {
     match ctx.action {
         AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => {
             Authorization::Allow
         }
         AuthAction::Function { function_name } => {
-            if is_allowed_sqlite_function(&function_name.to_ascii_lowercase()) {
+            let name = function_name.to_ascii_lowercase();
+            // A function that this SQLite does not have cannot run. SQLite still asks about it
+            // when it only reads a column whose default calls a function of the application
+            // that wrote the file.
+            let missing = !registered.contains(&name) && !name.starts_with("sqlite_");
+            if missing || is_allowed_sqlite_function(&name) {
                 Authorization::Allow
             } else {
                 Authorization::Deny
@@ -723,6 +734,7 @@ fn authorize(ctx: AuthContext<'_>, mode: OpenMode) -> Authorization {
                 }
                 OpenMode::Discover => {
                     if (name == "table_list" && pragma_value.is_none())
+                        || name == "quick_check"
                         || matches!(
                             name.as_str(),
                             "table_info"

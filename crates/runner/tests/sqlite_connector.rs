@@ -25,6 +25,7 @@ use data2dash_runner::{
     connectors::{
         CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, PreviewRequest,
         QueryLimits, QueryParam, QueryRequest, SecretMap, SortDirection, SortSpec, TableRef,
+        TruncationReason,
         conformance::{ConformanceFixture, run_conformance_suite},
         sqlite::{SqliteConnector, import_dir::list_import_files},
     },
@@ -1265,4 +1266,51 @@ fn read_vm_hwm_kib() -> u64 {
                 .and_then(|v| v.parse().ok())
         })
         .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn a_view_that_makes_huge_texts_ends_with_a_clear_error() {
+    let harness = Harness::new();
+    let project_id = Uuid::now_v7();
+    // 600 MB of different texts, which SQLite itself has to hold.
+    let many: Vec<String> = (0..40)
+        .map(|i| format!("printf('%.*c', 15000000, 'a') AS c{i}"))
+        .collect();
+    // One 16 MB text in 2,000 columns, which SQLite holds once. A copy of each is 32 GB.
+    let shared: Vec<String> = (0..2000).map(|i| format!("m AS c{i}")).collect();
+    Connection::open(harness.import_dir.join("bombs.sqlite"))
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE VIEW many AS SELECT {};
+             CREATE VIEW shared AS
+                 WITH t(m) AS MATERIALIZED (SELECT printf('%.*c', 16000000, 'x'))
+                 SELECT {} FROM t;",
+            many.join(", "),
+            shared.join(", "),
+        ))
+        .unwrap();
+    let config = json!({ "path": "bombs.sqlite" });
+    let secrets = SecretMap::default();
+    let context = ctx(project_id, None, &config, &secrets);
+    let query = |sql: &str| {
+        let request = QueryRequest {
+            sql: sql.to_owned(),
+            params: Vec::new(),
+            limits: QueryLimits::default(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let context = &context;
+        let connector = &harness.connector;
+        async move {
+            let drain = async { while rx.recv().await.is_some() {} };
+            tokio::join!(connector.query(context, &request, tx), drain).0
+        }
+    };
+
+    let error = query("SELECT * FROM many").await.unwrap_err();
+    assert_eq!(error.message, "the query exceeded the memory limit");
+
+    let summary = query("SELECT * FROM shared").await.unwrap();
+    assert_eq!(summary.row_count, 0);
+    assert_eq!(summary.truncated, Some(TruncationReason::ByteLimit));
 }

@@ -60,3 +60,5 @@ Every read of a file happens in `data2dash-worker`, a new process for each job. 
 - The job goes in as JSON on standard input, and one reply comes out. The types are in `crates/protocol/src/worker.rs`.
 - Before it reads anything, it locks itself: no socket (seccomp), and only the files of the job (Landlock, on kernels that have it). DuckDB has external access, extensions and changes of its configuration switched off.
 - It can write only in the folder of its job, below `work/jobs/`. The runner copies the results into `data/`, where the sandbox user can only read.
+- A worker that reads a SQLite file has 512 MiB of address space, and SQLite itself may hold 256 MiB of it. A query that needs more ends with a memory error.
+- A table that needs a collation or a function of the program that wrote the file is listed with the warning `sqlite_needs_application`. Some previews and queries of it can fail. The other tables work.

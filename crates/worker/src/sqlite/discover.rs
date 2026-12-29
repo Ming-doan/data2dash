@@ -14,10 +14,10 @@ use data2dash_protocol::{
     },
     worker::{SqliteDiscovery, SqliteError, SqliteErrorKind, SqliteTestInfo},
 };
-use rusqlite::{Connection, OptionalExtension, types::ValueRef};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, types::ValueRef};
 
 use super::{
-    open::{OpenMode, inspect_and_open},
+    open::{OpenMode, OpenedSqlite, with_opened},
     sqlite_error,
     types::{ErrorStage, canonical_type, format_declared_type, map_sqlite_error, quote_ident},
 };
@@ -28,8 +28,17 @@ pub fn test_connection(
     memory_bytes: u64,
     timeout: Duration,
 ) -> Result<SqliteTestInfo, SqliteError> {
-    let opened = inspect_and_open(path, expected_id, memory_bytes, timeout, OpenMode::Test)?;
+    with_opened(
+        path,
+        expected_id,
+        memory_bytes,
+        timeout,
+        OpenMode::Test,
+        check_file,
+    )
+}
 
+fn check_file(opened: &OpenedSqlite) -> Result<SqliteTestInfo, SqliteError> {
     // Verify schema B-tree is readable.
     let mut stmt = opened
         .conn
@@ -40,41 +49,15 @@ pub fn test_connection(
         .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
 
     // For files up to 16 MiB, also run quick_check(1) to catch data-page corruption early.
-    if opened.file_len <= 16 * 1024 * 1024 {
-        match opened
-            .conn
-            .query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
-        {
-            Ok(check) => {
-                if !check.eq_ignore_ascii_case("ok") {
-                    return Err(sqlite_error(
-                        SqliteErrorKind::Damaged,
-                        "the SQLite file failed integrity check",
-                    ));
-                }
+    if opened.file_len <= 16 * 1024 * 1024 && !quick_check(&opened.conn, "PRAGMA quick_check(1)")? {
+        // One table is enough to stop the check of the whole file (rtree, or a part of the
+        // application that wrote it). Check every other table alone, so that damage is found.
+        let mut warnings = Vec::new();
+        for entry in list_tables(&opened.conn, &mut warnings)? {
+            if entry.table_type == "table" {
+                let sql = format!("PRAGMA quick_check({})", quote_ident(&entry.name));
+                quick_check(&opened.conn, &sql)?;
             }
-            Err(err) if is_vtab_or_view_check_error(&err) => {
-                // Global quick_check(1) fails if the DB contains an unsupported virtual table such as
-                // rtree (which prepares INSERTs on connect) or missing extension modules. Check every
-                // normal table B-tree individually so corruption in regular tables is still caught.
-                let mut warnings = Vec::new();
-                for entry in list_tables(&opened.conn, &mut warnings)? {
-                    if entry.table_type == "table" {
-                        let sql = format!("PRAGMA quick_check({})", quote_ident(&entry.name));
-                        let check: String = opened
-                            .conn
-                            .query_row(&sql, [], |row| row.get(0))
-                            .map_err(|e| map_sqlite_error(&e, ErrorStage::Step))?;
-                        if !check.eq_ignore_ascii_case("ok") {
-                            return Err(sqlite_error(
-                                SqliteErrorKind::Damaged,
-                                "the SQLite file failed integrity check",
-                            ));
-                        }
-                    }
-                }
-            }
-            Err(err) => return Err(map_sqlite_error(&err, ErrorStage::Step)),
         }
     }
 
@@ -90,8 +73,20 @@ pub fn discover(
     memory_bytes: u64,
     timeout: Duration,
 ) -> Result<SqliteDiscovery, SqliteError> {
-    let opened = inspect_and_open(path, expected_id, memory_bytes, timeout, OpenMode::Discover)?;
+    with_opened(
+        path,
+        expected_id,
+        memory_bytes,
+        timeout,
+        OpenMode::Discover,
+        read_catalog,
+    )
+}
+
+fn read_catalog(opened: &OpenedSqlite) -> Result<SqliteDiscovery, SqliteError> {
     let conn = &opened.conn;
+    // Only then can one of the tables need something that only its application has.
+    let whole_check_compiles = conn.prepare("PRAGMA quick_check").is_ok();
 
     let mut warnings = Vec::new();
     let mut table_entries = list_tables(conn, &mut warnings)?;
@@ -113,7 +108,7 @@ pub fn discover(
         let columns = match load_columns(conn, &entry, &mut warnings) {
             Ok(Some(cols)) => cols,
             Ok(None) => continue,
-            Err(err) if is_skippable_object_error(&err) => {
+            Err(err) if is_skippable_object_error(&err) && !opened.timed_out() => {
                 warnings.push(object_skipped_warning(
                     &entry.name,
                     entry.table_type == "virtual",
@@ -127,7 +122,7 @@ pub fn discover(
         let indexed = if entry.table_type == "table" {
             match load_indexed_columns(conn, &entry.name) {
                 Ok(idx) => idx,
-                Err(err) if is_skippable_object_error(&err) => {
+                Err(err) if is_skippable_object_error(&err) && !opened.timed_out() => {
                     warnings.push(object_skipped_warning(&entry.name, false, &err.message));
                     continue;
                 }
@@ -147,7 +142,7 @@ pub fn discover(
         let raw_fks = if entry.table_type == "table" {
             match load_raw_foreign_keys(conn, &entry.name) {
                 Ok(fks) => fks,
-                Err(err) if is_skippable_object_error(&err) => {
+                Err(err) if is_skippable_object_error(&err) && !opened.timed_out() => {
                     warnings.push(object_skipped_warning(&entry.name, false, &err.message));
                     continue;
                 }
@@ -156,6 +151,17 @@ pub fn discover(
         } else {
             Vec::new()
         };
+
+        if entry.table_type == "table"
+            && let Some(reason) = missing_application_part(
+                conn,
+                &entry.name,
+                cols_with_idx.len(),
+                whole_check_compiles,
+            )
+        {
+            warnings.push(needs_application_warning(&entry.name, &reason));
+        }
 
         let kind = if entry.table_type == "view" {
             TableKind::View
@@ -266,26 +272,80 @@ pub fn discover(
     })
 }
 
-fn is_vtab_or_view_check_error(err: &rusqlite::Error) -> bool {
-    match err {
-        rusqlite::Error::SqliteFailure(ffi, Some(msg)) => {
-            matches!(
-                ffi.code,
-                rusqlite::ErrorCode::AuthorizationForStatementDenied
-            ) || msg.contains("no such module")
-                || msg.contains("vtab constructor failed")
-                || msg.contains("not authorized")
-                || msg.contains("no such table")
-                || msg.contains("no such function")
-                || msg.contains("unsafe use of")
-        }
-        rusqlite::Error::SqliteFailure(ffi, None) => {
-            matches!(
-                ffi.code,
-                rusqlite::ErrorCode::AuthorizationForStatementDenied
-            )
-        }
-        _ => false,
+/// Runs one `quick_check`. `false` means that SQLite cannot check this at all, which says
+/// nothing about damage.
+fn quick_check(conn: &Connection, sql: &str) -> Result<bool, SqliteError> {
+    match conn.query_row(sql, [], |row| row.get::<_, String>(0)) {
+        Ok(check) if check.eq_ignore_ascii_case("ok") => Ok(true),
+        Ok(_) => Err(sqlite_error(
+            SqliteErrorKind::Damaged,
+            "the SQLite file failed integrity check",
+        )),
+        Err(err) if is_uncheckable_error(&err) => Ok(false),
+        Err(err) => Err(map_sqlite_error(&err, ErrorStage::Step)),
+    }
+}
+
+fn is_uncheckable_error(err: &rusqlite::Error) -> bool {
+    let denied = matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::AuthorizationForStatementDenied)
+    );
+    let message = err.to_string();
+    denied
+        || missing_application_message(&message).is_some()
+        || [
+            "no such module",
+            "vtab constructor failed",
+            "not authorized",
+            "no such table",
+            "unsafe use of",
+        ]
+        .iter()
+        .any(|part| message.contains(part))
+}
+
+/// What SQLite says about a collation or function that only the application of the file has.
+fn missing_application_message(message: &str) -> Option<&str> {
+    [
+        "no such collation sequence",
+        "no such function",
+        "unknown function",
+    ]
+    .iter()
+    .find_map(|part| message.find(part).map(|start| &message[start..]))
+}
+
+/// Why a table cannot be fully read, sorted or checked without the application that wrote it.
+/// The statements are only compiled, never run.
+fn missing_application_part(
+    conn: &Connection,
+    table: &str,
+    columns: usize,
+    whole_check_compiles: bool,
+) -> Option<String> {
+    let order: Vec<String> = (1..=columns).map(|column| column.to_string()).collect();
+    let mut statements = vec![format!(
+        "SELECT * FROM {} ORDER BY {}",
+        quote_ident(table),
+        order.join(", ")
+    )];
+    if !whole_check_compiles {
+        statements.push(format!("PRAGMA quick_check({})", quote_ident(table)));
+    }
+    statements.iter().find_map(|sql| {
+        let message = conn.prepare(sql).err()?.to_string();
+        missing_application_message(&message)
+            .map(|found| found.chars().take(128).collect::<String>())
+    })
+}
+
+fn needs_application_warning(table: &str, reason: &str) -> SourceWarning {
+    SourceWarning {
+        code: WarningCode::Custom("sqlite_needs_application".to_owned()),
+        severity: WarningSeverity::Warning,
+        message_key: "connectors.sqlite.warnings.needs_application".to_owned(),
+        details: Some(serde_json::json!({ "table": table, "reason": reason })),
     }
 }
 

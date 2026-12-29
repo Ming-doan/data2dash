@@ -4,12 +4,14 @@ use data2dash_protocol::{
     sources::CanonicalType,
     worker::{ColumnInfo, Param, SqliteCell, SqliteError, SqliteErrorKind},
 };
-use rusqlite::{ErrorCode, types::Value, types::ValueRef};
+use rusqlite::{ErrorCode, Row, types::Value, types::ValueRef};
 
 use super::sqlite_error;
 
 pub const PREVIEW_MAX_CELL_BYTES: usize = 4096;
 pub const PREVIEW_TEXT_TRUNCATE_BYTES: usize = 1024;
+/// The brackets and the comma of a row in JSON.
+const ROW_JSON_BYTES: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorStage {
@@ -83,8 +85,37 @@ pub fn canonical_type(declared: Option<&str>) -> CanonicalType {
     CanonicalType::Unknown
 }
 
-#[must_use]
-pub fn cell_from_value(value: ValueRef<'_>) -> SqliteCell {
+/// Copies a row and returns its size in the reply, or `None` as soon as it cannot fit into
+/// `budget`. A value that is too large is not copied: many columns can name the same one.
+pub fn copy_row(
+    row: &Row<'_>,
+    width: usize,
+    budget: usize,
+    shorten: impl Fn(SqliteCell) -> SqliteCell,
+) -> rusqlite::Result<Option<(Vec<SqliteCell>, usize)>> {
+    let mut cells = Vec::with_capacity(width);
+    let mut bytes = ROW_JSON_BYTES;
+    for index in 0..width {
+        let value = row.get_ref(index)?;
+        let raw = match value {
+            ValueRef::Text(text) => text.len(),
+            ValueRef::Blob(blob) => blob.len(),
+            _ => 0,
+        };
+        if bytes.saturating_add(raw) > budget {
+            return Ok(None);
+        }
+        let cell = shorten(cell_from_value(value));
+        bytes = bytes.saturating_add(wire_cell_json_bytes(&cell));
+        if bytes > budget {
+            return Ok(None);
+        }
+        cells.push(cell);
+    }
+    Ok(Some((cells, bytes)))
+}
+
+fn cell_from_value(value: ValueRef<'_>) -> SqliteCell {
     match value {
         ValueRef::Null => SqliteCell::Null,
         ValueRef::Integer(n) => SqliteCell::Int64(n),
@@ -113,8 +144,7 @@ pub fn param_to_sqlite(param: &Param) -> Value {
 }
 
 /// Returns the exact JSON byte cost of a serialized [`SqliteCell`] (plus comma separator).
-#[must_use]
-pub fn wire_cell_json_bytes(cell: &SqliteCell) -> usize {
+fn wire_cell_json_bytes(cell: &SqliteCell) -> usize {
     match cell {
         SqliteCell::Null => 7, // "Null",
         SqliteCell::Int64(n) => {
@@ -132,11 +162,6 @@ pub fn wire_cell_json_bytes(cell: &SqliteCell) -> usize {
         SqliteCell::Text(s) => 12 + quoted_json_str_len(s), // {"Text":"..."},
         SqliteCell::Bytes(b) => 13 + b.len().div_ceil(3) * 4, // {"Bytes":"..."},
     }
-}
-
-#[must_use]
-pub fn wire_row_json_bytes(row: &[SqliteCell]) -> usize {
-    2 + row.iter().map(wire_cell_json_bytes).sum::<usize>() + 1
 }
 
 #[must_use]

@@ -34,6 +34,9 @@ const PROGRAM: &str = "data2dash-worker";
 const DUCKDB_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
 /// The address space of the whole worker.
 const PROCESS_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// The same for a worker that reads a SQLite file, where SQLite itself stops at half of it. A
+/// file can ask for any amount, and six such jobs can run at once on a runner with 4 GB.
+const SQLITE_PROCESS_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_REPLY_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Previews and imports at the same time.
@@ -142,13 +145,13 @@ impl Worker {
         wall_time: Duration,
         cancel: &CancellationToken,
     ) -> Result<Reply, WorkerError> {
-        let slots = match job {
-            Job::Preview(_) | Job::Import { .. } | Job::SqliteDiscover { .. } => &self.heavy,
-            Job::Page { .. }
-            | Job::Query { .. }
-            | Job::SqliteTest { .. }
-            | Job::SqlitePage { .. }
-            | Job::SqliteQuery { .. } => &self.light,
+        let (slots, process_memory) = match job {
+            Job::Preview(_) | Job::Import { .. } => (&self.heavy, PROCESS_MEMORY_BYTES),
+            Job::SqliteDiscover { .. } => (&self.heavy, SQLITE_PROCESS_MEMORY_BYTES),
+            Job::Page { .. } | Job::Query { .. } => (&self.light, PROCESS_MEMORY_BYTES),
+            Job::SqliteTest { .. } | Job::SqlitePage { .. } | Job::SqliteQuery { .. } => {
+                (&self.light, SQLITE_PROCESS_MEMORY_BYTES)
+            }
         };
         let _slot = tokio::select! {
             slot = slots.acquire() => slot.map_err(|_| WorkerError::Cancelled)?,
@@ -178,7 +181,7 @@ impl Worker {
                 limits: ResourceLimits {
                     wall_time,
                     cpu_seconds: wall_time.as_secs().saturating_mul(2).max(1),
-                    memory_bytes: Some(PROCESS_MEMORY_BYTES),
+                    memory_bytes: Some(process_memory),
                     // All jobs run as one user, so this counts the threads of all of them.
                     max_processes: 4096,
                     max_open_files: 512,

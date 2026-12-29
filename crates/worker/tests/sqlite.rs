@@ -573,18 +573,10 @@ fn worker_interrupts_slow_view_prepare_and_limits_blobs_and_wide_results() {
         timeout_ms: 200,
     });
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
-    match reply {
-        Reply::SqliteError(err) => assert!(
-            matches!(
-                err.kind,
-                SqliteErrorKind::Timeout
-                    | SqliteErrorKind::OutOfMemory
-                    | SqliteErrorKind::SyntaxError
-            ),
-            "unexpected reply: {err:?}"
-        ),
-        other => panic!("expected slow prepare error/timeout, got {other:?}"),
-    }
+    assert!(
+        matches!(&reply, Reply::SqliteError(err) if err.kind == SqliteErrorKind::Timeout),
+        "expected a timeout, got {reply:?}"
+    );
 
     // 2. Preview of 17 MiB blob and large text shortens cleanly instead of failing with TooLarge
     let big_db = folder.path().join("data/blobs.sqlite");
@@ -679,4 +671,266 @@ fn worker_interrupts_slow_view_prepare_and_limits_blobs_and_wide_results() {
     };
     assert_eq!(two_blobs.cut, Some(Cut::Bytes));
     assert!(two_blobs.rows.is_empty());
+}
+
+#[test]
+fn worker_never_reports_a_discovery_that_ran_out_of_time_as_complete() {
+    const TABLES: usize = 3_000;
+    let folder = Folder::new();
+    let db = folder.path().join("data/many.sqlite");
+    let ddl: String = (0..TABLES)
+        .map(|i| format!("CREATE TABLE t{i}(id INTEGER PRIMARY KEY, v TEXT);"))
+        .collect();
+    seed_db(&db, &format!("BEGIN; {ddl} COMMIT;"));
+
+    let mut timeouts = 0;
+    for timeout_ms in [1, 25, 50, 100, 150, 200, 300, 450, 600, 900] {
+        match folder.run(Job::SqliteDiscover {
+            path: db.clone(),
+            sidecars: Vec::new(),
+            expected_id: None,
+            timeout_ms,
+        }) {
+            Reply::SqliteError(err) => {
+                assert_eq!(
+                    err.kind,
+                    SqliteErrorKind::Timeout,
+                    "{timeout_ms} ms: {err:?}"
+                );
+                timeouts += 1;
+            }
+            Reply::SqliteDiscovered(found) => {
+                assert_eq!(found.tables.len(), TABLES, "{timeout_ms} ms");
+                assert!(found.warnings.is_empty(), "{timeout_ms} ms");
+            }
+            other => panic!("{timeout_ms} ms: {other:?}"),
+        }
+    }
+    assert!(timeouts > 0, "no limit was short enough to test anything");
+}
+
+/// Changes the stored definition, as an application that has its own functions and collations
+/// writes it. This test has none of them.
+fn redefine(path: &Path, name: &str, sql: &str) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch("PRAGMA writable_schema = ON").unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE sqlite_schema SET sql = ?1 WHERE name = ?2",
+            [sql, name],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "{name}");
+}
+
+fn test_job(path: &Path) -> Job {
+    Job::SqliteTest {
+        path: path.to_owned(),
+        sidecars: Vec::new(),
+        expected_id: None,
+        timeout_ms: 5_000,
+    }
+}
+
+fn discover_job(path: &Path) -> Job {
+    Job::SqliteDiscover {
+        path: path.to_owned(),
+        sidecars: Vec::new(),
+        expected_id: None,
+        timeout_ms: 5_000,
+    }
+}
+
+fn page_job(path: &Path, table: &str) -> Job {
+    Job::SqlitePage {
+        path: path.to_owned(),
+        sidecars: Vec::new(),
+        expected_id: None,
+        table: table.to_owned(),
+        offset: 0,
+        limit: 10,
+        sort: Vec::new(),
+        timeout_ms: 5_000,
+    }
+}
+
+fn query_job(path: &Path, sql: &str) -> Job {
+    Job::SqliteQuery {
+        path: path.to_owned(),
+        sidecars: Vec::new(),
+        expected_id: None,
+        sql: sql.to_owned(),
+        params: Vec::new(),
+        max_rows: 10,
+        max_bytes: 1024 * 1024,
+        timeout_ms: 5_000,
+    }
+}
+
+#[test]
+fn worker_reads_stored_values_of_columns_whose_default_makes_them() {
+    let folder = Folder::new();
+    let db = folder.path().join("data/defaults.sqlite");
+    seed_db(
+        &db,
+        "CREATE TABLE made (
+             id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+             salt BLOB DEFAULT (zeroblob(4)),
+             pick INTEGER DEFAULT (abs(random() % 100)),
+             pad BLOB GENERATED ALWAYS AS (zeroblob(2)) VIRTUAL,
+             a INTEGER
+         );
+         INSERT INTO made (a) VALUES (1);
+         CREATE TABLE own (a INTEGER, id TEXT);
+         INSERT INTO own VALUES (1, 'stored');
+         CREATE VIEW huge_zero AS SELECT zeroblob(1000000000) AS x;
+         CREATE VIEW huge_random AS SELECT randomblob(1000000000) AS x;",
+    );
+    redefine(
+        &db,
+        "own",
+        "CREATE TABLE own (a INTEGER, id TEXT DEFAULT (app_uuid()))",
+    );
+
+    let reply = folder.run(test_job(&db));
+    assert!(matches!(reply, Reply::SqliteTest(_)), "{reply:?}");
+    let Reply::SqliteDiscovered(found) = folder.run(discover_job(&db)) else {
+        panic!("discovery failed");
+    };
+    assert!(
+        found
+            .tables
+            .iter()
+            .any(|t| t.name == "made" && t.columns.len() == 5)
+    );
+
+    for (table, columns) in [("made", 5), ("own", 2)] {
+        for job in [
+            page_job(&db, table),
+            query_job(&db, &format!("SELECT * FROM {table}")),
+        ] {
+            let reply = folder.run(job);
+            let Reply::SqliteRows(rows) = reply else {
+                panic!("{table}: {reply:?}");
+            };
+            assert_eq!(rows.rows.len(), 1, "{table}");
+            assert_eq!(rows.rows[0].len(), columns, "{table}");
+        }
+    }
+
+    // SQLite's own size limit holds for what these functions make.
+    for view in ["huge_zero", "huge_random"] {
+        for job in [
+            page_job(&db, view),
+            query_job(&db, &format!("SELECT * FROM {view}")),
+        ] {
+            let reply = folder.run(job);
+            assert!(
+                matches!(&reply, Reply::SqliteError(e) if e.kind == SqliteErrorKind::TooLarge),
+                "{view}: {reply:?}"
+            );
+        }
+    }
+    // A function of the application can still not be called.
+    let reply = folder.run(query_job(&db, "SELECT app_uuid()"));
+    assert!(
+        matches!(&reply, Reply::SqliteError(e) if e.kind == SqliteErrorKind::SyntaxError),
+        "{reply:?}"
+    );
+}
+
+#[test]
+fn worker_warns_about_tables_that_need_the_application_and_still_checks_the_others() {
+    let folder = Folder::new();
+    let db = folder.path().join("data/android.sqlite");
+    seed_db(
+        &db,
+        "CREATE TABLE sorted_index (a TEXT);
+         INSERT INTO sorted_index VALUES ('x');
+         CREATE INDEX by_a ON sorted_index (a);
+         CREATE TABLE sorted_column (a TEXT);
+         CREATE TABLE sorted_key (a TEXT PRIMARY KEY) WITHOUT ROWID;
+         CREATE TABLE computed (a TEXT, g TEXT);
+         INSERT INTO computed VALUES ('x', 'y');
+         CREATE TABLE checked (a INTEGER);
+         INSERT INTO checked VALUES (1);
+         CREATE TABLE healthy (id INTEGER PRIMARY KEY, v TEXT);
+         WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 2000)
+         INSERT INTO healthy SELECT n, printf('%0100d', n) FROM r;",
+    );
+    redefine(
+        &db,
+        "by_a",
+        "CREATE INDEX by_a ON sorted_index (a COLLATE LOCALIZED)",
+    );
+    redefine(
+        &db,
+        "sorted_column",
+        "CREATE TABLE sorted_column (a TEXT COLLATE LOCALIZED)",
+    );
+    redefine(
+        &db,
+        "sorted_key",
+        "CREATE TABLE sorted_key (a TEXT PRIMARY KEY COLLATE LOCALIZED) WITHOUT ROWID",
+    );
+    redefine(
+        &db,
+        "computed",
+        "CREATE TABLE computed (a TEXT, g TEXT GENERATED ALWAYS AS (app_fn(a)) VIRTUAL NOT NULL)",
+    );
+    redefine(
+        &db,
+        "checked",
+        "CREATE TABLE checked (a INTEGER CHECK (app_fn(a) > 0))",
+    );
+
+    let reply = folder.run(test_job(&db));
+    assert!(matches!(reply, Reply::SqliteTest(_)), "{reply:?}");
+
+    let Reply::SqliteDiscovered(found) = folder.run(discover_job(&db)) else {
+        panic!("discovery failed");
+    };
+    assert_eq!(found.tables.len(), 6);
+    let mut warned: Vec<&str> = found
+        .warnings
+        .iter()
+        .filter(|w| w.message_key == "connectors.sqlite.warnings.needs_application")
+        .filter_map(|w| w.details.as_ref()?["table"].as_str())
+        .collect();
+    warned.sort_unstable();
+    // SQLite drops CHECK constraints of a read-only file, so `checked` is as good as any table.
+    assert_eq!(
+        warned,
+        ["computed", "sorted_column", "sorted_index", "sorted_key"]
+    );
+    assert_eq!(found.warnings.len(), warned.len());
+
+    for table in ["healthy", "checked", "sorted_index", "sorted_column"] {
+        let reply = folder.run(page_job(&db, table));
+        assert!(matches!(reply, Reply::SqliteRows(_)), "{table}: {reply:?}");
+    }
+
+    // Damage in a table that can be checked is still found.
+    let (root, page_size): (u32, u32) = {
+        let conn = Connection::open(&db).unwrap();
+        let root = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'healthy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let size = conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        (root, size)
+    };
+    let mut bytes = fs::read(&db).unwrap();
+    bytes[usize::try_from((root - 1) * page_size).unwrap()] = 0xff;
+    fs::write(&db, bytes).unwrap();
+    let reply = folder.run(test_job(&db));
+    assert!(
+        matches!(&reply, Reply::SqliteError(e) if e.kind == SqliteErrorKind::Damaged),
+        "{reply:?}"
+    );
 }

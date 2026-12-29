@@ -9,12 +9,12 @@ use rusqlite::{Connection, Statement, params_from_iter};
 
 use super::{
     discover::{list_tables, load_row_estimates},
-    open::{OpenMode, inspect_and_open},
+    open::{OpenMode, with_opened},
     sqlite_error,
     types::{
-        ErrorStage, PREVIEW_MAX_CELL_BYTES, PREVIEW_TEXT_TRUNCATE_BYTES, canonical_type,
-        cell_from_value, format_declared_type, map_sqlite_error, param_to_sqlite, quote_ident,
-        shorten_preview_cell, wire_header_json_bytes, wire_row_json_bytes,
+        ErrorStage, PREVIEW_MAX_CELL_BYTES, PREVIEW_TEXT_TRUNCATE_BYTES, canonical_type, copy_row,
+        format_declared_type, map_sqlite_error, param_to_sqlite, quote_ident, shorten_preview_cell,
+        wire_header_json_bytes,
     },
 };
 
@@ -32,9 +32,23 @@ pub fn preview_page(
     memory_bytes: u64,
     timeout: Duration,
 ) -> Result<SqliteRows, SqliteError> {
-    let opened = inspect_and_open(path, expected_id, memory_bytes, timeout, OpenMode::Discover)?;
-    let conn = &opened.conn;
+    with_opened(
+        path,
+        expected_id,
+        memory_bytes,
+        timeout,
+        OpenMode::Discover,
+        |opened| read_page(&opened.conn, table_name, offset, limit, sort),
+    )
+}
 
+fn read_page(
+    conn: &Connection,
+    table_name: &str,
+    offset: u64,
+    limit: u32,
+    sort: &[(String, bool)],
+) -> Result<SqliteRows, SqliteError> {
     let mut table_warnings = Vec::new();
     let tables = list_tables(conn, &mut table_warnings)?;
     let Some(entry) = tables.into_iter().find(|t| t.name == table_name) else {
@@ -125,13 +139,9 @@ pub fn preview_page(
         quote_ident(&entry.name)
     );
 
-    let mut stmt = conn.prepare(&sql).map_err(|err| {
-        if opened.timed_out() {
-            sqlite_error(SqliteErrorKind::Timeout, "the query took too long")
-        } else {
-            map_sqlite_error(&err, ErrorStage::Prepare)
-        }
-    })?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_error(&err, ErrorStage::Prepare))?;
 
     let columns: Vec<ColumnInfo> = col_info
         .iter()
@@ -148,7 +158,7 @@ pub fn preview_page(
         .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
 
     let mut rows = Vec::new();
-    let mut bytes = 0u64;
+    let mut bytes = 0;
     let mut has_more = false;
     let max_rows = limit as usize;
 
@@ -160,27 +170,21 @@ pub fn preview_page(
             has_more = true;
             break;
         }
-        let mut cells = Vec::with_capacity(columns.len());
-        for idx in 0..columns.len() {
-            let val = row
-                .get_ref(idx)
-                .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
-            cells.push(shorten_preview_cell(cell_from_value(val)));
-        }
-        let row_bytes = wire_row_json_bytes(&cells);
-        let next_bytes = (bytes as usize).saturating_add(row_bytes);
-        if next_bytes > PAGE_BYTES || next_bytes > reply_cap {
+        let budget = PAGE_BYTES.min(reply_cap) - bytes;
+        let Some((cells, row_bytes)) = copy_row(row, columns.len(), budget, shorten_preview_cell)
+            .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?
+        else {
             has_more = true;
             break;
-        }
-        bytes = next_bytes as u64;
+        };
+        bytes += row_bytes;
         rows.push(cells);
     }
 
     Ok(SqliteRows {
         columns,
         rows,
-        bytes,
+        bytes: bytes as u64,
         cut: None,
         has_more,
         row_estimate,
@@ -198,14 +202,26 @@ pub fn query(
     memory_bytes: u64,
     timeout: Duration,
 ) -> Result<SqliteRows, SqliteError> {
-    let opened = inspect_and_open(path, expected_id, memory_bytes, timeout, OpenMode::Query)?;
-    let mut stmt = opened.conn.prepare(sql).map_err(|err| {
-        if opened.timed_out() {
-            sqlite_error(SqliteErrorKind::Timeout, "the query took too long")
-        } else {
-            map_sqlite_error(&err, ErrorStage::Prepare)
-        }
-    })?;
+    with_opened(
+        path,
+        expected_id,
+        memory_bytes,
+        timeout,
+        OpenMode::Query,
+        |opened| run_query(&opened.conn, sql, params, max_rows, max_bytes),
+    )
+}
+
+fn run_query(
+    conn: &Connection,
+    sql: &str,
+    params: &[Param],
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<SqliteRows, SqliteError> {
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|err| map_sqlite_error(&err, ErrorStage::Prepare))?;
 
     if stmt.parameter_count() != params.len() {
         return Err(sqlite_error(
@@ -228,7 +244,7 @@ pub fn query(
         .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
 
     let mut rows = Vec::new();
-    let mut bytes = 0u64;
+    let mut bytes = 0;
     let mut cut = None;
 
     while let Some(row) = rows_cursor
@@ -239,27 +255,21 @@ pub fn query(
             cut = Some(Cut::Rows);
             break;
         }
-        let mut cells = Vec::with_capacity(columns.len());
-        for idx in 0..columns.len() {
-            let val = row
-                .get_ref(idx)
-                .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
-            cells.push(cell_from_value(val));
-        }
-        let row_bytes = wire_row_json_bytes(&cells);
-        let next_bytes = (bytes as usize).saturating_add(row_bytes);
-        if next_bytes > byte_limit {
+        let budget = byte_limit - bytes;
+        let Some((cells, row_bytes)) = copy_row(row, columns.len(), budget, std::convert::identity)
+            .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?
+        else {
             cut = Some(Cut::Bytes);
             break;
-        }
-        bytes = next_bytes as u64;
+        };
+        bytes += row_bytes;
         rows.push(cells);
     }
 
     Ok(SqliteRows {
         columns,
         rows,
-        bytes,
+        bytes: bytes as u64,
         cut,
         has_more: cut.is_some(),
         row_estimate: None,
