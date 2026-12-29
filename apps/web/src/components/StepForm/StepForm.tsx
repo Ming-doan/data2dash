@@ -11,6 +11,8 @@ export interface StepDefinition {
   title: string
   description?: string | undefined
   isValid?: (() => boolean) | undefined
+  /** What the button to the next step does, when it does more than go on. */
+  nextLabel?: string | undefined
   /**
    * Called once on each visit of the step. New steps with the same ID keep it, so read data that
    * changes through signals or stores. Keep typed values in the caller's state, so they are still
@@ -27,6 +29,7 @@ export interface StepFormProps {
   onComplete?: (() => void) | undefined
   /** `false` lets the user jump ahead. */
   linear?: boolean | undefined
+  /** The button to the next step or to finish waits, and ignores clicks. */
   submitting?: boolean | undefined
   error?: string | undefined
   finishLabel?: string | undefined
@@ -47,6 +50,7 @@ function StepIndicatorNumber(props: { index: number }) {
 function StepFormFooter(props: {
   count: number
   isStepValid: (index: number) => boolean
+  nextLabel: (index: number) => string | undefined
   submitting?: boolean | undefined
   finishLabel?: string | undefined
   onComplete?: (() => void) | undefined
@@ -92,10 +96,11 @@ function StepFormFooter(props: {
                 {...nextProps}
                 variant="primary"
                 size="sm"
+                loading={props.submitting}
                 disabled={!props.isStepValid(ctx.value())}
                 data-testid="stepform-next"
               >
-                {t('ui.stepNext')}
+                {props.nextLabel(ctx.value()) ?? t('ui.stepNext')}
               </Button>
             )}
           />
@@ -173,6 +178,7 @@ export function StepForm(props: StepFormProps) {
       <StepFormFooter
         count={count()}
         isStepValid={isStepValid}
+        nextLabel={(index) => steps()[index]?.nextLabel}
         submitting={props.submitting}
         finishLabel={props.finishLabel}
         onComplete={props.onComplete}

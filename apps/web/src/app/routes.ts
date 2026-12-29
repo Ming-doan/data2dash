@@ -3,6 +3,7 @@ import { lazy } from 'solid-js'
 import { authRoutes } from '../features/auth/routes'
 import { projectRoutes } from '../features/projects/routes'
 import { settingsRoutes } from '../features/settings/routes'
+import { sourceRoutes } from '../features/sources/routes'
 import { AppLayout } from './AppLayout'
 import { NotFoundPage } from './NotFoundPage'
 
@@ -17,6 +18,7 @@ const devUiRoutes = import.meta.env.DEV
 
 const shellRoutes = defineRoutes([
   ...projectRoutes,
+  ...sourceRoutes,
   ...settingsRoutes,
   ...authRoutes,
   ...devUiRoutes,

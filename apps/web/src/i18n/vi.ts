@@ -6,6 +6,7 @@ import { devUiVi } from '../features/dev-ui/i18n/vi'
 import { projectsVi } from '../features/projects/i18n/vi'
 import { runnersVi } from '../features/runners/i18n/vi'
 import { settingsVi } from '../features/settings/i18n/vi'
+import { sourcesVi } from '../features/sources/i18n/vi'
 import type { enDict } from './en'
 import type { MatchDictionary } from './types'
 
@@ -18,5 +19,6 @@ export const viDict: MatchDictionary<typeof enDict> = {
   ...projectsVi,
   ...runnersVi,
   ...settingsVi,
+  ...sourcesVi,
   ...(includeDevUi ? devUiVi : ({} as typeof devUiVi)),
 }

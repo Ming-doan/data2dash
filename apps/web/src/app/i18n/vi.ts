@@ -141,6 +141,8 @@ export const shellVi: MatchDictionary<typeof shellEn> = {
     source_secret_required: 'Hãy nhập lại mật khẩu. Mật khẩu đã lưu dành cho cài đặt kết nối khác.',
     invalid_catalog: 'Runner đã gửi danh sách bảng không hợp lệ.',
     catalog_too_large: 'Nguồn này có quá nhiều bảng hoặc cột.',
+    selection_invalid: 'Hãy chọn ít nhất một bảng có trong nguồn.',
+    source_not_ready: 'Danh sách bảng của nguồn này chưa đọc xong.',
     discovery_interrupted: 'Việc đọc các bảng bị gián đoạn. Hãy làm mới nguồn.',
     description_too_long: 'Hãy nhập mô tả tối đa 2.000 ký tự.',
     file_name_invalid: 'Tên tệp không hợp lệ. Hãy đổi tên tệp.',

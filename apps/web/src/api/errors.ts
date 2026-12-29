@@ -218,6 +218,10 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.file_busy')
     case 'file_in_use':
       return t('errors.file_in_use')
+    case 'selection_invalid':
+      return t('errors.selection_invalid')
+    case 'source_not_ready':
+      return t('errors.source_not_ready')
     case 'network_error':
       return t('errors.network_error')
     default:
