@@ -61,8 +61,6 @@ pub enum Job {
         tables: Vec<TableFile>,
         sql: String,
         params: Vec<Param>,
-        max_rows: usize,
-        max_bytes: usize,
     },
     /// Verifies that a SQLite file can be opened and read safely.
     SqliteTest {
@@ -104,10 +102,16 @@ pub enum Job {
         expected_id: Option<(u64, u64)>,
         sql: String,
         params: Vec<Param>,
-        max_rows: usize,
-        max_bytes: usize,
         timeout_ms: u64,
     },
+}
+
+impl Job {
+    /// Returns `true` when this job streams NDJSON lines on stdout instead of one JSON [`Reply`].
+    #[must_use]
+    pub const fn is_streaming(&self) -> bool {
+        matches!(self, Self::Query { .. } | Self::SqliteQuery { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -218,7 +222,35 @@ pub enum SqliteErrorKind {
     Timeout,
     OutOfMemory,
     TooLarge,
+    RowTooLarge,
     PathNotAllowed,
+}
+
+/// Maximum size in bytes of a single NDJSON line emitted by a streaming query worker.
+pub const MAX_STREAM_LINE_BYTES: usize = 32 * 1024 * 1024;
+
+/// First line emitted by a streaming query job when result columns are determined.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamHeader {
+    pub columns: Vec<ColumnInfo>,
+}
+
+/// Final control line emitted by a streaming query job after rows or upon failure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "end", rename_all = "snake_case")]
+pub enum StreamEnd {
+    Ok {},
+    QueryError {
+        message: String,
+        #[serde(default)]
+        row_too_large: bool,
+    },
+    FileError {
+        error: FileError,
+    },
+    SqliteError {
+        error: SqliteError,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

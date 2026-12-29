@@ -1125,6 +1125,7 @@ dependencies = [
 name = "data2dash-worker"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "calamine",
  "csv",
  "data2dash-protocol",
@@ -1138,6 +1139,7 @@ dependencies = [
  "rust_xlsxwriter",
  "rustix",
  "seccompiler",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
  "tokio",

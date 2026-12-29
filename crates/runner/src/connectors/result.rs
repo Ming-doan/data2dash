@@ -5,6 +5,7 @@ use std::io::Write;
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use data2dash_protocol::sources::{CanonicalType, ConnectorErrorCode};
 use futures_util::future::BoxFuture;
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -292,6 +293,212 @@ fn write_json_value(v: &Value, out: &mut Vec<u8>, max: usize) -> Result<(), Conn
     let encoded = serde_json::to_vec(v)
         .map_err(|_| ConnectorError::new(ConnectorErrorCode::Internal, "cannot encode json"))?;
     push_bytes(out, &encoded, max)
+}
+
+/// Converts a single DuckDB formatted cell string into its typed [`CellValue`].
+#[must_use]
+pub fn cell_from_duckdb_str(canonical_type: CanonicalType, text: String) -> CellValue {
+    match canonical_type {
+        CanonicalType::Boolean => text.parse().map(CellValue::Boolean).ok(),
+        CanonicalType::Int64 => text.parse().map(CellValue::Int64).ok(),
+        CanonicalType::Uint64 => text.parse().map(CellValue::Uint64).ok(),
+        CanonicalType::Float64 => text.parse().map(CellValue::Float64).ok(),
+        CanonicalType::Decimal => return CellValue::Decimal(text),
+        CanonicalType::Date => return CellValue::Date(text),
+        CanonicalType::Time => return CellValue::Time(text),
+        CanonicalType::Timestamp => return CellValue::Timestamp(text),
+        CanonicalType::TimestampTz => return CellValue::TimestampTz(text),
+        _ => None,
+    }
+    .unwrap_or(CellValue::Text(text))
+}
+
+fn cell_from_duckdb_borrowed(canonical_type: CanonicalType, text: &str) -> CellValue {
+    match canonical_type {
+        CanonicalType::Boolean => {
+            if let Ok(v) = text.parse::<bool>() {
+                return CellValue::Boolean(v);
+            }
+        }
+        CanonicalType::Int64 => {
+            if let Ok(v) = text.parse::<i64>() {
+                return CellValue::Int64(v);
+            }
+        }
+        CanonicalType::Uint64 => {
+            if let Ok(v) = text.parse::<u64>() {
+                return CellValue::Uint64(v);
+            }
+        }
+        CanonicalType::Float64 => {
+            if let Ok(v) = text.parse::<f64>() {
+                return CellValue::Float64(v);
+            }
+        }
+        _ => {}
+    }
+    cell_from_duckdb_str(canonical_type, text.to_owned())
+}
+
+/// Parses one NDJSON row line `[c0, c1, ...]` directly into `Vec<CellValue>`, stopping
+/// mid-parse without allocating further elements if a row has more cells than `columns`.
+pub fn parse_stream_row_line(
+    line: &[u8],
+    columns: &[QueryColumn],
+    text_typed: bool,
+) -> Result<Vec<CellValue>, String> {
+    let mut de = serde_json::Deserializer::from_slice(line);
+    let cells = RowSeed {
+        columns,
+        text_typed,
+    }
+    .deserialize(&mut de)
+    .map_err(|err| err.to_string())?;
+    de.end().map_err(|err| err.to_string())?;
+    Ok(cells)
+}
+
+struct RowSeed<'a> {
+    columns: &'a [QueryColumn],
+    text_typed: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for RowSeed<'_> {
+    type Value = Vec<CellValue>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(RowVisitor {
+            columns: self.columns,
+            text_typed: self.text_typed,
+        })
+    }
+}
+
+struct RowVisitor<'a> {
+    columns: &'a [QueryColumn],
+    text_typed: bool,
+}
+
+impl<'de> Visitor<'de> for RowVisitor<'_> {
+    type Value = Vec<CellValue>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON array of row cells")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut cells = Vec::with_capacity(self.columns.len());
+        for col in self.columns {
+            let Some(cell) = seq.next_element_seed(CellSeed {
+                canonical_type: col.canonical_type,
+                text_typed: self.text_typed,
+            })?
+            else {
+                return Err(de::Error::custom("row has fewer cells than columns"));
+            };
+            cells.push(cell);
+        }
+        // Fail immediately at the first extra element without parsing remaining array items.
+        if seq.next_element_seed(RejectExtraCell)?.is_some() {
+            return Err(de::Error::custom("row has more cells than columns"));
+        }
+        Ok(cells)
+    }
+}
+
+struct RejectExtraCell;
+
+impl<'de> DeserializeSeed<'de> for RejectExtraCell {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, _deserializer: D) -> Result<(), D::Error> {
+        Err(de::Error::custom("row has more cells than columns"))
+    }
+}
+
+struct CellSeed {
+    canonical_type: CanonicalType,
+    text_typed: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for CellSeed {
+    type Value = CellValue;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for CellSeed {
+    type Value = CellValue;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a query cell value")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(CellValue::Null)
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(CellValue::Boolean(v))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(CellValue::Int64(v))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        if !self.text_typed
+            && let Ok(signed) = i64::try_from(v)
+        {
+            return Ok(CellValue::Int64(signed));
+        }
+        Ok(CellValue::Uint64(v))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(CellValue::Float64(v))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        if self.text_typed {
+            Ok(cell_from_duckdb_borrowed(self.canonical_type, v))
+        } else {
+            Ok(CellValue::Text(v.to_owned()))
+        }
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        if self.text_typed {
+            Ok(cell_from_duckdb_str(self.canonical_type, v))
+        } else {
+            Ok(CellValue::Text(v))
+        }
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let Some(key) = map.next_key::<&str>()? else {
+            return Err(de::Error::custom("empty cell object"));
+        };
+        if key != "b" {
+            return Err(de::Error::custom("unexpected cell object key"));
+        }
+        let encoded: &str = map.next_value()?;
+        let bytes = BASE64_STANDARD
+            .decode(encoded)
+            .map_err(|_| de::Error::custom("invalid base64 cell bytes"))?;
+        if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+            return Err(de::Error::custom("unexpected extra key in cell object"));
+        }
+        Ok(CellValue::Bytes(bytes))
+    }
 }
 
 /// In-memory [`ResultSink`] backed by [`RowBudget`], used by tests and conformance checks.

@@ -10,7 +10,7 @@ use data2dash_protocol::{
         ConnectorErrorCode, DiscoverSummary, DiscoveredColumn, DiscoveredTable, FieldGroup,
         FieldKind, FieldSpec, SourceWarning, SqlDialect, TableKind, TestSourceAnswer,
     },
-    worker::{ImportedTable, Job, Param, Reply, Rows, TableFile},
+    worker::{ColumnInfo, ImportedTable, Job, Param, Reply, Rows, TableFile},
 };
 use data2dash_sqlguard::Dialect;
 use futures_util::future::BoxFuture;
@@ -18,15 +18,14 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    CellValue, Connector, ConnectorContext, ConnectorError, DEFAULT_QUERY_MAX_BYTES,
-    DEFAULT_QUERY_MAX_ROWS, DiscoverSink, Flow, MAX_PREVIEW_OFFSET, PageCursor, PreviewPage,
-    PreviewRequest, QueryColumn, QueryParam, QueryRequest, ResultColumn, ResultSink, SortDirection,
-    TableRef,
+    CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow, MAX_PREVIEW_OFFSET,
+    PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam, QueryRequest, ResultColumn,
+    ResultSink, SortDirection, TableRef, cell_from_duckdb_str, parse_stream_row_line,
 };
 use crate::{
     files::{Files, store},
     projects::ProjectDir,
-    worker::{JobDir, WorkerError},
+    worker::{JobDir, StreamFailure, StreamHandler, WorkerError},
 };
 
 const PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -200,37 +199,12 @@ fn columns(rows: &Rows) -> Vec<ResultColumn> {
         .collect()
 }
 
-fn query_columns(rows: &Rows) -> Vec<QueryColumn> {
-    rows.columns
-        .iter()
-        .map(|column| QueryColumn {
-            name: column.name.clone(),
-            data_type: column.data_type.clone(),
-            canonical_type: column.canonical_type,
-            precision: None,
-            scale: None,
-        })
-        .collect()
-}
-
 /// The worker answers with text. A value that does not parse stays text.
 fn cell(canonical_type: CanonicalType, text: Option<String>) -> CellValue {
-    let Some(text) = text else {
-        return CellValue::Null;
-    };
-    match canonical_type {
-        CanonicalType::Boolean => text.parse().map(CellValue::Boolean).ok(),
-        CanonicalType::Int64 => text.parse().map(CellValue::Int64).ok(),
-        CanonicalType::Uint64 => text.parse().map(CellValue::Uint64).ok(),
-        CanonicalType::Float64 => text.parse().map(CellValue::Float64).ok(),
-        CanonicalType::Decimal => return CellValue::Decimal(text),
-        CanonicalType::Date => return CellValue::Date(text),
-        CanonicalType::Time => return CellValue::Time(text),
-        CanonicalType::Timestamp => return CellValue::Timestamp(text),
-        CanonicalType::TimestampTz => return CellValue::TimestampTz(text),
-        _ => None,
+    match text {
+        Some(text) => cell_from_duckdb_str(canonical_type, text),
+        None => CellValue::Null,
     }
-    .unwrap_or(CellValue::Text(text))
 }
 
 fn cells(columns: &[ResultColumn], rows: Vec<Vec<Option<String>>>) -> Vec<Vec<CellValue>> {
@@ -429,25 +403,108 @@ impl Connector for FileConnector {
                     .with_hint(error.message_key)
             })?;
             let ready = self.open(ctx.config, ctx.project_dir)?;
+            let dir =
+                JobDir::create(ready.project).map_err(|_| internal("cannot prepare the job"))?;
             let job = Job::Query {
                 tables: ready.files,
                 sql: sql.sql().to_owned(),
                 params: req.params.iter().map(param).collect(),
-                max_rows: DEFAULT_QUERY_MAX_ROWS as usize + 1,
-                max_bytes: DEFAULT_QUERY_MAX_BYTES as usize,
             };
-            let rows = self
-                .run(ctx, ready.project, job, req.clamped_timeout())
-                .await?;
-            let cols = query_columns(&rows);
-            let result_cols = columns(&rows);
-            sink.columns(cols).await?;
-            for row in cells(&result_cols, rows.rows) {
-                if sink.row(row).await? == Flow::Stop {
-                    break;
+            let mut handler = FileStreamHandler {
+                columns: Vec::new(),
+                sink,
+            };
+            let res = self
+                .files
+                .worker()
+                .run_stream(
+                    ready.project,
+                    &dir,
+                    job,
+                    req.clamped_timeout(),
+                    &ctx.cancel,
+                    &mut handler,
+                )
+                .await;
+            match res {
+                Ok(()) => Ok(()),
+                Err(StreamFailure::Sink(err)) => Err(err),
+                Err(StreamFailure::RowTooLarge)
+                | Err(StreamFailure::QueryError {
+                    row_too_large: true,
+                    ..
+                }) => Err(ConnectorError::new(
+                    ConnectorErrorCode::RowTooLarge,
+                    "a single row exceeds the maximum byte limit",
+                )),
+                Err(StreamFailure::QueryError { message, .. }) => Err(ConnectorError::new(
+                    ConnectorErrorCode::SyntaxError,
+                    message,
+                )),
+                Err(StreamFailure::FileError(error))
+                    if error.code == FileErrorCode::WorkerOutOfMemory =>
+                {
+                    Err(internal("the query needs too much memory"))
+                }
+                Err(StreamFailure::FileError(_)) | Err(StreamFailure::SqliteError(_)) => {
+                    Err(ConnectorError::new(
+                        ConnectorErrorCode::CorruptedFile,
+                        "the imported data cannot be read",
+                    ))
+                }
+                Err(StreamFailure::Worker(WorkerError::Cancelled)) => {
+                    Err(ConnectorError::cancelled())
+                }
+                Err(StreamFailure::Worker(WorkerError::Timeout)) => Err(ConnectorError::new(
+                    ConnectorErrorCode::QueryTimeout,
+                    "the query took too long",
+                )),
+                Err(StreamFailure::Worker(WorkerError::OutOfMemory)) => {
+                    Err(internal("the query needs too much memory"))
+                }
+                Err(StreamFailure::Worker(WorkerError::Failed(reason))) => {
+                    tracing::warn!(reason, "a query of a file did not finish");
+                    Err(internal("the query failed"))
                 }
             }
-            Ok(())
+        })
+    }
+}
+
+struct FileStreamHandler<'a> {
+    columns: Vec<QueryColumn>,
+    sink: &'a mut dyn ResultSink,
+}
+
+impl StreamHandler for FileStreamHandler<'_> {
+    fn on_columns<'a>(
+        &'a mut self,
+        columns: Vec<ColumnInfo>,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>> {
+        Box::pin(async move {
+            let query_cols: Vec<QueryColumn> = columns
+                .into_iter()
+                .map(|column| QueryColumn {
+                    name: column.name,
+                    data_type: column.data_type,
+                    canonical_type: column.canonical_type,
+                    precision: None,
+                    scale: None,
+                })
+                .collect();
+            self.columns = query_cols.clone();
+            self.sink.columns(query_cols).await
+        })
+    }
+
+    fn on_row_line<'a>(
+        &'a mut self,
+        line: &'a [u8],
+    ) -> BoxFuture<'a, Result<Flow, ConnectorError>> {
+        Box::pin(async move {
+            let cells = parse_stream_row_line(line, &self.columns, true)
+                .map_err(|_| internal("malformed row from file worker"))?;
+            self.sink.row(cells).await
         })
     }
 }

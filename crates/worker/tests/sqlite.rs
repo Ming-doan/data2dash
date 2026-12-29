@@ -4,7 +4,7 @@ mod support;
 
 use std::{fs, net::TcpListener, os::unix::fs::symlink, path::Path};
 
-use data2dash_protocol::worker::{Cut, Job, Param, Reply, SqliteCell, SqliteErrorKind};
+use data2dash_protocol::worker::{Job, Param, Reply, SqliteCell, SqliteErrorKind};
 use rusqlite::Connection;
 use support::Folder;
 
@@ -90,8 +90,6 @@ fn worker_refuses_writes_attach_detach_pragmas_and_odd_view_or_generated_functio
             expected_id: None,
             sql: sql.clone(),
             params: Vec::new(),
-            max_rows: 100,
-            max_bytes: 1024 * 1024,
             timeout_ms: 5_000,
         });
         match reply {
@@ -126,8 +124,6 @@ fn worker_refuses_writes_attach_detach_pragmas_and_odd_view_or_generated_functio
         expected_id: None,
         sql: "SELECT * FROM gen_fts".to_owned(),
         params: Vec::new(),
-        max_rows: 100,
-        max_bytes: 1024 * 1024,
         timeout_ms: 5_000,
     });
     assert!(
@@ -162,8 +158,6 @@ fn worker_refuses_writes_attach_detach_pragmas_and_odd_view_or_generated_functio
         expected_id: None,
         sql: "SELECT * FROM gen_odd".to_owned(),
         params: Vec::new(),
-        max_rows: 100,
-        max_bytes: 1024 * 1024,
         timeout_ms: 5_000,
     });
     assert!(
@@ -173,7 +167,7 @@ fn worker_refuses_writes_attach_detach_pragmas_and_odd_view_or_generated_functio
 }
 
 #[test]
-fn worker_enforces_time_row_byte_and_heap_limits() {
+fn worker_enforces_time_row_and_heap_limits() {
     let folder = Folder::new();
     let db = folder.path().join("data/limits.sqlite");
     seed_db(
@@ -183,39 +177,20 @@ fn worker_enforces_time_row_byte_and_heap_limits() {
          INSERT INTO nums SELECT x, printf('%0100d', x) FROM cnt;",
     );
 
-    // 1. Row limit
+    // 1. Streaming rows return cleanly without buffering a fixed count limit inside the worker
     let Reply::SqliteRows(rows) = folder.run(Job::SqliteQuery {
         path: db.clone(),
         sidecars: Vec::new(),
         expected_id: None,
-        sql: "SELECT id, payload FROM nums ORDER BY id".to_owned(),
+        sql: "SELECT id, payload FROM nums ORDER BY id LIMIT 5".to_owned(),
         params: Vec::new(),
-        max_rows: 5,
-        max_bytes: 1024 * 1024,
         timeout_ms: 5_000,
     }) else {
         panic!("expected SqliteRows");
     };
     assert_eq!(rows.rows.len(), 5);
-    assert_eq!(rows.cut, Some(Cut::Rows));
 
-    // 2. Byte limit
-    let Reply::SqliteRows(rows) = folder.run(Job::SqliteQuery {
-        path: db.clone(),
-        sidecars: Vec::new(),
-        expected_id: None,
-        sql: "SELECT id, payload FROM nums ORDER BY id".to_owned(),
-        params: Vec::new(),
-        max_rows: 500,
-        max_bytes: 250,
-        timeout_ms: 5_000,
-    }) else {
-        panic!("expected SqliteRows");
-    };
-    assert!(!rows.rows.is_empty() && rows.rows.len() < 10);
-    assert_eq!(rows.cut, Some(Cut::Bytes));
-
-    // 3. Query time limit (progress handler interrupts slow recursive CTE)
+    // 2. Query time limit (progress handler interrupts slow recursive CTE)
     let Reply::SqliteError(err) = folder.run(Job::SqliteQuery {
         path: db.clone(),
         sidecars: Vec::new(),
@@ -223,23 +198,19 @@ fn worker_enforces_time_row_byte_and_heap_limits() {
         sql: "WITH RECURSIVE spin(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM spin) SELECT count(*) FROM spin"
             .to_owned(),
         params: Vec::new(),
-        max_rows: 100,
-        max_bytes: 1024 * 1024,
         timeout_ms: 150,
     }) else {
         panic!("expected timeout error");
     };
     assert_eq!(err.kind, SqliteErrorKind::Timeout, "{err:?}");
 
-    // 4. Value size / SQLITE_LIMIT_LENGTH prevents huge allocation bombs
+    // 3. Value size / SQLITE_LIMIT_LENGTH prevents huge allocation bombs
     let Reply::SqliteError(err) = folder.run(Job::SqliteQuery {
         path: db,
         sidecars: Vec::new(),
         expected_id: None,
         sql: "SELECT hex(printf('%.*c', 20000000, 'a'))".to_owned(),
         params: Vec::new(),
-        max_rows: 10,
-        max_bytes: 1024 * 1024,
         timeout_ms: 5_000,
     }) else {
         panic!("expected size limit error");
@@ -386,8 +357,6 @@ fn worker_refuses_symlinks_and_cannot_access_outside_files_or_network() {
         expected_id: None,
         sql: "SELECT a FROM t WHERE a = ?".to_owned(),
         params: vec![Param::Int64(1)],
-        max_rows: 10,
-        max_bytes: 1024,
         timeout_ms: 5_000,
     });
     let Reply::SqliteRows(rows) = reply else {
@@ -468,8 +437,6 @@ fn worker_allows_app_defaults_and_json_arrows() {
         expected_id: None,
         sql: "SELECT id, created_at, meta->>'$.tier', meta->'$.seats' FROM orders".to_owned(),
         params: Vec::new(),
-        max_rows: 10,
-        max_bytes: 1024 * 1024,
         timeout_ms: 5_000,
     });
     let Reply::SqliteRows(q) = q else {
@@ -519,8 +486,6 @@ fn worker_handles_all_journal_modes_and_readonly_folder() {
             expected_id: None,
             sql: "SELECT v FROM t".to_owned(),
             params: Vec::new(),
-            max_rows: 10,
-            max_bytes: 1024,
             timeout_ms: 5_000,
         });
         let Reply::SqliteRows(rows) = reply else {
@@ -568,8 +533,6 @@ fn worker_interrupts_slow_view_prepare_and_limits_blobs_and_wide_results() {
         expected_id: None,
         sql: "SELECT count(*) FROM v14".to_owned(),
         params: Vec::new(),
-        max_rows: 10,
-        max_bytes: 1024 * 1024,
         timeout_ms: 200,
     });
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
@@ -614,14 +577,13 @@ fn worker_interrupts_slow_view_prepare_and_limits_blobs_and_wide_results() {
         matches!(&page.rows[0][2], SqliteCell::Text(t) if t.len() < 2000 && t.contains("[32768 bytes]"))
     );
 
-    // 3. Query with 2,000 empty string/blob columns and row with two 10 MiB blobs enforce wire size
-    // cap INCLUDING row 0 so the serialized reply stays well below 32 MiB.
+    // 3. Query with 2,000 empty columns streams cleanly; a single row > 32 MiB fails with RowTooLarge.
     let wide_cols = (0..2000)
         .map(|i| format!("'' AS c{i}"))
         .collect::<Vec<_>>()
         .join(", ");
     let wide_sql = format!(
-        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 10000) \
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 20) \
          SELECT {wide_cols} FROM r"
     );
     let Reply::SqliteRows(wide_empty) = folder.run(Job::SqliteQuery {
@@ -630,47 +592,35 @@ fn worker_interrupts_slow_view_prepare_and_limits_blobs_and_wide_results() {
         expected_id: None,
         sql: wide_sql,
         params: Vec::new(),
-        max_rows: 10_000,
-        max_bytes: 10 * 1024 * 1024,
         timeout_ms: 15_000,
     }) else {
         panic!("expected SqliteRows for 2000 cols");
     };
-    assert_eq!(wide_empty.cut, Some(Cut::Bytes));
-    let json_len = serde_json::to_vec(&Reply::SqliteRows(wide_empty))
-        .unwrap()
-        .len();
-    assert!(
-        json_len <= 11 * 1024 * 1024,
-        "2000-col JSON too big: {json_len}"
-    );
+    assert_eq!(wide_empty.rows.len(), 20);
 
-    let two_10m_db = folder.path().join("data/two10m.sqlite");
+    let two_blobs_db = folder.path().join("data/two_blobs.sqlite");
     {
-        let conn = Connection::open(&two_10m_db).unwrap();
+        let conn = Connection::open(&two_blobs_db).unwrap();
         conn.execute_batch("CREATE TABLE pair(a BLOB, b BLOB);")
             .unwrap();
-        let ten_m = vec![0x42u8; 10 * 1024 * 1024];
+        let fifteen_m = vec![0x42u8; 15 * 1024 * 1024];
         conn.execute(
             "INSERT INTO pair VALUES (?1, ?2)",
-            rusqlite::params![ten_m, ten_m],
+            rusqlite::params![fifteen_m, fifteen_m],
         )
         .unwrap();
     }
-    let Reply::SqliteRows(two_blobs) = folder.run(Job::SqliteQuery {
-        path: two_10m_db,
+    let Reply::SqliteError(too_big) = folder.run(Job::SqliteQuery {
+        path: two_blobs_db,
         sidecars: Vec::new(),
         expected_id: None,
         sql: "SELECT a, b FROM pair".to_owned(),
         params: Vec::new(),
-        max_rows: 100,
-        max_bytes: 10 * 1024 * 1024,
         timeout_ms: 10_000,
     }) else {
-        panic!("expected SqliteRows for two 10 MiB blobs");
+        panic!("expected SqliteError(RowTooLarge) for two 15 MiB blobs");
     };
-    assert_eq!(two_blobs.cut, Some(Cut::Bytes));
-    assert!(two_blobs.rows.is_empty());
+    assert_eq!(too_big.kind, SqliteErrorKind::RowTooLarge);
 }
 
 #[test]
@@ -761,8 +711,6 @@ fn query_job(path: &Path, sql: &str) -> Job {
         expected_id: None,
         sql: sql.to_owned(),
         params: Vec::new(),
-        max_rows: 10,
-        max_bytes: 1024 * 1024,
         timeout_ms: 5_000,
     }
 }

@@ -1,9 +1,11 @@
 //! Rows of converted tables: a page of one, or the answer to a query.
 
+use std::io::Write;
+
 use data2dash_protocol::{
     files::FileErrorCode,
     sources::CanonicalType,
-    worker::{ColumnInfo, Cut, Param, Rows, TableFile},
+    worker::{ColumnInfo, Cut, Param, Rows, StreamEnd, StreamHeader, TableFile},
 };
 use duckdb::{
     Connection,
@@ -15,10 +17,12 @@ use duckdb::{
     params_from_iter,
     types::Value,
 };
+use serde::{Serialize, Serializer, ser::SerializeSeq};
 
 use crate::{
     engine::{identifier, path_literal},
     error::{JobError, Result},
+    stream::{BoundedLineWriter, RowWriteError, write_control_line},
 };
 
 pub struct Limits {
@@ -59,13 +63,28 @@ pub fn page(
     execute(connection, &sql, Vec::new(), limits)
 }
 
-pub fn query(
+pub fn stream_query(
     connection: &Connection,
     tables: &[TableFile],
     sql: &str,
     params: &[Param],
-    limits: Limits,
-) -> Result<Rows> {
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    match prepare_and_stream(connection, tables, sql, params, out) {
+        Ok(Some(io_err)) => Err(io_err),
+        Ok(None) => Ok(()),
+        Err(JobError::File(error)) => write_control_line(out, &StreamEnd::FileError { error }),
+        Err(JobError::Query(message)) => write_control_line(
+            out,
+            &StreamEnd::QueryError {
+                message,
+                row_too_large: false,
+            },
+        ),
+    }
+}
+
+fn prepare_views(connection: &Connection, tables: &[TableFile]) -> Result<()> {
     for table in tables {
         connection.execute_batch(&format!(
             "CREATE VIEW {} AS SELECT * FROM read_parquet({})",
@@ -73,7 +92,11 @@ pub fn query(
             path_literal(&table.path)
         ))?;
     }
-    let params = params
+    Ok(())
+}
+
+fn convert_params(params: &[Param]) -> Vec<Value> {
+    params
         .iter()
         .map(|param| match param {
             Param::Null => Value::Null,
@@ -83,17 +106,99 @@ pub fn query(
             Param::Text(value) => Value::Text(value.clone()),
             Param::Bytes(value) => Value::Blob(value.clone()),
         })
-        .collect();
-    execute(connection, sql, params, limits)
+        .collect()
 }
 
-fn execute(connection: &Connection, sql: &str, params: Vec<Value>, limits: Limits) -> Result<Rows> {
+fn prepare_and_stream(
+    connection: &Connection,
+    tables: &[TableFile],
+    sql: &str,
+    params: &[Param],
+    out: &mut dyn Write,
+) -> Result<Option<std::io::Error>> {
+    prepare_views(connection, tables)?;
+    let params = convert_params(params);
     let mut statement = connection.prepare(sql).map_err(refused)?;
     let batches = statement
         .stream_arrow(params_from_iter(params))
         .map_err(refused)?;
-    let columns: Vec<ColumnInfo> = batches
-        .get_schema()
+    let columns = columns_from_schema(&batches.get_schema());
+    if let Err(err) = write_control_line(out, &StreamHeader { columns }) {
+        return Ok(Some(err));
+    }
+
+    let options = FormatOptions::default();
+    let mut line_writer = BoundedLineWriter::new();
+    for batch in batches {
+        let batch = batch.map_err(refused)?;
+        let formatters = batch
+            .columns()
+            .iter()
+            .map(|column| ArrayFormatter::try_new(column.as_ref(), &options))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| JobError::from(FileErrorCode::WorkerFailed))?;
+        for row in 0..batch.num_rows() {
+            let line = ArrowRowLine {
+                columns: batch.columns(),
+                formatters: &formatters,
+                row,
+            };
+            match line_writer.write_row(out, &line) {
+                Ok(()) => {}
+                Err(RowWriteError::RowTooLarge) => {
+                    if let Err(io_err) = write_control_line(
+                        out,
+                        &StreamEnd::QueryError {
+                            message: "a single row exceeded the size limit".to_owned(),
+                            row_too_large: true,
+                        },
+                    ) {
+                        return Ok(Some(io_err));
+                    }
+                    return Ok(None);
+                }
+                Err(RowWriteError::Io(io_err)) => return Ok(Some(io_err)),
+            }
+        }
+    }
+    if let Err(io_err) = write_control_line(out, &StreamEnd::Ok {}) {
+        return Ok(Some(io_err));
+    }
+    Ok(None)
+}
+
+struct ArrowRowLine<'a> {
+    columns: &'a [duckdb::arrow::array::ArrayRef],
+    formatters: &'a [ArrayFormatter<'a>],
+    row: usize,
+}
+
+impl Serialize for ArrowRowLine<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        struct FormattedCell<'a>(&'a ArrayFormatter<'a>, usize);
+        impl Serialize for FormattedCell<'_> {
+            fn serialize<S: Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                serializer.collect_str(&self.0.value(self.1))
+            }
+        }
+
+        let mut seq = serializer.serialize_seq(Some(self.columns.len()))?;
+        for (column, formatter) in self.columns.iter().zip(self.formatters) {
+            if column.is_null(self.row) {
+                seq.serialize_element(&Option::<()>::None)?;
+            } else {
+                seq.serialize_element(&FormattedCell(formatter, self.row))?;
+            }
+        }
+        seq.end()
+    }
+}
+
+fn columns_from_schema(schema: &duckdb::arrow::datatypes::SchemaRef) -> Vec<ColumnInfo> {
+    schema
         .fields()
         .iter()
         .map(|field| {
@@ -104,7 +209,15 @@ fn execute(connection: &Connection, sql: &str, params: Vec<Value>, limits: Limit
                 canonical_type,
             }
         })
-        .collect();
+        .collect()
+}
+
+fn execute(connection: &Connection, sql: &str, params: Vec<Value>, limits: Limits) -> Result<Rows> {
+    let mut statement = connection.prepare(sql).map_err(refused)?;
+    let batches = statement
+        .stream_arrow(params_from_iter(params))
+        .map_err(refused)?;
+    let columns = columns_from_schema(&batches.get_schema());
     let options = FormatOptions::default();
     let mut result = Rows {
         columns,

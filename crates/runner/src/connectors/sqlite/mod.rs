@@ -17,7 +17,7 @@ use data2dash_protocol::{
         DiscoverSummary, ErrorPosition, FieldGroup, FieldKind, FieldSpec, FieldValidation,
         SourceWarning, SqlDialect, TestSourceAnswer, WarningCode, WarningSeverity,
     },
-    worker::{Job, Param, Reply, SqliteCell, SqliteError, SqliteErrorKind},
+    worker::{ColumnInfo, Job, Param, Reply, SqliteCell, SqliteError, SqliteErrorKind},
 };
 use data2dash_sqlguard::{Dialect, ErrorCode as GuardErrorCode, GuardError};
 use futures_util::future::BoxFuture;
@@ -26,14 +26,14 @@ use uuid::Uuid;
 
 use self::import_dir::{resolve_import_path, validate_relative_path};
 use super::{
-    CellValue, Connector, ConnectorContext, ConnectorError, DEFAULT_QUERY_MAX_BYTES,
-    DEFAULT_QUERY_MAX_ROWS, DiscoverSink, Flow, MAX_PREVIEW_OFFSET, PageCursor, PreviewPage,
-    PreviewRequest, QueryColumn, QueryParam, QueryRequest, ResultColumn, ResultSink, SortDirection,
+    CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow, MAX_PREVIEW_OFFSET,
+    PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam, QueryRequest, ResultColumn,
+    ResultSink, SortDirection, parse_stream_row_line,
 };
 use crate::{
     files::{Files, store},
     projects::ProjectDir,
-    worker::{JobDir, WorkerError},
+    worker::{JobDir, StreamFailure, StreamHandler, WorkerError},
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -257,6 +257,7 @@ fn map_worker_sqlite_error(err: SqliteError) -> ConnectorError {
         SqliteErrorKind::Timeout => (ConnectorErrorCode::QueryTimeout, None),
         SqliteErrorKind::OutOfMemory => (ConnectorErrorCode::Internal, None),
         SqliteErrorKind::TooLarge => (ConnectorErrorCode::CatalogTooLarge, None),
+        SqliteErrorKind::RowTooLarge => (ConnectorErrorCode::RowTooLarge, None),
         SqliteErrorKind::PathNotAllowed => (ConnectorErrorCode::PathNotAllowed, None),
     };
     let mut out = ConnectorError::new(code, err.message);
@@ -584,22 +585,69 @@ impl Connector for SqliteConnector {
                 .ok_or_else(|| internal("project directory is unavailable"))?;
 
             let timeout = req.clamped_timeout();
+            let dir = JobDir::create(project).map_err(|_| internal("cannot prepare the job"))?;
             let job = Job::SqliteQuery {
                 path: target.path,
                 sidecars: target.sidecars,
                 expected_id: target.expected_id,
                 sql: checked.sql().to_owned(),
                 params: req.params.iter().map(param_to_worker).collect(),
-                max_rows: DEFAULT_QUERY_MAX_ROWS as usize + 1,
-                max_bytes: DEFAULT_QUERY_MAX_BYTES as usize,
                 timeout_ms: timeout_ms(timeout),
             };
-            let Reply::SqliteRows(result) = self.run_job(ctx, project, job, timeout).await? else {
-                return Err(internal("unexpected reply from SQLite worker"));
+            let mut handler = SqliteStreamHandler {
+                columns: Vec::new(),
+                sink,
             };
+            match self
+                .files
+                .worker()
+                .run_stream(project, &dir, job, timeout, &ctx.cancel, &mut handler)
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(StreamFailure::Sink(err)) => Err(err),
+                Err(StreamFailure::RowTooLarge) => Err(ConnectorError::new(
+                    ConnectorErrorCode::RowTooLarge,
+                    "a single row exceeds the maximum byte limit",
+                )),
+                Err(StreamFailure::SqliteError(err)) => Err(map_worker_sqlite_error(err)),
+                Err(StreamFailure::Worker(WorkerError::Cancelled)) => {
+                    Err(ConnectorError::cancelled())
+                }
+                Err(StreamFailure::Worker(WorkerError::Timeout)) => Err(ConnectorError::new(
+                    ConnectorErrorCode::QueryTimeout,
+                    "the SQLite operation took too long",
+                )),
+                Err(StreamFailure::Worker(WorkerError::OutOfMemory)) => {
+                    Err(internal("the SQLite operation needed too much memory"))
+                }
+                Err(StreamFailure::Worker(WorkerError::Failed(reason))) => {
+                    tracing::warn!(reason, "a SQLite worker query did not finish");
+                    Err(ConnectorError::new(
+                        ConnectorErrorCode::CorruptedFile,
+                        "the SQLite worker stopped unexpectedly",
+                    ))
+                }
+                Err(StreamFailure::QueryError { .. }) | Err(StreamFailure::FileError(_)) => Err(
+                    ConnectorError::new(ConnectorErrorCode::Internal, "unexpected worker reply"),
+                ),
+            }
+        })
+    }
+}
 
-            let columns: Vec<QueryColumn> = result
-                .columns
+struct SqliteStreamHandler<'a> {
+    columns: Vec<QueryColumn>,
+    sink: &'a mut dyn ResultSink,
+}
+
+impl StreamHandler for SqliteStreamHandler<'_> {
+    fn on_columns<'a>(
+        &'a mut self,
+        columns: Vec<ColumnInfo>,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>> {
+        Box::pin(async move {
+            let query_cols: Vec<QueryColumn> = columns
                 .into_iter()
                 .map(|col| QueryColumn {
                     name: col.name,
@@ -609,16 +657,19 @@ impl Connector for SqliteConnector {
                     scale: None,
                 })
                 .collect();
-            sink.columns(columns).await?;
+            self.columns = query_cols.clone();
+            self.sink.columns(query_cols).await
+        })
+    }
 
-            for row in result.rows {
-                let cells: Vec<CellValue> = row.into_iter().map(cell_from_sqlite).collect();
-                if sink.row(cells).await? == Flow::Stop {
-                    break;
-                }
-            }
-
-            Ok(())
+    fn on_row_line<'a>(
+        &'a mut self,
+        line: &'a [u8],
+    ) -> BoxFuture<'a, Result<Flow, ConnectorError>> {
+        Box::pin(async move {
+            let cells = parse_stream_row_line(line, &self.columns, false)
+                .map_err(|_| internal("malformed row from SQLite worker"))?;
+            self.sink.row(cells).await
         })
     }
 }

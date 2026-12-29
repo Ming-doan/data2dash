@@ -13,15 +13,24 @@ use std::{
     time::Duration,
 };
 
-use data2dash_protocol::worker::{Job, JobRequest, Reply};
+use data2dash_protocol::{
+    files::FileError,
+    worker::{
+        ColumnInfo, Job, JobRequest, MAX_STREAM_LINE_BYTES, Reply, SqliteError, StreamEnd,
+        StreamHeader,
+    },
+};
+use futures_util::future::BoxFuture;
+use serde::Deserialize;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     sync::Semaphore,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
+    connectors::{ConnectorError, Flow},
     launcher::{
         Launcher,
         spec::{LaunchSpec, ResourceLimits, Role},
@@ -219,6 +228,296 @@ impl Worker {
         }
         serde_json::from_slice(&reply).map_err(|_| WorkerError::Failed("bad reply".to_owned()))
     }
+
+    /// Runs a streaming query job (`Job::Query` or `Job::SqliteQuery`), reading stdout line by
+    /// line below [`MAX_STREAM_LINE_BYTES`] and killing the worker as soon as `handler` stops.
+    pub async fn run_stream(
+        &self,
+        project: &ProjectDir,
+        dir: &JobDir,
+        job: Job,
+        wall_time: Duration,
+        cancel: &CancellationToken,
+        handler: &mut dyn StreamHandler,
+    ) -> Result<(), StreamFailure> {
+        let (slots, process_memory) = match job {
+            Job::Query { .. } => (&self.light, PROCESS_MEMORY_BYTES),
+            Job::SqliteQuery { .. } => (&self.light, SQLITE_PROCESS_MEMORY_BYTES),
+            _ => {
+                return Err(StreamFailure::Worker(WorkerError::Failed(
+                    "job does not stream".to_owned(),
+                )));
+            }
+        };
+        let _slot = tokio::select! {
+            slot = slots.acquire() => slot.map_err(|_| StreamFailure::Worker(WorkerError::Cancelled))?,
+            () = cancel.cancelled() => return Err(StreamFailure::Worker(WorkerError::Cancelled)),
+        };
+        let request = JobRequest {
+            work: dir.0.clone(),
+            memory_bytes: DUCKDB_MEMORY_BYTES,
+            job,
+        };
+        let input = serde_json::to_vec(&request)
+            .map_err(|error| StreamFailure::Worker(WorkerError::Failed(error.to_string())))?;
+
+        let program = program().ok_or_else(|| {
+            StreamFailure::Worker(WorkerError::Failed(format!("{PROGRAM} is not installed")))
+        })?;
+        let mut child = self
+            .launcher
+            .spawn(LaunchSpec {
+                role: Role::Sandbox {
+                    project_id: project.project_id,
+                    project_gid: project.gid,
+                },
+                program,
+                args: Vec::new(),
+                cwd: dir.0.clone(),
+                env: Vec::new(),
+                limits: ResourceLimits {
+                    wall_time,
+                    cpu_seconds: wall_time.as_secs().saturating_mul(2).max(1),
+                    memory_bytes: Some(process_memory),
+                    // All jobs run as one user, so this counts the threads of all of them.
+                    max_processes: 4096,
+                    max_open_files: 512,
+                    max_file_bytes: Some(MAX_OUTPUT_BYTES),
+                },
+            })
+            .map_err(|error| StreamFailure::Worker(WorkerError::Failed(error.to_string())))?;
+        let (stdin, stdout, stderr) = (child.stdin(), child.stdout(), child.stderr());
+        let (Some(mut stdin), Some(stdout), Some(mut stderr)) = (stdin, stdout, stderr) else {
+            return Err(StreamFailure::Worker(WorkerError::Failed(
+                "no pipe to the worker".to_owned(),
+            )));
+        };
+
+        let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+        let exchange = async {
+            let pump = async {
+                let _ = stdin.write_all(&input).await;
+                drop(stdin);
+                let mut nowhere = tokio::io::sink();
+                let _ = tokio::io::copy(&mut stderr, &mut nowhere).await;
+                futures_util::future::pending::<()>().await;
+            };
+            tokio::select! {
+                res = drive_stream(&mut reader, handler) => res,
+                () = pump => unreachable!("pump pends forever"),
+            }
+        };
+
+        let finished = tokio::select! {
+            finished = exchange => finished,
+            () = tokio::time::sleep(wall_time) => Err(StreamFailure::Worker(WorkerError::Timeout)),
+            () = cancel.cancelled() => Err(StreamFailure::Worker(WorkerError::Cancelled)),
+        };
+
+        match finished {
+            Ok(StreamOutcome::StoppedEarly) => {
+                drop(reader);
+                let _ = child.kill_tree().await;
+                Ok(())
+            }
+            Ok(StreamOutcome::Complete) => {
+                drop(reader);
+                child.exited().await;
+                let status = child.kill_tree().await.map_err(|error| {
+                    StreamFailure::Worker(WorkerError::Failed(error.to_string()))
+                })?;
+                if !status.success() {
+                    return Err(StreamFailure::Worker(stopped(status)));
+                }
+                Ok(())
+            }
+            Err(StreamFailure::Worker(WorkerError::Failed(msg))) => {
+                drop(reader);
+                if let Ok(status) = child.kill_tree().await
+                    && !status.success()
+                {
+                    let mapped = stopped(status);
+                    if matches!(mapped, WorkerError::OutOfMemory | WorkerError::Timeout) {
+                        return Err(StreamFailure::Worker(mapped));
+                    }
+                }
+                Err(StreamFailure::Worker(WorkerError::Failed(msg)))
+            }
+            Err(err) => {
+                drop(reader);
+                let _ = child.kill_tree().await;
+                Err(err)
+            }
+        }
+    }
+}
+
+pub trait StreamHandler: Send {
+    fn on_columns<'a>(
+        &'a mut self,
+        columns: Vec<ColumnInfo>,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>>;
+
+    fn on_row_line<'a>(&'a mut self, line: &'a [u8])
+    -> BoxFuture<'a, Result<Flow, ConnectorError>>;
+}
+
+#[derive(Debug)]
+pub enum StreamFailure {
+    Worker(WorkerError),
+    RowTooLarge,
+    QueryError {
+        message: String,
+        row_too_large: bool,
+    },
+    FileError(FileError),
+    SqliteError(SqliteError),
+    Sink(ConnectorError),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StreamOutcome {
+    Complete,
+    StoppedEarly,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FirstStreamLine {
+    Header(StreamHeader),
+    End(StreamEnd),
+}
+
+async fn read_line_bounded(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<Option<()>, StreamFailure> {
+    buf.clear();
+    loop {
+        let avail = reader
+            .fill_buf()
+            .await
+            .map_err(|err| StreamFailure::Worker(WorkerError::Failed(err.to_string())))?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(StreamFailure::Worker(WorkerError::Failed(
+                "worker stream ended before newline".to_owned(),
+            )));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(pos).saturating_add(1) > max_bytes {
+                return Err(StreamFailure::RowTooLarge);
+            }
+            buf.extend_from_slice(&avail[..pos]);
+            reader.consume(pos + 1);
+            return Ok(Some(()));
+        }
+        if buf.len().saturating_add(avail.len()) >= max_bytes {
+            return Err(StreamFailure::RowTooLarge);
+        }
+        buf.extend_from_slice(avail);
+        let consumed = avail.len();
+        reader.consume(consumed);
+    }
+}
+
+async fn ensure_no_trailing_output(
+    reader: &mut (impl AsyncBufRead + Unpin),
+) -> Result<(), StreamFailure> {
+    let mut byte = [0u8; 1];
+    let n = reader
+        .read(&mut byte)
+        .await
+        .map_err(|err| StreamFailure::Worker(WorkerError::Failed(err.to_string())))?;
+    if n > 0 {
+        return Err(StreamFailure::Worker(WorkerError::Failed(
+            "unexpected worker output after stream end".to_owned(),
+        )));
+    }
+    Ok(())
+}
+
+fn map_stream_end(end: StreamEnd) -> Result<StreamOutcome, StreamFailure> {
+    match end {
+        StreamEnd::Ok {} => Ok(StreamOutcome::Complete),
+        StreamEnd::QueryError {
+            message,
+            row_too_large,
+        } => Err(StreamFailure::QueryError {
+            message,
+            row_too_large,
+        }),
+        StreamEnd::FileError { error } => Err(StreamFailure::FileError(error)),
+        StreamEnd::SqliteError { error } => Err(StreamFailure::SqliteError(error)),
+    }
+}
+
+async fn drive_stream(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    handler: &mut dyn StreamHandler,
+) -> Result<StreamOutcome, StreamFailure> {
+    let mut line_buf = Vec::new();
+    let Some(()) = read_line_bounded(reader, &mut line_buf, MAX_STREAM_LINE_BYTES).await? else {
+        return Err(StreamFailure::Worker(WorkerError::Failed(
+            "worker stream produced no output".to_owned(),
+        )));
+    };
+    if !line_buf.starts_with(b"{") {
+        return Err(StreamFailure::Worker(WorkerError::Failed(
+            "worker stream header must be a JSON object".to_owned(),
+        )));
+    }
+    match serde_json::from_slice::<FirstStreamLine>(&line_buf) {
+        Ok(FirstStreamLine::Header(header)) => {
+            handler
+                .on_columns(header.columns)
+                .await
+                .map_err(StreamFailure::Sink)?;
+        }
+        Ok(FirstStreamLine::End(StreamEnd::Ok {})) => {
+            return Err(StreamFailure::Worker(WorkerError::Failed(
+                "worker stream ended before columns".to_owned(),
+            )));
+        }
+        Ok(FirstStreamLine::End(end)) => {
+            ensure_no_trailing_output(reader).await?;
+            return map_stream_end(end);
+        }
+        Err(_) => {
+            return Err(StreamFailure::Worker(WorkerError::Failed(
+                "invalid worker stream header".to_owned(),
+            )));
+        }
+    }
+
+    while let Some(()) = read_line_bounded(reader, &mut line_buf, MAX_STREAM_LINE_BYTES).await? {
+        if line_buf.starts_with(b"[") {
+            match handler.on_row_line(&line_buf).await {
+                Ok(Flow::More) => {}
+                Ok(Flow::Stop) => return Ok(StreamOutcome::StoppedEarly),
+                Err(err) => return Err(StreamFailure::Sink(err)),
+            }
+        } else if line_buf.starts_with(b"{") {
+            let end: StreamEnd = serde_json::from_slice(&line_buf).map_err(|_| {
+                StreamFailure::Worker(WorkerError::Failed(
+                    "invalid worker stream end marker".to_owned(),
+                ))
+            })?;
+            ensure_no_trailing_output(reader).await?;
+            return map_stream_end(end);
+        } else {
+            return Err(StreamFailure::Worker(WorkerError::Failed(
+                "malformed worker stream line".to_owned(),
+            )));
+        }
+    }
+
+    Err(StreamFailure::Worker(WorkerError::Failed(
+        "worker stream ended without an end marker".to_owned(),
+    )))
 }
 
 async fn read_reply(mut stdout: impl AsyncRead + Unpin) -> Result<Vec<u8>, WorkerError> {
@@ -258,4 +557,190 @@ fn program() -> Option<PathBuf> {
         .take(6)
         .map(|folder| folder.join(PROGRAM))
         .find(|path| path.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use data2dash_protocol::sources::CanonicalType;
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    use super::*;
+    use crate::connectors::{
+        CollectSink, QueryColumn, ResultLimits, ResultSink, parse_stream_row_line,
+    };
+
+    struct TestHandler {
+        columns: Vec<QueryColumn>,
+        sink: CollectSink,
+    }
+
+    impl StreamHandler for TestHandler {
+        fn on_columns<'a>(
+            &'a mut self,
+            columns: Vec<ColumnInfo>,
+        ) -> BoxFuture<'a, Result<(), ConnectorError>> {
+            Box::pin(async move {
+                let cols: Vec<QueryColumn> = columns
+                    .into_iter()
+                    .map(|c| QueryColumn {
+                        name: c.name,
+                        data_type: c.data_type,
+                        canonical_type: c.canonical_type,
+                        precision: None,
+                        scale: None,
+                    })
+                    .collect();
+                self.columns = cols.clone();
+                self.sink.columns(cols).await
+            })
+        }
+
+        fn on_row_line<'a>(
+            &'a mut self,
+            line: &'a [u8],
+        ) -> BoxFuture<'a, Result<Flow, ConnectorError>> {
+            Box::pin(async move {
+                let cells = parse_stream_row_line(line, &self.columns, false).map_err(|msg| {
+                    ConnectorError::new(
+                        data2dash_protocol::sources::ConnectorErrorCode::Internal,
+                        msg,
+                    )
+                })?;
+                self.sink.row(cells).await
+            })
+        }
+    }
+
+    fn read_vm_hwm_kib() -> u64 {
+        fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmHWM:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse().ok())
+            })
+            .unwrap_or(0)
+    }
+
+    fn handler(max_rows: u64) -> TestHandler {
+        TestHandler {
+            columns: Vec::new(),
+            sink: CollectSink::new(ResultLimits {
+                max_rows,
+                ..ResultLimits::default()
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn hostile_worker_line_without_newline_fails() {
+        let mut h = handler(100);
+        let mut reader = BufReader::new(Cursor::new(b"{\"columns\":[]}".as_slice()));
+        let err = drive_stream(&mut reader, &mut h).await.unwrap_err();
+        assert!(matches!(err, StreamFailure::Worker(WorkerError::Failed(_))));
+    }
+
+    #[tokio::test]
+    async fn hostile_worker_missing_end_line_fails() {
+        let mut h = handler(100);
+        let payload =
+            b"{\"columns\":[{\"name\":\"n\",\"data_type\":\"INT\",\"canonical_type\":\"int64\"}]}\n[1]\n";
+        let mut reader = BufReader::new(Cursor::new(payload.as_slice()));
+        let err = drive_stream(&mut reader, &mut h).await.unwrap_err();
+        assert!(matches!(err, StreamFailure::Worker(WorkerError::Failed(_))));
+    }
+
+    #[tokio::test]
+    async fn hostile_worker_too_many_cells_fails() {
+        let mut h = handler(100);
+        let payload =
+            b"{\"columns\":[{\"name\":\"n\",\"data_type\":\"INT\",\"canonical_type\":\"int64\"}]}\n[1,2]\n{\"end\":\"ok\"}\n";
+        let mut reader = BufReader::new(Cursor::new(payload.as_slice()));
+        let err = drive_stream(&mut reader, &mut h).await.unwrap_err();
+        assert!(matches!(err, StreamFailure::Sink(_)));
+    }
+
+    #[tokio::test]
+    async fn hostile_worker_output_after_end_fails() {
+        let mut h = handler(100);
+        let payload = b"{\"columns\":[]}\n{\"end\":\"ok\"}\nextra\n";
+        let mut reader = BufReader::new(Cursor::new(payload.as_slice()));
+        let err = drive_stream(&mut reader, &mut h).await.unwrap_err();
+        assert!(matches!(err, StreamFailure::Worker(WorkerError::Failed(_))));
+    }
+
+    #[tokio::test]
+    async fn hostile_worker_32_mib_of_empty_arrays_stops_without_allocating_millions() {
+        let start_kib = read_vm_hwm_kib();
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let feed = tokio::spawn(async move {
+            let header =
+                b"{\"columns\":[{\"name\":\"n\",\"data_type\":\"INT\",\"canonical_type\":\"int64\"}]}\n";
+            if writer.write_all(header).await.is_err() {
+                return;
+            }
+            if writer.write_all(b"[1,").await.is_err() {
+                return;
+            }
+            let chunk = "[],".repeat(4096);
+            let mut written = 3usize;
+            while written + chunk.len() + 2 < 32 * 1024 * 1024 {
+                if writer.write_all(chunk.as_bytes()).await.is_err() {
+                    return;
+                }
+                written += chunk.len();
+            }
+            let _ = writer.write_all(b"[]]\n{\"end\":\"ok\"}\n").await;
+        });
+
+        let mut h = handler(100);
+        let mut reader = BufReader::new(reader);
+        let err = drive_stream(&mut reader, &mut h).await.unwrap_err();
+        drop(reader);
+        let _ = feed.await;
+        assert!(matches!(err, StreamFailure::Sink(_)), "got {err:?}");
+        let delta_kib = read_vm_hwm_kib().saturating_sub(start_kib);
+        assert!(delta_kib < 100 * 1024, "delta too high: {delta_kib} KiB");
+    }
+
+    #[tokio::test]
+    async fn hostile_worker_line_over_32_mib_fails_as_row_too_large() {
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let feed = tokio::spawn(async move {
+            let _ = writer
+                .write_all(
+                    b"{\"columns\":[{\"name\":\"s\",\"data_type\":\"TEXT\",\"canonical_type\":\"text\"}]}\n[\"",
+                )
+                .await;
+            let chunk = vec![b'x'; 64 * 1024];
+            for _ in 0..520 {
+                if writer.write_all(&chunk).await.is_err() {
+                    return;
+                }
+            }
+            let _ = writer.write_all(b"\"]\n").await;
+        });
+
+        let mut h = handler(100);
+        let mut reader = BufReader::new(reader);
+        let err = drive_stream(&mut reader, &mut h).await.unwrap_err();
+        drop(reader);
+        let _ = feed.await;
+        assert!(matches!(err, StreamFailure::RowTooLarge), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn stream_stops_early_on_flow_stop() {
+        let mut h = handler(1);
+        let payload =
+            b"{\"columns\":[{\"name\":\"n\",\"data_type\":\"INT\",\"canonical_type\":\"int64\"}]}\n[1]\n[2]\n[3]\n{\"end\":\"ok\"}\n";
+        let mut reader = BufReader::new(Cursor::new(payload.as_slice()));
+        let outcome = drive_stream(&mut reader, &mut h).await.unwrap();
+        assert_eq!(outcome, StreamOutcome::StoppedEarly);
+        assert_eq!(h.sink.rows.len(), 1);
+        assert_eq!(h.sink.columns[0].canonical_type, CanonicalType::Int64);
+    }
 }

@@ -1210,10 +1210,7 @@ async fn queries_2000_dense_empty_columns_stay_bounded_for_one_and_four_jobs() {
         .unwrap_err();
     assert_eq!(err.code, ConnectorErrorCode::TooManyColumns);
 
-    let mut sink = QueryCollectSink::new(ResultLimits {
-        max_bytes: 2_000_000,
-        ..ResultLimits::default()
-    });
+    let mut sink = QueryCollectSink::new(ResultLimits::default());
     h.connector
         .query(
             &c,
@@ -1238,10 +1235,7 @@ async fn queries_2000_dense_empty_columns_stay_bounded_for_one_and_four_jobs() {
             let cfg = json!({ "path": "dense.sqlite" });
             let secrets = SecretMap::empty();
             let c = ctx(project_id, None, &cfg, &secrets);
-            let mut sink = QueryCollectSink::new(ResultLimits {
-                max_bytes: 2_000_000,
-                ..ResultLimits::default()
-            });
+            let mut sink = QueryCollectSink::new(ResultLimits::default());
             h_clone
                 .connector
                 .query(
@@ -1321,6 +1315,6 @@ async fn a_view_that_makes_huge_texts_ends_with_a_clear_error() {
     let error = query("SELECT * FROM many").await.unwrap_err();
     assert_eq!(error.message, "the query exceeded the memory limit");
 
-    let sink = query("SELECT * FROM shared").await.unwrap();
-    assert_eq!(sink.row_count(), 0);
+    let error = query("SELECT * FROM shared").await.unwrap_err();
+    assert_eq!(error.code, ConnectorErrorCode::RowTooLarge, "{error:?}");
 }
