@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS rust-builder
+FROM rust:1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS rust-base
 WORKDIR /app
 
 ENV SQLX_OFFLINE=true
@@ -13,19 +13,37 @@ RUN apt-get update && \
 COPY rust-toolchain.toml ./
 RUN rustup toolchain install --no-self-update --profile minimal
 
+# The manifests of the crates and empty sources. They change only with the dependencies, so a
+# source change leaves the layer that builds the dependencies as it is.
+FROM rust-base AS manifests
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+RUN find crates -type f ! -name Cargo.toml -delete && \
+    find crates -type d -empty -delete && \
+    for crate in crates/*; do \
+        mkdir -p "$crate/src" && touch "$crate/src/lib.rs" && echo 'fn main() {}' >"$crate/src/main.rs"; \
+    done && \
+    mkdir crates/runner/src/bin && echo 'fn main() {}' >crates/runner/src/bin/data2dash-exec.rs
 
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/app/target \
-    cargo build --release --locked -p data2dash-runner -p data2dash-worker \
+# No cache mounts here: a mount is not part of the exported layer cache.
+FROM rust-base AS rust-builder
+COPY --from=manifests /app ./
+# Cargo compares file times, so the empty crates must not stay in `target`.
+RUN cargo build --release --locked -p data2dash-runner -p data2dash-worker \
+        --bin data2dash-runner --bin data2dash-exec --bin data2dash-worker && \
+    cargo clean --release -p data2dash-protocol -p data2dash-runner -p data2dash-sqlguard \
+        -p data2dash-worker && \
+    rm -rf crates
+
+COPY crates ./crates
+RUN cargo build --release --locked -p data2dash-runner -p data2dash-worker \
         --bin data2dash-runner --bin data2dash-exec --bin data2dash-worker && \
     mkdir -p /usr/local/libexec && \
     cp target/release/data2dash-runner /usr/local/bin/data2dash-runner && \
     cp target/release/data2dash-exec /usr/local/libexec/data2dash-exec && \
     cp target/release/data2dash-worker /usr/local/bin/data2dash-worker && \
-    strip /usr/local/bin/data2dash-runner /usr/local/libexec/data2dash-exec /usr/local/bin/data2dash-worker
+    strip /usr/local/bin/data2dash-runner /usr/local/libexec/data2dash-exec /usr/local/bin/data2dash-worker && \
+    rm -rf target
 
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime
 
