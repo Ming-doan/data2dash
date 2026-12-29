@@ -388,6 +388,25 @@ describe('Runner settings', () => {
     await until(() => find('runner-status')?.textContent === 'Offline')
   }
 
+  it.each([
+    ['fails', async () => json({ code: 'internal' }, 500)],
+    ['does not answer', () => new Promise<Response>(() => {})],
+  ])('does not say connected when the read after the pairing step %s', async (_case, broken) => {
+    await pairingStep()
+    server.runners = [runner()]
+    Socket.current?.runnerStatus(runner().id, 'online')
+    await until(() => find('runner-status')?.textContent === 'Connected')
+
+    globalThis.fetch = vi.fn(broken) as typeof fetch
+    Socket.current?.runnerStatus(runner().id, 'offline')
+    await until(() => find('runner-status')?.textContent === 'Offline')
+    await settle()
+    flush()
+
+    expect(find('guide-connected')).toBeNull()
+    expect(find('guide-paired')).not.toBeNull()
+  })
+
   it('does not tell to start the runner while its first sign-in runs', async () => {
     await pairingStep()
 
