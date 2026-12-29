@@ -6,6 +6,7 @@ export const runnersVi = {
     add: 'Thêm runner',
     cancel: 'Hủy',
     retry: 'Thử lại',
+    loadError: 'Không tải được danh sách runner. {{ reason }}',
     nameLabel: 'Tên runner',
     emptyTitle: 'Chưa có runner',
     emptyDescription: 'Thêm runner để kết nối máy của bạn. Việc này mất vài phút và cần Docker.',
@@ -130,6 +131,7 @@ export const runnersVi = {
     select: {
       none: 'Không dùng runner',
       empty: 'Chưa có runner',
+      unknown: 'Chưa tải được runner',
       connect: 'Kết nối runner',
     },
     project: {

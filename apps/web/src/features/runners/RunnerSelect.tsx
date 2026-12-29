@@ -2,6 +2,7 @@ import { Show } from 'solid-js'
 import { Select } from '../../components'
 import { useI18n } from '../../i18n/context'
 import type { Runner } from './api'
+import { RunnerListError } from './RunnerListError'
 import { statusLabel } from './statusLabel'
 
 /** The value of the choice without a runner. */
@@ -11,6 +12,9 @@ export interface RunnerSelectProps {
   label: string
   /** Nothing while the list loads. */
   runners: Runner[] | undefined
+  /** Why the list could not be read. */
+  error: unknown
+  onRetry: () => void
   value: string
   description?: string | undefined
   onChange: (value: string) => void
@@ -21,6 +25,8 @@ export interface RunnerSelectProps {
 export function RunnerSelect(props: RunnerSelectProps) {
   const { t } = useI18n()
   const paired = () => (props.runners ?? []).filter((runner) => runner.status !== 'not_paired')
+
+  const failed = () => props.error !== undefined
 
   const options = () => [
     { value: NO_RUNNER, label: t('runners.select.none') },
@@ -39,12 +45,15 @@ export function RunnerSelect(props: RunnerSelectProps) {
         options={paired().length > 0 ? options() : []}
         value={paired().length > 0 ? props.value : undefined}
         onChange={props.onChange}
-        placeholder={t('runners.select.empty')}
-        loading={props.runners === undefined}
+        placeholder={failed() ? t('runners.select.unknown') : t('runners.select.empty')}
+        loading={props.runners === undefined && !failed()}
         disabled={paired().length === 0}
         data-testid={props['data-testid']}
       />
-      <Show when={props.runners !== undefined && paired().length === 0}>
+      <Show when={failed()}>
+        <RunnerListError error={props.error} onRetry={props.onRetry} />
+      </Show>
+      <Show when={!failed() && props.runners !== undefined && paired().length === 0}>
         <p class="m-0 text-xs text-text-muted">
           <a class="font-medium text-accent-fg underline" href="/settings?tab=runner">
             {t('runners.select.connect')}

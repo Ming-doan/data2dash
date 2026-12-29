@@ -6,8 +6,11 @@ import { listRunners, type Runner } from './api'
 export interface RunnerList {
   /** Nothing until the first answer. */
   runners: Accessor<Runner[] | undefined>
+  /** Why the last read failed. The runners are then the ones from before. */
   error: Accessor<unknown>
   reload: () => Promise<void>
+  /** Takes a runner that was just created, so that it is known before the next read. */
+  add: (runner: Runner) => void
 }
 
 /**
@@ -33,6 +36,12 @@ export function createRunnerList(enabled: () => boolean = () => true): RunnerLis
     }
   }
 
+  const add = (runner: Runner) => {
+    // A read that is under way does not know this runner.
+    newest++
+    setRunners((rows) => [...(rows ?? []).filter((row) => row.id !== runner.id), runner])
+  }
+
   createEffect(
     () => ({
       on: enabled(),
@@ -50,5 +59,5 @@ export function createRunnerList(enabled: () => boolean = () => true): RunnerLis
     }),
   )
 
-  return { runners, error, reload }
+  return { runners, error, reload, add }
 }

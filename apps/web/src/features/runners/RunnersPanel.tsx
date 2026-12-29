@@ -14,6 +14,7 @@ import {
 import { ConnectGuide, type ShownCode } from './ConnectGuide'
 import { RevokeRunnerDialog } from './RevokeRunnerDialog'
 import { RunnerCommands } from './RunnerCommands'
+import { RunnerListError } from './RunnerListError'
 import { RunnerNameDialog } from './RunnerNameDialog'
 import { RunnerRow } from './RunnerRow'
 import { createRunnerList } from './runnerList'
@@ -32,13 +33,13 @@ export function RunnersPanel() {
   const [revoking, setRevoking] = createSignal<Runner | undefined>(undefined)
   const [connectingId, setConnectingId] = createSignal<string | undefined>(undefined)
   const [codeError, setCodeError] = createSignal<string | undefined>(undefined)
-
   const add = async (name: string) => {
     const { runner, pairing } = await createRunner(name)
-    // The guide needs the new runner in the list, or it would look removed.
-    await list.reload()
+    // The guide needs the new runner in the list, also when the next read fails.
+    list.add(runner)
     setCodeError(undefined)
     setGuide({ id: runner.id, pairing: shown(pairing) })
+    void list.reload()
   }
 
   const newCode = async (id: string) => {
@@ -84,6 +85,14 @@ export function RunnersPanel() {
         </Button>
       </div>
 
+      <Show when={list.error()}>
+        {(error) => (
+          <div class="p-4">
+            <RunnerListError error={error()} onRetry={() => void list.reload()} />
+          </div>
+        )}
+      </Show>
+
       <Show when={guide()}>
         {(open) => (
           <div class="p-4">
@@ -95,19 +104,6 @@ export function RunnersPanel() {
               onNewCode={() => void newCode(open().id)}
               onClose={() => setGuide(undefined)}
             />
-          </div>
-        )}
-      </Show>
-
-      <Show when={list.error()}>
-        {(error) => (
-          <div class="flex flex-col items-start gap-2 p-4">
-            <p role="alert" class="m-0 text-sm text-status-err">
-              {translateApiError(t, error())}
-            </p>
-            <Button variant="secondary" size="sm" onClick={() => void list.reload()}>
-              {t('runners.retry')}
-            </Button>
           </div>
         )}
       </Show>

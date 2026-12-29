@@ -32,6 +32,10 @@ export function CreateProjectDialog(props: CreateProjectDialogProps) {
     return paired.some((runner) => runner.id === chosen) ? (chosen as string) : NO_RUNNER
   }
 
+  // While the runners are unknown, a new project would get none without a word.
+  const runnersUnknown = () =>
+    list.runners() === undefined || (list.error() !== undefined && runnerId() === NO_RUNNER)
+
   createEffect(
     () => props.open,
     (open) => {
@@ -47,7 +51,7 @@ export function CreateProjectDialog(props: CreateProjectDialogProps) {
 
   const handleSubmit = async (event: SubmitEvent) => {
     event.preventDefault()
-    if (submitting()) return
+    if (submitting() || runnersUnknown()) return
     const trimmed = name().trim()
     if (trimmed.length === 0 || [...trimmed].length > 80) {
       setError(t('errors.project_name_invalid'))
@@ -100,6 +104,7 @@ export function CreateProjectDialog(props: CreateProjectDialogProps) {
             variant="primary"
             size="sm"
             loading={submitting()}
+            disabled={runnersUnknown()}
             data-testid="create-project-submit"
           >
             {t('projects.createDialog.confirm')}
@@ -138,6 +143,8 @@ export function CreateProjectDialog(props: CreateProjectDialogProps) {
           label={t('projects.createDialog.runnerLabel')}
           description={t('projects.createDialog.runnerDescription')}
           runners={list.runners()}
+          error={list.error()}
+          onRetry={() => void list.reload()}
           value={runnerId()}
           onChange={setPicked}
           data-testid="create-project-runner"

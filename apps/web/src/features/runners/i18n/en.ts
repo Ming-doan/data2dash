@@ -6,6 +6,7 @@ export const runnersEn = {
     add: 'Add runner',
     cancel: 'Cancel',
     retry: 'Try again',
+    loadError: 'Could not load your runners. {{ reason }}',
     nameLabel: 'Runner name',
     emptyTitle: 'No runner yet',
     emptyDescription:
@@ -132,6 +133,7 @@ export const runnersEn = {
     select: {
       none: 'No runner',
       empty: 'No runners yet',
+      unknown: 'Runners not loaded',
       connect: 'Connect a runner',
     },
     project: {

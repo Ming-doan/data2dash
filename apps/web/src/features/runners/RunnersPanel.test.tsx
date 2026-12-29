@@ -59,6 +59,7 @@ const server = {
   projects: [] as (typeof PROJECT)[],
   codeSeconds: 600,
   hasImage: true,
+  listFails: false,
   calls: [] as { method: string; path: string; body: unknown }[],
 }
 
@@ -94,7 +95,9 @@ async function answer(request: Request): Promise<Response> {
         theme: 'system',
       })
     case 'GET /api/v1/runners':
-      return json(server.runners)
+      return server.listFails
+        ? json({ code: 'internal', message: 'Internal Server Error' }, 500)
+        : json(server.runners)
     case 'GET /api/v1/runners/install-guide':
       return json({
         server_url: ORIGIN,
@@ -167,6 +170,12 @@ function open(path: string) {
 
 const find = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`)
 
+/** The page is built again when the account arrives, so a click before that is lost. */
+async function openProjects() {
+  open('/app')
+  await until(() => find('topbar-account'))
+}
+
 async function until<T>(read: () => T | null | undefined | false): Promise<T> {
   return vi.waitFor(
     () => {
@@ -203,6 +212,7 @@ describe('Runner settings', () => {
       projects: [],
       codeSeconds: 600,
       hasImage: true,
+      listFails: false,
       calls: [],
     })
     Socket.current = undefined
@@ -357,6 +367,51 @@ describe('Runner settings', () => {
     await until(() => !find('connect-guide'))
   })
 
+  it('keeps the code of a new runner when the list cannot be read, and retries', async () => {
+    open('/settings?tab=runner')
+    await until(() => find('runners-empty'))
+    server.listFails = true
+
+    await click('runner-add')
+    await click('runner-name-submit')
+
+    await until(() => find('runners-retry'))
+    expect(find('pairing-code')?.textContent).toBe(CODE)
+    expect(find('guide-connection')?.textContent).not.toContain('This runner was removed')
+    expect(find('runner-row')).not.toBeNull()
+    expect(document.body.textContent).toContain('Could not load your runners')
+
+    server.listFails = false
+    await click('runners-retry')
+
+    await until(() => !find('runners-retry'))
+    expect(find('pairing-code')?.textContent).toBe(CODE)
+  })
+
+  it('creates no project while the runners cannot be read, and retries', async () => {
+    server.runners = [runner()]
+    server.listFails = true
+    await openProjects()
+
+    await click('projects-create-button')
+    await until(() => find('runners-retry'))
+    const dialog = find('create-project-dialog')
+    expect(dialog?.textContent).toContain('Could not load your runners')
+    expect(dialog?.textContent).not.toContain('No runners yet')
+    expect(dialog?.textContent).not.toContain('Connect a runner')
+    await click('create-project-submit')
+    expect(server.calls.some((call) => call.method === 'POST')).toBe(false)
+
+    server.listFails = false
+    await click('runners-retry')
+    await until(() => find('create-project-runner')?.textContent?.includes('Laptop'))
+    await click('create-project-submit')
+
+    await until(() => find('project-card-runner')?.textContent === 'Laptop')
+    const created = server.calls.find((call) => call.method === 'POST')
+    expect(created?.body).toMatchObject({ runner_id: runner().id })
+  })
+
   it('keeps the newest answer when an older one arrives late', async () => {
     server.runners = [runner({ status: 'offline' })]
     let release: (() => void) | undefined
@@ -424,7 +479,7 @@ describe('Runner settings', () => {
 
   it('offers the runner when a project is created', async () => {
     server.runners = [runner()]
-    open('/app')
+    await openProjects()
 
     await click('projects-create-button')
     await until(() => find('create-project-runner')?.textContent?.includes('Laptop'))

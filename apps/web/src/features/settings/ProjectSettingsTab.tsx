@@ -159,6 +159,8 @@ export function ProjectSettingsTab(props: ProjectSettingsTabProps) {
               label={t('settings.project.runnerLabel')}
               description={t('settings.project.runnerDescription')}
               runners={runners.runners()}
+              error={runners.error()}
+              onRetry={() => void runners.reload()}
               value={runnerId()}
               onChange={setPicked}
               data-testid="settings-project-runner"
