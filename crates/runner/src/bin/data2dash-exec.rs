@@ -10,8 +10,8 @@ use std::{
 use data2dash_runner::{
     launcher::{
         ids::{
-            AGENT_GID, AGENT_UID, D2D_GID, D2D_UID, PROJECT_GID_MAX, PROJECT_GID_MIN, SANDBOX_UID,
-            is_env_key_allowed,
+            AGENT_GID, AGENT_UID, D2D_GID, D2D_UID, PROJECT_GID_MAX, PROJECT_GID_MIN, SANDBOX_GID,
+            SANDBOX_UID, is_env_key_allowed,
         },
         spec::{EXEC_SPEC_ENV, ExecRequest},
     },
@@ -98,8 +98,10 @@ fn cmd_run(same_user: bool, foreground: bool) -> Result<(), String> {
                 }
             }
             SANDBOX_UID => {
-                if !(PROJECT_GID_MIN..=PROJECT_GID_MAX).contains(&spec.gid) {
-                    return Err("invalid project GID".to_owned());
+                if spec.gid != SANDBOX_GID
+                    && !(PROJECT_GID_MIN..=PROJECT_GID_MAX).contains(&spec.gid)
+                {
+                    return Err("invalid sandbox GID".to_owned());
                 }
             }
             _ => return Err("unsupported target UID".to_owned()),

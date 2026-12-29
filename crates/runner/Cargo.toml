@@ -32,6 +32,7 @@ ed25519-dalek.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hpke.workspace = true
+ipnet.workspace = true
 mysql_async.workspace = true
 percent-encoding.workspace = true
 reqwest.workspace = true

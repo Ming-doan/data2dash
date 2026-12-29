@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 use super::{
     LaunchError, Launcher, UserSwitch,
-    ids::PROJECT_GID_MIN,
+    ids::{PROJECT_GID_MIN, SANDBOX_GID, SANDBOX_UID},
     spec::{LaunchSpec, ResourceLimits, Role},
 };
 use crate::layout::DataLayout;
@@ -368,4 +368,39 @@ async fn cleans_the_group_after_a_normal_end() {
     assert!(out.status.unwrap().success());
     assert!(started.elapsed() < Duration::from_secs(3));
     assert_gone(&pid_file);
+}
+
+#[test]
+fn script_sandbox_role_uses_isolated_sandbox_ids_and_nonexistent_dirs() {
+    let dir = TempDir::new();
+    let (_, launcher) = test_launcher(&dir);
+    let req = launcher
+        .build_request(LaunchSpec {
+            role: Role::ScriptSandbox,
+            program: PathBuf::from("/usr/local/bin/deno"),
+            args: vec!["run".into()],
+            cwd: PathBuf::from("/usr/local/share/data2dash/sandbox"),
+            env: vec![],
+            limits: ResourceLimits::script_sandbox(),
+        })
+        .unwrap();
+
+    assert_eq!(req.uid, SANDBOX_UID);
+    assert_eq!(req.gid, SANDBOX_GID);
+    assert_eq!(req.umask, 0o077);
+    assert_eq!(req.memory_bytes, None);
+    assert_eq!(req.cpu_seconds, 65);
+    assert_eq!(req.max_processes, 128);
+    assert_eq!(req.max_open_files, 128);
+    assert_eq!(req.max_file_bytes, Some(1_048_576));
+    assert!(
+        req.env
+            .iter()
+            .any(|(k, v)| k == "HOME" && v.as_str() == "/nonexistent")
+    );
+    assert!(
+        req.env
+            .iter()
+            .any(|(k, v)| k == "TMPDIR" && v.as_str() == "/nonexistent")
+    );
 }

@@ -13,6 +13,7 @@ pub const EXEC_SPEC_ENV: &str = "D2D_EXEC_SPEC";
 pub enum Role {
     Agent,
     Sandbox { project_id: Uuid, project_gid: u32 },
+    ScriptSandbox,
 }
 
 /// Process resource limits enforced on child execution.
@@ -72,6 +73,21 @@ impl ResourceLimits {
             wall_time: Duration::from_secs(30),
             max_processes: 4096,
             ..Self::agent_default()
+        }
+    }
+
+    /// For untrusted Deno scripts running under `sandbox:sandbox` with no project file access.
+    #[must_use]
+    pub const fn script_sandbox() -> Self {
+        Self {
+            wall_time: Duration::from_secs(60),
+            cpu_seconds: 65,
+            // V8 reserves tens of gigabytes of virtual address space; memory is bounded by
+            // `--max-old-space-size=256` plus the runner's process-group RSS watchdog.
+            memory_bytes: None,
+            max_processes: 128,
+            max_open_files: 128,
+            max_file_bytes: Some(1_048_576),
         }
     }
 }

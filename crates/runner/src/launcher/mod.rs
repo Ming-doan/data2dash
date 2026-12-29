@@ -23,7 +23,8 @@ use zeroize::Zeroizing;
 
 use self::{
     ids::{
-        AGENT_GID, AGENT_UID, PROJECT_GID_MAX, PROJECT_GID_MIN, SANDBOX_UID, is_env_key_allowed,
+        AGENT_GID, AGENT_UID, PROJECT_GID_MAX, PROJECT_GID_MIN, SANDBOX_GID, SANDBOX_UID,
+        is_env_key_allowed,
     },
     spec::{EXEC_SPEC_ENV, ExecRequest, LaunchSpec, ResourceLimits, Role},
 };
@@ -268,6 +269,14 @@ impl Launcher {
                     "/usr/local/bin:/usr/bin:/bin".to_owned(),
                 )
             }
+            Role::ScriptSandbox => (
+                SANDBOX_UID,
+                SANDBOX_GID,
+                0o077,
+                PathBuf::from("/nonexistent"),
+                PathBuf::from("/nonexistent"),
+                "/usr/local/bin:/usr/bin:/bin".to_owned(),
+            ),
         };
 
         let mut env = Vec::with_capacity(spec.env.len() + 3);

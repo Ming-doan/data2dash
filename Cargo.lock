@@ -702,6 +702,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "hpke",
+ "ipnet",
  "mysql_async",
  "percent-encoding",
  "rcgen",
