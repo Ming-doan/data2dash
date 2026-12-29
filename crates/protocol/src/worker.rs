@@ -4,7 +4,10 @@
 
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, MapAccess, Visitor},
+};
 
 use crate::{
     files::{FileError, FileFormat, Preview, ReadOptions, TableChoice},
@@ -125,6 +128,7 @@ pub struct JobRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ColumnInfo {
     pub name: String,
     pub data_type: String,
@@ -239,15 +243,18 @@ pub enum QueryErrorKind {
 
 /// Maximum size in bytes of a single NDJSON line emitted by a streaming query worker.
 pub const MAX_STREAM_LINE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum size in bytes of a worker stream header or end control line.
+pub const MAX_STREAM_CONTROL_LINE_BYTES: usize = 512 * 1024;
 
 /// First line emitted by a streaming query job when result columns are determined.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StreamHeader {
     pub columns: Vec<ColumnInfo>,
 }
 
 /// Final control line emitted by a streaming query job after rows or upon failure.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "end", rename_all = "snake_case")]
 pub enum StreamEnd {
     Ok {},
@@ -264,6 +271,155 @@ pub enum StreamEnd {
     SqliteError {
         error: SqliteError,
     },
+}
+
+impl<'de> Deserialize<'de> for StreamEnd {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StreamEndVisitor;
+
+        impl<'de> Visitor<'de> for StreamEndVisitor {
+            type Value = StreamEnd;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a worker stream end object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                enum KindTag {
+                    Ok,
+                    QueryError,
+                    FileError,
+                    SqliteError,
+                }
+
+                let mut tag: Option<KindTag> = None;
+                let mut message: Option<String> = None;
+                let mut kind: Option<QueryErrorKind> = None;
+                let mut position: Option<Option<ErrorPosition>> = None;
+                let mut raw_error: Option<Box<serde_json::value::RawValue>> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "end" => {
+                            if tag.is_some() {
+                                return Err(de::Error::duplicate_field("end"));
+                            }
+                            let val = map.next_value::<String>()?;
+                            let parsed = match val.as_str() {
+                                "ok" => KindTag::Ok,
+                                "query_error" => KindTag::QueryError,
+                                "file_error" => KindTag::FileError,
+                                "sqlite_error" => KindTag::SqliteError,
+                                _ => {
+                                    return Err(de::Error::unknown_variant(
+                                        &val,
+                                        &["ok", "query_error", "file_error", "sqlite_error"],
+                                    ));
+                                }
+                            };
+                            if parsed == KindTag::Ok
+                                && (message.is_some()
+                                    || kind.is_some()
+                                    || position.is_some()
+                                    || raw_error.is_some())
+                            {
+                                return Err(de::Error::custom(
+                                    "unexpected field for ok end marker",
+                                ));
+                            }
+                            if parsed == KindTag::QueryError && raw_error.is_some() {
+                                return Err(de::Error::unknown_field(
+                                    "error",
+                                    &["end", "message", "kind", "position"],
+                                ));
+                            }
+                            if matches!(parsed, KindTag::FileError | KindTag::SqliteError)
+                                && (message.is_some() || kind.is_some() || position.is_some())
+                            {
+                                return Err(de::Error::custom("unexpected query error field"));
+                            }
+                            tag = Some(parsed);
+                        }
+                        "message" => {
+                            if matches!(
+                                tag,
+                                Some(KindTag::Ok | KindTag::FileError | KindTag::SqliteError)
+                            ) {
+                                return Err(de::Error::unknown_field("message", &["end"]));
+                            }
+                            if message.is_some() {
+                                return Err(de::Error::duplicate_field("message"));
+                            }
+                            message = Some(map.next_value()?);
+                        }
+                        "kind" => {
+                            if matches!(
+                                tag,
+                                Some(KindTag::Ok | KindTag::FileError | KindTag::SqliteError)
+                            ) {
+                                return Err(de::Error::unknown_field("kind", &["end"]));
+                            }
+                            if kind.is_some() {
+                                return Err(de::Error::duplicate_field("kind"));
+                            }
+                            kind = Some(map.next_value()?);
+                        }
+                        "position" => {
+                            if matches!(
+                                tag,
+                                Some(KindTag::Ok | KindTag::FileError | KindTag::SqliteError)
+                            ) {
+                                return Err(de::Error::unknown_field("position", &["end"]));
+                            }
+                            if position.is_some() {
+                                return Err(de::Error::duplicate_field("position"));
+                            }
+                            position = Some(map.next_value()?);
+                        }
+                        "error" => {
+                            if matches!(tag, Some(KindTag::Ok | KindTag::QueryError)) {
+                                return Err(de::Error::unknown_field("error", &["end"]));
+                            }
+                            if raw_error.is_some() {
+                                return Err(de::Error::duplicate_field("error"));
+                            }
+                            raw_error = Some(map.next_value()?);
+                        }
+                        other => {
+                            return Err(de::Error::unknown_field(
+                                other,
+                                &["end", "message", "kind", "position", "error"],
+                            ));
+                        }
+                    }
+                }
+
+                match tag.ok_or_else(|| de::Error::missing_field("end"))? {
+                    KindTag::Ok => Ok(StreamEnd::Ok {}),
+                    KindTag::QueryError => Ok(StreamEnd::QueryError {
+                        message: message.ok_or_else(|| de::Error::missing_field("message"))?,
+                        kind: kind.unwrap_or_default(),
+                        position: position.flatten(),
+                    }),
+                    KindTag::FileError => {
+                        let raw = raw_error.ok_or_else(|| de::Error::missing_field("error"))?;
+                        let error: FileError =
+                            serde_json::from_str(raw.get()).map_err(de::Error::custom)?;
+                        Ok(StreamEnd::FileError { error })
+                    }
+                    KindTag::SqliteError => {
+                        let raw = raw_error.ok_or_else(|| de::Error::missing_field("error"))?;
+                        let error: SqliteError =
+                            serde_json::from_str(raw.get()).map_err(de::Error::custom)?;
+                        Ok(StreamEnd::SqliteError { error })
+                    }
+                }
+            }
+        }
+
+        deserializer.deserialize_map(StreamEndVisitor)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

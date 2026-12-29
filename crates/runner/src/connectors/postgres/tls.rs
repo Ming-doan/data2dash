@@ -418,6 +418,13 @@ pub fn map_connect_error(err: &tokio_postgres::Error) -> ConnectorError {
         };
     }
 
+    if has_array_too_large_source(err) {
+        return ConnectorError::new(
+            ConnectorErrorCode::RowTooLarge,
+            "PostgreSQL row exceeds the 32 MiB message limit",
+        );
+    }
+
     if has_tls_source(err) || err.to_string() == "error performing TLS handshake" {
         return ConnectorError::new(
             ConnectorErrorCode::TlsError,
@@ -568,6 +575,13 @@ fn map_error(
         return mapped;
     }
 
+    if has_array_too_large_source(err) {
+        return ConnectorError::new(
+            ConnectorErrorCode::RowTooLarge,
+            "PostgreSQL row exceeds the 32 MiB message limit",
+        );
+    }
+
     if has_tls_source(err) || err.to_string() == "error performing TLS handshake" {
         return ConnectorError::new(
             ConnectorErrorCode::TlsError,
@@ -625,6 +639,17 @@ fn sanitize_db_message(raw: &str) -> String {
     } else {
         cleaned
     }
+}
+
+fn has_array_too_large_source(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = err.source();
+    while let Some(cause) = current {
+        if cause.is::<super::types::ArrayTooLargeError>() {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
 }
 
 fn has_tls_source(err: &(dyn std::error::Error + 'static)) -> bool {

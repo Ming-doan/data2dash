@@ -19,10 +19,40 @@ use tokio_postgres::{
 use uuid::Uuid;
 
 use super::tls::map_driver_error;
-use crate::connectors::{CellValue, ConnectorError, QueryParam};
+use crate::connectors::{CellValue, ConnectorError, QueryParam, result::MAX_LINE_BYTES};
 
 const UNIX_EPOCH_PG_OFFSET_DAYS: i64 = 10_957;
 const USECS_PER_DAY: i64 = 86_400_000_000;
+const MAX_ARRAY_MEM_BYTES: usize = 96 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct ArrayTooLargeError;
+
+impl std::fmt::Display for ArrayTooLargeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PostgreSQL array exceeds the maximum row byte limit")
+    }
+}
+
+impl StdError for ArrayTooLargeError {}
+
+fn min_elem_json_bytes(elem_ty: &Type, wire_len: usize) -> usize {
+    match elem_ty.kind() {
+        Kind::Domain(base) => min_elem_json_bytes(base, wire_len),
+        Kind::Array(_) => 2,
+        Kind::Enum(_) => 2usize.saturating_add(wire_len),
+        _ => match *elem_ty {
+            Type::BOOL => 4,
+            Type::INT2 | Type::INT4 | Type::INT8 | Type::OID | Type::FLOAT4 | Type::FLOAT8 => 3,
+            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::XML | Type::UNKNOWN => {
+                2usize.saturating_add(wire_len)
+            }
+            Type::BYTEA => 2usize.saturating_add((wire_len / 3).saturating_mul(4)),
+            _ if elem_ty.name() == "citext" => 2usize.saturating_add(wire_len),
+            _ => 2,
+        },
+    }
+}
 
 #[must_use]
 pub fn canonical_type_for(ty: &Type) -> CanonicalType {
@@ -517,6 +547,36 @@ pub fn decode_array(
         return Err("truncated array payload".into());
     }
 
+    if total_elems.saturating_mul(std::mem::size_of::<CellValue>()) > MAX_ARRAY_MEM_BYTES {
+        return Err(Box::new(ArrayTooLargeError));
+    }
+
+    // Pre-scan element lengths with zero heap allocation so NULLs (`null,` = 5 bytes) and
+    // scalar items exceeding MAX_LINE_BYTES fail before reserving `Vec<CellValue>`.
+    let mut scan_pos = header_end;
+    let mut min_json_bytes: usize = 2;
+    for idx in 0..total_elems {
+        if scan_pos + 4 > raw.len() {
+            return Err("truncated array element length".into());
+        }
+        let len = i32::from_be_bytes(raw[scan_pos..scan_pos + 4].try_into()?);
+        scan_pos += 4;
+        let sep = usize::from(idx > 0);
+        if len < 0 {
+            min_json_bytes = min_json_bytes.saturating_add(sep + 4);
+        } else {
+            let len = len as usize;
+            if scan_pos + len > raw.len() {
+                return Err("truncated array element data".into());
+            }
+            scan_pos += len;
+            min_json_bytes = min_json_bytes.saturating_add(sep + min_elem_json_bytes(elem_ty, len));
+        }
+        if min_json_bytes > MAX_LINE_BYTES {
+            return Err(Box::new(ArrayTooLargeError));
+        }
+    }
+
     let mut pos = header_end;
     let mut flat = Vec::with_capacity(total_elems);
     for _ in 0..total_elems {
@@ -538,6 +598,9 @@ pub fn decode_array(
         flat.push(cell);
     }
 
+    if dims.len() == 1 {
+        return Ok(CellValue::Array(flat));
+    }
     let mut iter = flat.into_iter();
     let nested = reshape_array(&dims, &mut iter);
     Ok(nested)
@@ -778,4 +841,41 @@ fn encode_numeric_from_str(
         out.extend_from_slice(&d.to_be_bytes());
     }
     Ok(IsNull::No)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_vm_hwm_kib() -> usize {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmHWM:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse().ok())
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn array_8m_nulls_fails_before_allocating() {
+        let count = 8_000_000usize;
+        let mut raw = Vec::with_capacity(20 + count * 4);
+        raw.extend_from_slice(&1i32.to_be_bytes()); // ndim = 1
+        raw.extend_from_slice(&1i32.to_be_bytes()); // has_null = 1
+        raw.extend_from_slice(&23i32.to_be_bytes()); // INT4 oid
+        raw.extend_from_slice(&(count as i32).to_be_bytes()); // dim_len
+        raw.extend_from_slice(&1i32.to_be_bytes()); // lower_bound
+        raw.resize(20 + count * 4, 0xFF); // 8,000,000 * (-1i32) NULLs
+
+        let start_kib = read_vm_hwm_kib();
+        let err = decode_array(&Type::INT4, &raw).unwrap_err();
+        let delta_kib = read_vm_hwm_kib().saturating_sub(start_kib);
+        assert!(
+            delta_kib < 16 * 1024,
+            "decode_array allocated {delta_kib} KiB before rejecting oversized null array: {err}"
+        );
+    }
 }

@@ -17,12 +17,15 @@ use data2dash_protocol::{
     files::FileError,
     sources::ErrorPosition,
     worker::{
-        ColumnInfo, Job, JobRequest, MAX_STREAM_LINE_BYTES, QueryErrorKind, Reply, SqliteError,
-        StreamEnd, StreamHeader,
+        ColumnInfo, Job, JobRequest, MAX_STREAM_CONTROL_LINE_BYTES, MAX_STREAM_LINE_BYTES,
+        QueryErrorKind, Reply, SqliteError, StreamEnd, StreamHeader,
     },
 };
 use futures_util::future::BoxFuture;
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, MapAccess, Visitor},
+};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     sync::Semaphore,
@@ -410,11 +413,184 @@ enum StreamOutcome {
     StoppedEarly,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
 enum FirstStreamLine {
     Header(StreamHeader),
     End(StreamEnd),
+}
+
+impl<'de> Deserialize<'de> for FirstStreamLine {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FirstLineVisitor;
+
+        impl<'de> Visitor<'de> for FirstLineVisitor {
+            type Value = FirstStreamLine;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a stream header or end marker object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let Some(first_key) = map.next_key::<String>()? else {
+                    return Err(de::Error::missing_field("columns"));
+                };
+                if first_key == "columns" {
+                    let columns: Vec<ColumnInfo> = map.next_value()?;
+                    if let Some(extra) = map.next_key::<String>()? {
+                        return Err(de::Error::unknown_field(&extra, &["columns"]));
+                    }
+                    return Ok(FirstStreamLine::Header(StreamHeader { columns }));
+                }
+
+                // Must be a StreamEnd: stream fields without untagged Content buffering.
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                enum EndTag {
+                    Ok,
+                    QueryError,
+                    FileError,
+                    SqliteError,
+                }
+                let mut tag: Option<EndTag> = None;
+                let mut message: Option<String> = None;
+                let mut kind: Option<QueryErrorKind> = None;
+                let mut position: Option<Option<ErrorPosition>> = None;
+                let mut raw_error: Option<Box<serde_json::value::RawValue>> = None;
+
+                let mut key = first_key;
+                loop {
+                    match key.as_str() {
+                        "end" => {
+                            if tag.is_some() {
+                                return Err(de::Error::duplicate_field("end"));
+                            }
+                            let val = map.next_value::<String>()?;
+                            let parsed = match val.as_str() {
+                                "ok" => EndTag::Ok,
+                                "query_error" => EndTag::QueryError,
+                                "file_error" => EndTag::FileError,
+                                "sqlite_error" => EndTag::SqliteError,
+                                _ => {
+                                    return Err(de::Error::unknown_variant(
+                                        &val,
+                                        &["ok", "query_error", "file_error", "sqlite_error"],
+                                    ));
+                                }
+                            };
+                            if parsed == EndTag::Ok
+                                && (message.is_some()
+                                    || kind.is_some()
+                                    || position.is_some()
+                                    || raw_error.is_some())
+                            {
+                                return Err(de::Error::custom(
+                                    "unexpected field for ok end marker",
+                                ));
+                            }
+                            tag = Some(parsed);
+                        }
+                        "message" => {
+                            if matches!(
+                                tag,
+                                Some(EndTag::Ok | EndTag::FileError | EndTag::SqliteError)
+                            ) {
+                                return Err(de::Error::unknown_field("message", &["end"]));
+                            }
+                            if message.is_some() {
+                                return Err(de::Error::duplicate_field("message"));
+                            }
+                            message = Some(map.next_value()?);
+                        }
+                        "kind" => {
+                            if matches!(
+                                tag,
+                                Some(EndTag::Ok | EndTag::FileError | EndTag::SqliteError)
+                            ) {
+                                return Err(de::Error::unknown_field("kind", &["end"]));
+                            }
+                            if kind.is_some() {
+                                return Err(de::Error::duplicate_field("kind"));
+                            }
+                            kind = Some(map.next_value()?);
+                        }
+                        "position" => {
+                            if matches!(
+                                tag,
+                                Some(EndTag::Ok | EndTag::FileError | EndTag::SqliteError)
+                            ) {
+                                return Err(de::Error::unknown_field("position", &["end"]));
+                            }
+                            if position.is_some() {
+                                return Err(de::Error::duplicate_field("position"));
+                            }
+                            position = Some(map.next_value()?);
+                        }
+                        "error" => {
+                            if matches!(tag, Some(EndTag::Ok | EndTag::QueryError)) {
+                                return Err(de::Error::unknown_field("error", &["end"]));
+                            }
+                            if raw_error.is_some() {
+                                return Err(de::Error::duplicate_field("error"));
+                            }
+                            raw_error = Some(map.next_value()?);
+                        }
+                        other => {
+                            return Err(de::Error::unknown_field(
+                                other,
+                                &["columns", "end", "message", "kind", "position", "error"],
+                            ));
+                        }
+                    }
+
+                    let Some(next) = map.next_key::<String>()? else {
+                        break;
+                    };
+                    key = next;
+                }
+
+                let end = match tag.ok_or_else(|| de::Error::missing_field("end"))? {
+                    EndTag::Ok => StreamEnd::Ok {},
+                    EndTag::QueryError => StreamEnd::QueryError {
+                        message: message.ok_or_else(|| de::Error::missing_field("message"))?,
+                        kind: kind.unwrap_or_default(),
+                        position: position.flatten(),
+                    },
+                    EndTag::FileError => {
+                        let raw = raw_error.ok_or_else(|| de::Error::missing_field("error"))?;
+                        let error: FileError =
+                            serde_json::from_str(raw.get()).map_err(de::Error::custom)?;
+                        StreamEnd::FileError { error }
+                    }
+                    EndTag::SqliteError => {
+                        let raw = raw_error.ok_or_else(|| de::Error::missing_field("error"))?;
+                        let error: SqliteError =
+                            serde_json::from_str(raw.get()).map_err(de::Error::custom)?;
+                        StreamEnd::SqliteError { error }
+                    }
+                };
+                Ok(FirstStreamLine::End(end))
+            }
+        }
+
+        deserializer.deserialize_map(FirstLineVisitor)
+    }
+}
+
+async fn read_next_stream_line(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    buf: &mut Vec<u8>,
+) -> Result<Option<()>, StreamFailure> {
+    let avail = reader
+        .fill_buf()
+        .await
+        .map_err(|err| StreamFailure::Worker(WorkerError::Failed(err.to_string())))?;
+    if avail.is_empty() {
+        return Ok(None);
+    }
+    let limit = if avail[0] == b'[' {
+        MAX_STREAM_LINE_BYTES
+    } else {
+        MAX_STREAM_CONTROL_LINE_BYTES
+    };
+    read_line_bounded(reader, buf, limit).await
 }
 
 async fn read_line_bounded(
@@ -491,7 +667,8 @@ async fn drive_stream(
     handler: &mut dyn StreamHandler,
 ) -> Result<StreamOutcome, StreamFailure> {
     let mut line_buf = Vec::new();
-    let Some(()) = read_line_bounded(reader, &mut line_buf, MAX_STREAM_LINE_BYTES).await? else {
+    let Some(()) = read_line_bounded(reader, &mut line_buf, MAX_STREAM_CONTROL_LINE_BYTES).await?
+    else {
         return Err(StreamFailure::Worker(WorkerError::Failed(
             "worker stream produced no output".to_owned(),
         )));
@@ -524,7 +701,7 @@ async fn drive_stream(
         }
     }
 
-    while let Some(()) = read_line_bounded(reader, &mut line_buf, MAX_STREAM_LINE_BYTES).await? {
+    while let Some(()) = read_next_stream_line(reader, &mut line_buf).await? {
         if line_buf.starts_with(b"[") {
             match handler.on_row_line(&line_buf).await {
                 Ok(Flow::More) => {}
@@ -905,5 +1082,90 @@ mod tests {
             fs::read_to_string(&child_stat).is_err(),
             "child {child_pid} must be reaped"
         );
+    }
+
+    async fn assert_hostile_control_bounded<F, Fut>(name: &str, writer_fn: F)
+    where
+        F: FnOnce(tokio::io::DuplexStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let start_kib = read_vm_hwm_kib();
+        let (writer, reader) = tokio::io::duplex(64 * 1024);
+        let feed = tokio::spawn(writer_fn(writer));
+        let mut h = handler(100);
+        let mut reader = BufReader::new(reader);
+        let err = drive_stream(&mut reader, &mut h).await.unwrap_err();
+        drop(reader);
+        let _ = feed.await;
+        assert!(
+            matches!(err, StreamFailure::RowTooLarge | StreamFailure::Worker(_)),
+            "{name}: unexpected outcome {err:?}"
+        );
+        let delta_kib = read_vm_hwm_kib().saturating_sub(start_kib);
+        assert!(
+            delta_kib < 8 * 1024,
+            "{name}: peak delta too high: {delta_kib} KiB"
+        );
+    }
+
+    #[tokio::test]
+    async fn hostile_worker_header_unknown_field_31_mib_stays_bounded() {
+        assert_hostile_control_bounded("unknown_header_field", |mut writer| async move {
+            if writer.write_all(b"{\"x\":[").await.is_err() {
+                return;
+            }
+            let chunk = "0,".repeat(16 * 1024);
+            let mut written = 6usize;
+            while written + chunk.len() + 3 < 31 * 1024 * 1024 {
+                if writer.write_all(chunk.as_bytes()).await.is_err() {
+                    return;
+                }
+                written += chunk.len();
+            }
+            let _ = writer.write_all(b"0]}\n{\"end\":\"ok\"}\n").await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn hostile_worker_header_columns_nested_arrays_31_mib_stays_bounded() {
+        assert_hostile_control_bounded("columns_nested_arrays", |mut writer| async move {
+            if writer.write_all(b"{\"columns\":[").await.is_err() {
+                return;
+            }
+            let chunk = "[],".repeat(8 * 1024);
+            let mut written = 12usize;
+            while written + chunk.len() + 4 < 31 * 1024 * 1024 {
+                if writer.write_all(chunk.as_bytes()).await.is_err() {
+                    return;
+                }
+                written += chunk.len();
+            }
+            let _ = writer.write_all(b"[]]}\n{\"end\":\"ok\"}\n").await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn hostile_worker_end_line_unknown_field_31_mib_stays_bounded() {
+        assert_hostile_control_bounded("end_unknown_field", |mut writer| async move {
+            if writer
+                .write_all(b"{\"columns\":[]}\n{\"end\":\"ok\",\"x\":[")
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let chunk = "0,".repeat(16 * 1024);
+            let mut written = 18usize;
+            while written + chunk.len() + 3 < 31 * 1024 * 1024 {
+                if writer.write_all(chunk.as_bytes()).await.is_err() {
+                    return;
+                }
+                written += chunk.len();
+            }
+            let _ = writer.write_all(b"0]}\n").await;
+        })
+        .await;
     }
 }

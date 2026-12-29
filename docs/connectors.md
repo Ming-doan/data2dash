@@ -95,8 +95,9 @@ All other checks are the same for every connector: the form, the catalog, pages 
 A connector runs one read-only query and pushes columns and rows into a `ResultSink`:
 
 - `columns` is called once before any row, also when a query returns zero rows.
-- Columns are limited to 1,000 and 256 KiB of column metadata.
-- `row` encodes each row as a JSON array and checks `RowBudget` on the exact line bytes.
+- Columns are limited to 1,000 and 256 KiB of column metadata. Worker control lines (headers and end markers) are capped at 512 KiB and decoded without buffering unknown fields.
+- `row` encodes each row as a JSON array and checks `RowBudget` on the exact line bytes, stopping escaped strings at the 32 MiB row limit before expanding buffers and rejecting oversized database arrays before allocating cells.
+- Runner peak memory growth per active query or preview is bounded to 128 MiB above baseline.
 - When `row` returns `Flow::Stop` or an error, the connector cancels the query in the database and closes the connection without reading the rest.
 - Connections run in UTC (`TimeZone = 'UTC'`, `time_zone = '+00:00'`).
 

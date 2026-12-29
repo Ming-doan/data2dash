@@ -200,20 +200,54 @@ fn push_bytes(out: &mut Vec<u8>, bytes: &[u8], max: usize) -> Result<(), Connect
     Ok(())
 }
 
+struct BoundedWrite<'a> {
+    out: &'a mut Vec<u8>,
+    max: usize,
+    overflowed: bool,
+}
+
+impl Write for BoundedWrite<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.out.len().saturating_add(buf.len()) > self.max {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "row exceeds the maximum byte limit",
+            ));
+        }
+        self.out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn write_json_str(s: &str, out: &mut Vec<u8>, max: usize) -> Result<(), ConnectorError> {
-    // Escaping can expand control bytes; still pre-check the raw byte length first.
+    // Pre-check raw byte length and enforce the exact encoded byte ceiling inside the writer so
+    // escaped characters (e.g. `\u0001`) stop at `max` before allocating an expanded buffer.
     if out.len().saturating_add(s.len()).saturating_add(2) > max {
         return Err(ConnectorError::new(
             ConnectorErrorCode::RowTooLarge,
             "row exceeds the maximum byte limit",
         ));
     }
-    serde_json::to_writer(&mut *out, s)
-        .map_err(|_| ConnectorError::new(ConnectorErrorCode::Internal, "cannot encode cell"))?;
-    if out.len() > max {
+    let mut writer = BoundedWrite {
+        out,
+        max,
+        overflowed: false,
+    };
+    if let Err(_err) = serde_json::to_writer(&mut writer, s) {
+        if writer.overflowed {
+            return Err(ConnectorError::new(
+                ConnectorErrorCode::RowTooLarge,
+                "row exceeds the maximum byte limit",
+            ));
+        }
         return Err(ConnectorError::new(
-            ConnectorErrorCode::RowTooLarge,
-            "row exceeds the maximum byte limit",
+            ConnectorErrorCode::Internal,
+            "cannot encode cell",
         ));
     }
     Ok(())
@@ -746,5 +780,18 @@ mod tests {
         let large_array = vec![CellValue::Array(vec![CellValue::Int64(1); 100])];
         let err = write_row(&large_array, &mut line, 32).unwrap_err();
         assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
+    }
+
+    #[test]
+    fn escaped_string_30_mb_stops_at_max_without_expanding() {
+        let cells = [CellValue::Text("\x01".repeat(30 * 1024 * 1024))];
+        let mut line = Vec::new();
+        let err = write_row(&cells, &mut line, MAX_LINE_BYTES).unwrap_err();
+        assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
+        assert!(
+            line.capacity() <= 64 * 1024 * 1024,
+            "line buffer expanded to {} bytes instead of stopping at {MAX_LINE_BYTES}",
+            line.capacity()
+        );
     }
 }
