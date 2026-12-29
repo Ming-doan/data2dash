@@ -22,16 +22,6 @@ pub enum TlsMode {
     Disable,
 }
 
-impl TlsMode {
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Require => "require",
-            Self::Disable => "disable",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedMysqlUrl {
     pub host: String,
