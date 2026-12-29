@@ -710,7 +710,7 @@ fn rejects_every_entry_of_old_deny_list_and_review_i1_c4_functions() {
         "SLEEP(5)",
         "sleep(5)",
         "mysql.SLEEP(5)",
-        "BENCHMARK(10000000, SHA1('abc'))",
+        "BENCHMARK(10000000, SHA2('abc', 256))",
         "GET_LOCK('my_lock', 10)",
         "RELEASE_LOCK('my_lock')",
         "RELEASE_ALL_LOCKS()",
@@ -1217,4 +1217,132 @@ fn tracks_m5_postgres_quoted_vs_unquoted_cte_names_accurately() {
     )
     .unwrap();
     assert_eq!(c4.tables(), &["Users2"]);
+}
+
+#[test]
+fn rejects_tsvector_column_names_on_other_unnest_values() {
+    for name in ["lexeme", "positions", "weights"] {
+        // On a plain value each of these calls a user function of that name.
+        for argument in [
+            "ARRAY[1, 2]",
+            "ARRAY['a'::tsvector]",
+            "'{a}'::tsvector[]",
+            "tags::tsvector ARRAY",
+            "tags || 'a'::tsvector",
+            "CAST(tags AS tsvector[])",
+            "tags",
+            "lower('a')",
+        ] {
+            for from in ["users, LATERAL unnest", "unnest"] {
+                let sql = format!("SELECT g.{name} FROM {from}({argument}) g");
+                let err = expect_err(&sql, Dialect::PostgreSql, ErrorCode::DisallowedFunction);
+                assert!(err.detail.contains("::tsvector"), "{err}");
+            }
+        }
+        for argument in [
+            "to_tsvector('simple', 'a b')",
+            "pg_catalog.to_tsvector('a b')",
+            "(to_tsvector(note))",
+            "note::tsvector",
+            "CAST('a b' AS tsvector)",
+            "tsvector 'a b'",
+        ] {
+            let sql = format!("SELECT g.{name} FROM users, LATERAL unnest({argument}) g");
+            check(&sql, Dialect::PostgreSql).unwrap_or_else(|e| panic!("{sql}\n{e}"));
+        }
+        // A column list names real columns.
+        check(
+            &format!("SELECT g.{name} FROM unnest(ARRAY[1]) AS g({name})"),
+            Dialect::PostgreSql,
+        )
+        .unwrap();
+    }
+    // The rows of a `tsvector` have no column named after the alias.
+    expect_err(
+        "SELECT g.g FROM unnest('a b'::tsvector) g",
+        Dialect::PostgreSql,
+        ErrorCode::DisallowedFunction,
+    );
+}
+
+#[test]
+fn rejects_mysql_casts_that_can_call_a_stored_function() {
+    for sql in [
+        "SELECT cast (1 AS signed)",
+        "SELECT CAST\n(1 AS signed)",
+        "SELECT CAST/**/(1 AS signed)",
+        "SELECT try_cast(1 AS signed)",
+        "SELECT TRY_CAST (1 AS signed)",
+    ] {
+        expect_err(sql, Dialect::MySql, ErrorCode::DisallowedFunction);
+    }
+    check("SELECT CAST(1 AS signed)", Dialect::MySql).unwrap();
+}
+
+#[test]
+fn helpful_errors_name_the_way_out() {
+    // What the model gets, what it shall read, and a form that works.
+    let cases = [
+        (
+            Dialect::PostgreSql,
+            "SELECT ARRAY(SELECT id FROM users)",
+            "(SELECT array_agg(column) FROM ..)",
+            "SELECT (SELECT array_agg(id) FROM users)",
+        ),
+        (
+            Dialect::DuckDb,
+            "SELECT ARRAY(SELECT id FROM users)",
+            "(SELECT array_agg(column) FROM ..)",
+            "SELECT (SELECT array_agg(id) FROM users)",
+        ),
+        (
+            Dialect::PostgreSql,
+            "SELECT e.value FROM jsonb_each(d) AS e(k)",
+            "Its columns here: k. A column list in the alias must name every column",
+            "SELECT e.value FROM jsonb_each(d) AS e(k, value)",
+        ),
+        (
+            Dialect::MySql,
+            "SELECT d + INTERVAL (1+1) DAY FROM t",
+            "INTERVAL 1 + 1 DAY",
+            "SELECT d + INTERVAL 1 + 1 DAY FROM t",
+        ),
+        (
+            Dialect::MySql,
+            "SELECT DATE_ADD(d, INTERVAL (1+1) DAY) FROM t",
+            "INTERVAL 1 + 1 DAY",
+            "SELECT DATE_ADD(d, INTERVAL 1 + 1 DAY) FROM t",
+        ),
+        (
+            Dialect::MySql,
+            "SELECT md5(a) FROM t",
+            "write SHA2(value, 256)",
+            "SELECT SHA2(a, 256) FROM t",
+        ),
+        (
+            Dialect::MySql,
+            "SELECT SHA(a) FROM t",
+            "write SHA2(value, 256)",
+            "SELECT SHA2(a, 256) FROM t",
+        ),
+        (
+            Dialect::MySql,
+            "SELECT sha1(a) FROM t",
+            "write SHA2(value, 256)",
+            "SELECT SHA2(a, 256) FROM t",
+        ),
+        (
+            Dialect::MySql,
+            "SELECT JSON_OVERLAPS(d, '[1,2]') FROM t",
+            "write JSON_CONTAINS(document, value) for each value",
+            "SELECT JSON_CONTAINS(d, '1') OR JSON_CONTAINS(d, '2') FROM t",
+        ),
+    ];
+    for (dialect, refused, says, works) in cases {
+        let err = check(refused, dialect).unwrap_err();
+        assert!(err.detail.contains(says), "{refused}\n{err}");
+        check(works, dialect).unwrap_or_else(|e| panic!("{works}\n{e}"));
+    }
+    let err = check("SELECT JSON_SCHEMA_VALID(s, d) FROM t", Dialect::MySql).unwrap_err();
+    assert!(err.detail.contains("there is no replacement"), "{err}");
 }

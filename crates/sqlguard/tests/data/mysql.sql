@@ -302,7 +302,7 @@ SELECT id, total_cents & 1 AS is_odd, total_cents | 1 AS odd_or, total_cents << 
 SELECT id, NOT (status = 'cancelled') AS is_active, (status = 'paid') XOR (discount_cents > 0) AS xor_flag FROM orders;
 -- ===
 -- 102
-SELECT id, JSON_OVERLAPS(COALESCE(JSON_EXTRACT(extra_json, '$.tags'), JSON_ARRAY()), JSON_ARRAY('vip', 'beta')) AS has_special_tag FROM orders;
+SELECT id, JSON_CONTAINS(COALESCE(JSON_EXTRACT(extra_json, '$.tags'), JSON_ARRAY()), JSON_QUOTE('vip')) AS has_vip_tag FROM orders;
 -- ===
 -- 103
 SELECT SQL_CALC_FOUND_ROWS id, name FROM customers ORDER BY id LIMIT 5;

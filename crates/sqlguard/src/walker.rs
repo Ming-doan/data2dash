@@ -21,7 +21,7 @@ use crate::dialect::Dialect;
 use crate::error::{ErrorCode, GuardError};
 use crate::functions::{
     display_object_name, is_allowed_scalar_function, is_allowed_table_function,
-    normalized_function_parts,
+    normalized_function_parts, way_out,
 };
 use crate::pg_names::{PgNames, fold as pg_fold_ident};
 
@@ -1090,6 +1090,7 @@ fn walk_table_factor(
                         &func_name,
                         alias.as_ref(),
                         *with_ordinality,
+                        has_tsvector_argument(&tf_args.args),
                         loc,
                     )?;
                 }
@@ -1108,9 +1109,13 @@ fn walk_table_factor(
         } => {
             let func_name = check_table_function(name, args, dialect, loc, state)?;
             if dialect == Dialect::PostgreSql {
-                state
-                    .pg
-                    .bind_table_function(&func_name, alias.as_ref(), *with_ordinality, loc)?;
+                state.pg.bind_table_function(
+                    &func_name,
+                    alias.as_ref(),
+                    *with_ordinality,
+                    has_tsvector_argument(args),
+                    loc,
+                )?;
             }
             Ok(())
         }
@@ -1136,9 +1141,14 @@ fn walk_table_factor(
                 walk_expr(expr, dialect, loc, state)?;
             }
             if dialect == Dialect::PostgreSql {
-                state
-                    .pg
-                    .bind_table_function("unnest", alias.as_ref(), *with_ordinality, loc)?;
+                let tsvector = matches!(array_exprs.as_slice(), [only] if is_tsvector(only));
+                state.pg.bind_table_function(
+                    "unnest",
+                    alias.as_ref(),
+                    *with_ordinality,
+                    tsvector,
+                    loc,
+                )?;
             }
             Ok(())
         }
@@ -1333,6 +1343,53 @@ fn check_table_function(
         walk_function_arg(arg, dialect, loc, state)?;
     }
     Ok(parts.last().cloned().unwrap_or_default())
+}
+
+fn has_tsvector_argument(args: &[FunctionArg]) -> bool {
+    matches!(args, [FunctionArg::Unnamed(FunctionArgExpr::Expr(only))] if is_tsvector(only))
+}
+
+/// Whether the text itself shows that PostgreSQL gets a `tsvector`.
+fn is_tsvector(mut expr: &Expr) -> bool {
+    while let Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    match expr {
+        Expr::Cast {
+            kind,
+            expr: operand,
+            data_type,
+            format: _,
+        } => {
+            *data_type == DataType::TsVector
+                && (*kind != CastKind::DoubleColon || is_single_operand(operand))
+        }
+        Expr::TypedString(TypedString { data_type, .. }) => *data_type == DataType::TsVector,
+        Expr::Function(func) => normalized_function_parts(&func.name, Dialect::PostgreSql)
+            .is_some_and(|parts| parts.last().is_some_and(|name| name == "to_tsvector")),
+        _ => false,
+    }
+}
+
+/// `a || b::tsvector` casts `b` alone, and the whole is then an array. Only an
+/// operand that no operator can split is sure to be the thing that is cast.
+fn is_single_operand(mut expr: &Expr) -> bool {
+    while let Expr::Cast {
+        kind: CastKind::DoubleColon,
+        expr: inner,
+        ..
+    } = expr
+    {
+        expr = inner;
+    }
+    matches!(
+        expr,
+        Expr::Value(_)
+            | Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::Nested(_)
+            | Expr::Function(_)
+    )
 }
 
 /// Keywords that PostgreSQL evaluates as a function when they stand in `FROM`.
@@ -1754,6 +1811,13 @@ fn walk_expr(
                 data_type,
                 format,
             } => {
+                if *kind == CastKind::TryCast && dialect == Dialect::MySql {
+                    return Err(GuardError::at_location(
+                        ErrorCode::DisallowedFunction,
+                        span_start_or(expr.span(), cur_fallback),
+                        "function 'try_cast' is not allowed; write CAST(value AS type)",
+                    ));
+                }
                 match kind {
                     CastKind::Cast | CastKind::TryCast | CastKind::DoubleColon => {}
                     CastKind::SafeCast => {
@@ -2110,10 +2174,22 @@ fn walk_function(
     };
 
     if !is_allowed_scalar_function(dialect, &parts) {
+        let detail = if parts == ["array"]
+            && matches!(args, FunctionArguments::Subquery(_))
+            && matches!(dialect, Dialect::PostgreSql | Dialect::DuckDb)
+        {
+            "ARRAY(SELECT ..) is not allowed; write (SELECT array_agg(column) FROM ..)".to_string()
+        } else {
+            let name = parts.join(".");
+            match way_out(dialect, &name) {
+                Some(way_out) => format!("function '{name}' is not allowed; {way_out}"),
+                None => format!("function '{name}' is not allowed"),
+            }
+        };
         return Err(GuardError::at_location(
             ErrorCode::DisallowedFunction,
             loc,
-            format!("function '{}' is not allowed", parts.join(".")),
+            detail,
         ));
     }
 
@@ -2287,7 +2363,15 @@ fn check_binary_operator(
         | BinaryOperator::Question
         | BinaryOperator::QuestionAnd
         | BinaryOperator::QuestionPipe => {
-            if matches!(dialect, Dialect::PostgreSql | Dialect::DuckDb) {
+            // DuckDB reads a placeholder where an operator has `?`.
+            let has_question = matches!(
+                op,
+                BinaryOperator::AtQuestion
+                    | BinaryOperator::Question
+                    | BinaryOperator::QuestionAnd
+                    | BinaryOperator::QuestionPipe
+            );
+            if dialect == Dialect::PostgreSql || (dialect == Dialect::DuckDb && !has_question) {
                 Ok(())
             } else {
                 Err(GuardError::at_location(

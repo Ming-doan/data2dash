@@ -18,6 +18,13 @@
 //! 4. [`Checked`] exposes [`Checked::sql`], the **only** SQL text that downstream
 //!    executors (such as the runner in `#26`) may send to the database.
 //!
+//! # Parameters
+//!
+//! [`check_with_params`] takes SQL with `:name` parameters. The lexer of step 1
+//! turns each into the placeholder of the dialect, and steps 1 to 3 then check
+//! the new text as a whole. So a parameter never widens what is allowed. Values
+//! are bound by the caller and are never part of the text.
+//!
 //! # Required connection and engine settings (`#26` and `#27`)
 //!
 //! `sqlguard` is one of four defence-in-depth layers and relies on the runner
@@ -52,17 +59,20 @@
 //!   an operator, a cast or a domain that runs a function, and an allow-listed
 //!   name or plain syntax then reaches it.
 //! - **Views**, which run whatever their definition calls.
-//! - **Older servers.** The allow-lists and the built-in names were checked
-//!   against PostgreSQL 18, MySQL 8.4 and `MariaDB` 11.8. On an older version a
-//!   name added later can reach a user function of that name.
+//! - **Other server versions.** The PostgreSQL names were checked against
+//!   version 18. The MySQL names are built into MySQL 8.0, 8.4 and 9.7 and
+//!   `MariaDB` 10.6, 11.8 and 12.3. A version that lacks an allowed name, because
+//!   it is older or has dropped it, runs a user function of that name.
 //!
 //! # Queries that are refused on purpose
 //!
-//! - MySQL and `MariaDB`: space between a function name and `(`, and quoted
-//!   function names. Both can call a stored function instead of the built-in.
+//! - MySQL and `MariaDB`: space between a function name or `CAST` and `(`,
+//!   quoted function names, and `TRY_CAST`. Each can call a stored function
+//!   instead of the built-in.
 //! - PostgreSQL: quoted function names, and `alias.name` where `name` is a
 //!   built-in that is not allowed. A column with such a name must be written
-//!   without the alias.
+//!   without the alias. `alias.lexeme`, `.positions` and `.weights` need an
+//!   `unnest` whose argument is written as a `tsvector`.
 //! - SQLite: `::`, and `(` directly after a `$`, `:` or `@` name.
 
 mod dialect;
@@ -70,6 +80,7 @@ mod error;
 mod functions;
 mod lexer;
 mod mysql_calls;
+mod params;
 mod pg_names;
 mod walker;
 
@@ -79,9 +90,10 @@ use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 pub use dialect::Dialect;
 pub use error::{ErrorCode, GuardError};
 pub use lexer::{
-    MAX_EXPR_DEPTH, MAX_NESTING_DEPTH, MAX_OPERATOR_CHAIN, MAX_SET_OPERATIONS, MAX_SQL_BYTES,
-    MAX_TOKENS,
+    MAX_EXPR_DEPTH, MAX_NESTING_DEPTH, MAX_OPERATOR_CHAIN, MAX_PARAMETER_NAME_BYTES,
+    MAX_PARAMETERS, MAX_SET_OPERATIONS, MAX_SQL_BYTES, MAX_TOKENS,
 };
+pub use params::{CheckedQuery, check_with_params};
 
 use dialect::with_parser_dialect;
 use walker::check_statement;
