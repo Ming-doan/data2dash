@@ -26,11 +26,13 @@ base64.workspace = true
 bytes.workspace = true
 chacha20poly1305.workspace = true
 data2dash-protocol = { path = "../protocol" }
+data2dash-sqlguard = { path = "../sqlguard" }
 fastrand.workspace = true
 ed25519-dalek.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hpke.workspace = true
+mysql_async.workspace = true
 percent-encoding.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
@@ -56,4 +58,5 @@ rustix.workspace = true
 
 [dev-dependencies]
 data2dash-runner = { path = ".", features = ["test-support"] }
+rcgen.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util"] }

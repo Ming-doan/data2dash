@@ -1,0 +1,362 @@
+use std::{future::Future, io::ErrorKind, time::Duration};
+
+use data2dash_protocol::sources::ConnectorErrorCode;
+use mysql_async::{
+    Conn, DriverError, Error as MysqlError, IoError, Opts, ServerError, prelude::Queryable,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::connectors::ConnectorError;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const KILL_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerKind {
+    MySql,
+    MariaDb,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub version: String,
+    pub kind: ServerKind,
+    pub connection_id: u32,
+}
+
+pub async fn open_readonly_session(
+    opts: Opts,
+    query_timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<(Conn, SessionInfo), ConnectorError> {
+    if cancel.is_cancelled() {
+        return Err(ConnectorError::cancelled());
+    }
+
+    let mut conn = tokio::select! {
+        res = tokio::time::timeout(CONNECT_TIMEOUT, Conn::new(opts)) => {
+            match res {
+                Ok(Ok(conn)) => conn,
+                Ok(Err(err)) => return Err(map_driver_error(err, cancel.is_cancelled())),
+                Err(_) => {
+                    return Err(ConnectorError::new(
+                        ConnectorErrorCode::NetworkUnreachable,
+                        "connection to MySQL server timed out",
+                    ));
+                }
+            }
+        }
+        () = cancel.cancelled() => {
+            return Err(ConnectorError::cancelled());
+        }
+    };
+
+    let info = configure_conn_settings(&mut conn, query_timeout, cancel).await?;
+    Ok((conn, info))
+}
+
+async fn configure_conn_settings(
+    conn: &mut Conn,
+    query_timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<SessionInfo, ConnectorError> {
+    let run = async {
+        conn.query_drop("SET NAMES utf8mb4")
+            .await
+            .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
+        conn.query_drop("SET SESSION TRANSACTION READ ONLY")
+            .await
+            .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
+
+        let meta: Option<(String, u32, String)> = conn
+            .query_first("SELECT VERSION(), CONNECTION_ID(), @@SESSION.sql_mode")
+            .await
+            .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
+        let (version, connection_id, sql_mode) = meta.ok_or_else(|| {
+            ConnectorError::new(
+                ConnectorErrorCode::Internal,
+                "server did not return session metadata",
+            )
+        })?;
+
+        let kind = if version.to_ascii_lowercase().contains("mariadb") {
+            ServerKind::MariaDb
+        } else {
+            ServerKind::MySql
+        };
+
+        if kind == ServerKind::MariaDb && has_oracle_sql_mode(&sql_mode) {
+            let cleaned = strip_oracle_sql_mode(&sql_mode);
+            conn.exec_drop("SET SESSION sql_mode = ?", (cleaned,))
+                .await
+                .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
+        }
+
+        match kind {
+            ServerKind::MySql => {
+                let ms = u64::try_from(query_timeout.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .clamp(1, 3_600_000);
+                conn.query_drop(format!("SET SESSION max_execution_time = {ms}"))
+                    .await
+                    .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
+            }
+            ServerKind::MariaDb => {
+                let secs = query_timeout.as_secs_f64().max(0.001);
+                conn.query_drop(format!("SET SESSION max_statement_time = {secs:.3}"))
+                    .await
+                    .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
+            }
+        }
+
+        Ok(SessionInfo {
+            version,
+            kind,
+            connection_id,
+        })
+    };
+
+    tokio::select! {
+        res = run => res,
+        () = cancel.cancelled() => Err(ConnectorError::cancelled()),
+    }
+}
+
+fn has_oracle_sql_mode(sql_mode: &str) -> bool {
+    sql_mode
+        .split(',')
+        .any(|mode| mode.trim().eq_ignore_ascii_case("ORACLE"))
+}
+
+fn strip_oracle_sql_mode(sql_mode: &str) -> String {
+    sql_mode
+        .split(',')
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty() && !mode.eq_ignore_ascii_case("ORACLE"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Sends `KILL QUERY <connection_id>` on a dedicated second connection so the target query
+/// stops promptly inside MySQL/MariaDB without affecting other connections.
+pub async fn kill_query(opts: Opts, connection_id: u32) {
+    let _ = tokio::time::timeout(KILL_TIMEOUT, async {
+        if let Ok(mut kill_conn) = Conn::new(opts).await {
+            let _ = kill_conn
+                .query_drop(format!("KILL QUERY {connection_id}"))
+                .await;
+            let _ = kill_conn.disconnect().await;
+        }
+    })
+    .await;
+}
+
+/// Runs `fut` while watching `cancel`. On cancellation, issues `KILL QUERY <connection_id>` on a
+/// second connection before returning [`ConnectorError::cancelled`].
+pub async fn run_with_cancel<T>(
+    kill_opts: Opts,
+    connection_id: u32,
+    cancel: &CancellationToken,
+    fut: impl Future<Output = Result<T, ConnectorError>>,
+) -> Result<T, ConnectorError> {
+    tokio::select! {
+        res = fut => {
+            if cancel.is_cancelled() {
+                Err(ConnectorError::cancelled())
+            } else {
+                res
+            }
+        }
+        () = cancel.cancelled() => {
+            kill_query(kill_opts, connection_id).await;
+            Err(ConnectorError::cancelled())
+        }
+    }
+}
+
+pub fn map_driver_error(err: MysqlError, cancelled: bool) -> ConnectorError {
+    if cancelled {
+        return ConnectorError::cancelled();
+    }
+
+    match err {
+        MysqlError::Server(server) => map_server_error(&server, cancelled),
+        MysqlError::Io(io_err) => map_io_error(&io_err),
+        MysqlError::Driver(driver_err) => map_inner_driver_error(&driver_err),
+        MysqlError::Url(_) => ConnectorError::invalid_config("invalid MySQL connection settings"),
+        MysqlError::Other(other) => {
+            let msg = other.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("tls")
+                || lower.contains("ssl")
+                || lower.contains("certificate")
+                || lower.contains("webpki")
+            {
+                ConnectorError::new(
+                    ConnectorErrorCode::TlsError,
+                    "TLS verification failed for MySQL connection",
+                )
+            } else {
+                ConnectorError::new(
+                    ConnectorErrorCode::Internal,
+                    "MySQL driver operation failed",
+                )
+            }
+        }
+    }
+}
+
+fn map_server_error(err: &ServerError, cancelled: bool) -> ConnectorError {
+    match err.code {
+        1045 | 1698 | 1251 | 1820 => {
+            ConnectorError::authentication_failed("authentication failed for MySQL server")
+        }
+        1044 | 1142 | 1143 | 1227 | 1370 => ConnectorError::new(
+            ConnectorErrorCode::PermissionDenied,
+            sanitize_server_message(&err.message),
+        ),
+        1049 => ConnectorError::new(
+            ConnectorErrorCode::DatabaseNotFound,
+            "the specified MySQL database was not found",
+        ),
+        1146 | 1109 => ConnectorError::new(
+            ConnectorErrorCode::TableNotFound,
+            "the requested table was not found",
+        ),
+        1792 | 1290 => ConnectorError::read_only_violation(
+            "write operations are blocked in a read-only MySQL session",
+        ),
+        3024 | 1969 => ConnectorError::new(
+            ConnectorErrorCode::QueryTimeout,
+            "query exceeded execution time limit",
+        ),
+        1317 => {
+            if cancelled {
+                ConnectorError::cancelled()
+            } else {
+                ConnectorError::new(
+                    ConnectorErrorCode::QueryTimeout,
+                    "query execution was interrupted",
+                )
+            }
+        }
+        1064 | 1149 | 1054 | 1052 | 1140 | 1241 | 1305 | 1582 => ConnectorError::new(
+            ConnectorErrorCode::SyntaxError,
+            sanitize_server_message(&err.message),
+        ),
+        1040 | 1203 => ConnectorError::new(
+            ConnectorErrorCode::NetworkUnreachable,
+            "MySQL server rejected the connection due to connection limits",
+        ),
+        _ => {
+            if err.state.starts_with("42") {
+                ConnectorError::new(
+                    ConnectorErrorCode::SyntaxError,
+                    sanitize_server_message(&err.message),
+                )
+            } else if err.state == "28000" {
+                ConnectorError::authentication_failed("authentication failed for MySQL server")
+            } else {
+                ConnectorError::new(
+                    ConnectorErrorCode::Internal,
+                    format!(
+                        "MySQL error {}: {}",
+                        err.code,
+                        sanitize_server_message(&err.message)
+                    ),
+                )
+            }
+        }
+    }
+}
+
+fn map_io_error(err: &IoError) -> ConnectorError {
+    match err {
+        IoError::Tls(_) => ConnectorError::new(
+            ConnectorErrorCode::TlsError,
+            "TLS handshake or certificate verification failed",
+        ),
+        IoError::Io(io_err) => {
+            let msg = io_err.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("tls")
+                || lower.contains("ssl")
+                || lower.contains("certificate")
+                || lower.contains("invalid dns")
+                || lower.contains("handshake")
+            {
+                return ConnectorError::new(
+                    ConnectorErrorCode::TlsError,
+                    "TLS handshake or certificate verification failed",
+                );
+            }
+            if lower.contains("failed to lookup")
+                || lower.contains("name or service not known")
+                || lower.contains("no such host")
+                || lower.contains("temporary failure in name resolution")
+                || lower.contains("nodename nor servname")
+            {
+                return ConnectorError::new(
+                    ConnectorErrorCode::DnsFailed,
+                    "could not resolve MySQL host name",
+                );
+            }
+            match io_err.kind() {
+                ErrorKind::AddrNotAvailable => ConnectorError::new(
+                    ConnectorErrorCode::DnsFailed,
+                    "could not resolve MySQL host address",
+                ),
+                ErrorKind::TimedOut => ConnectorError::new(
+                    ConnectorErrorCode::NetworkUnreachable,
+                    "connection to MySQL server timed out",
+                ),
+                _ => ConnectorError::new(
+                    ConnectorErrorCode::NetworkUnreachable,
+                    "could not connect to MySQL server",
+                ),
+            }
+        }
+    }
+}
+
+fn map_inner_driver_error(err: &DriverError) -> ConnectorError {
+    match err {
+        DriverError::NoClientSslFlagFromServer => ConnectorError::new(
+            ConnectorErrorCode::TlsError,
+            "MySQL server does not support TLS",
+        ),
+        DriverError::LocalInfile(_) => ConnectorError::new(
+            ConnectorErrorCode::PermissionDenied,
+            "LOCAL INFILE requests from the server are refused",
+        ),
+        DriverError::UnknownAuthPlugin { .. }
+        | DriverError::MysqlOldPasswordDisabled
+        | DriverError::CleartextPluginDisabled => ConnectorError::authentication_failed(
+            "MySQL authentication method is not supported or failed",
+        ),
+        DriverError::StmtParamsMismatch { required, supplied } => ConnectorError::invalid_config(
+            format!("statement expects {required} parameter(s) but {supplied} supplied"),
+        ),
+        DriverError::StmtParamsNumberExceedsLimit { .. }
+        | DriverError::MixedParams
+        | DriverError::Params(_) => ConnectorError::invalid_config("invalid query parameters"),
+        DriverError::ReadOnlyTransNotSupported => ConnectorError::new(
+            ConnectorErrorCode::Unsupported,
+            "server does not support read-only transactions",
+        ),
+        DriverError::ConnectionClosed | DriverError::PoolDisconnected => ConnectorError::new(
+            ConnectorErrorCode::NetworkUnreachable,
+            "MySQL connection was closed",
+        ),
+        _ => ConnectorError::new(ConnectorErrorCode::Internal, "MySQL driver error occurred"),
+    }
+}
+
+fn sanitize_server_message(msg: &str) -> String {
+    let trimmed = msg.trim();
+    if trimmed.is_empty() {
+        "MySQL server returned an error".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}

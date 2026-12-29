@@ -1,0 +1,1023 @@
+use std::{
+    fs,
+    net::TcpListener,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use base64::{Engine as _, prelude::BASE64_STANDARD};
+use data2dash_protocol::{
+    CallError, Failure, Item, Peer,
+    identity::Base64,
+    limits::Timing,
+    sources::{
+        CanonicalType, ConnectorErrorCode, DiscoverSource, DiscoveredTable, ListConnectors,
+        PutSourceSecret, SealedSecret, TableKind, TestSource, WarningCode, secret_aad,
+    },
+    transport::Transport,
+};
+use data2dash_runner::{
+    connectors::{
+        CellValue, Connector, ConnectorContext, ConnectorError, ConnectorRegistry, DiscoverSink,
+        PreviewRequest, QueryLimits, QueryParam, QueryRequest, SecretMap, TableRef,
+        conformance::{BadCredentials, ConformanceFixture, run_conformance_suite},
+        mysql::{MysqlConnector, session::open_readonly_session},
+        source_secrets::SourceSecrets,
+    },
+    features::{self, FeatureContext},
+    identity::IdentityFiles,
+    layout::DataLayout,
+    projects::ProjectRegistry,
+    secrets::SecretStore,
+};
+use futures_util::{SinkExt, future::BoxFuture, stream};
+use hpke::{
+    Deserializable, OpModeS, Serializable, aead::AesGcm256, kdf::HkdfSha256, kem::X25519HkdfSha256,
+    single_shot_seal,
+};
+use mysql_async::{Conn, OptsBuilder, SslOpts, prelude::Queryable};
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, SanType};
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::{CancellationToken, PollSender};
+use uuid::Uuid;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("d2d-20-{tag}-{}", Uuid::now_v7().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TlsBundle {
+    _dir: TempDir,
+    cert_dir: PathBuf,
+    ca_pem: String,
+    wrong_ca_pem: String,
+}
+
+fn generate_tls_bundle(tag: &str) -> TlsBundle {
+    let dir = TempDir::new(tag);
+
+    let mut ca_params = CertificateParams::new(vec!["d2d-test-ca".to_owned()]).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().unwrap();
+    let ca = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+    let ca_pem = ca.pem();
+
+    let mut wrong_ca_params = CertificateParams::new(vec!["wrong-ca".to_owned()]).unwrap();
+    wrong_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let wrong_ca_key = KeyPair::generate().unwrap();
+    let wrong_ca_pem = wrong_ca_params.self_signed(&wrong_ca_key).unwrap().pem();
+
+    let mut leaf_params = CertificateParams::default();
+    leaf_params.subject_alt_names = vec![
+        SanType::DnsName("db.example.com".try_into().unwrap()),
+        SanType::DnsName("localhost".try_into().unwrap()),
+        SanType::IpAddress("127.0.0.1".parse().unwrap()),
+        SanType::IpAddress("::1".parse().unwrap()),
+    ];
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &ca).unwrap();
+
+    let ca_path = dir.path().join("ca.pem");
+    let cert_path = dir.path().join("server-cert.pem");
+    let key_path = dir.path().join("server-key.pem");
+    fs::write(&ca_path, &ca_pem).unwrap();
+    fs::write(&cert_path, leaf_cert.pem()).unwrap();
+    fs::write(&key_path, leaf_key.serialize_pem()).unwrap();
+    for p in [&ca_path, &cert_path, &key_path] {
+        fs::set_permissions(p, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let cert_dir = dir.path().to_owned();
+    TlsBundle {
+        _dir: dir,
+        cert_dir,
+        ca_pem,
+        wrong_ca_pem,
+    }
+}
+
+fn pick_test_port() -> u16 {
+    for port in 19750u16..=19799 {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            drop(listener);
+            return port;
+        }
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+struct MysqlContainer {
+    name: String,
+    port: u16,
+    tls: TlsBundle,
+    root_password: String,
+}
+
+impl Drop for MysqlContainer {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", "-v", &self.name])
+            .output();
+    }
+}
+
+impl MysqlContainer {
+    async fn start(image: &str) -> Self {
+        let tag = image.replace([':', '/', '.'], "-");
+        let name = format!("d2d-20-{tag}-{}", Uuid::now_v7().simple());
+        let port = pick_test_port();
+        let tls = generate_tls_bundle(&tag);
+        let root_password = "testrootpw".to_owned();
+        let is_mariadb = image.contains("mariadb");
+
+        let mut cmd = Command::new("docker");
+        cmd.args([
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            &name,
+            "-p",
+            &format!("127.0.0.1:{port}:3306"),
+            "-v",
+            &format!("{}:/etc/d2d-tls:ro", tls.cert_dir.display()),
+            "-e",
+            &format!("MYSQL_ROOT_PASSWORD={root_password}"),
+        ]);
+        if is_mariadb {
+            cmd.args(["-e", &format!("MARIADB_ROOT_PASSWORD={root_password}")]);
+        }
+        cmd.arg(image);
+        cmd.args([
+            "--ssl-ca=/etc/d2d-tls/ca.pem",
+            "--ssl-cert=/etc/d2d-tls/server-cert.pem",
+            "--ssl-key=/etc/d2d-tls/server-key.pem",
+            "--character-set-server=utf8mb4",
+            "--collation-server=utf8mb4_unicode_ci",
+        ]);
+        if is_mariadb {
+            cmd.arg("--ssl=ON");
+        }
+
+        let out = cmd.output().expect("docker run must execute");
+        assert!(
+            out.status.success(),
+            "failed to start {image}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let container = Self {
+            name,
+            port,
+            tls,
+            root_password,
+        };
+        container.wait_ready().await;
+        container
+    }
+
+    async fn root_conn(&self) -> Conn {
+        static RUSTLS_PROVIDER: std::sync::Once = std::sync::Once::new();
+        RUSTLS_PROVIDER.call_once(|| {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        });
+        let ssl = SslOpts::default()
+            .with_root_certs(vec![self.tls.ca_pem.as_bytes().to_vec().into()])
+            .with_disable_built_in_roots(true)
+            .with_danger_tls_hostname_override(Some("db.example.com".to_owned()));
+        let opts = OptsBuilder::default()
+            .ip_or_hostname("127.0.0.1")
+            .tcp_port(self.port)
+            .user(Some("root"))
+            .pass(Some(self.root_password.clone()))
+            .prefer_socket(false)
+            .ssl_opts(Some(ssl));
+        Conn::new(opts).await.expect("connect root")
+    }
+
+    async fn wait_ready(&self) {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while Instant::now() < deadline {
+            if let Ok(mut conn) = self.try_root_conn().await
+                && conn.query_drop("SELECT 1").await.is_ok()
+            {
+                let _ = conn.disconnect().await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        let logs = Command::new("docker")
+            .args(["logs", &self.name])
+            .output()
+            .map(|o| {
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+            })
+            .unwrap_or_default();
+        panic!(
+            "container {} did not become ready in time:\n{logs}",
+            self.name
+        );
+    }
+
+    async fn try_root_conn(&self) -> mysql_async::Result<Conn> {
+        let opts = OptsBuilder::default()
+            .ip_or_hostname("127.0.0.1")
+            .tcp_port(self.port)
+            .user(Some("root"))
+            .pass(Some(self.root_password.clone()))
+            .prefer_socket(false)
+            .ssl_opts(None::<SslOpts>);
+        Conn::new(opts).await
+    }
+
+    async fn seed(&self) {
+        let mut conn = self.root_conn().await;
+        let statements = [
+            "CREATE DATABASE analytics CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
+            "CREATE DATABASE secondary_db CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
+            "CREATE TABLE analytics.customers (
+                id INT PRIMARY KEY,
+                name VARCHAR(100) NOT NULL COMMENT 'Customer display name',
+                country VARCHAR(8) NOT NULL
+            ) ENGINE=InnoDB COMMENT='Customers table'",
+            "CREATE TABLE analytics.orders (
+                id INT PRIMARY KEY,
+                customer_id INT NOT NULL,
+                label VARCHAR(64) NOT NULL,
+                amount BIGINT NOT NULL,
+                created_at DATETIME NOT NULL,
+                INDEX idx_orders_label (label),
+                CONSTRAINT fk_orders_customer FOREIGN KEY (customer_id) REFERENCES analytics.customers(id)
+            ) ENGINE=InnoDB COMMENT='Order records'",
+            "CREATE VIEW analytics.order_summary AS
+             SELECT o.id, c.name, o.label
+             FROM analytics.orders o
+             JOIN analytics.customers c ON c.id = o.customer_id",
+            "CREATE TABLE analytics.special_types (
+                id INT PRIMARY KEY,
+                u64_val BIGINT UNSIGNED NOT NULL,
+                dec_val DECIMAL(38, 10) NOT NULL,
+                zero_date DATE NOT NULL,
+                zero_dt DATETIME NOT NULL,
+                bit_val BIT(8) NOT NULL,
+                bit64_val BIT(64) NOT NULL,
+                json_val JSON NOT NULL,
+                enum_val ENUM('pending', 'paid', 'shipped') NOT NULL,
+                set_val SET('read', 'write', 'export') NOT NULL,
+                year_val YEAR NOT NULL,
+                time_over_24 TIME(3) NOT NULL,
+                neg_time TIME NOT NULL,
+                utf8_text VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+                utf8_bin_text VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+                bin_val VARBINARY(16) NOT NULL,
+                blob_val BLOB NOT NULL
+            ) ENGINE=InnoDB",
+            "CREATE TABLE analytics.large_items (
+                id INT PRIMARY KEY,
+                payload VARCHAR(64) NOT NULL
+            ) ENGINE=InnoDB",
+            "CREATE TABLE secondary_db.regions (
+                code VARCHAR(8) PRIMARY KEY,
+                title VARCHAR(64) NOT NULL
+            ) ENGINE=InnoDB",
+            "INSERT INTO analytics.customers VALUES
+                (1, 'Alice', 'US'),
+                (2, 'Bình Nguyễn', 'VN')",
+            "INSERT INTO analytics.orders VALUES
+                (1, 1, 'ok', 1200, '2026-01-01 10:00:00'),
+                (2, 2, 'ok', 2500, '2026-01-02 11:00:00'),
+                (3, 1, 'vip', 9900, '2026-01-03 12:00:00'),
+                (4, 2, 'ok', 4200, '2026-01-04 13:00:00'),
+                (5, 1, 'ok', 1500, '2026-01-05 14:00:00')",
+            "INSERT INTO secondary_db.regions VALUES ('VN', 'Việt Nam')",
+        ];
+
+        for sql in statements {
+            conn.query_drop(sql)
+                .await
+                .unwrap_or_else(|e| panic!("seed failed on `{sql}`: {e}"));
+        }
+
+        // Allow zero dates during test seeding (many servers enable NO_ZERO_DATE in strict mode).
+        conn.query_drop("SET SESSION sql_mode = ''").await.unwrap();
+        conn.query_drop(
+            "INSERT INTO analytics.special_types VALUES (
+                1,
+                18446744073709551615,
+                1234567890123456789012345678.1234567890,
+                '0000-00-00',
+                '0000-00-00 00:00:00',
+                b'10101010',
+                b'1111111111111111111111111111111111111111111111111111111111111111',
+                '{\"city\":\"Hà Nội\",\"tags\":[\"vip\",\"🚀\"]}',
+                'paid',
+                'read,export',
+                2026,
+                '123:45:06.789',
+                '-48:15:30',
+                'Phở bò Hà Nội 🍜🚀🎉',
+                'Tiếng Việt 🇻🇳',
+                UNHEX('00FF80FE0102'),
+                UNHEX('DEADBEEFCAFE')
+            )",
+        )
+        .await
+        .unwrap();
+
+        let mut values = Vec::new();
+        for i in 1..=40 {
+            values.push(format!("({i}, 'item-{i:03}')"));
+        }
+        conn.query_drop(format!(
+            "INSERT INTO analytics.large_items VALUES {}",
+            values.join(",")
+        ))
+        .await
+        .unwrap();
+
+        // Read-only user, wildcard writer, role writer, and superuser
+        for sql in [
+            "CREATE USER 'd2d_ro'@'%' IDENTIFIED BY 'testpass1'",
+            "GRANT SELECT ON analytics.* TO 'd2d_ro'@'%'",
+            "GRANT SELECT ON secondary_db.* TO 'd2d_ro'@'%'",
+            "CREATE USER 'd2d_wild'@'%' IDENTIFIED BY 'testpass2'",
+            "GRANT SELECT, INSERT ON `analyt%`.* TO 'd2d_wild'@'%'",
+            "CREATE ROLE 'writer_role'",
+            "GRANT UPDATE ON analytics.* TO 'writer_role'",
+            "CREATE USER 'd2d_role'@'%' IDENTIFIED BY 'testpass3'",
+            "GRANT SELECT ON analytics.* TO 'd2d_role'@'%'",
+            "GRANT 'writer_role' TO 'd2d_role'@'%'",
+            "CREATE USER 'd2d_super'@'%' IDENTIFIED BY 'testpass4'",
+            "GRANT ALL PRIVILEGES ON *.* TO 'd2d_super'@'%' WITH GRANT OPTION",
+        ] {
+            conn.query_drop(sql)
+                .await
+                .unwrap_or_else(|e| panic!("user setup failed on `{sql}`: {e}"));
+        }
+
+        conn.disconnect().await.unwrap();
+    }
+}
+
+#[derive(Default)]
+struct CaptureSink(Vec<DiscoveredTable>);
+
+impl DiscoverSink for CaptureSink {
+    fn push_table<'a>(
+        &'a mut self,
+        table: DiscoveredTable,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>> {
+        Box::pin(async move {
+            self.0.push(table);
+            Ok(())
+        })
+    }
+}
+
+fn tls_config(c: &MysqlContainer, username: &str, database: Option<&str>) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("host".to_owned(), json!("127.0.0.1"));
+    obj.insert("port".to_owned(), json!(c.port));
+    obj.insert("username".to_owned(), json!(username));
+    obj.insert("tls_mode".to_owned(), json!("require"));
+    obj.insert("ca_cert".to_owned(), json!(c.tls.ca_pem));
+    obj.insert("tls_server_name".to_owned(), json!("db.example.com"));
+    if let Some(db) = database {
+        obj.insert("database".to_owned(), json!(db));
+    }
+    serde_json::Value::Object(obj)
+}
+
+async fn verify_image(image: &str) {
+    eprintln!("=== Starting MySQL/MariaDB integration suite on {image} ===");
+    let c = MysqlContainer::start(image).await;
+    c.seed().await;
+
+    let connector = MysqlConnector::new();
+    let ro_config = tls_config(&c, "d2d_ro", Some("analytics"));
+    let ro_secrets = SecretMap::from_pairs([("password", "testpass1")]);
+
+    // 1. Shared connector conformance suite (over TLS!)
+    let fixture = ConformanceFixture {
+        project_id: Uuid::now_v7(),
+        project_dir: None,
+        valid_config: ro_config.clone(),
+        valid_secrets: ro_secrets.clone(),
+        bad_credentials: Some(BadCredentials {
+            secrets: SecretMap::from_pairs([("password", "badtestneedle")]),
+            needle: "badtestneedle".to_owned(),
+        }),
+        expected_schema: String::new(),
+        expected_table: TableRef {
+            database_name: "analytics".to_owned(),
+            schema_name: String::new(),
+            name: "orders".to_owned(),
+        },
+        expected_columns: vec![
+            "id".to_owned(),
+            "customer_id".to_owned(),
+            "label".to_owned(),
+            "amount".to_owned(),
+        ],
+        large_table: Some(TableRef {
+            database_name: "analytics".to_owned(),
+            schema_name: String::new(),
+            name: "large_items".to_owned(),
+        }),
+        readonly_select_sql: "SELECT id, label FROM analytics.orders ORDER BY id".to_owned(),
+        parameterized_sql: "SELECT id, label FROM analytics.orders WHERE label = ?".to_owned(),
+        parameterized_params: vec![QueryParam::Text("ok".to_owned())],
+        expected_parameterized_min_rows: 3,
+        write_attempt_sql: "DELETE FROM analytics.orders WHERE id = 1".to_owned(),
+        slow_query_sql: "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 400) SELECT COUNT(*) FROM r a JOIN r b ON 1 = 1 JOIN r c ON 1 = 1".to_owned(),
+    };
+    run_conformance_suite(&connector, &fixture).await;
+
+    // 2. Verify discovery details: DatabaseTable hierarchy, views, comments, PKs, FKs, multi-DB
+    let multi_db_config = tls_config(&c, "d2d_ro", None);
+    let ctx_multi = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: Some(Uuid::now_v7()),
+        config: &multi_db_config,
+        secrets: &ro_secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let mut sink = CaptureSink::default();
+    let summary = connector.discover(&ctx_multi, &mut sink).await.unwrap();
+    assert_eq!(summary.schema_count, 2, "analytics + secondary_db");
+    assert!(
+        summary.warnings.is_empty(),
+        "ro user over TLS has no warnings"
+    );
+
+    let orders = sink
+        .0
+        .iter()
+        .find(|t| t.database_name == "analytics" && t.name == "orders")
+        .unwrap();
+    assert_eq!(orders.schema_name, "");
+    assert_eq!(orders.kind, TableKind::Table);
+    assert_eq!(orders.comment.as_deref(), Some("Order records"));
+    assert_eq!(orders.foreign_keys.len(), 1);
+    assert_eq!(orders.foreign_keys[0].from_columns, vec!["customer_id"]);
+    assert_eq!(orders.foreign_keys[0].to_database, "analytics");
+    assert_eq!(orders.foreign_keys[0].to_schema, "");
+    assert_eq!(orders.foreign_keys[0].to_table, "customers");
+    assert_eq!(orders.foreign_keys[0].to_columns, vec!["id"]);
+
+    let view = sink
+        .0
+        .iter()
+        .find(|t| t.database_name == "analytics" && t.name == "order_summary")
+        .unwrap();
+    assert_eq!(view.kind, TableKind::View);
+
+    let special_table = sink
+        .0
+        .iter()
+        .find(|t| t.database_name == "analytics" && t.name == "special_types")
+        .unwrap();
+    let col_map: std::collections::HashMap<_, _> = special_table
+        .columns
+        .iter()
+        .map(|col| (col.name.as_str(), col.canonical_type))
+        .collect();
+    assert_eq!(col_map["u64_val"], CanonicalType::Uint64);
+    assert_eq!(col_map["dec_val"], CanonicalType::Decimal);
+    assert_eq!(col_map["zero_date"], CanonicalType::Date);
+    assert_eq!(col_map["zero_dt"], CanonicalType::Timestamp);
+    assert_eq!(col_map["bit_val"], CanonicalType::Uint64);
+    assert_eq!(col_map["json_val"], CanonicalType::Json);
+    assert_eq!(col_map["enum_val"], CanonicalType::Text);
+    assert_eq!(col_map["set_val"], CanonicalType::Text);
+    assert_eq!(col_map["year_val"], CanonicalType::Int64);
+    assert_eq!(col_map["time_over_24"], CanonicalType::Time);
+    assert_eq!(col_map["utf8_text"], CanonicalType::Text);
+    assert_eq!(col_map["utf8_bin_text"], CanonicalType::Text);
+    assert_eq!(col_map["bin_val"], CanonicalType::Binary);
+    assert_eq!(col_map["blob_val"], CanonicalType::Binary);
+
+    // 3. Verify all 11 special types via query & preview_page
+    let ctx_ro = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: Some(Uuid::now_v7()),
+        config: &ro_config,
+        secrets: &ro_secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let (tx, mut rx) = mpsc::channel(8);
+    let q_summary = connector
+        .query(
+            &ctx_ro,
+            &QueryRequest {
+                sql: "SELECT u64_val, dec_val, zero_date, zero_dt, bit_val, bit64_val, json_val, enum_val, set_val, year_val, time_over_24, neg_time, utf8_text, utf8_bin_text, bin_val, blob_val FROM analytics.special_types".to_owned(),
+                params: Vec::new(),
+                limits: QueryLimits::default(),
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(q_summary.row_count, 1);
+    let chunk = rx.recv().await.unwrap();
+    let cols = chunk.columns.unwrap();
+    let row = &chunk.rows[0];
+    assert_eq!(cols[0].canonical_type, CanonicalType::Uint64);
+    assert_eq!(row[0], CellValue::Uint64(u64::MAX));
+    assert_eq!(row[0].to_wire_json(), json!("18446744073709551615"));
+
+    assert_eq!(cols[1].canonical_type, CanonicalType::Decimal);
+    assert_eq!(
+        row[1],
+        CellValue::Decimal("1234567890123456789012345678.1234567890".to_owned())
+    );
+
+    assert_eq!(cols[2].canonical_type, CanonicalType::Date);
+    assert_eq!(row[2], CellValue::Date("0000-00-00".to_owned()));
+
+    assert_eq!(cols[3].canonical_type, CanonicalType::Timestamp);
+    assert_eq!(
+        row[3],
+        CellValue::Timestamp("0000-00-00 00:00:00".to_owned())
+    );
+
+    assert_eq!(cols[4].canonical_type, CanonicalType::Uint64);
+    assert_eq!(row[4], CellValue::Uint64(170));
+    assert_eq!(row[5], CellValue::Uint64(u64::MAX));
+
+    let is_mariadb = image.contains("mariadb");
+    let expected_json = json!({ "city": "Hà Nội", "tags": ["vip", "🚀"] });
+    if is_mariadb {
+        let raw_json = match &row[6] {
+            CellValue::Text(s) => serde_json::from_str::<serde_json::Value>(s).unwrap(),
+            CellValue::Json(v) => v.clone(),
+            other => panic!("unexpected json cell on MariaDB: {other:?}"),
+        };
+        assert_eq!(raw_json, expected_json);
+    } else {
+        assert_eq!(row[6].to_wire_json(), expected_json);
+    }
+    assert_eq!(row[7], CellValue::Text("paid".to_owned()));
+    assert_eq!(row[8], CellValue::Text("read,export".to_owned()));
+    assert_eq!(row[9], CellValue::Int64(2026));
+    assert_eq!(row[10], CellValue::Time("123:45:06.789000".to_owned()));
+    assert_eq!(row[11], CellValue::Time("-48:15:30".to_owned()));
+    assert_eq!(row[12], CellValue::Text("Phở bò Hà Nội 🍜🚀🎉".to_owned()));
+    assert_eq!(cols[13].canonical_type, CanonicalType::Text);
+    assert_eq!(row[13], CellValue::Text("Tiếng Việt 🇻🇳".to_owned()));
+    assert_eq!(cols[14].canonical_type, CanonicalType::Binary);
+    assert_eq!(
+        row[14],
+        CellValue::Bytes(vec![0x00, 0xFF, 0x80, 0xFE, 0x01, 0x02])
+    );
+    assert_eq!(cols[15].canonical_type, CanonicalType::Binary);
+    assert_eq!(
+        row[15],
+        CellValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE])
+    );
+
+    let preview = connector
+        .preview_page(
+            &ctx_ro,
+            &PreviewRequest {
+                table: TableRef {
+                    database_name: "analytics".to_owned(),
+                    schema_name: String::new(),
+                    name: "special_types".to_owned(),
+                },
+                page_size: 10,
+                cursor: None,
+                sort: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview.rows.len(), 1);
+    assert_eq!(preview.rows[0][1], CellValue::Uint64(u64::MAX));
+
+    // 4. Verify TLS verification fails on wrong CA and wrong hostname (no silent fallback)
+    let mut wrong_ca_cfg = ro_config.clone();
+    wrong_ca_cfg["ca_cert"] = json!(c.tls.wrong_ca_pem);
+    let err_ca = connector
+        .test_connection(&ConnectorContext {
+            project_id: ctx_ro.project_id,
+            source_id: ctx_ro.source_id,
+            config: &wrong_ca_cfg,
+            secrets: &ro_secrets,
+            project_dir: None,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_ca.code, ConnectorErrorCode::TlsError);
+
+    let mut wrong_host_cfg = ro_config.clone();
+    wrong_host_cfg["tls_server_name"] = json!("wrong-host.example.com");
+    let err_host = connector
+        .test_connection(&ConnectorContext {
+            project_id: ctx_ro.project_id,
+            source_id: ctx_ro.source_id,
+            config: &wrong_host_cfg,
+            secrets: &ro_secrets,
+            project_dir: None,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_host.code, ConnectorErrorCode::TlsError);
+
+    // Local host explicit tls_mode=disable succeeds with TlsDisabled warning
+    let local_plain = json!({
+        "host": "127.0.0.1",
+        "port": c.port,
+        "database": "analytics",
+        "username": "d2d_ro",
+        "tls_mode": "disable"
+    });
+    let plain_ans = connector
+        .test_connection(&ConnectorContext {
+            project_id: ctx_ro.project_id,
+            source_id: ctx_ro.source_id,
+            config: &local_plain,
+            secrets: &ro_secrets,
+            project_dir: None,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+    assert!(plain_ans.ok);
+    assert!(
+        plain_ans
+            .warnings
+            .iter()
+            .any(|w| w.code == WarningCode::TlsDisabled)
+    );
+
+    // 5. Verify warnings for write rights through wildcard grants, roles, and superuser
+    let wild_cfg = tls_config(&c, "d2d_wild", Some("analytics"));
+    let wild_secrets = SecretMap::from_pairs([("password", "testpass2")]);
+    let wild_ans = connector
+        .test_connection(&ConnectorContext {
+            project_id: ctx_ro.project_id,
+            source_id: ctx_ro.source_id,
+            config: &wild_cfg,
+            secrets: &wild_secrets,
+            project_dir: None,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        wild_ans
+            .warnings
+            .iter()
+            .any(|w| w.code == WarningCode::WriteRights),
+        "wildcard grant must warn: {wild_ans:?}"
+    );
+
+    let role_cfg = tls_config(&c, "d2d_role", Some("analytics"));
+    let role_secrets = SecretMap::from_pairs([("password", "testpass3")]);
+    let role_ans = connector
+        .test_connection(&ConnectorContext {
+            project_id: ctx_ro.project_id,
+            source_id: ctx_ro.source_id,
+            config: &role_cfg,
+            secrets: &role_secrets,
+            project_dir: None,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        role_ans
+            .warnings
+            .iter()
+            .any(|w| w.code == WarningCode::WriteRights),
+        "role grant (even inactive by default) must warn: {role_ans:?}"
+    );
+
+    let super_cfg = tls_config(&c, "d2d_super", Some("analytics"));
+    let super_secrets = SecretMap::from_pairs([("password", "testpass4")]);
+    let super_ans = connector
+        .test_connection(&ConnectorContext {
+            project_id: ctx_ro.project_id,
+            source_id: ctx_ro.source_id,
+            config: &super_cfg,
+            secrets: &super_secrets,
+            project_dir: None,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+    let super_codes: Vec<_> = super_ans.warnings.iter().map(|w| w.code.clone()).collect();
+    assert!(super_codes.contains(&WarningCode::Superuser));
+    assert!(super_codes.contains(&WarningCode::WriteRights));
+
+    // 6. Verify read-only session & transaction even with sqlguard off (using d2d_super!)
+    let super_parsed =
+        data2dash_runner::connectors::mysql::config::MysqlConfig::parse(&super_cfg).unwrap();
+    let (mut ro_session, _) = open_readonly_session(
+        super_parsed.build_opts("testpass4").unwrap(),
+        Duration::from_secs(10),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    ro_session
+        .query_drop("START TRANSACTION READ ONLY")
+        .await
+        .unwrap();
+    let write_err = ro_session
+        .query_drop("INSERT INTO analytics.customers VALUES (99, 'Hack', 'XX')")
+        .await
+        .unwrap_err();
+    match write_err {
+        mysql_async::Error::Server(s) => {
+            assert!(matches!(s.code, 1792 | 1290), "unexpected code: {s:?}")
+        }
+        other => panic!("expected server RO error, got {other:?}"),
+    }
+    let _ = ro_session.disconnect().await;
+
+    // 7. Verify execution time limit (max_execution_time on MySQL, max_statement_time on MariaDB)
+    let (tx_to, _rx_to) = mpsc::channel(4);
+    let timeout_err = connector
+        .query(
+            &ctx_ro,
+            &QueryRequest {
+                sql: fixture.slow_query_sql.clone(),
+                params: Vec::new(),
+                limits: QueryLimits {
+                    timeout: Duration::from_millis(200),
+                    ..QueryLimits::default()
+                },
+            },
+            tx_to,
+        )
+        .await
+        .expect_err("slow query must hit timeout");
+    assert_eq!(timeout_err.code, ConnectorErrorCode::QueryTimeout);
+
+    // 8. Verify KILL QUERY stops ONLY the cancelled query and leaves other queries untouched
+    let cancel_one = CancellationToken::new();
+    let cancel_trigger = cancel_one.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel_trigger.cancel();
+    });
+
+    let ctx_cancelled = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: Some(Uuid::now_v7()),
+        config: &ro_config,
+        secrets: &ro_secrets,
+        project_dir: None,
+        cancel: cancel_one,
+    };
+    let (tx_c, _rx_c) = mpsc::channel(4);
+    let (tx_ok, mut rx_ok) = mpsc::channel(4);
+
+    let req_cancel = QueryRequest {
+        sql: fixture.slow_query_sql.clone(),
+        params: Vec::new(),
+        limits: QueryLimits::default(),
+    };
+    let req_ok = QueryRequest {
+        sql: "SELECT COUNT(*) FROM analytics.orders".to_owned(),
+        params: Vec::new(),
+        limits: QueryLimits::default(),
+    };
+
+    let (res_cancel, res_ok) = tokio::join!(
+        connector.query(&ctx_cancelled, &req_cancel, tx_c),
+        connector.query(&ctx_ro, &req_ok, tx_ok)
+    );
+    assert_eq!(res_cancel.unwrap_err().code, ConnectorErrorCode::Cancelled);
+    assert_eq!(res_ok.unwrap().row_count, 1);
+    let ok_chunk = rx_ok.recv().await.unwrap();
+    assert_eq!(ok_chunk.rows[0][0], CellValue::Int64(5));
+
+    // Confirm no stray long query remains running on the server
+    let mut admin = c.root_conn().await;
+    let running: Vec<String> = admin
+        .query("SELECT INFO FROM information_schema.PROCESSLIST WHERE USER = 'd2d_ro' AND INFO LIKE '%RECURSIVE%'")
+        .await
+        .unwrap();
+    assert!(
+        running.is_empty(),
+        "cancelled query still running: {running:?}"
+    );
+    let _ = admin.disconnect().await;
+
+    // 9. Run the full runner feature over the protocol Peer (HPKE sealed secret -> TestSource -> DiscoverSource)
+    verify_runner_protocol_end_to_end(&ro_config, "testpass1").await;
+}
+
+async fn verify_runner_protocol_end_to_end(config: &Value, password: &str) {
+    let dir = TempDir::new("runner-e2e");
+    let layout = DataLayout::init(dir.path(), None).unwrap();
+    let identity = Arc::new(
+        IdentityFiles::open(layout.root())
+            .unwrap()
+            .identity()
+            .unwrap(),
+    );
+    let secrets = Arc::new(SecretStore::open(&layout.secrets_dir()).unwrap());
+    let projects = Arc::new(ProjectRegistry::open(&layout, None).unwrap());
+    let mut registry = ConnectorRegistry::new();
+    registry.register(Arc::new(MysqlConnector::new()));
+
+    let handlers = Arc::new(features::handlers(FeatureContext {
+        identity: identity.clone(),
+        source_secrets: Arc::new(SourceSecrets::new(secrets)),
+        projects,
+        connectors: Arc::new(registry),
+    }));
+
+    let (a_tx, mut b_rx) = mpsc::channel(16);
+    let (b_tx, mut a_rx) = mpsc::channel(16);
+    let t_a = Transport::new(
+        PollSender::new(a_tx).sink_map_err(|_| data2dash_protocol::transport::TransportError::Lost),
+        stream::poll_fn(move |cx| a_rx.poll_recv(cx).map(|item| item.map(Ok))),
+    );
+    let t_b = Transport::new(
+        PollSender::new(b_tx).sink_map_err(|_| data2dash_protocol::transport::TransportError::Lost),
+        stream::poll_fn(move |cx| b_rx.poll_recv(cx).map(|item| item.map(Ok))),
+    );
+
+    let (peer, client_conn) = Peer::new(
+        t_a,
+        1,
+        Arc::new(data2dash_protocol::Handlers::new()),
+        Timing::default(),
+    );
+    let (_server_peer, server_conn) = Peer::new(t_b, 1, handlers, Timing::default());
+    tokio::spawn(client_conn.run());
+    tokio::spawn(server_conn.run());
+
+    let descriptors = peer
+        .call(ListConnectors {}, Duration::from_secs(5))
+        .await
+        .unwrap()
+        .answer()
+        .await
+        .unwrap();
+    let mysql_desc = descriptors.iter().find(|d| d.kind == "mysql").unwrap();
+
+    let project_id = Uuid::now_v7();
+    let source_id = Uuid::now_v7();
+    let destination: Map<String, Value> = mysql_desc
+        .fields
+        .iter()
+        .filter(|f| f.destination)
+        .filter_map(|f| Some((f.key.clone(), config.get(&f.key)?.clone())))
+        .collect();
+    let content = json!({
+        "secrets": { "password": password },
+        "destination": destination,
+    });
+    let pk =
+        <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(&identity.public().sealing_key.0)
+            .unwrap();
+    let aad = secret_aad(identity.public(), project_id, "mysql");
+    let (enc, ct) = single_shot_seal::<AesGcm256, HkdfSha256, X25519HkdfSha256>(
+        &OpModeS::Base,
+        &pk,
+        data2dash_protocol::sources::HPKE_INFO,
+        content.to_string().as_bytes(),
+        &aad,
+    )
+    .unwrap();
+    let sealed = SealedSecret {
+        version: 1,
+        enc: Base64(enc.to_bytes().into()),
+        ciphertext: BASE64_STANDARD.encode(ct),
+    };
+
+    peer.call(
+        PutSourceSecret {
+            idempotency_key: Uuid::now_v7(),
+            project_id,
+            source_id,
+            kind: "mysql".to_owned(),
+            config: config.clone(),
+            sealed_secret: sealed,
+        },
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap()
+    .answer()
+    .await
+    .unwrap();
+
+    let test_ans = peer
+        .call(
+            TestSource {
+                project_id,
+                source_id: Some(source_id),
+                kind: "mysql".to_owned(),
+                config: config.clone(),
+                sealed_secret: None,
+            },
+            Duration::from_secs(15),
+        )
+        .await
+        .unwrap()
+        .answer()
+        .await
+        .unwrap();
+    assert!(test_ans.ok, "{test_ans:?}");
+
+    // Tampering with a destination field (database) must be refused by secret binding
+    let mut tampered = config.clone();
+    tampered["database"] = json!("secondary_db");
+    let tampered_err = peer
+        .call(
+            TestSource {
+                project_id,
+                source_id: Some(source_id),
+                kind: "mysql".to_owned(),
+                config: tampered,
+                sealed_secret: None,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap()
+        .answer()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        tampered_err,
+        CallError::Failed(Failure { ref code, .. }) if code == "source_secret_required"
+    ));
+
+    let call = peer
+        .call(
+            DiscoverSource {
+                project_id,
+                source_id,
+                kind: "mysql".to_owned(),
+                config: config.clone(),
+            },
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+    let mut ndjson = Vec::new();
+    while let Some(item) = call.next().await.unwrap() {
+        if let Item::Data(chunk) = item {
+            ndjson.extend_from_slice(&chunk);
+        }
+    }
+    let summary = call.answer().await.unwrap();
+    let tables: Vec<DiscoveredTable> = String::from_utf8(ndjson)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(tables.len(), summary.table_count as usize);
+    assert!(tables.iter().any(|t| t.name == "orders"));
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon (MySQL 8.0, 9.7 and MariaDB 10.6, 12.3)"]
+async fn mysql_and_mariadb_connector_suite_across_versions() {
+    let images_env = std::env::var("D2D_MYSQL_TEST_IMAGES").ok();
+    let images: Vec<&str> = match images_env.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => raw.split(',').map(str::trim).collect(),
+        _ => vec!["mysql:8.0", "mysql:9.7", "mariadb:10.6", "mariadb:12.3"],
+    };
+
+    for image in images {
+        verify_image(image).await;
+    }
+}
