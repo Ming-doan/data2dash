@@ -13,6 +13,12 @@ const TABS: { tab: SourcesTab; path: string; testId: string }[] = [
 /** The tabs of the Sources area. Each one is a page of its own. */
 export function SourcesTabs(props: { projectId: string; current: SourcesTab; canAdd: boolean }) {
   const { t } = useI18n()
+  const labels: Record<SourcesTab, () => string> = {
+    relationship: () => t('explore.tabs.relationship'),
+    sources: () => t('explore.tabs.sources'),
+    query: () => t('explore.tabs.query'),
+    new: () => t('explore.tabs.new'),
+  }
 
   return (
     <nav aria-label={t('explore.tabs.label')} class="overflow-x-auto border-b border-border px-2">
@@ -32,7 +38,7 @@ export function SourcesTabs(props: { projectId: string; current: SourcesTab; can
                       : 'border-transparent text-text-muted hover:text-text',
                   ]}
                 >
-                  {t(`explore.tabs.${item.tab}`)}
+                  {labels[item.tab]()}
                 </a>
               </li>
             </Show>

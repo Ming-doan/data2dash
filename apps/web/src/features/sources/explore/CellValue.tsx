@@ -11,7 +11,9 @@ export function CellValue(props: { value: unknown; type: string; cut: boolean })
     <span class="flex min-w-0 items-center gap-1.5">
       <Switch>
         <Match when={shape().kind === 'null'}>
-          <span class="rounded-sm border border-border px-1 text-2xs text-text-muted">NULL</span>
+          <span class="rounded-sm border border-border px-1 text-2xs text-text-muted">
+            {t('explore.cell.null')}
+          </span>
         </Match>
         <Match when={shape().kind === 'empty'}>
           <span class="text-text-muted italic">{t('explore.cell.empty')}</span>

@@ -24,6 +24,7 @@ export const exploreEn = {
       more: 'Only the first 200 matches are shown. Type more to narrow the search.',
     },
     cell: {
+      null: 'NULL',
       empty: '(empty)',
       binary: 'binary · {{ size }} bytes',
       binaryCut: 'binary · more than {{ size }} bytes',

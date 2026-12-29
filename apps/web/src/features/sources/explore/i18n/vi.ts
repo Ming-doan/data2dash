@@ -27,6 +27,7 @@ export const exploreVi: MatchDictionary<typeof exploreEn> = {
       more: 'Chỉ hiện 200 kết quả đầu tiên. Hãy gõ thêm để thu hẹp.',
     },
     cell: {
+      null: 'NULL',
       empty: '(rỗng)',
       binary: 'nhị phân · {{ size }} byte',
       binaryCut: 'nhị phân · hơn {{ size }} byte',
