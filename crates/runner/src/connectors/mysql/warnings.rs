@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use data2dash_protocol::sources::{SourceWarning, WarningCode, WarningSeverity};
-use mysql_async::{Conn, prelude::Queryable};
+use mysql_async::{Conn, Error as MysqlError, prelude::Queryable};
 use serde_json::json;
 
 use super::session::{ServerKind, map_driver_error};
@@ -34,7 +34,10 @@ pub async fn collect_warnings(
 
     match kind {
         ServerKind::MySql => collect_mysql_role_grants(conn, target_db, &mut findings).await?,
-        ServerKind::MariaDb => collect_mariadb_role_grants(conn, target_db, &mut findings).await?,
+        ServerKind::MariaDb => {
+            collect_mariadb_role_grants(conn, target_db, &mut findings).await?;
+            collect_mariadb_public_grants(conn, target_db, &mut findings).await?;
+        }
     }
 
     if !findings.superuser_privileges.is_empty() {
@@ -133,6 +136,24 @@ async fn collect_mariadb_role_grants(
         _ => {
             let _ = conn.query_drop("SET ROLE NONE").await;
         }
+    }
+    Ok(())
+}
+
+/// MariaDB 10.11 and newer can grant rights to `PUBLIC`, which every user then has. They are not
+/// in the grants of the user. Older servers do not know `PUBLIC` and answer with an error.
+async fn collect_mariadb_public_grants(
+    conn: &mut Conn,
+    target_db: Option<&str>,
+    findings: &mut PrivilegeFindings,
+) -> Result<(), ConnectorError> {
+    let lines: Vec<String> = match conn.query("SHOW GRANTS FOR PUBLIC").await {
+        Ok(lines) => lines,
+        Err(MysqlError::Server(_)) => return Ok(()),
+        Err(err) => return Err(map_driver_error(err, false)),
+    };
+    for line in &lines {
+        inspect_grant_line(line, target_db, Some("PUBLIC"), findings);
     }
     Ok(())
 }
