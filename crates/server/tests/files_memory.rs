@@ -62,7 +62,6 @@ fn piece(first: &str) -> Bytes {
 }
 
 #[sqlx::test]
-#[ignore = "slow"]
 async fn a_200_mib_upload_is_converted_while_memory_stays_small(db: PgPool) {
     let setup = Setup::new(db).await;
     let header = format!("{:<20},{:<30},{:<11}\n", "amount", "name", "day");
