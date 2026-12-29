@@ -1,0 +1,67 @@
+[Unit]
+Description=Data2Dash Runner
+Documentation=https://github.com/Ming-doan/data2dash/blob/main/docs/runner-install.md
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/data2dash/runner.env
+
+[Service]
+Type=simple
+User=data2dash
+Group=data2dash
+EnvironmentFile=/etc/data2dash/runner.env
+Environment=D2D_DATA_DIR=/var/lib/data2dash
+Environment=D2D_HEALTH_SOCKET=/run/data2dash/health.sock
+Environment=D2D_EXEC_HELPER=/usr/libexec/data2dash/data2dash-exec
+Environment=D2D_DENO_BIN=/usr/libexec/data2dash/deno
+Environment=D2D_SANDBOX_DIR=/usr/share/data2dash/sandbox
+Environment=TMPDIR=/run/data2dash/tmp
+WorkingDirectory=/var/lib/data2dash
+RuntimeDirectory=data2dash data2dash/tmp
+RuntimeDirectoryMode=0700
+# Isolate /tmp and /var/tmp inside the unit mount namespace and restrict group access to
+# data2dash-agent, leaving the host's /tmp untouched.
+ExecStartPre=!/bin/sh -ec 'chown root:data2dash-agent /tmp /var/tmp && chmod 1770 /tmp /var/tmp'
+ExecStart=/usr/libexec/data2dash/data2dash-runner
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillMode=control-group
+
+# Default resource limits; setup writes /etc/systemd/system/data2dash-runner.service.d/resources.conf.
+MemoryMax=4G
+CPUQuota=200%
+TasksMax=4096
+
+# Runner stays unprivileged (CapEff=0); data2dash-exec uses file capabilities to transition to
+# isolated child accounts and drops all privileges before exec.
+NoNewPrivileges=no
+CapabilityBoundingSet=CAP_CHOWN CAP_SETGID CAP_SETUID CAP_KILL
+
+# Hardening
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/data2dash
+InaccessiblePaths=-/root -/boot -/mnt -/media -/srv
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+# RestrictSUIDSGID=yes is omitted because data2dash-exec sets S_ISGID (02750/02770) on project
+# data/ and work/ directories; children still run with PR_SET_NO_NEW_PRIVS=1.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@mount @reboot @swap @module @raw-io @clock @cpu-emulation @obsolete @debug
+ProtectProc=default
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

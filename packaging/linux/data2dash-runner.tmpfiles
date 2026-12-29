@@ -1,0 +1,2 @@
+d /etc/data2dash 0750 root data2dash -
+d /var/lib/data2dash 0711 data2dash data2dash -

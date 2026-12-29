@@ -1,0 +1,190 @@
+name: "data2dash-runner"
+arch: "${PKG_ARCH}"
+platform: "linux"
+version: "${PKG_VERSION}"
+release: "1"
+section: "utils"
+priority: "optional"
+maintainer: "Ming Doan <78459523+Ming-doan@users.noreply.github.com>"
+description: |
+  Data2Dash native Linux runner.
+  Connects your machine to a Data2Dash platform server with three-user privilege separation.
+homepage: "https://github.com/Ming-doan/data2dash"
+license: "Apache-2.0"
+
+contents:
+  - src: "dist-bin/data2dash-runner"
+    dst: "/usr/libexec/data2dash/data2dash-runner"
+    file_info:
+      mode: 0750
+      owner: root
+      group: root
+
+  - src: "dist-bin/data2dash-exec"
+    dst: "/usr/libexec/data2dash/data2dash-exec"
+    file_info:
+      mode: 0750
+      owner: root
+      group: root
+
+  - src: "dist-bin/data2dash-worker"
+    dst: "/usr/libexec/data2dash/data2dash-worker"
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+
+  - src: "dist-bin/deno"
+    dst: "/usr/libexec/data2dash/deno"
+    file_info:
+      mode: 0711
+      owner: root
+      group: root
+
+  - src: "packaging/linux/data2dash.sh"
+    dst: "/usr/bin/data2dash"
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+
+  - dst: "/usr/libexec/data2dash"
+    type: dir
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+
+  - dst: "/usr/share/data2dash"
+    type: dir
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+
+  - dst: "/usr/share/data2dash/sandbox"
+    type: dir
+    file_info:
+      mode: 0555
+      owner: root
+      group: root
+
+  - dst: "/usr/share/data2dash/sandbox/libs"
+    type: dir
+    file_info:
+      mode: 0555
+      owner: root
+      group: root
+
+  - src: "crates/runner/sandbox/harness.ts"
+    dst: "/usr/share/data2dash/sandbox/harness.ts"
+    file_info:
+      mode: 0444
+      owner: root
+      group: root
+
+  - src: "crates/runner/sandbox/blocked.js"
+    dst: "/usr/share/data2dash/sandbox/blocked.js"
+    file_info:
+      mode: 0444
+      owner: root
+      group: root
+
+  - src: "crates/runner/sandbox/import_map.json"
+    dst: "/usr/share/data2dash/sandbox/import_map.json"
+    file_info:
+      mode: 0444
+      owner: root
+      group: root
+
+  - src: "crates/runner/sandbox/libs/lib_html.mjs"
+    dst: "/usr/share/data2dash/sandbox/libs/lib_html.mjs"
+    file_info:
+      mode: 0444
+      owner: root
+      group: root
+
+  - src: "crates/runner/sandbox/libs/lib_csv.mjs"
+    dst: "/usr/share/data2dash/sandbox/libs/lib_csv.mjs"
+    file_info:
+      mode: 0444
+      owner: root
+      group: root
+
+  - src: "crates/runner/sandbox/libs/lib_date.mjs"
+    dst: "/usr/share/data2dash/sandbox/libs/lib_date.mjs"
+    file_info:
+      mode: 0444
+      owner: root
+      group: root
+
+  - src: "crates/runner/sandbox/libs/lib_stats.mjs"
+    dst: "/usr/share/data2dash/sandbox/libs/lib_stats.mjs"
+    file_info:
+      mode: 0444
+      owner: root
+      group: root
+
+  - src: "crates/runner/sandbox/libs/THIRD_PARTY_NOTICES.md"
+    dst: "/usr/share/data2dash/sandbox/libs/THIRD_PARTY_NOTICES.md"
+    file_info:
+      mode: 0444
+      owner: root
+      group: root
+
+  - src: "packaging/linux/data2dash-runner.service"
+    dst: "/usr/lib/systemd/system/data2dash-runner.service"
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  - src: "packaging/linux/data2dash-runner.sysusers"
+    dst: "/usr/lib/sysusers.d/data2dash-runner.conf"
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  - src: "packaging/linux/data2dash-runner.tmpfiles"
+    dst: "/usr/lib/tmpfiles.d/data2dash-runner.conf"
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  - dst: "/etc/data2dash"
+    type: dir
+    file_info:
+      mode: 0750
+      owner: root
+      group: root
+
+overrides:
+  deb:
+    depends:
+      - systemd
+      - util-linux
+      - ca-certificates
+      - tar
+      - gzip
+      - libcap2-bin
+      - libstdc++6
+    scripts:
+      postinstall: "packaging/linux/scripts/deb-postinst.sh"
+      preremove: "packaging/linux/scripts/deb-prerm.sh"
+      postremove: "packaging/linux/scripts/deb-postrm.sh"
+
+  rpm:
+    depends:
+      - systemd
+      - util-linux
+      - ca-certificates
+      - tar
+      - gzip
+      - libcap
+      - libstdc++
+    scripts:
+      postinstall: "packaging/linux/scripts/rpm-post.sh"
+      preremove: "packaging/linux/scripts/rpm-preun.sh"
+      postremove: "packaging/linux/scripts/rpm-postun.sh"
