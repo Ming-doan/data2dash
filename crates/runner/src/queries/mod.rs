@@ -498,6 +498,8 @@ impl Engine {
         let _ = tokio::time::timeout(wait, async {
             loop {
                 let notified = self.inner.drain_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if self.inner.active_tasks.load(Ordering::Acquire) == 0 {
                     return;
                 }

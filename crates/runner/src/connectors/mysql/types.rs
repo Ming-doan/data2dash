@@ -509,11 +509,40 @@ pub fn param_to_mysql(param: &QueryParam) -> Result<Value, ConnectorError> {
             }
             Ok(Value::Double(*f))
         }
-        QueryParam::Decimal(s) | QueryParam::Text(s) => Ok(Value::Bytes(s.as_bytes().to_vec())),
+        QueryParam::Decimal(s) => Ok(decimal_to_mysql(s)),
+        QueryParam::Text(s) => Ok(Value::Bytes(s.as_bytes().to_vec())),
         QueryParam::Date(d) => Ok(Value::Bytes(d.to_string().into_bytes())),
         QueryParam::Timestamp(s) => Ok(Value::Bytes(format_mysql_timestamp_utc(s).into_bytes())),
         QueryParam::Bytes(b) => Ok(Value::Bytes(b.clone())),
     }
+}
+
+fn decimal_to_mysql(raw: &str) -> Value {
+    let s = raw.trim();
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let (int_raw, frac_raw) = rest.split_once('.').unwrap_or((rest, ""));
+    let int_trimmed = int_raw.trim_start_matches('0');
+    let frac_trimmed = frac_raw.trim_end_matches('0');
+    if frac_trimmed.is_empty() {
+        if int_trimmed.is_empty() {
+            return Value::Int(0);
+        }
+        let signed = if neg {
+            format!("-{int_trimmed}")
+        } else {
+            int_trimmed.to_owned()
+        };
+        if let Ok(n) = signed.parse::<i64>() {
+            return Value::Int(n);
+        }
+    }
+    Value::Bytes(s.as_bytes().to_vec())
 }
 
 fn format_mysql_timestamp_utc(raw: &str) -> String {

@@ -1764,6 +1764,16 @@ async fn c1_and_parameter_matrix_never_return_wrong_rows_in_sqlite() {
             vec![("dbl_col", 1)],
         ),
         (
+            "decimal_12_50",
+            ParamValue::Decimal("12.50".to_owned()),
+            vec![("num_col", 1)],
+        ),
+        (
+            "decimal_i64_exact",
+            ParamValue::Decimal("9007199254740993".to_owned()),
+            vec![("bi_col", 1)],
+        ),
+        (
             "bool_true",
             ParamValue::Boolean(true),
             vec![("bool_col", 2)],
