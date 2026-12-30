@@ -30,6 +30,10 @@ fn postgres_qualified_names_refuse_every_unlisted_built_in() {
             "SELECT t.current_setting FROM t",
             // A column list does not excuse a built-in: the guard may resolve wrongly.
             "SELECT g.pg_sleep FROM generate_series(1,1) AS g(pg_sleep)",
+            "SELECT t.to_regdatabase FROM t",
+            "SELECT t.pg_get_publication_sequences FROM t",
+            "SELECT t.uuid FROM t",
+            "SELECT t.tid_block FROM t",
         ],
     );
     assert_accepted(
