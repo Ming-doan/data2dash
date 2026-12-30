@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE chat_turns\n             SET last_seq = $2,\n                 answer_text = COALESCE($3, answer_text),\n                 ask_prompt = COALESCE($4, ask_prompt)\n             WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "247907a368385c805e63f148eb96954f7b8e6c3fc5a97da54cb5f20a629ab4b2"
+}

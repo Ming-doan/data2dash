@@ -286,6 +286,14 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.saved_query_name_invalid')
     case 'saved_query_name_taken':
       return t('errors.saved_query_name_taken')
+    case 'chat_title_invalid':
+      return t('errors.chat_title_invalid')
+    case 'chat_message_too_large':
+      return t('errors.chat_message_too_large')
+    case 'too_many_queued_messages':
+      return t('errors.too_many_queued_messages')
+    case 'chat_turn_not_retryable':
+      return t('errors.chat_turn_not_retryable')
     case 'network_error':
       return t('errors.network_error')
     default:

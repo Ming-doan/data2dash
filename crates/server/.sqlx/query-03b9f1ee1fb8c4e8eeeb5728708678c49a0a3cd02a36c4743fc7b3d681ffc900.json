@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM chat_steps WHERE turn_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "03b9f1ee1fb8c4e8eeeb5728708678c49a0a3cd02a36c4743fc7b3d681ffc900"
+}

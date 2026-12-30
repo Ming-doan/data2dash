@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE chat_turns\n                 SET status = 'cancelled', last_seq = $2, finished_at = now()\n                 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e653ea4e03fa9395de8c55bd98b1728c9bb9b8edc41a5c6ed6da3a1af9c6c474"
+}

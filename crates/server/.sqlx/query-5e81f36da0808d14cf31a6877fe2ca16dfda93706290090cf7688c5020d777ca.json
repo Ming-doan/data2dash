@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT prompt, answer_text, ask_prompt\n         FROM chat_turns\n         WHERE chat_id = $1\n           AND id <> $2\n           AND status IN ('succeeded', 'waiting_user', 'failed', 'cancelled')\n         ORDER BY position DESC, created_at DESC, id DESC\n         LIMIT 10",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "prompt",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "chat_turns",
+            "name": "prompt"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "answer_text",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "chat_turns",
+            "name": "answer_text"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "ask_prompt",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "chat_turns",
+            "name": "ask_prompt"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "5e81f36da0808d14cf31a6877fe2ca16dfda93706290090cf7688c5020d777ca"
+}

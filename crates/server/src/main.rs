@@ -48,6 +48,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     db::migrate(&db).await?;
     features::sources::fail_interrupted_discoveries(&db).await?;
     features::queries::fail_interrupted_runs(&db).await?;
+    features::chats::fail_interrupted_turns(&db).await?;
 
     if matches!(&config.signup, Signup::Closed(allowed) if allowed.is_empty()) {
         tracing::warn!("sign-up is closed and the list of allowed addresses is empty");

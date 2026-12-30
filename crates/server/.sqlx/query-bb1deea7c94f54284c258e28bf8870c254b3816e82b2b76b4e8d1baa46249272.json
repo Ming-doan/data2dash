@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE chat_turns\n             SET status = 'failed',\n                 error_code = 'server_restarted',\n                 last_seq = $2,\n                 finished_at = now()\n             WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bb1deea7c94f54284c258e28bf8870c254b3816e82b2b76b4e8d1baa46249272"
+}

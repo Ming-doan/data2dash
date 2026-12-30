@@ -1,0 +1,136 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.id, s.turn_id, s.seq, s.call_id, s.tool, s.input, s.ok, s.sql,\n                s.run_id, s.created_at\n         FROM chat_steps s\n         JOIN chat_turns t ON t.id = s.turn_id\n         WHERE t.chat_id = $1\n         ORDER BY s.seq ASC, s.created_at ASC, s.id ASC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "chat_steps",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "turn_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "chat_steps",
+            "name": "turn_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "seq",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "chat_steps",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "call_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "chat_steps",
+            "name": "call_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "tool",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "chat_steps",
+            "name": "tool"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "input",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "chat_steps",
+            "name": "input"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "ok",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "chat_steps",
+            "name": "ok"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "sql",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "chat_steps",
+            "name": "sql"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "run_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "chat_steps",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "chat_steps",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "131be80fd395f9c287a739fac82a4aa36a56978987252accd69c1aa118d3e99e"
+}

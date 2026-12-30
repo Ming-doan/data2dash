@@ -428,7 +428,7 @@ impl From<CanonicalType> for CanonicalTypeDto {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct QueryColumnDto {
     pub name: String,
     pub data_type: String,

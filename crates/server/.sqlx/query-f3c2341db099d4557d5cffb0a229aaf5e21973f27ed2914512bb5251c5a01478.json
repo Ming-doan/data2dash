@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM chat_turns\n         WHERE chat_id = $1 AND status = 'queued'\n         ORDER BY position ASC, created_at ASC, id ASC\n         LIMIT 1\n         FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "chat_turns",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f3c2341db099d4557d5cffb0a229aaf5e21973f27ed2914512bb5251c5a01478"
+}

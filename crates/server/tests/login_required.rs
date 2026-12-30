@@ -64,6 +64,9 @@ async fn only_public_routes_answer_without_a_login(db: PgPool) {
             .replace("{file_id}", &nil)
             .replace("{run_id}", &nil)
             .replace("{query_id}", &nil)
+            .replace("{chat_id}", &nil)
+            .replace("{turn_id}", &nil)
+            .replace("{result_id}", &nil)
             .replace("{index}", "0")
             .replace("{provider}", "google");
         let request = Request::builder()
