@@ -238,6 +238,10 @@ fn payload_for(method: &str, path: &str, project_name: &str) -> Option<Value> {
         ("PATCH", "/api/v1/projects/{project_id}/saved-queries/{query_id}") => {
             Some(json!({ "description": "Updated description" }))
         }
+        ("POST", "/api/v1/projects/{project_id}/chats") => Some(json!({ "title": "Rights Chat" })),
+        ("POST", "/api/v1/projects/{project_id}/chats/{chat_id}/messages") => {
+            Some(json!({ "text": "Show orders count" }))
+        }
         _ => None,
     }
 }
@@ -311,6 +315,51 @@ async fn every_project_endpoint_matches_the_rights_table(db: PgPool) {
     .bind(project_id)
     .bind(source_id)
     .bind(actors.owner_id)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let dashboard_id = Uuid::now_v7();
+    let chat_id = Uuid::now_v7();
+    let turn_id = Uuid::now_v7();
+    let chat_result_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO dashboards (id, project_id, title, created_by)
+         VALUES ($1, $2, 'Rights Dashboard', $3)",
+    )
+    .bind(dashboard_id)
+    .bind(project_id)
+    .bind(actors.owner_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO chats (id, project_id, dashboard_id, created_by)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(chat_id)
+    .bind(project_id)
+    .bind(dashboard_id)
+    .bind(actors.owner_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO chat_turns (id, chat_id, user_id, status, prompt, position)
+         VALUES ($1, $2, $3, 'failed', 'Show orders', 0)",
+    )
+    .bind(turn_id)
+    .bind(chat_id)
+    .bind(actors.owner_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO chat_results (id, turn_id, kind, title, spec, columns, rows, row_count)
+         VALUES ($1, $2, 'table', 'Orders', '{\"kind\":\"table\",\"columns\":[\"id\"]}'::jsonb, '[]'::jsonb, '[]'::jsonb, 0)",
+    )
+    .bind(chat_result_id)
+    .bind(turn_id)
     .execute(&db)
     .await
     .unwrap();
@@ -389,6 +438,9 @@ async fn every_project_endpoint_matches_the_rights_table(db: PgPool) {
             .replace("{provider}", "google")
             .replace("{run_id}", &run_id.to_string())
             .replace("{query_id}", &saved_query_id.to_string())
+            .replace("{chat_id}", &chat_id.to_string())
+            .replace("{turn_id}", &turn_id.to_string())
+            .replace("{result_id}", &chat_result_id.to_string())
             .replace("{index}", "0");
         // A search without its text is a bad request, which says nothing about the rights.
         let path = if template == "/api/v1/projects/{project_id}/catalog-search" {
@@ -449,6 +501,34 @@ async fn every_project_endpoint_matches_the_rights_table(db: PgPool) {
                     &saved_query_id.to_string(),
                     &disposable_query_id.to_string(),
                 )
+            } else if template == "/api/v1/projects/{project_id}/chats/{chat_id}"
+                && method == "DELETE"
+                && role.allows(permission)
+            {
+                let disp_dash = Uuid::now_v7();
+                let disp_chat = Uuid::now_v7();
+                sqlx::query(
+                    "INSERT INTO dashboards (id, project_id, title, created_by)
+                     VALUES ($1, $2, 'Disposable Chat', $3)",
+                )
+                .bind(disp_dash)
+                .bind(project_id)
+                .bind(actors.owner_id)
+                .execute(&db)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO chats (id, project_id, dashboard_id, created_by)
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind(disp_chat)
+                .bind(project_id)
+                .bind(disp_dash)
+                .bind(actors.owner_id)
+                .execute(&db)
+                .await
+                .unwrap();
+                path.replace(&chat_id.to_string(), &disp_chat.to_string())
             } else {
                 path.clone()
             };

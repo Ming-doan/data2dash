@@ -195,6 +195,10 @@ export const shellEn = {
     saved_query_name_invalid:
       'Use 1 to 63 letters, numbers or underscores, starting with a letter or underscore.',
     saved_query_name_taken: 'Another saved query in this project already uses that name.',
+    chat_title_invalid: 'Enter a dashboard title with 1 to 200 characters.',
+    chat_message_too_large: 'The message is larger than 64 KB.',
+    too_many_queued_messages: 'Too many messages are waiting in this chat. Wait for one to finish.',
+    chat_turn_not_retryable: 'Only failed or cancelled turns can be retried.',
     network_error: 'Could not reach the server.',
     unknown: 'An unexpected error occurred.',
   },

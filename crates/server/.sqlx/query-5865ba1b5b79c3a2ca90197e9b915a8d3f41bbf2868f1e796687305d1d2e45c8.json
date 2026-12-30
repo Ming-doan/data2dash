@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE chat_turns\n             SET status = 'succeeded', last_seq = $2, finished_at = COALESCE(finished_at, now())\n             WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5865ba1b5b79c3a2ca90197e9b915a8d3f41bbf2868f1e796687305d1d2e45c8"
+}

@@ -272,6 +272,9 @@ pub(super) async fn change_member_role(
                     state
                         .query_runs
                         .cancel_project_user(access.project_id, member.user_id);
+                    state
+                        .chat_turns
+                        .cancel_project_user(access.project_id, member.user_id);
                 }
                 state.live.publish(
                     member.user_id,
@@ -316,6 +319,9 @@ pub(super) async fn remove_member(
             state
                 .query_runs
                 .cancel_project_user(access.project_id, user_id);
+            state
+                .chat_turns
+                .cancel_project_user(access.project_id, user_id);
             state.live.publish(
                 user_id,
                 &ProjectAccessChangedEvent {
@@ -356,6 +362,9 @@ pub(super) async fn leave_project(
     if queries::leave_project(&state.db, access.project_id, user.id, &user.email).await? {
         state
             .query_runs
+            .cancel_project_user(access.project_id, user.id);
+        state
+            .chat_turns
             .cancel_project_user(access.project_id, user.id);
         state.live.publish(
             user.id,

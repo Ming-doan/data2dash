@@ -21,6 +21,7 @@ pub use self::{
     runs::QueryRuns,
     types::{CutReasonDto, ParameterInfoDto, QueryRun, QueryRunError, QueryRunState, RunStarter},
 };
+pub(crate) use self::{rows::PageStream, types::QueryColumnDto};
 use crate::{http::rate_limit::MethodClientLimiter, state::AppState};
 
 /// 30 query starts per minute per visitor address.

@@ -424,6 +424,133 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/chats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists chats (1:1 with dashboards) in a project, newest updated first. */
+        get: operations["list_chats"];
+        put?: never;
+        /** Creates a new chat and its 1:1 dashboard in the project. */
+        post: operations["create_chat"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/chats/{chat_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns a chat, its turns, tool steps, and stored results (works offline). */
+        get: operations["get_chat"];
+        put?: never;
+        post?: never;
+        /** Deletes a chat, its 1:1 dashboard, messages, results, and runner agent session. */
+        delete: operations["delete_chat"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/chats/{chat_id}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sends a message to a chat (or answers a pending `ask_user` prompt), queueing if a turn is
+         *     already running.
+         */
+        post: operations["send_message"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/chats/{chat_id}/results/{result_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns a stored chat table/chart result (up to 1,000 rows / 1 MB). */
+        get: operations["get_chat_result"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/chats/{chat_id}/turns/{turn_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Cancels a running or waiting turn, or removes a queued message from the queue. */
+        delete: operations["cancel_or_dequeue_turn"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/chats/{chat_id}/turns/{turn_id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Replays sequenced turn events emitted after `after_seq` for WebSocket reconnect/reload
+         *     catch-up.
+         */
+        get: operations["list_turn_events"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/chats/{chat_id}/turns/{turn_id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retries a failed or cancelled turn. */
+        post: operations["retry_turn"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{project_id}/connectors": {
         parameters: {
             query?: never;
@@ -1207,6 +1334,15 @@ export interface components {
         };
         /** @enum {string} */
         AgentState: "ready" | "not_set_up" | "not_installed" | "outdated" | "not_logged_in" | "other_login" | "not_supported" | "unknown";
+        /**
+         * @description Kind of visual artifact emitted by `show_table` / `show_chart`.
+         * @enum {string}
+         */
+        ArtifactKind: "table" | "chart";
+        AskPromptDto: {
+            options?: string[];
+            question: string;
+        };
         /** @description Where the browser has to go next. */
         Authorize: {
             url: string;
@@ -1297,6 +1433,174 @@ export interface components {
         ChangeMemberRole: {
             role: components["schemas"]["InviteRole"];
         };
+        /**
+         * @description Strict chart visualization kinds supported by `show_table` and `show_chart`.
+         * @enum {string}
+         */
+        ChartKind: "table" | "number" | "line" | "bar" | "area" | "pie" | "scatter" | "heatmap";
+        /** @description Schema-validated visualization specification emitted to the server/UI (never raw ECharts JSON). */
+        ChartSpec: {
+            columns?: string[];
+            format?: components["schemas"]["NumberFormat"] | null;
+            kind: components["schemas"]["ChartKind"];
+            series?: string | null;
+            stacked?: boolean | null;
+            title?: string | null;
+            value?: string | null;
+            x?: string | null;
+            x_label?: string | null;
+            y?: string[];
+            y_label?: string | null;
+        };
+        ChatDetail: {
+            chat: components["schemas"]["ChatSummary"];
+            turns: components["schemas"]["ChatTurnDto"][];
+        };
+        ChatResultDto: {
+            columns: components["schemas"]["QueryColumnDto"][];
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            kind: components["schemas"]["ArtifactKind"];
+            /** Format: int32 */
+            row_count: number;
+            rows: unknown[][];
+            spec: components["schemas"]["ChartSpec"];
+            title: string;
+            truncated: boolean;
+            /** Format: uuid */
+            turn_id: string;
+        };
+        ChatStepDto: {
+            call_id: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            input: unknown;
+            ok: boolean | null;
+            /** Format: uuid */
+            run_id: string | null;
+            /** Format: int32 */
+            seq: number;
+            sql: string | null;
+            tool: string;
+            /** Format: uuid */
+            turn_id: string;
+        };
+        ChatSummary: {
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            created_by: string | null;
+            /** Format: uuid */
+            dashboard_id: string;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            project_id: string;
+            title: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        ChatTurnDto: {
+            answer_text: string;
+            ask_prompt: components["schemas"]["AskPromptDto"] | null;
+            /** Format: uuid */
+            chat_id: string;
+            /** Format: date-time */
+            created_at: string;
+            error_code: string | null;
+            /** Format: date-time */
+            finished_at: string | null;
+            /** Format: uuid */
+            id: string;
+            /** Format: int32 */
+            last_seq: number;
+            /** Format: int32 */
+            position: number;
+            prompt: string;
+            results: components["schemas"]["ChatResultDto"][];
+            /** Format: date-time */
+            started_at: string | null;
+            status: components["schemas"]["ChatTurnStatus"];
+            steps: components["schemas"]["ChatStepDto"][];
+            /** Format: uuid */
+            user_id: string | null;
+        };
+        /** @enum {string} */
+        ChatTurnStatus: "queued" | "running" | "waiting_user" | "succeeded" | "failed" | "cancelled";
+        /** @description Sequenced stream events stored in `chat_turn_events` and sent on `/ws/app`. */
+        ChatTurnStreamEvent: {
+            /** @enum {string} */
+            type: "running";
+        } | {
+            /** @enum {string} */
+            type: "waiting";
+        } | {
+            model?: string | null;
+            /** @enum {string} */
+            type: "started";
+        } | {
+            /** Format: int32 */
+            block: number;
+            text: string;
+            /** @enum {string} */
+            type: "text";
+        } | {
+            /** Format: int32 */
+            block: number;
+            /** @enum {string} */
+            type: "text_removed";
+        } | {
+            call_id: string;
+            input?: unknown;
+            sql?: string | null;
+            tool: string;
+            /** @enum {string} */
+            type: "tool_started";
+        } | {
+            call_id: string;
+            ok: boolean;
+            /** @enum {string} */
+            type: "tool_finished";
+        } | {
+            /** Format: int64 */
+            after_ms: number;
+            /** @enum {string} */
+            type: "retrying";
+        } | {
+            columns: components["schemas"]["QueryColumnDto"][];
+            kind: components["schemas"]["ArtifactKind"];
+            /** Format: uuid */
+            result_id: string;
+            /** Format: int32 */
+            row_count: number;
+            /** Format: uuid */
+            run_id: string;
+            /** Format: uuid */
+            saved_query_id?: string | null;
+            spec: components["schemas"]["ChartSpec"];
+            title: string;
+            truncated: boolean;
+            /** @enum {string} */
+            type: "artifact";
+        } | {
+            options?: string[];
+            question: string;
+            /** @enum {string} */
+            type: "ask_user";
+        } | {
+            title: string;
+            /** @enum {string} */
+            type: "title_updated";
+        } | {
+            error_code?: string | null;
+            status: components["schemas"]["ChatTurnStatus"];
+            /** @enum {string} */
+            type: "finished";
+        };
         ColumnChoice: {
             /**
              * Format: int32
@@ -1381,6 +1685,9 @@ export interface components {
             defaults: unknown;
             id: string;
             label_key: string;
+        };
+        CreateChat: {
+            title?: string | null;
         };
         CreateFileInput: {
             /** @description The name of the file on the machine of the user. Its ending says the format. */
@@ -1633,6 +1940,11 @@ export interface components {
             pairing: components["schemas"]["NewPairingCode"];
             runner: components["schemas"]["Runner"];
         };
+        /**
+         * @description Optional display formatting for numeric values.
+         * @enum {string}
+         */
+        NumberFormat: "plain" | "currency" | "percent";
         OauthSpecDto: {
             picker: boolean;
             provider: string;
@@ -1963,6 +2275,20 @@ export interface components {
             /** Format: uuid */
             schema_id: string;
         };
+        SendMessage: {
+            text: string;
+        };
+        SendMessageResponse: {
+            /** Format: uuid */
+            chat_id: string;
+            title: string;
+            turn: components["schemas"]["ChatTurnDto"];
+        };
+        SequencedTurnEvent: {
+            event: components["schemas"]["ChatTurnStreamEvent"];
+            /** Format: int32 */
+            seq: number;
+        };
         Session: {
             /** Format: date-time */
             created_at: string;
@@ -2105,6 +2431,14 @@ export interface components {
         TokenAndPassword: {
             password: string;
             token: string;
+        };
+        TurnEventsPage: {
+            events: components["schemas"]["SequencedTurnEvent"][];
+            /** Format: int32 */
+            last_seq: number;
+            status: components["schemas"]["ChatTurnStatus"];
+            /** Format: uuid */
+            turn_id: string;
         };
         UnlinkRequest: {
             /** @description Needed when the account has a password. */
@@ -3000,6 +3334,284 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CatalogSearch"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_chats: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatSummary"][];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    create_chat: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CreateChat"] | null;
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatSummary"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_chat: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                chat_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatDetail"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    delete_chat: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                chat_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    send_message: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                chat_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SendMessage"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SendMessageResponse"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_chat_result: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                chat_id: string;
+                result_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatResultDto"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    cancel_or_dequeue_turn: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                chat_id: string;
+                turn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_turn_events: {
+        parameters: {
+            query?: {
+                after_seq?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                chat_id: string;
+                turn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TurnEventsPage"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    retry_turn: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                chat_id: string;
+                turn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatTurnDto"];
                 };
             };
             "4XX": {

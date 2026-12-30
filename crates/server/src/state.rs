@@ -8,6 +8,7 @@ use crate::{
     config::Config,
     features::{
         accounts::Accounts,
+        chats::ChatTurns,
         live::Hub,
         members::MemberLimits,
         queries::QueryRuns,
@@ -39,6 +40,7 @@ pub struct AppState {
     pub source_oauth: SourceOAuthGateway,
     pub oauth_refresh_limits: OAuthRefreshLimits,
     pub query_runs: QueryRuns,
+    pub chat_turns: ChatTurns,
     pub accounts: Accounts,
     pub member_limits: MemberLimits,
     pub mailer: Mailer,
@@ -63,6 +65,7 @@ impl AppState {
             source_oauth: SourceOAuthGateway::new(),
             oauth_refresh_limits: OAuthRefreshLimits::new(),
             query_runs: QueryRuns::default(),
+            chat_turns: ChatTurns::default(),
             app_sockets_per_account: Limit::new(config.app_sockets_max_per_account),
             accounts: Accounts::new(config.password_hashes_max),
             member_limits: MemberLimits::new(),

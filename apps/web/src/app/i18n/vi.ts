@@ -197,6 +197,11 @@ export const shellVi: MatchDictionary<typeof shellEn> = {
     saved_query_name_invalid:
       'Hãy dùng từ 1 đến 63 chữ cái, chữ số hoặc dấu gạch dưới, bắt đầu bằng chữ cái hoặc dấu gạch dưới.',
     saved_query_name_taken: 'Một truy vấn đã lưu khác trong dự án này đã dùng tên đó.',
+    chat_title_invalid: 'Hãy nhập tiêu đề bảng điều khiển từ 1 đến 200 ký tự.',
+    chat_message_too_large: 'Tin nhắn lớn hơn 64 KB.',
+    too_many_queued_messages:
+      'Có quá nhiều tin nhắn đang chờ trong cuộc trò chuyện này. Hãy đợi một tin nhắn xong.',
+    chat_turn_not_retryable: 'Chỉ có thể thử lại các lượt bị lỗi hoặc đã hủy.',
     network_error: 'Không thể kết nối tới máy chủ.',
     unknown: 'Đã xảy ra lỗi không mong muốn.',
   },

@@ -279,8 +279,15 @@ pub struct PendingSecretDeletion {
     pub source_id: Uuid,
 }
 
+pub struct PendingChatDeletion {
+    pub id: Uuid,
+    pub runner_id: Uuid,
+    pub chat_id: Uuid,
+}
+
 pub struct DeletedProject {
     pub deletions: Vec<PendingSecretDeletion>,
+    pub chat_deletions: Vec<PendingChatDeletion>,
     pub member_user_ids: Vec<Uuid>,
 }
 
@@ -339,12 +346,35 @@ pub async fn delete_with_name(
         .await?;
     }
 
+    sqlx::query!(
+        "INSERT INTO pending_chat_deletions (id, runner_id, chat_id)
+         SELECT gen_random_uuid(), COALESCE(c.runner_id, p.runner_id), c.id
+         FROM chats c
+         JOIN projects p ON p.id = c.project_id
+         WHERE c.project_id = $1 AND COALESCE(c.runner_id, p.runner_id) IS NOT NULL",
+        project_id
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    let chat_deletions = sqlx::query_as!(
+        PendingChatDeletion,
+        "SELECT d.id, d.runner_id, d.chat_id
+         FROM pending_chat_deletions d
+         JOIN chats c ON c.id = d.chat_id
+         WHERE c.project_id = $1",
+        project_id
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+
     sqlx::query!("DELETE FROM projects WHERE id = $1", project_id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
     Ok(Some(DeletedProject {
         deletions,
+        chat_deletions,
         member_user_ids,
     }))
 }

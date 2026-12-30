@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE chat_steps SET ok = $3 WHERE turn_id = $1 AND call_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7ba11eea12f4266b84d4e599c1e780066ebca0b17a1c887c9c38fcb87d6a40aa"
+}

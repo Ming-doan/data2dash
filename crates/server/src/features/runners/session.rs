@@ -86,6 +86,12 @@ pub async fn run(mut transport: Transport, address: ClientIp, state: &AppState) 
                     state.clone(),
                     runner_id,
                 ));
+            state
+                .connections
+                .spawn(crate::features::chats::flush_pending_deletions(
+                    state.clone(),
+                    runner_id,
+                ));
         }
         Ok(false) => peer.close(revoked()),
         Err(_) => peer.close(CloseReason::new(CloseReason::FAILED, "cannot check")),

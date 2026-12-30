@@ -206,6 +206,9 @@ pub(super) async fn update_project(
                 state
                     .query_runs
                     .cancel_project_except_runner(access.project_id, row.runner_id);
+                state
+                    .chat_turns
+                    .cancel_project_except_runner(access.project_id, row.runner_id);
             }
             Ok(Json(Project::from(*row)))
         }
@@ -237,6 +240,7 @@ pub(super) async fn delete_project(
         queries::delete_with_name(&state.db, access.project_id, &body.confirm_name).await?
     {
         state.query_runs.cancel_project(access.project_id);
+        state.chat_turns.cancel_project(access.project_id);
         for member_id in deleted.member_user_ids {
             state.live.publish(
                 member_id,
@@ -255,6 +259,18 @@ pub(super) async fn delete_project(
                     deletion.id,
                     deletion.runner_id,
                     deletion.source_id,
+                )
+                .await;
+            });
+        }
+        for chat_deletion in deleted.chat_deletions {
+            let bg_state = state.clone();
+            state.connections.spawn(async move {
+                crate::features::chats::flush_one_deletion(
+                    &bg_state,
+                    chat_deletion.id,
+                    chat_deletion.runner_id,
+                    chat_deletion.chat_id,
                 )
                 .await;
             });

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT cut FROM query_runs WHERE id = $1 AND project_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "cut",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "cut"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "d27b3b7c6313833d3f47b37505d0b83387764408a775c2074863d0af30d03aa2"
+}

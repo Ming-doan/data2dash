@@ -290,6 +290,51 @@ pub const ROUTES: &[(&str, &str, RouteAccess)] = &[
         "/api/v1/projects/{project_id}/saved-queries/{query_id}",
         Project(RunQueries),
     ),
+    (
+        "GET",
+        "/api/v1/projects/{project_id}/chats",
+        Project(RunQueries),
+    ),
+    (
+        "POST",
+        "/api/v1/projects/{project_id}/chats",
+        Project(RunQueries),
+    ),
+    (
+        "GET",
+        "/api/v1/projects/{project_id}/chats/{chat_id}",
+        Project(RunQueries),
+    ),
+    (
+        "DELETE",
+        "/api/v1/projects/{project_id}/chats/{chat_id}",
+        Project(RunQueries),
+    ),
+    (
+        "POST",
+        "/api/v1/projects/{project_id}/chats/{chat_id}/messages",
+        Project(RunQueries),
+    ),
+    (
+        "DELETE",
+        "/api/v1/projects/{project_id}/chats/{chat_id}/turns/{turn_id}",
+        Project(RunQueries),
+    ),
+    (
+        "POST",
+        "/api/v1/projects/{project_id}/chats/{chat_id}/turns/{turn_id}/retry",
+        Project(RunQueries),
+    ),
+    (
+        "GET",
+        "/api/v1/projects/{project_id}/chats/{chat_id}/turns/{turn_id}/events",
+        Project(RunQueries),
+    ),
+    (
+        "GET",
+        "/api/v1/projects/{project_id}/chats/{chat_id}/results/{result_id}",
+        Project(RunQueries),
+    ),
     ("GET", "/ws/app", LoggedIn),
     ("GET", "/ws/runner", Public),
     ("GET", "/install.sh", Public),

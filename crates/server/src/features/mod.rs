@@ -3,6 +3,7 @@
 mod about;
 pub mod accounts;
 pub(crate) mod agent_tools;
+pub mod chats;
 mod files;
 pub mod health;
 pub mod live;
@@ -54,6 +55,7 @@ fn public_routes() -> OpenApiRouter<AppState> {
 fn private_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .merge(accounts::routes())
+        .merge(chats::routes())
         .merge(files::routes())
         .merge(live::routes())
         .merge(members::routes())

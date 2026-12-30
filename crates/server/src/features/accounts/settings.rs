@@ -255,8 +255,10 @@ pub(super) async fn delete_account(
             tx.commit().await?;
 
             task_state.query_runs.cancel_user(user_id);
+            task_state.chat_turns.cancel_user(user_id);
             for project_id in owned_projects {
                 task_state.query_runs.cancel_project(project_id);
+                task_state.chat_turns.cancel_project(project_id);
             }
 
             for target in cascade_targets {
