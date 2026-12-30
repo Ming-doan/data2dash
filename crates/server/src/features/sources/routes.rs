@@ -552,6 +552,8 @@ async fn store_source_changes(state: AppState, changes: SourceChanges) -> Result
         sealed_secret,
     } = changes;
 
+    let connection_changed = config.is_some() || sealed_secret.is_some();
+
     if let Some(sealed_secret) = sealed_secret {
         // A lost answer leaves no secret behind: the source still exists, and its deletion also
         // deletes the secret.
@@ -575,6 +577,9 @@ async fn store_source_changes(state: AppState, changes: SourceChanges) -> Result
     }
 
     if name.is_none() && config.is_none() {
+        if connection_changed {
+            state.query_runs.cancel_source(source.id);
+        }
         return Ok(Source::from(source));
     }
     match queries::update_source(
@@ -586,7 +591,12 @@ async fn store_source_changes(state: AppState, changes: SourceChanges) -> Result
     )
     .await?
     {
-        UpdateSourceOutcome::Updated(row) => Ok(Source::from(*row)),
+        UpdateSourceOutcome::Updated(row) => {
+            if connection_changed {
+                state.query_runs.cancel_source(source.id);
+            }
+            Ok(Source::from(*row))
+        }
         UpdateSourceOutcome::NotFound => Err(not_found()),
         UpdateSourceOutcome::NameTaken => {
             Err(ApiError::new(StatusCode::CONFLICT, "source_name_taken"))
@@ -623,6 +633,7 @@ pub(super) async fn delete_source(
 
 async fn remove_source(state: AppState, project_id: Uuid, source_id: Uuid) -> Result<(), ApiError> {
     state.sources.cancel(source_id);
+    state.query_runs.cancel_source(source_id);
     let pending = queries::delete_source_and_enqueue_secret(&state.db, project_id, source_id)
         .await?
         .ok_or_else(not_found)?;

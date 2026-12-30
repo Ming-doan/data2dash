@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-pub(crate) use self::routes::require_project_runner;
 pub use self::{
     deletions::{delete_secrets_of_account, flush_one_deletion, flush_pending_deletions},
     discovery::Sources,
@@ -24,6 +23,11 @@ pub use self::{
         compute_refresh_binding, refresh_source_owner, verify_refresh_binding,
     },
     queries::{fail_interrupted_discoveries, held_secrets, lock_runners},
+};
+pub(crate) use self::{
+    queries::{find_source, project_runner, runner_owned_and_paired},
+    routes::require_project_runner,
+    types::ErrorPositionDto,
 };
 use crate::{http::rate_limit, state::AppState};
 

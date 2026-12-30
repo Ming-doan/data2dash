@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE query_runs\n         SET state = 'running',\n             started_at = COALESCE(started_at, now())\n         WHERE id = $1 AND state = 'waiting'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bf7bbdaac863c498999cca04ee495b2ed57c43d254cc25c67202694363997a7c"
+}

@@ -201,7 +201,14 @@ pub(super) async fn update_project(
         return Ok(Json(Project::from(row)));
     }
     match queries::update(&state.db, access.project_id, user.id, name, body.runner_id).await? {
-        UpdateOutcome::Updated(row) => Ok(Json(Project::from(*row))),
+        UpdateOutcome::Updated(row) => {
+            if body.runner_id.is_some() {
+                state
+                    .query_runs
+                    .cancel_project_except_runner(access.project_id, row.runner_id);
+            }
+            Ok(Json(Project::from(*row)))
+        }
         UpdateOutcome::NotFound => Err(not_found()),
         UpdateOutcome::RunnerNotFound => Err(runner_not_found()),
         UpdateOutcome::RunnerInUse => {
@@ -229,6 +236,7 @@ pub(super) async fn delete_project(
     if let Some(deleted) =
         queries::delete_with_name(&state.db, access.project_id, &body.confirm_name).await?
     {
+        state.query_runs.cancel_project(access.project_id);
         for member_id in deleted.member_user_ids {
             state.live.publish(
                 member_id,

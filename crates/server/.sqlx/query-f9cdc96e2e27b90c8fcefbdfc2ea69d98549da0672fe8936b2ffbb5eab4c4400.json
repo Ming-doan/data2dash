@@ -1,0 +1,281 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT qr.id, qr.project_id, qr.source_id, qr.runner_id, qr.started_by,\n                u.display_name AS started_by_name,\n                qr.sql, qr.parameters, qr.state, qr.row_count, qr.byte_count, qr.cut,\n                qr.error_code, qr.error_message, qr.error_line, qr.error_column,\n                qr.timeout_secs, qr.elapsed_ms, qr.created_at, qr.cancel_requested_at,\n                qr.started_at, qr.finished_at\n         FROM query_runs qr\n         LEFT JOIN users u ON u.id = qr.started_by\n         WHERE qr.id = $1 AND qr.project_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "project_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "source_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "source_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "runner_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "runner_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "started_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "started_by"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "started_by_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "display_name"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "sql",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "sql"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "parameters",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "parameters"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "row_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "row_count"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "byte_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "byte_count"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "cut",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "cut"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "error_code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "error_code"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "error_message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "error_message"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "error_line",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "error_line"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "error_column",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "error_column"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "timeout_secs",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "timeout_secs"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "elapsed_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "elapsed_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "cancel_requested_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "cancel_requested_at"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "query_runs",
+            "name": "finished_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "f9cdc96e2e27b90c8fcefbdfc2ea69d98549da0672fe8936b2ffbb5eab4c4400"
+}
