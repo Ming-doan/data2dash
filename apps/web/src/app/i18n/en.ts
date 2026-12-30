@@ -186,6 +186,9 @@ export const shellEn = {
     ambiguous_parameter: 'Wrap the parameter in parentheses so it is clear.',
     too_many_parameters: 'The query has more than 100 parameters.',
     sql_too_large: 'The SQL query is larger than 64 KB.',
+    saved_query_name_invalid:
+      'Use 1 to 63 letters, numbers or underscores, starting with a letter or underscore.',
+    saved_query_name_taken: 'Another saved query in this project already uses that name.',
     network_error: 'Could not reach the server.',
     unknown: 'An unexpected error occurred.',
   },

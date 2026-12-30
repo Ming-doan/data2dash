@@ -9,6 +9,7 @@ pub mod members;
 pub mod projects;
 pub mod queries;
 pub mod runners;
+pub mod saved_queries;
 pub mod sources;
 
 use std::sync::Arc;
@@ -54,6 +55,7 @@ fn private_routes() -> OpenApiRouter<AppState> {
         .merge(projects::routes())
         .merge(queries::routes())
         .merge(runners::routes())
+        .merge(saved_queries::routes())
         .merge(sources::routes())
 }
 

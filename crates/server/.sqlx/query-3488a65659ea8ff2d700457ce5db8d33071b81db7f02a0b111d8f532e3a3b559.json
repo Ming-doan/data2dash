@@ -1,0 +1,154 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO saved_queries (\n             id, project_id, source_id, name, sql, description, created_by\n         )\n         SELECT $1, $2, $3, $4, $5, $6, $7\n         WHERE (\n             $3::uuid IS NULL\n             OR EXISTS (SELECT 1 FROM sources WHERE id = $3 AND project_id = $2)\n         )\n         ON CONFLICT (project_id, name) DO UPDATE\n         SET source_id = EXCLUDED.source_id,\n             sql = EXCLUDED.sql,\n             description = COALESCE(EXCLUDED.description, saved_queries.description),\n             last_run_id = CASE\n                 WHEN EXCLUDED.sql IS DISTINCT FROM saved_queries.sql\n                   OR EXCLUDED.source_id IS DISTINCT FROM saved_queries.source_id\n                 THEN NULL\n                 ELSE saved_queries.last_run_id\n             END,\n             last_run_ok = CASE\n                 WHEN EXCLUDED.sql IS DISTINCT FROM saved_queries.sql\n                   OR EXCLUDED.source_id IS DISTINCT FROM saved_queries.source_id\n                 THEN false\n                 ELSE saved_queries.last_run_ok\n             END,\n             updated_at = now()\n         RETURNING id, project_id, source_id, name, sql, description,\n                   last_run_id, last_run_ok, created_by, created_at, updated_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "saved_queries",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "project_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "saved_queries",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "source_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "saved_queries",
+            "name": "source_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "saved_queries",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "sql",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "saved_queries",
+            "name": "sql"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "description",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "saved_queries",
+            "name": "description"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "last_run_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "saved_queries",
+            "name": "last_run_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "last_run_ok",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "saved_queries",
+            "name": "last_run_ok"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "created_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "saved_queries",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "saved_queries",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "saved_queries",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "3488a65659ea8ff2d700457ce5db8d33071b81db7f02a0b111d8f532e3a3b559"
+}
