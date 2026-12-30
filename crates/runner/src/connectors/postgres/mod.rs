@@ -1,6 +1,7 @@
 //! PostgreSQL connector (`tokio-postgres` + `rustls`), supporting PostgreSQL 14 and newer.
 
 pub mod discovery;
+pub mod frames;
 pub mod query;
 pub mod tls;
 pub mod types;
@@ -9,17 +10,16 @@ pub mod warnings;
 use std::time::{Duration, Instant};
 
 use data2dash_protocol::sources::{
-    CatalogHierarchy, ConnectorCategory, ConnectorDescriptor, ConnectorErrorCode, ConnectorPreset,
-    FieldGroup, FieldKind, FieldSpec, FieldValidation, SelectOption, SourceWarning, SqlDialect,
-    TestSourceAnswer, WarningCode, WarningSeverity,
+    CatalogHierarchy, ConnectionUrlSpec, ConnectorCategory, ConnectorDescriptor,
+    ConnectorErrorCode, ConnectorPreset, FieldGroup, FieldKind, FieldSpec, FieldValidation,
+    SelectOption, SourceWarning, SqlDialect, TestSourceAnswer, WarningCode, WarningSeverity,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
 use crate::connectors::{
     Connector, ConnectorContext, ConnectorError, DiscoverSink, PreviewPage, PreviewRequest,
-    QueryChunk, QueryRequest, QuerySummary,
+    QueryRequest, ResultSink,
 };
 
 /// Minimum supported PostgreSQL major version (`server_version_num`).
@@ -401,6 +401,12 @@ impl Connector for PostgresConnector {
                     }),
                 },
             ],
+            connection_url: Some(ConnectionUrlSpec {
+                schemes: vec!["postgres".to_owned(), "postgresql".to_owned()],
+                field: None,
+            }),
+            file_input: None,
+            read_only_sql: Some(READ_ONLY_ROLE_SQL.to_owned()),
         }
     }
 
@@ -503,8 +509,8 @@ impl Connector for PostgresConnector {
         &'a self,
         ctx: &'a ConnectorContext<'a>,
         req: &'a QueryRequest,
-        tx: mpsc::Sender<QueryChunk>,
-    ) -> BoxFuture<'a, Result<QuerySummary, ConnectorError>> {
-        Box::pin(async move { query::run_query(ctx, req, tx).await })
+        sink: &'a mut dyn ResultSink,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>> {
+        Box::pin(async move { query::run_query(ctx, req, sink).await })
     }
 }

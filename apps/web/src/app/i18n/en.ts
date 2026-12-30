@@ -137,6 +137,8 @@ export const shellEn = {
     source_secret_required: 'Enter the password again. It was saved for other connection settings.',
     invalid_catalog: 'The runner sent a list of tables that is not valid.',
     catalog_too_large: 'This source has too many tables or columns.',
+    selection_invalid: 'Choose at least one table that the source has.',
+    source_not_ready: 'The tables of this source are not read yet.',
     discovery_interrupted: 'Reading the tables was interrupted. Refresh the source.',
     description_too_long: 'Enter a description with at most 2,000 characters.',
     file_name_invalid: 'This file name is not valid. Rename the file.',

@@ -8,10 +8,11 @@ pub mod memory;
 pub mod mysql;
 pub mod postgres;
 pub mod registry;
+pub mod result;
 pub mod source_secrets;
 pub mod sqlite;
 
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use data2dash_protocol::{
@@ -25,20 +26,36 @@ use data2dash_protocol::{
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub use self::registry::ConnectorRegistry;
-use crate::projects::ProjectDir;
+pub use self::result::{
+    CollectSink, CutReason, Flow, JsonRowWriter, OverLimit, QueryColumn, ResultLimits, ResultSink,
+    RowBudget, RowBudgetExceeded, map_guard_error, validate_json_row_line, write_row,
+};
+use crate::{files::Files, projects::ProjectDir};
 
 pub const MAX_PREVIEW_PAGE_SIZE: u32 = 100;
 pub const MAX_PREVIEW_OFFSET: u64 = 10_000;
 pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_QUERY_TIMEOUT: Duration = Duration::from_secs(300);
-pub const DEFAULT_QUERY_MAX_ROWS: usize = 10_000;
-pub const DEFAULT_QUERY_MAX_BYTES: usize = 10 * 1024 * 1024;
+pub const DEFAULT_QUERY_MAX_ROWS: u64 = 10_000;
+pub const DEFAULT_QUERY_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+/// The connectors that the runner offers.
+#[must_use]
+pub fn built_in(files: &Arc<Files>) -> ConnectorRegistry {
+    let mut connectors = ConnectorRegistry::new();
+    connectors.register(Arc::new(mysql::MysqlConnector::new()));
+    connectors.register(Arc::new(postgres::PostgresConnector::new()));
+    connectors.register(Arc::new(sqlite::SqliteConnector::new(Arc::clone(files))));
+    for connector in file::connectors(files) {
+        connectors.register(connector);
+    }
+    connectors
+}
 
 /// Decrypted source secrets held in zeroized memory and always redacted from debug/display output.
 #[derive(Clone, Default, Deserialize)]
@@ -157,6 +174,7 @@ pub enum CellValue {
     /// (`1e400`) are not rounded by Rust `serde_json::Value` or browser `JSON.parse`.
     JsonRaw(String),
     Bytes(Vec<u8>),
+    Array(Vec<CellValue>),
 }
 
 impl CellValue {
@@ -170,10 +188,15 @@ impl CellValue {
             Self::Int64(value) => Value::String(value.to_string()),
             Self::Uint64(value) => Value::String(value.to_string()),
             Self::Float64(value) => {
-                if value.is_finite() {
-                    serde_json::Number::from_f64(*value).map_or(Value::Null, Value::Number)
+                if value.is_nan() {
+                    Value::String("NaN".to_owned())
+                } else if *value == f64::INFINITY {
+                    Value::String("Infinity".to_owned())
+                } else if *value == f64::NEG_INFINITY {
+                    Value::String("-Infinity".to_owned())
                 } else {
-                    Value::String(value.to_string())
+                    let normalized = if *value == 0.0 { 0.0 } else { *value };
+                    serde_json::Number::from_f64(normalized).map_or(Value::Null, Value::Number)
                 }
             }
             Self::Decimal(value)
@@ -186,16 +209,38 @@ impl CellValue {
             Self::Json(value) => value.clone(),
             Self::JsonRaw(raw) => Value::String(raw.clone()),
             Self::Bytes(bytes) => Value::String(BASE64_STANDARD.encode(bytes)),
+            Self::Array(items) => Value::Array(items.iter().map(Self::to_wire_json).collect()),
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreviewPage {
     pub columns: Vec<ResultColumn>,
-    pub rows: Vec<Vec<CellValue>>,
+    /// Compact JSON array lines ending with `\n` (`[cell0,cell1,...]\n`), matching the wire
+    /// format produced by [`Connector::query`] and bounded by one [`RowBudget`].
+    pub rows: Vec<Vec<u8>>,
     pub next_cursor: Option<PageCursor>,
     pub total_rows_estimate: Option<u64>,
+}
+
+impl PreviewPage {
+    /// Parses a single stored JSON row line into JSON values (for test assertions).
+    #[must_use]
+    pub fn row_json_values(&self, index: usize) -> Vec<Value> {
+        let trimmed = self.rows[index]
+            .strip_suffix(b"\n")
+            .unwrap_or(&self.rows[index]);
+        serde_json::from_slice(trimmed).expect("stored preview row line must be valid JSON array")
+    }
+
+    /// Parses all stored JSON row lines into JSON values (for test assertions).
+    #[must_use]
+    pub fn all_json_rows(&self) -> Vec<Vec<Value>> {
+        (0..self.rows.len())
+            .map(|i| self.row_json_values(i))
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -204,60 +249,25 @@ pub enum QueryParam {
     Boolean(bool),
     Int64(i64),
     Float64(f64),
+    Decimal(String),
     Text(String),
+    Date(time::Date),
+    Timestamp(String),
     Bytes(Vec<u8>),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct QueryLimits {
-    pub timeout: Duration,
-    pub max_rows: usize,
-    pub max_bytes: usize,
-}
-
-impl Default for QueryLimits {
-    fn default() -> Self {
-        Self {
-            timeout: DEFAULT_QUERY_TIMEOUT,
-            max_rows: DEFAULT_QUERY_MAX_ROWS,
-            max_bytes: DEFAULT_QUERY_MAX_BYTES,
-        }
-    }
-}
-
-impl QueryLimits {
-    #[must_use]
-    pub fn clamped_timeout(&self) -> Duration {
-        self.timeout.min(MAX_QUERY_TIMEOUT)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueryRequest {
     pub sql: String,
     pub params: Vec<QueryParam>,
-    pub limits: QueryLimits,
+    pub timeout: Duration,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct QueryChunk {
-    pub columns: Option<Vec<ResultColumn>>,
-    pub rows: Vec<Vec<CellValue>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TruncationReason {
-    RowLimit,
-    ByteLimit,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QuerySummary {
-    pub row_count: u64,
-    pub bytes_sent: u64,
-    pub elapsed_ms: u64,
-    pub truncated: Option<TruncationReason>,
+impl QueryRequest {
+    #[must_use]
+    pub fn clamped_timeout(&self) -> Duration {
+        self.timeout.min(MAX_QUERY_TIMEOUT)
+    }
 }
 
 /// Safe connector error that never echoes secrets, tokens, or row values.
@@ -433,6 +443,6 @@ pub trait Connector: Send + Sync + 'static {
         &'a self,
         ctx: &'a ConnectorContext<'a>,
         req: &'a QueryRequest,
-        tx: mpsc::Sender<QueryChunk>,
-    ) -> BoxFuture<'a, Result<QuerySummary, ConnectorError>>;
+        sink: &'a mut dyn ResultSink,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>>;
 }

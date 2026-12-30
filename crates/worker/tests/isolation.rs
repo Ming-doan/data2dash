@@ -16,8 +16,6 @@ fn query(folder: &Folder, tables: &[TableFile], sql: &str) -> Reply {
         tables: tables.to_vec(),
         sql: sql.to_owned(),
         params: Vec::<Param>::new(),
-        max_rows: 100,
-        max_bytes: 1024 * 1024,
     })
 }
 
@@ -32,21 +30,18 @@ fn imported(folder: &Folder, csv: &[u8]) -> TableFile {
 }
 
 #[test]
-fn a_query_reads_its_tables_and_stops_at_its_limits() {
+fn a_query_reads_its_tables_and_parameters() {
     let folder = Folder::new();
     let table = imported(&folder, b"n\n3\n1\n2\n");
     let reply = folder.run(Job::Query {
         tables: vec![table],
-        sql: "SELECT n FROM upload WHERE n > ? ORDER BY n".to_owned(),
+        sql: "SELECT n FROM upload WHERE n > ? ORDER BY n LIMIT 2".to_owned(),
         params: vec![Param::Int64(0)],
-        max_rows: 2,
-        max_bytes: 1024,
     });
-    let Reply::Rows(Rows { rows, cut, .. }) = reply else {
+    let Reply::Rows(Rows { rows, .. }) = reply else {
         panic!("no rows: {reply:?}");
     };
     assert_eq!(rows, [[Some("1".to_owned())], [Some("2".to_owned())]]);
-    assert_eq!(cut, Some(data2dash_protocol::worker::Cut::Rows));
 }
 
 /// The guard of the runner would refuse most of these. The worker must hold without it.

@@ -188,6 +188,29 @@ pub struct ConnectorPreset {
     pub defaults: Value,
 }
 
+/// The source can be filled in from a URL such as `postgres://user@host:5432/database`. The
+/// browser reads it into the fields `host`, `port`, `database`, `username`, `tls_mode` and the
+/// secret `password`, so that a password in it never leaves the browser in clear text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionUrlSpec {
+    pub schemes: Vec<String>,
+    /// A declared field that takes such a URL. The browser does not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+}
+
+/// What the browser has to know about the field of kind `file_path`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileInputSpec {
+    /// Endings of the file names, without the dot.
+    pub extensions: Vec<String>,
+    /// The upload is previewed and converted into tables before a source can use it.
+    pub tables: bool,
+    /// A field that takes a path in the import folder of the runner, instead of an upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_field: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorDescriptor {
     pub kind: String,
@@ -202,6 +225,13 @@ pub struct ConnectorDescriptor {
     pub fields: Vec<FieldSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub presets: Vec<ConnectorPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_url: Option<ConnectionUrlSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_input: Option<FileInputSpec>,
+    /// SQL that creates a login which can only read, ready to copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_sql: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +281,10 @@ pub enum ConnectorErrorCode {
     PathNotAllowed,
     InvalidCatalog,
     CatalogTooLarge,
+    RowTooLarge,
+    ResultTooLarge,
+    TooManyColumns,
+    ValueError,
     Unsupported,
     Internal,
 }
@@ -276,6 +310,10 @@ impl ConnectorErrorCode {
             Self::PathNotAllowed => "path_not_allowed",
             Self::InvalidCatalog => "invalid_catalog",
             Self::CatalogTooLarge => "catalog_too_large",
+            Self::RowTooLarge => "row_too_large",
+            Self::ResultTooLarge => "result_too_large",
+            Self::TooManyColumns => "too_many_columns",
+            Self::ValueError => "value_error",
             Self::Unsupported => "unsupported",
             Self::Internal => "internal",
         }
@@ -286,6 +324,51 @@ impl ConnectorErrorCode {
 pub struct ErrorPosition {
     pub line: u32,
     pub column: u32,
+}
+
+impl ErrorPosition {
+    /// Converts a 0-based UTF-8 byte offset in `sql` into 1-based `(line, column)` counting
+    /// Unicode scalar values.
+    #[must_use]
+    pub fn from_byte_offset(sql: &str, byte_offset: usize) -> Self {
+        let mut line: u32 = 1;
+        let mut col: u32 = 1;
+        for (idx, ch) in sql.char_indices() {
+            if idx >= byte_offset {
+                return Self { line, column: col };
+            }
+            if ch == '\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        Self { line, column: col }
+    }
+
+    /// Converts a 1-based character offset in `sql` into 1-based `(line, column)`.
+    #[must_use]
+    pub fn from_char_offset_1based(sql: &str, char_offset_1based: u32) -> Option<Self> {
+        if char_offset_1based == 0 {
+            return None;
+        }
+        let target = (char_offset_1based - 1) as usize;
+        let mut line: u32 = 1;
+        let mut col: u32 = 1;
+        for (idx, ch) in sql.chars().enumerate() {
+            if idx == target {
+                return Some(Self { line, column: col });
+            }
+            if ch == '\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        Some(Self { line, column: col })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

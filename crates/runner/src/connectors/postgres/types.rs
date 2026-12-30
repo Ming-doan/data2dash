@@ -8,7 +8,6 @@ use std::{
 
 use bytes::BytesMut;
 use data2dash_protocol::sources::CanonicalType;
-use serde_json::Value;
 use time::{
     Date, OffsetDateTime, PrimitiveDateTime, Time,
     format_description::well_known::{Iso8601, Rfc3339},
@@ -20,10 +19,11 @@ use tokio_postgres::{
 use uuid::Uuid;
 
 use super::tls::map_driver_error;
-use crate::connectors::{CellValue, ConnectorError, QueryParam};
+use crate::connectors::{ConnectorError, JsonRowWriter, QueryParam, RowBudgetExceeded};
 
 const UNIX_EPOCH_PG_OFFSET_DAYS: i64 = 10_957;
 const USECS_PER_DAY: i64 = 86_400_000_000;
+const MAX_PG_ARRAY_DIMS: i32 = 6;
 
 #[must_use]
 pub fn canonical_type_for(ty: &Type) -> CanonicalType {
@@ -49,6 +49,36 @@ pub fn canonical_type_for(ty: &Type) -> CanonicalType {
             _ if ty.name() == "citext" => CanonicalType::Text,
             _ => CanonicalType::Unknown,
         },
+    }
+}
+
+/// Extracts `(precision, scale)` from a PostgreSQL column type modifier when known.
+#[must_use]
+pub fn numeric_precision_scale(ty: &Type, type_modifier: i32) -> (Option<u32>, Option<i32>) {
+    match ty.kind() {
+        Kind::Domain(base) => numeric_precision_scale(base, type_modifier),
+        _ if *ty == Type::NUMERIC && type_modifier >= 4 => {
+            let adjusted = type_modifier - 4;
+            let precision = u32::try_from((adjusted >> 16) & 0xFFFF)
+                .ok()
+                .filter(|&p| p > 0);
+            // PostgreSQL stores numeric scale as an 11-bit signed two's-complement integer.
+            let scale = ((adjusted & 0x7FF) ^ 1024) - 1024;
+            (precision, Some(scale))
+        }
+        _ => (None, None),
+    }
+}
+
+/// Keeps the shortest decimal text of a `FLOAT4`: 0.1 stays 0.1, not 0.10000000149011612.
+fn widen_float(value: f32) -> f64 {
+    if value.is_finite() {
+        value
+            .to_string()
+            .parse()
+            .unwrap_or_else(|_| f64::from(value))
+    } else {
+        f64::from(value)
     }
 }
 
@@ -97,26 +127,16 @@ pub fn is_directly_decodable(ty: &Type) -> bool {
     }
 }
 
-pub fn decode_row_cells(row: &Row) -> Result<Vec<CellValue>, ConnectorError> {
-    let mut cells = Vec::with_capacity(row.len());
-    for idx in 0..row.len() {
-        let cell = row
-            .try_get::<_, DecodedCell>(idx)
-            .map_err(|err| map_driver_error(&err))?;
-        cells.push(cell.0);
-    }
-    Ok(cells)
-}
+/// Zero-copy view of one PostgreSQL column value inside a [`Row`]'s wire buffer.
+struct RawPgCell<'a>(Option<&'a [u8]>);
 
-struct DecodedCell(CellValue);
-
-impl<'a> FromSql<'a> for DecodedCell {
-    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
-        decode_value(ty, raw).map(DecodedCell)
+impl<'a> FromSql<'a> for RawPgCell<'a> {
+    fn from_sql(_ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        Ok(Self(Some(raw)))
     }
 
     fn from_sql_null(_ty: &Type) -> Result<Self, Box<dyn StdError + Sync + Send>> {
-        Ok(DecodedCell(CellValue::Null))
+        Ok(Self(None))
     }
 
     fn accepts(_ty: &Type) -> bool {
@@ -124,65 +144,305 @@ impl<'a> FromSql<'a> for DecodedCell {
     }
 }
 
-fn decode_value(ty: &Type, raw: &[u8]) -> Result<CellValue, Box<dyn StdError + Sync + Send>> {
-    match ty.kind() {
-        Kind::Domain(base) => return decode_value(base, raw),
-        Kind::Enum(_) => {
-            let text = std::str::from_utf8(raw)?.to_owned();
-            return Ok(CellValue::Text(text));
+#[derive(Debug, PartialEq, Eq)]
+pub enum PgWriteError {
+    Budget,
+    Decode,
+}
+
+impl From<RowBudgetExceeded> for PgWriteError {
+    fn from(_: RowBudgetExceeded) -> Self {
+        Self::Budget
+    }
+}
+
+/// Decodes one PostgreSQL [`Row`] straight into compact JSON (`[c0,c1,...]\n`) inside `buf`,
+/// stopping immediately if writing the next byte would exceed `max_bytes`. Never allocates a
+/// [`CellValue`] tree for scalars or arrays.
+pub fn decode_row_to_json(
+    row: &Row,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<Result<(), RowBudgetExceeded>, ConnectorError> {
+    let mut writer = match JsonRowWriter::begin(buf, max_bytes) {
+        Ok(w) => w,
+        Err(exceeded) => return Ok(Err(exceeded)),
+    };
+    let cols = row.columns();
+    for (idx, col) in cols.iter().enumerate() {
+        if writer.begin_cell().is_err() {
+            return Ok(Err(RowBudgetExceeded));
         }
-        Kind::Array(elem) => return decode_array(elem, raw),
+        let cell = row
+            .try_get::<_, RawPgCell<'_>>(idx)
+            .map_err(|err| map_driver_error(&err))?;
+        match cell.0 {
+            None => {
+                if writer.write_null().is_err() {
+                    return Ok(Err(RowBudgetExceeded));
+                }
+            }
+            Some(raw) => match write_pg_value_to_json(col.type_(), raw, &mut writer) {
+                Ok(()) => {}
+                Err(PgWriteError::Budget) => return Ok(Err(RowBudgetExceeded)),
+                Err(PgWriteError::Decode) => {
+                    return Err(ConnectorError::new(
+                        data2dash_protocol::sources::ConnectorErrorCode::Internal,
+                        "cannot decode PostgreSQL column value",
+                    ));
+                }
+            },
+        }
+    }
+    match writer.finish() {
+        Ok(_) => Ok(Ok(())),
+        Err(exceeded) => Ok(Err(exceeded)),
+    }
+}
+
+fn write_pg_value_to_json(
+    mut ty: &Type,
+    raw: &[u8],
+    writer: &mut JsonRowWriter<'_>,
+) -> Result<(), PgWriteError> {
+    while let Kind::Domain(base) = ty.kind() {
+        ty = base;
+    }
+    match ty.kind() {
+        Kind::Enum(_) => {
+            let text = std::str::from_utf8(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(text)?;
+            return Ok(());
+        }
+        Kind::Array(elem) => return write_pg_array_to_json(elem, raw, writer),
         _ => {}
     }
 
     match *ty {
-        Type::BOOL => Ok(CellValue::Boolean(bool::from_sql(ty, raw)?)),
-        Type::INT2 => Ok(CellValue::Int64(i64::from(i16::from_sql(ty, raw)?))),
-        Type::INT4 => Ok(CellValue::Int64(i64::from(i32::from_sql(ty, raw)?))),
-        Type::INT8 => Ok(CellValue::Int64(i64::from_sql(ty, raw)?)),
-        Type::OID => Ok(CellValue::Int64(i64::from(u32::from_sql(ty, raw)?))),
+        Type::BOOL => {
+            let v = bool::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_bool(v)?;
+        }
+        Type::INT2 => {
+            let v = i16::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_i64(i64::from(v))?;
+        }
+        Type::INT4 => {
+            let v = i32::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_i64(i64::from(v))?;
+        }
+        Type::INT8 => {
+            let v = i64::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_i64(v)?;
+        }
+        Type::OID => {
+            let v = u32::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_i64(i64::from(v))?;
+        }
         Type::CHAR => {
-            let v = i8::from_sql(ty, raw)?;
+            let v = i8::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?;
             if v == 0 {
-                Ok(CellValue::Text(String::new()))
+                writer.write_str("")?;
             } else {
-                Ok(CellValue::Text(char::from(v as u8).to_string()))
+                let mut utf8 = [0u8; 4];
+                let s = char::from(v as u8).encode_utf8(&mut utf8);
+                writer.write_str(s)?;
             }
         }
-        Type::FLOAT4 => Ok(CellValue::Float64(f64::from(f32::from_sql(ty, raw)?))),
-        Type::FLOAT8 => Ok(CellValue::Float64(f64::from_sql(ty, raw)?)),
-        Type::NUMERIC => Ok(CellValue::Decimal(decode_numeric(raw)?)),
-        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::XML | Type::UNKNOWN => {
-            Ok(CellValue::Text(String::from_sql(ty, raw)?))
+        Type::FLOAT4 => {
+            let v = widen_float(f32::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?);
+            writer.write_f64(v)?;
         }
-        Type::DATE => Ok(CellValue::Date(decode_date(raw)?)),
-        Type::TIME => Ok(CellValue::Time(decode_time(raw)?)),
-        Type::TIMETZ => Ok(CellValue::Time(decode_timetz(raw)?)),
-        Type::TIMESTAMP => Ok(CellValue::Timestamp(decode_timestamp(raw)?)),
-        Type::TIMESTAMPTZ => Ok(CellValue::TimestampTz(decode_timestamptz(raw)?)),
-        Type::UUID => Ok(CellValue::Uuid(Uuid::from_sql(ty, raw)?)),
+        Type::FLOAT8 => {
+            let v = f64::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_f64(v)?;
+        }
+        Type::NUMERIC => {
+            let s = decode_numeric(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::XML | Type::UNKNOWN => {
+            let s = std::str::from_utf8(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(s)?;
+        }
+        Type::DATE => {
+            let s = decode_date(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        Type::TIME => {
+            let s = decode_time(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        Type::TIMETZ => {
+            let s = decode_timetz(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        Type::TIMESTAMP => {
+            let s = decode_timestamp(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        Type::TIMESTAMPTZ => {
+            let s = decode_timestamptz(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        Type::UUID => {
+            let u = Uuid::from_sql(ty, raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_uuid(u)?;
+        }
         Type::JSON => {
-            let text = std::str::from_utf8(raw)?.to_owned();
-            Ok(CellValue::JsonRaw(text))
+            let text = std::str::from_utf8(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(text)?;
         }
         Type::JSONB => {
             if raw.first() != Some(&1) {
-                return Err("unsupported jsonb binary format version".into());
+                return Err(PgWriteError::Decode);
             }
-            let text = std::str::from_utf8(&raw[1..])?.to_owned();
-            Ok(CellValue::JsonRaw(text))
+            let text = std::str::from_utf8(&raw[1..]).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(text)?;
         }
-        Type::BYTEA => Ok(CellValue::Bytes(Vec::<u8>::from_sql(ty, raw)?)),
-        Type::INET | Type::CIDR => Ok(CellValue::Text(decode_inet(raw, *ty == Type::CIDR)?)),
-        Type::MACADDR => Ok(CellValue::Text(decode_mac(raw, 6)?)),
-        Type::BIT | Type::VARBIT => Ok(CellValue::Text(decode_bit(raw)?)),
-        _ if ty.name() == "citext" => Ok(CellValue::Text(std::str::from_utf8(raw)?.to_owned())),
-        _ if ty.name() == "macaddr8" => Ok(CellValue::Text(decode_mac(raw, 8)?)),
+        Type::BYTEA => {
+            writer.write_base64(raw)?;
+        }
+        Type::INET | Type::CIDR => {
+            let s = decode_inet(raw, *ty == Type::CIDR).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        Type::MACADDR => {
+            let s = decode_mac(raw, 6).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        Type::BIT | Type::VARBIT => {
+            let s = decode_bit(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
+        _ if ty.name() == "citext" => {
+            let s = std::str::from_utf8(raw).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(s)?;
+        }
+        _ if ty.name() == "macaddr8" => {
+            let s = decode_mac(raw, 8).map_err(|_| PgWriteError::Decode)?;
+            writer.write_str(&s)?;
+        }
         _ => match std::str::from_utf8(raw) {
-            Ok(text) => Ok(CellValue::Text(text.to_owned())),
-            Err(_) => Err("unsupported binary PostgreSQL type".into()),
+            Ok(text) => writer.write_str(text)?,
+            Err(_) => return Err(PgWriteError::Decode),
         },
     }
+    Ok(())
+}
+
+/// Streams a PostgreSQL binary array of up to 6 dimensions straight into `writer` with O(1) stack
+/// space, counting every bracket, comma, quote, and element against the row byte budget.
+pub fn write_pg_array_to_json(
+    elem_ty: &Type,
+    raw: &[u8],
+    writer: &mut JsonRowWriter<'_>,
+) -> Result<(), PgWriteError> {
+    if raw.len() < 12 {
+        return Err(PgWriteError::Decode);
+    }
+    let ndim = i32::from_be_bytes(raw[0..4].try_into().map_err(|_| PgWriteError::Decode)?);
+    if !(0..=MAX_PG_ARRAY_DIMS).contains(&ndim) {
+        return Err(PgWriteError::Decode);
+    }
+    let ndim = ndim as usize;
+    if ndim == 0 {
+        writer.push_bytes(b"[]")?;
+        return Ok(());
+    }
+    let header_end = 12usize
+        .checked_add(ndim.checked_mul(8).ok_or(PgWriteError::Decode)?)
+        .ok_or(PgWriteError::Decode)?;
+    if raw.len() < header_end {
+        return Err(PgWriteError::Decode);
+    }
+
+    let mut dims = [0usize; 6];
+    let mut total_elems: usize = 1;
+    for (d, slot) in dims.iter_mut().enumerate().take(ndim) {
+        let offset = 12 + d * 8;
+        let dim_len = i32::from_be_bytes(
+            raw[offset..offset + 4]
+                .try_into()
+                .map_err(|_| PgWriteError::Decode)?,
+        );
+        if dim_len < 0 {
+            return Err(PgWriteError::Decode);
+        }
+        let dim_len = dim_len as usize;
+        total_elems = total_elems
+            .checked_mul(dim_len)
+            .ok_or(PgWriteError::Decode)?;
+        *slot = dim_len;
+    }
+
+    if total_elems == 0 {
+        writer.push_bytes(b"[]")?;
+        return Ok(());
+    }
+
+    let max_possible_elems = (raw.len() - header_end) / 4;
+    if total_elems > max_possible_elems {
+        return Err(PgWriteError::Decode);
+    }
+    // Every JSON array item requires at least 2 bytes (value + separator/closing bracket),
+    // so refuse impossible counts before allocating any output buffer growth.
+    if total_elems.saturating_mul(2) > writer.remaining() {
+        return Err(PgWriteError::Budget);
+    }
+
+    let mut coords = [0usize; 6];
+    let mut pos = header_end;
+    for elem_idx in 0..total_elems {
+        if elem_idx == 0 {
+            for _ in 0..ndim {
+                writer.push_byte(b'[')?;
+            }
+        } else {
+            writer.push_byte(b',')?;
+            let mut open = 0usize;
+            for d in (0..ndim).rev() {
+                if coords[d] == 0 {
+                    open += 1;
+                } else {
+                    break;
+                }
+            }
+            for _ in 0..open {
+                writer.push_byte(b'[')?;
+            }
+        }
+
+        if pos + 4 > raw.len() {
+            return Err(PgWriteError::Decode);
+        }
+        let len = i32::from_be_bytes(
+            raw[pos..pos + 4]
+                .try_into()
+                .map_err(|_| PgWriteError::Decode)?,
+        );
+        pos += 4;
+        if len < 0 {
+            writer.write_null()?;
+        } else {
+            let len = len as usize;
+            if pos + len > raw.len() {
+                return Err(PgWriteError::Decode);
+            }
+            write_pg_value_to_json(elem_ty, &raw[pos..pos + len], writer)?;
+            pos += len;
+        }
+
+        for d in (0..ndim).rev() {
+            coords[d] += 1;
+            if coords[d] < dims[d] {
+                break;
+            }
+            writer.push_byte(b']')?;
+            coords[d] = 0;
+        }
+    }
+    Ok(())
 }
 
 /// Decodes PostgreSQL binary `NUMERIC` into a full-precision decimal string (`NaN`, `Infinity`,
@@ -445,71 +705,6 @@ fn decode_bit(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
     Ok(out)
 }
 
-fn decode_array(elem_ty: &Type, raw: &[u8]) -> Result<CellValue, Box<dyn StdError + Sync + Send>> {
-    if raw.len() < 12 {
-        return Err("invalid array header".into());
-    }
-    let ndim = i32::from_be_bytes(raw[0..4].try_into()?);
-    if ndim < 0 {
-        return Err("invalid array dimensions".into());
-    }
-    let ndim = ndim as usize;
-    if ndim == 0 {
-        return Ok(CellValue::Json(Value::Array(Vec::new())));
-    }
-    let header_end = 12 + ndim * 8;
-    if raw.len() < header_end {
-        return Err("truncated array dimension header".into());
-    }
-    let mut dims = Vec::with_capacity(ndim);
-    let mut total_elems: usize = 1;
-    for d in 0..ndim {
-        let offset = 12 + d * 8;
-        let dim_len = i32::from_be_bytes(raw[offset..offset + 4].try_into()?);
-        if dim_len < 0 {
-            return Err("negative array dimension length".into());
-        }
-        let dim_len = dim_len as usize;
-        total_elems = total_elems
-            .checked_mul(dim_len)
-            .ok_or("array dimension overflow")?;
-        dims.push(dim_len);
-    }
-
-    let mut pos = header_end;
-    let mut flat = Vec::with_capacity(total_elems);
-    for _ in 0..total_elems {
-        if pos + 4 > raw.len() {
-            return Err("truncated array element length".into());
-        }
-        let len = i32::from_be_bytes(raw[pos..pos + 4].try_into()?);
-        pos += 4;
-        if len < 0 {
-            flat.push(Value::Null);
-            continue;
-        }
-        let len = len as usize;
-        if pos + len > raw.len() {
-            return Err("truncated array element data".into());
-        }
-        let cell = decode_value(elem_ty, &raw[pos..pos + len])?;
-        pos += len;
-        flat.push(cell.to_wire_json());
-    }
-
-    let mut iter = flat.into_iter();
-    let nested = reshape_array(&dims, &mut iter);
-    Ok(CellValue::Json(nested))
-}
-
-fn reshape_array(dims: &[usize], iter: &mut impl Iterator<Item = Value>) -> Value {
-    match dims {
-        [] => iter.next().unwrap_or(Value::Null),
-        [len] => Value::Array((0..*len).filter_map(|_| iter.next()).collect()),
-        [len, rest @ ..] => Value::Array((0..*len).map(|_| reshape_array(rest, iter)).collect()),
-    }
-}
-
 /// Wrapper implementing [`ToSql`] for [`QueryParam`] according to the prepared PostgreSQL
 /// parameter type.
 #[derive(Debug)]
@@ -557,6 +752,24 @@ impl ToSql for BoundParam<'_> {
                 Type::NUMERIC => encode_numeric_from_str(&f.to_string(), out),
                 Type::TEXT | Type::VARCHAR | Type::UNKNOWN => f.to_string().to_sql(ty, out),
                 _ => Err("float parameter is incompatible with PostgreSQL column type".into()),
+            },
+            QueryParam::Decimal(s) => match *ty {
+                Type::NUMERIC => encode_numeric_from_str(s.trim(), out),
+                Type::TEXT | Type::VARCHAR | Type::UNKNOWN => s.to_sql(ty, out),
+                _ => Err("decimal parameter is incompatible with PostgreSQL column type".into()),
+            },
+            QueryParam::Date(d) => match *ty {
+                Type::DATE => d.to_sql(ty, out),
+                Type::TEXT | Type::VARCHAR | Type::UNKNOWN => d.to_string().to_sql(ty, out),
+                _ => Err("date parameter is incompatible with PostgreSQL column type".into()),
+            },
+            QueryParam::Timestamp(s) => match *ty {
+                Type::TIMESTAMPTZ => OffsetDateTime::parse(s.trim(), &Rfc3339)?.to_sql(ty, out),
+                Type::TIMESTAMP => {
+                    PrimitiveDateTime::parse(s.trim(), &Iso8601::DATE_TIME)?.to_sql(ty, out)
+                }
+                Type::TEXT | Type::VARCHAR | Type::UNKNOWN => s.to_sql(ty, out),
+                _ => Err("timestamp parameter is incompatible with PostgreSQL column type".into()),
             },
             QueryParam::Text(s) => match *ty {
                 Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
@@ -719,22 +932,227 @@ fn encode_numeric_from_str(
     Ok(IsNull::No)
 }
 
-#[must_use]
-pub fn estimate_cell_bytes(cell: &CellValue) -> usize {
-    match cell {
-        CellValue::Null => 4,
-        CellValue::Boolean(_) => 5,
-        CellValue::Int64(_) | CellValue::Uint64(_) => 22,
-        CellValue::Float64(_) => 24,
-        CellValue::Decimal(s)
-        | CellValue::Text(s)
-        | CellValue::Date(s)
-        | CellValue::Time(s)
-        | CellValue::Timestamp(s)
-        | CellValue::TimestampTz(s)
-        | CellValue::JsonRaw(s) => s.len() + 2,
-        CellValue::Uuid(_) => 38,
-        CellValue::Json(v) => serde_json::to_string(v).map(|s| s.len()).unwrap_or(16),
-        CellValue::Bytes(b) => b.len().div_ceil(3) * 4 + 2,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn array_8m_nulls_fails_before_allocating() {
+        let count = 8_000_000usize;
+        let mut raw = Vec::with_capacity(20 + count * 4);
+        raw.extend_from_slice(&1i32.to_be_bytes()); // ndim = 1
+        raw.extend_from_slice(&1i32.to_be_bytes()); // has_null = 1
+        raw.extend_from_slice(&23i32.to_be_bytes()); // INT4 oid
+        raw.extend_from_slice(&(count as i32).to_be_bytes()); // dim_len
+        raw.extend_from_slice(&1i32.to_be_bytes()); // lower_bound
+        raw.resize(20 + count * 4, 0xFF); // 8,000,000 * (-1i32) NULLs
+
+        let mut out = Vec::new();
+        let mut writer = JsonRowWriter::begin(&mut out, 10 * 1024 * 1024).unwrap();
+        let err = write_pg_array_to_json(&Type::INT4, &raw, &mut writer).unwrap_err();
+        assert_eq!(err, PgWriteError::Budget);
+        assert!(
+            out.capacity() <= 64,
+            "write_pg_array_to_json grew output buffer to {} bytes before rejecting oversized null array",
+            out.capacity()
+        );
+    }
+
+    #[test]
+    fn array_over_six_dimensions_is_rejected_and_large_300k_and_512x512_succeed() {
+        let ndim = 7usize;
+        let mut raw = Vec::with_capacity(12 + ndim * 8 + 4);
+        raw.extend_from_slice(&(ndim as i32).to_be_bytes());
+        raw.extend_from_slice(&0i32.to_be_bytes());
+        raw.extend_from_slice(&23i32.to_be_bytes());
+        for _ in 0..ndim {
+            raw.extend_from_slice(&1i32.to_be_bytes()); // dim_len = 1
+            raw.extend_from_slice(&1i32.to_be_bytes()); // lower_bound = 1
+        }
+        raw.extend_from_slice(&4i32.to_be_bytes());
+        raw.extend_from_slice(&42i32.to_be_bytes());
+
+        let mut out = Vec::new();
+        let mut writer = JsonRowWriter::begin(&mut out, 10 * 1024 * 1024).unwrap();
+        let err = write_pg_array_to_json(&Type::INT4, &raw, &mut writer).unwrap_err();
+        assert_eq!(
+            err,
+            PgWriteError::Decode,
+            "unexpected error for >6 dimensions"
+        );
+
+        // 2x3 matrix encodes iteratively into nested JSON arrays.
+        let mut mat = Vec::new();
+        mat.extend_from_slice(&2i32.to_be_bytes());
+        mat.extend_from_slice(&0i32.to_be_bytes());
+        mat.extend_from_slice(&23i32.to_be_bytes());
+        mat.extend_from_slice(&2i32.to_be_bytes());
+        mat.extend_from_slice(&1i32.to_be_bytes());
+        mat.extend_from_slice(&3i32.to_be_bytes());
+        mat.extend_from_slice(&1i32.to_be_bytes());
+        for v in 1..=6i32 {
+            mat.extend_from_slice(&4i32.to_be_bytes());
+            mat.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut out = Vec::new();
+        let mut writer = JsonRowWriter::begin(&mut out, 1024).unwrap();
+        writer.begin_cell().unwrap();
+        write_pg_array_to_json(&Type::INT4, &mat, &mut writer).unwrap();
+        let line = writer.finish().unwrap();
+        assert_eq!(line, b"[[[\"1\",\"2\",\"3\"],[\"4\",\"5\",\"6\"]]]\n");
+
+        // N6: 300,000 real[] items (~1.2 MB JSON) and 512x512 int4[][] (262,144 items) succeed
+        // without any artificial per-array node cap.
+        let real_300k = build_pg_array_payload(&[300_000], 700, Some(&1.0f32.to_be_bytes()));
+        let mut out = Vec::new();
+        let mut writer = JsonRowWriter::begin(&mut out, 10 * 1024 * 1024).unwrap();
+        writer.begin_cell().unwrap();
+        write_pg_array_to_json(&Type::FLOAT4, &real_300k, &mut writer).unwrap();
+        let line = writer.finish().unwrap();
+        assert!(line.len() < 2 * 1024 * 1024);
+
+        let mat_512 = build_pg_array_payload(&[512, 512], 23, Some(&1i32.to_be_bytes()));
+        let mut out = Vec::new();
+        let mut writer = JsonRowWriter::begin(&mut out, 10 * 1024 * 1024).unwrap();
+        writer.begin_cell().unwrap();
+        write_pg_array_to_json(&Type::INT4, &mat_512, &mut writer).unwrap();
+        let line = writer.finish().unwrap();
+        assert!(line.len() < 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn numeric_negative_and_positive_scales_decode_exact_11bit_typmod() {
+        // PostgreSQL typmod for numeric(5, -2): precision = 5, 11-bit signed scale = -2 (0x7FE).
+        let typmod_neg = ((5i32 << 16) | ((-2i32) & 0x7FF)) + 4;
+        let (prec, scale) = numeric_precision_scale(&Type::NUMERIC, typmod_neg);
+        assert_eq!(prec, Some(5));
+        assert_eq!(scale.map(i64::from), Some(-2));
+
+        // PostgreSQL typmod for numeric(12, 4).
+        let typmod_pos = ((12i32 << 16) | 4) + 4;
+        let (prec2, scale2) = numeric_precision_scale(&Type::NUMERIC, typmod_pos);
+        assert_eq!(prec2, Some(12));
+        assert_eq!(scale2.map(i64::from), Some(4));
+    }
+
+    fn build_pg_array_payload(dims: &[i32], elem_oid: i32, elem_bytes: Option<&[u8]>) -> Vec<u8> {
+        let mut total = 1usize;
+        for &d in dims {
+            total *= d as usize;
+        }
+        let elem_wire_len = elem_bytes.map_or(0, <[u8]>::len);
+        let mut raw = Vec::with_capacity(12 + dims.len() * 8 + total * (4 + elem_wire_len));
+        raw.extend_from_slice(&(dims.len() as i32).to_be_bytes());
+        raw.extend_from_slice(&i32::from(elem_bytes.is_none()).to_be_bytes());
+        raw.extend_from_slice(&elem_oid.to_be_bytes());
+        for &d in dims {
+            raw.extend_from_slice(&d.to_be_bytes());
+            raw.extend_from_slice(&1i32.to_be_bytes());
+        }
+        for _ in 0..total {
+            match elem_bytes {
+                None => raw.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(b) => {
+                    raw.extend_from_slice(&(b.len() as i32).to_be_bytes());
+                    raw.extend_from_slice(b);
+                }
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn streaming_pg_array_matches_multidim_json_and_stops_at_budget_without_tree() {
+        // 2x3 matrix -> [["1","2","3"],["4","5","6"]]
+        let mut mat = Vec::new();
+        mat.extend_from_slice(&2i32.to_be_bytes());
+        mat.extend_from_slice(&0i32.to_be_bytes());
+        mat.extend_from_slice(&23i32.to_be_bytes());
+        mat.extend_from_slice(&2i32.to_be_bytes());
+        mat.extend_from_slice(&1i32.to_be_bytes());
+        mat.extend_from_slice(&3i32.to_be_bytes());
+        mat.extend_from_slice(&1i32.to_be_bytes());
+        for v in 1..=6i32 {
+            mat.extend_from_slice(&4i32.to_be_bytes());
+            mat.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut out = Vec::new();
+        {
+            let mut w = JsonRowWriter::begin(&mut out, 1024).unwrap();
+            w.begin_cell().unwrap();
+            write_pg_array_to_json(&Type::INT4, &mat, &mut w).unwrap();
+            w.finish().unwrap();
+        }
+        assert_eq!(out, b"[[[\"1\",\"2\",\"3\"],[\"4\",\"5\",\"6\"]]]\n");
+
+        // All hostile array shapes stop cleanly at the 10 MiB row budget with zero tree allocation.
+        struct ArrayCase<'a> {
+            name: &'a str,
+            dims: &'a [i32],
+            ty: Type,
+            oid: i32,
+            payload: Option<&'a [u8]>,
+        }
+        let one_i32 = 1i32.to_be_bytes();
+        let date_2026 = (9527i32).to_be_bytes(); // 2026-01-31 in PG days
+        let cases = [
+            ArrayCase {
+                name: "3m_6d",
+                dims: &[3_000_000, 1, 1, 1, 1, 1],
+                ty: Type::INT4,
+                oid: 23,
+                payload: Some(&one_i32),
+            },
+            ArrayCase {
+                name: "2m_2d",
+                dims: &[2_000_000, 1],
+                ty: Type::INT4,
+                oid: 23,
+                payload: Some(&one_i32),
+            },
+            ArrayCase {
+                name: "2_7m_dates",
+                dims: &[2_700_000],
+                ty: Type::DATE,
+                oid: 1082,
+                payload: Some(&date_2026),
+            },
+            ArrayCase {
+                name: "4m_empty_texts",
+                dims: &[4_000_000],
+                ty: Type::TEXT,
+                oid: 25,
+                payload: Some(b""),
+            },
+            ArrayCase {
+                name: "8m_nulls",
+                dims: &[8_000_000],
+                ty: Type::INT4,
+                oid: 23,
+                payload: None,
+            },
+        ];
+        let budget = 10 * 1024 * 1024;
+        for case in &cases {
+            let raw = build_pg_array_payload(case.dims, case.oid, case.payload);
+            let mut buf = Vec::new();
+            let res = {
+                let mut w = JsonRowWriter::begin(&mut buf, budget).unwrap();
+                w.begin_cell().unwrap();
+                write_pg_array_to_json(&case.ty, &raw, &mut w)
+            };
+            assert!(
+                matches!(res, Err(PgWriteError::Budget)),
+                "{}: expected budget overflow, got {}",
+                case.name,
+                res.is_ok()
+            );
+            assert!(
+                buf.capacity() <= budget * 2,
+                "{}: buffer grew to {} bytes",
+                case.name,
+                buf.capacity()
+            );
+        }
     }
 }

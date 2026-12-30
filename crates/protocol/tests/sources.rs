@@ -3,13 +3,13 @@ use data2dash_protocol::{
     identity::{Base64, PublicKeys},
     sources::{
         CanonicalType, CatalogHierarchy, CheckSourceConfig, CheckSourceConfigAnswer,
-        ConnectorCategory, ConnectorDescriptor, ConnectorErrorCode, ConnectorErrorDetail,
-        ConnectorPreset, DeleteSourceSecret, DeleteSourceSecretAnswer, DiscoverProgress,
-        DiscoverSource, DiscoverSummary, DiscoveredColumn, DiscoveredForeignKey, DiscoveredTable,
-        ErrorPosition, FieldGroup, FieldKind, FieldSpec, FieldValidation, ListConnectors,
-        PutSourceSecret, PutSourceSecretAnswer, SealedSecret, SelectOption, SourceWarning,
-        SqlDialect, TableKind, TestSource, TestSourceAnswer, WarningCode, WarningSeverity,
-        secret_aad,
+        ConnectionUrlSpec, ConnectorCategory, ConnectorDescriptor, ConnectorErrorCode,
+        ConnectorErrorDetail, ConnectorPreset, DeleteSourceSecret, DeleteSourceSecretAnswer,
+        DiscoverProgress, DiscoverSource, DiscoverSummary, DiscoveredColumn, DiscoveredForeignKey,
+        DiscoveredTable, ErrorPosition, FieldGroup, FieldKind, FieldSpec, FieldValidation,
+        FileInputSpec, ListConnectors, PutSourceSecret, PutSourceSecretAnswer, SealedSecret,
+        SelectOption, SourceWarning, SqlDialect, TableKind, TestSource, TestSourceAnswer,
+        WarningCode, WarningSeverity, secret_aad,
     },
 };
 use ed25519_dalek::SigningKey;
@@ -142,6 +142,16 @@ fn all_protocol_messages_round_trip_json() {
             label_key: "connectors.presets.local".to_owned(),
             defaults: json!({ "host": "127.0.0.1", "port": 5432 }),
         }],
+        connection_url: Some(ConnectionUrlSpec {
+            schemes: vec!["postgres".to_owned()],
+            field: None,
+        }),
+        file_input: Some(FileInputSpec {
+            extensions: vec!["sqlite".to_owned()],
+            tables: false,
+            import_field: Some("path".to_owned()),
+        }),
+        read_only_sql: Some("CREATE ROLE reader;".to_owned()),
     };
     round_trip(&vec![descriptor]);
 

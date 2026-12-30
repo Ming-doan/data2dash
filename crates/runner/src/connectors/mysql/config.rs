@@ -15,6 +15,7 @@ use crate::connectors::ConnectorError;
 pub const DEFAULT_PORT: u16 = 3306;
 pub const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 30;
 pub const MAX_QUERY_TIMEOUT_SECS: u64 = 300;
+pub const MAX_MYSQL_PACKET_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TlsMode {
@@ -50,7 +51,7 @@ pub fn descriptor_fields() -> Vec<FieldSpec> {
             "host",
             FieldKind::Text,
             FieldGroup::Connection,
-            false,
+            true,
             false,
             true,
             None,
@@ -68,7 +69,7 @@ pub fn descriptor_fields() -> Vec<FieldSpec> {
             "port",
             FieldKind::Number,
             FieldGroup::Connection,
-            false,
+            true,
             false,
             true,
             Some(json!(DEFAULT_PORT)),
@@ -122,7 +123,7 @@ pub fn descriptor_fields() -> Vec<FieldSpec> {
             "username",
             FieldKind::Text,
             FieldGroup::Authentication,
-            false,
+            true,
             false,
             false,
             None,
@@ -140,7 +141,7 @@ pub fn descriptor_fields() -> Vec<FieldSpec> {
             "password",
             FieldKind::Password,
             FieldGroup::Authentication,
-            false,
+            true,
             true,
             false,
             None,
@@ -556,7 +557,8 @@ impl MysqlConfig {
             .db_name(self.database.clone())
             .prefer_socket(false)
             .tcp_nodelay(true)
-            .stmt_cache_size(Some(0));
+            .stmt_cache_size(Some(0))
+            .max_allowed_packet(Some(MAX_MYSQL_PACKET_BYTES));
 
         match self.tls_mode {
             TlsMode::Disable => {

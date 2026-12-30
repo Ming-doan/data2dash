@@ -742,6 +742,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/sources/{source_id}/selection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists the schemas and tables that the user can choose from. */
+        get: operations["get_selection"];
+        /** Lists only the chosen tables, now and after every refresh. */
+        put: operations["put_selection"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{project_id}/sources/{source_id}/tables": {
         parameters: {
             query?: never;
@@ -1101,22 +1119,33 @@ export interface components {
             kind: "timestamp";
             order: components["schemas"]["DateOrder"];
         };
+        ConnectionUrlSpecDto: {
+            /**
+             * @description A field that takes such a URL. The browser fills the other fields from it and does not
+             *     send it.
+             */
+            field: string | null;
+            schemes: string[];
+        };
         /** @enum {string} */
         ConnectorCategoryDto: "database" | "file" | "cloud" | "api";
         ConnectorDescriptorDto: {
             category: components["schemas"]["ConnectorCategoryDto"];
+            connection_url: components["schemas"]["ConnectionUrlSpecDto"] | null;
             description_key: string;
             dialect: components["schemas"]["SqlDialectDto"] | null;
             display_name_key: string;
             fields: components["schemas"]["FieldSpecDto"][];
+            file_input: components["schemas"]["FileInputSpecDto"] | null;
             hierarchy: components["schemas"]["CatalogHierarchyDto"];
             kind: string;
             presets: components["schemas"]["ConnectorPresetDto"][];
+            read_only_sql: string | null;
             supports_preview: boolean;
             supports_query: boolean;
         };
         /** @enum {string} */
-        ConnectorErrorCodeDto: "invalid_config" | "missing_secret" | "network_unreachable" | "dns_failed" | "tls_error" | "authentication_failed" | "permission_denied" | "database_not_found" | "table_not_found" | "syntax_error" | "read_only_violation" | "query_timeout" | "cancelled" | "corrupted_file" | "path_not_allowed" | "invalid_catalog" | "catalog_too_large" | "unsupported" | "internal";
+        ConnectorErrorCodeDto: "invalid_config" | "missing_secret" | "network_unreachable" | "dns_failed" | "tls_error" | "authentication_failed" | "permission_denied" | "database_not_found" | "table_not_found" | "syntax_error" | "read_only_violation" | "query_timeout" | "cancelled" | "corrupted_file" | "path_not_allowed" | "invalid_catalog" | "catalog_too_large" | "row_too_large" | "result_too_large" | "too_many_columns" | "value_error" | "unsupported" | "internal";
         ConnectorErrorDetailDto: {
             code: components["schemas"]["ConnectorErrorCodeDto"];
             hint_key: string | null;
@@ -1252,6 +1281,14 @@ export interface components {
         FileErrorCode: "file_corrupted" | "file_empty" | "unsupported_format" | "encoding_invalid" | "too_many_rows" | "too_many_columns" | "too_many_sheets" | "too_many_tables" | "unpacked_too_large" | "values_do_not_fit" | "table_choice_invalid" | "worker_timeout" | "worker_out_of_memory" | "worker_failed" | "interrupted";
         /** @enum {string} */
         FileFormat: "csv" | "tsv" | "excel" | "parquet" | "sqlite";
+        FileInputSpecDto: {
+            /** @description Endings of the file names, without the dot. */
+            extensions: string[];
+            /** @description A field that takes a path in the import folder of the runner, instead of an upload. */
+            import_field: string | null;
+            /** @description The upload is previewed and converted into tables before a source can use it. */
+            tables: boolean;
+        };
         FileState: {
             error?: components["schemas"]["FileError"] | null;
             /** Format: uuid */
@@ -1521,6 +1558,25 @@ export interface components {
             label_key: string;
             value: string;
         };
+        /** @description Every listed table of a source, in one short answer. */
+        SelectionChoices: {
+            schemas: components["schemas"]["SelectionSchema"][];
+            tables: components["schemas"]["SelectionTable"][];
+        };
+        SelectionSchema: {
+            database_name: string;
+            /** Format: uuid */
+            id: string;
+            schema_name: string;
+        };
+        SelectionTable: {
+            /** Format: uuid */
+            id: string;
+            kind: string;
+            name: string;
+            /** Format: uuid */
+            schema_id: string;
+        };
         Session: {
             /** Format: date-time */
             created_at: string;
@@ -1660,6 +1716,12 @@ export interface components {
              * @description Runner attachment. Send `null` to detach.
              */
             runner_id?: string | null;
+        };
+        UpdateSelection: {
+            /** @description Schemas to list with all their tables, also the ones that are added later. */
+            schema_ids?: string[];
+            /** @description Tables to list from the other schemas. */
+            table_ids?: string[];
         };
         UpdateSource: {
             config?: unknown;
@@ -3266,6 +3328,68 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CatalogSchema"][];
                 };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_selection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SelectionChoices"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    put_selection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateSelection"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             "4XX": {
                 headers: {

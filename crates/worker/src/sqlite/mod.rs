@@ -10,7 +10,7 @@ use std::time::Duration;
 use data2dash_protocol::worker::{Reply, SqliteError, SqliteErrorKind};
 
 pub use discover::{discover, test_connection};
-pub use query::{preview_page, query};
+pub use query::{stream_page, stream_query};
 
 pub(crate) type SqliteResult<T> = Result<T, SqliteError>;
 
@@ -29,5 +29,18 @@ pub(crate) fn sqlite_error(kind: SqliteErrorKind, message: impl Into<String>) ->
     SqliteError {
         kind,
         message: message.into(),
+        position: None,
+    }
+}
+
+pub(crate) fn sqlite_error_at(
+    kind: SqliteErrorKind,
+    message: impl Into<String>,
+    position: Option<data2dash_protocol::sources::ErrorPosition>,
+) -> SqliteError {
+    SqliteError {
+        kind,
+        message: message.into(),
+        position,
     }
 }

@@ -216,6 +216,7 @@ fn payload_for(method: &str, path: &str, project_name: &str) -> Option<Value> {
         ("POST", "/api/v1/projects/{project_id}/files/{file_id}/preview")
         | ("POST", "/api/v1/projects/{project_id}/files/{file_id}/import") => Some(json!({})),
         ("POST", "/api/v1/projects/{project_id}/sources/{source_id}/test") => Some(json!({})),
+        ("PUT", "/api/v1/projects/{project_id}/sources/{source_id}/selection") => Some(json!({})),
         ("PATCH", "/api/v1/projects/{project_id}/sources/{source_id}/tables/{table_id}") => {
             Some(json!({ "description": "Orders table" }))
         }
