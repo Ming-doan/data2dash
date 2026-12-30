@@ -165,30 +165,33 @@ fn stopping() -> CloseReason {
 }
 
 fn runner_handlers(state: AppState, identity: RunnerIdentity) -> Arc<Handlers> {
+    let agent_handlers = crate::features::agent_tools::handlers(state.clone(), identity);
     Arc::new(
-        Handlers::new().on(move |_: RevokeSelf, _: Incoming<RevokeSelf>| {
-            let state = state.clone();
-            async move {
-                let found = state
-                    .runners
-                    .auth
-                    .revoke(identity)
-                    .await
-                    .map_err(|error| {
-                        tracing::error!(%error, runner_id = %identity.runner_id, "runner self-revoke failed");
-                        Failure::new(Failure::INTERNAL, "database error")
-                    })?;
-                if found {
-                    tracing::info!(runner_id = %identity.runner_id, "a runner revoked itself");
-                    state.connections.spawn(async move {
-                        // Allow the protocol `Done` frame to flush before closing the socket.
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        state.runners.revoked(identity, &state.live);
-                    });
+        Handlers::new()
+            .on(move |_: RevokeSelf, _: Incoming<RevokeSelf>| {
+                let state = state.clone();
+                async move {
+                    let found = state
+                        .runners
+                        .auth
+                        .revoke(identity)
+                        .await
+                        .map_err(|error| {
+                            tracing::error!(%error, runner_id = %identity.runner_id, "runner self-revoke failed");
+                            Failure::new(Failure::INTERNAL, "database error")
+                        })?;
+                    if found {
+                        tracing::info!(runner_id = %identity.runner_id, "a runner revoked itself");
+                        state.connections.spawn(async move {
+                            // Allow the protocol `Done` frame to flush before closing the socket.
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            state.runners.revoked(identity, &state.live);
+                        });
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-        }),
+            })
+            .merge(agent_handlers),
     )
 }
 
