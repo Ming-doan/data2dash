@@ -10,12 +10,12 @@ mod types;
 
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-pub(crate) use self::routes::require_project_runner;
 pub use self::{
     deletions::{delete_secrets_of_account, flush_one_deletion, flush_pending_deletions},
     discovery::Sources,
     queries::{fail_interrupted_discoveries, held_secrets, lock_runners},
 };
+pub(crate) use self::{routes::require_project_runner, types::ErrorPositionDto};
 use crate::state::AppState;
 
 /// Source and catalog routes, all behind the login gate and `require_project_access`.

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE query_runs\n         SET cancel_requested_at = COALESCE(cancel_requested_at, now())\n         WHERE id = $1 AND project_id = $2 AND state IN ('waiting', 'running')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bf8e50ab1e20324931203cdcf148d7005c750d4efccbd30182b7481af290ea2b"
+}

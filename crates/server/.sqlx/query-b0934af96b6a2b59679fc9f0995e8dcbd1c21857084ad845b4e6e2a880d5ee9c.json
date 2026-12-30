@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM query_runs\n         WHERE project_id = $1\n           AND finished_at IS NOT NULL\n           AND (\n               created_at < now() - interval '30 days'\n               OR id NOT IN (\n                   SELECT id\n                   FROM query_runs\n                   WHERE project_id = $1\n                   ORDER BY id DESC\n                   LIMIT 1000\n               )\n           )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b0934af96b6a2b59679fc9f0995e8dcbd1c21857084ad845b4e6e2a880d5ee9c"
+}

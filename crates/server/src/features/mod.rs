@@ -7,6 +7,7 @@ pub mod health;
 pub mod live;
 pub mod members;
 pub mod projects;
+pub mod queries;
 pub mod runners;
 pub mod sources;
 
