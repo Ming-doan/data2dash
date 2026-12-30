@@ -380,11 +380,11 @@ async fn query_executes_readonly_and_respects_row_limit(
     fixture: &ConformanceFixture,
 ) {
     let ctx = fixture.valid_context();
-    let req = QueryRequest {
-        sql: fixture.readonly_select_sql.clone(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req = QueryRequest::raw(
+        fixture.readonly_select_sql.clone(),
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut sink = CollectSink::new(ResultLimits {
         max_rows: 2,
         ..ResultLimits::default()
@@ -403,11 +403,11 @@ async fn total_readonly_rows(
     fixture: &ConformanceFixture,
 ) -> CollectSink {
     let ctx = fixture.valid_context();
-    let req = QueryRequest {
-        sql: fixture.readonly_select_sql.clone(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req = QueryRequest::raw(
+        fixture.readonly_select_sql.clone(),
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut sink = CollectSink::new(ResultLimits::default());
     connector
         .query(&ctx, &req, &mut sink)
@@ -428,11 +428,11 @@ async fn query_is_complete_at_exactly_the_row_limit(
     let full = total_readonly_rows(connector, fixture).await;
     let total = full.row_count();
     let ctx = fixture.valid_context();
-    let req = QueryRequest {
-        sql: fixture.readonly_select_sql.clone(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req = QueryRequest::raw(
+        fixture.readonly_select_sql.clone(),
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut sink = CollectSink::new(ResultLimits {
         max_rows: total,
         max_bytes: u64::MAX,
@@ -450,11 +450,11 @@ async fn query_is_cut_one_row_later(connector: &dyn Connector, fixture: &Conform
     let full = total_readonly_rows(connector, fixture).await;
     let total = full.row_count();
     let ctx = fixture.valid_context();
-    let req = QueryRequest {
-        sql: fixture.readonly_select_sql.clone(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req = QueryRequest::raw(
+        fixture.readonly_select_sql.clone(),
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut sink = CollectSink::new(ResultLimits {
         max_rows: total - 1,
         max_bytes: u64::MAX,
@@ -475,11 +475,11 @@ async fn query_fails_over_the_limit_when_asked(
     let full = total_readonly_rows(connector, fixture).await;
     let total = full.row_count();
     let ctx = fixture.valid_context();
-    let req = QueryRequest {
-        sql: fixture.readonly_select_sql.clone(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req = QueryRequest::raw(
+        fixture.readonly_select_sql.clone(),
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
 
     let mut row_sink = CollectSink::new(ResultLimits {
         max_rows: total - 1,
@@ -509,11 +509,11 @@ async fn first_row_over_the_byte_limit_is_an_error(
     fixture: &ConformanceFixture,
 ) {
     let ctx = fixture.valid_context();
-    let req = QueryRequest {
-        sql: fixture.readonly_select_sql.clone(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req = QueryRequest::raw(
+        fixture.readonly_select_sql.clone(),
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut sink = CollectSink::new(ResultLimits {
         max_rows: 100,
         max_bytes: 1,
@@ -532,11 +532,11 @@ async fn columns_come_once_even_without_rows(
 ) {
     let ctx = fixture.valid_context();
     let base = fixture.readonly_select_sql.trim().trim_end_matches(';');
-    let req = QueryRequest {
-        sql: format!("SELECT * FROM ({base}) AS _d2d_empty WHERE 1 = 0"),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req = QueryRequest::raw(
+        format!("SELECT * FROM ({base}) AS _d2d_empty WHERE 1 = 0"),
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut sink = CollectSink::new(ResultLimits::default());
     connector
         .query(&ctx, &req, &mut sink)
@@ -585,11 +585,7 @@ async fn query_errors_report_line_and_column(
     ];
 
     for (label, sql, exact_pos, expected_line) in cases {
-        let req = QueryRequest {
-            sql,
-            params: Vec::new(),
-            timeout: DEFAULT_QUERY_TIMEOUT,
-        };
+        let req = QueryRequest::raw(sql, Vec::new(), DEFAULT_QUERY_TIMEOUT);
         let mut sink = CollectSink::new(ResultLimits::default());
         let err = connector
             .query(&ctx, &req, &mut sink)
@@ -616,11 +612,11 @@ async fn query_errors_report_line_and_column(
 
 async fn query_binds_parameters_safely(connector: &dyn Connector, fixture: &ConformanceFixture) {
     let ctx = fixture.valid_context();
-    let req = QueryRequest {
-        sql: fixture.parameterized_sql.clone(),
-        params: fixture.parameterized_params.clone(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req = QueryRequest::raw(
+        fixture.parameterized_sql.clone(),
+        fixture.parameterized_params.clone(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut sink = CollectSink::new(ResultLimits::default());
     connector
         .query(&ctx, &req, &mut sink)
@@ -632,11 +628,11 @@ async fn query_binds_parameters_safely(connector: &dyn Connector, fixture: &Conf
 
 async fn query_rejects_write_attempt(connector: &dyn Connector, fixture: &ConformanceFixture) {
     let ctx = fixture.valid_context();
-    let req = QueryRequest {
-        sql: fixture.write_attempt_sql.clone(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req = QueryRequest::raw(
+        fixture.write_attempt_sql.clone(),
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut sink = CollectSink::new(ResultLimits::default());
     let err = connector
         .query(&ctx, &req, &mut sink)
@@ -657,11 +653,11 @@ async fn query_cancellation_stops_promptly(
     });
 
     let ctx = fixture.context(&fixture.valid_secrets, cancel);
-    let req = QueryRequest {
-        sql: fixture.slow_query_sql.clone(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req = QueryRequest::raw(
+        fixture.slow_query_sql.clone(),
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut sink = CollectSink::new(ResultLimits::default());
     let result = tokio::time::timeout(
         Duration::from_secs(2),
@@ -711,11 +707,7 @@ pub async fn assert_query_error_never_leaks_row_value(
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    let req = QueryRequest {
-        sql: sql.to_owned(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req = QueryRequest::raw(sql.to_owned(), Vec::new(), DEFAULT_QUERY_TIMEOUT);
     let mut sink = CollectSink::new(ResultLimits::default());
     let err = connector
         .query(ctx, &req, &mut sink)

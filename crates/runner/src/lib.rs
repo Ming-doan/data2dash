@@ -14,6 +14,7 @@ pub mod layout;
 pub mod logging;
 pub mod net;
 pub mod projects;
+pub mod queries;
 pub mod scripts;
 pub mod secrets;
 pub mod wizard;

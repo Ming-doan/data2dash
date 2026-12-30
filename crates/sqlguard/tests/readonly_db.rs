@@ -388,7 +388,7 @@ async fn postgres_read_only_refuses_writes_and_runs_all_analytic_queries() {
     }
 
     // Requirement 6: verify review attacks (C1, C2, C3, C4, I1) are genuinely valid SQL
-    // on real PostgreSQL 18 (run safely inside a rolled-back admin transaction).
+    // on real PostgreSQL 19 (run safely inside a rolled-back admin transaction).
     let valid_pg_attacks = [
         (
             "SELECT ('0.001'::float8).pg_sleep",
@@ -451,7 +451,7 @@ async fn postgres_read_only_refuses_writes_and_runs_all_analytic_queries() {
         sqlx::raw_sql(sql)
             .fetch_all(&mut *tx)
             .await
-            .unwrap_or_else(|e| panic!("expected attack to be valid PG 18 SQL: {sql}\nerr: {e}"));
+            .unwrap_or_else(|e| panic!("expected attack to be valid PG 19 SQL: {sql}\nerr: {e}"));
         tx.rollback().await.expect("rollback admin tx");
     }
 
@@ -475,7 +475,7 @@ async fn postgres_read_only_refuses_writes_and_runs_all_analytic_queries() {
     assert!(missing.is_empty(), "not in the list: {missing:?}");
 
     // Validate all 100+ analytic queries pass sqlguard AND their cleaned SQL
-    // executes on real PostgreSQL 18 inside READ ONLY transaction.
+    // executes on real PostgreSQL 19 inside READ ONLY transaction.
     let queries = load_queries(include_str!("data/postgres.sql"));
     assert!(queries.len() >= 100);
     for (idx, sql) in queries.iter().enumerate() {

@@ -4,7 +4,7 @@ name: sqlguard-test
 
 services:
   postgres:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     environment:
       POSTGRES_PASSWORD: admin_test_only
       POSTGRES_DB: sqlguard_test

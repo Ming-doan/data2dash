@@ -161,6 +161,7 @@ async fn start_runner_with(
             &layout,
             data2dash_runner::launcher::UserSwitch::CurrentUser,
         ),
+        queries: Arc::new(data2dash_runner::queries::Engine::open(layout.results_dir()).unwrap()),
     });
     let network = Network {
         proxy: ProxySettings::default(),

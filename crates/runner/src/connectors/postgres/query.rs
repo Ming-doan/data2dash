@@ -1,6 +1,9 @@
 //! Read-only preview pagination and SQL-guarded streaming query execution for PostgreSQL.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use data2dash_protocol::sources::ConnectorErrorCode;
 use data2dash_sqlguard::Dialect;
@@ -26,8 +29,8 @@ use super::{
 };
 use crate::connectors::{
     ConnectorContext, ConnectorError, DEFAULT_QUERY_MAX_BYTES, Flow, MAX_PREVIEW_OFFSET, OverLimit,
-    PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryRequest, ResultColumn, ResultLimits,
-    ResultSink, RowBudget, SortDirection, map_guard_error, sort_not_allowed,
+    PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam, QueryRequest, ResultColumn,
+    ResultLimits, ResultSink, RowBudget, SortDirection, sort_not_allowed,
 };
 
 const PORTAL_BATCH_SIZE: usize = 64;
@@ -487,9 +490,8 @@ pub async fn run_query(
     req: &QueryRequest,
     sink: &mut dyn ResultSink,
 ) -> Result<(), ConnectorError> {
-    let checked =
-        data2dash_sqlguard::check(&req.sql, Dialect::PostgreSql).map_err(map_guard_error)?;
-    let checked_sql = checked.sql().to_owned();
+    let resolved = req.resolve_for_dialect(Dialect::PostgreSql)?;
+    let checked_sql = resolved.sql();
 
     let cfg = PostgresConfig::parse(ctx.config)?;
     let password = require_password(ctx)?;
@@ -504,6 +506,17 @@ pub async fn run_query(
         handle: Some(conn.cancel_handle.clone()),
     };
 
+    let param_types: Vec<Type> = req
+        .params
+        .iter()
+        .map(|p| match p {
+            QueryParam::Date(_) => Type::DATE,
+            QueryParam::Decimal(_) => Type::NUMERIC,
+            _ => Type::UNKNOWN,
+        })
+        .collect();
+
+    let query_started = std::sync::atomic::AtomicBool::new(false);
     let run = async {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -513,8 +526,10 @@ pub async fn run_query(
             ));
         }
         let db_tx = tls::begin_read_only_tx(&mut conn.client, remaining).await?;
+        query_started.store(true, Ordering::Release);
 
-        let (stmt, result_columns, shift) = prepare_checked_query(&db_tx, &checked_sql).await?;
+        let (stmt, result_columns, shift) =
+            prepare_checked_query(&db_tx, checked_sql, &param_types).await?;
 
         if stmt.params().len() != req.params.len() {
             return Err(ConnectorError::invalid_config(format!(
@@ -531,7 +546,7 @@ pub async fn run_query(
             .collect();
 
         let portal = db_tx.bind(&stmt, &bound_refs).await.map_err(|err| {
-            map_execute_error_with_guard_shifted(&err, &checked_sql, shift, &rejected)
+            map_execute_error_with_guard_shifted(&err, checked_sql, shift, &rejected)
         })?;
 
         sink.columns(result_columns).await?;
@@ -543,13 +558,13 @@ pub async fn run_query(
                 .query_portal_raw(&portal, PORTAL_BATCH_SIZE as i32)
                 .await
                 .map_err(|err| {
-                    map_execute_error_with_guard_shifted(&err, &checked_sql, shift, &rejected)
+                    map_execute_error_with_guard_shifted(&err, checked_sql, shift, &rejected)
                 })?;
             tokio::pin!(stream);
 
             let mut fetched = 0usize;
             while let Some(row) = stream.try_next().await.map_err(|err| {
-                map_execute_error_with_guard_shifted(&err, &checked_sql, shift, &rejected)
+                map_execute_error_with_guard_shifted(&err, checked_sql, shift, &rejected)
             })? {
                 fetched += 1;
                 let cap = sink.row_byte_cap();
@@ -582,13 +597,55 @@ pub async fn run_query(
         Ok::<bool, ConnectorError>(stopped)
     };
 
-    let outcome = tokio::select! {
-        res = run => res,
-        () = ctx.cancel.cancelled() => Err(ConnectorError::cancelled()),
-        () = tokio::time::sleep_until(deadline) => Err(ConnectorError::new(
-            ConnectorErrorCode::QueryTimeout,
-            "PostgreSQL query exceeded timeout",
-        )),
+    let (outcome, cancel_task) = {
+        let mut run = std::pin::pin!(run);
+        let mut cancelled_by_token = false;
+        let mut timed_out = false;
+        let mut outcome = tokio::select! {
+            res = &mut run => res,
+            () = ctx.cancel.cancelled() => {
+                cancelled_by_token = true;
+                Err(ConnectorError::cancelled())
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                timed_out = true;
+                Err(ConnectorError::new(
+                    ConnectorErrorCode::QueryTimeout,
+                    "PostgreSQL query exceeded timeout",
+                ))
+            }
+        };
+        let cancel_task = if cancelled_by_token || timed_out {
+            let task = drop_guard.trigger();
+            if query_started.load(Ordering::Acquire) {
+                // Keep `conn` alive while PostgreSQL handles CancelRequest and confirms backend
+                // termination over the query socket (SQLSTATE 57014). If the main socket breaks
+                // or times out without 57014 during cancel, report cancel_unconfirmed.
+                match tokio::time::timeout(Duration::from_secs(6), &mut run).await {
+                    Ok(Ok(stopped)) => {
+                        outcome = Ok(stopped);
+                    }
+                    Ok(Err(run_err)) => {
+                        if cancelled_by_token && run_err.code != ConnectorErrorCode::Cancelled {
+                            outcome = Err(ConnectorError::cancel_unconfirmed(
+                                "could not confirm that the query stopped on PostgreSQL",
+                            ));
+                        }
+                    }
+                    Err(_) => {
+                        if cancelled_by_token {
+                            outcome = Err(ConnectorError::cancel_unconfirmed(
+                                "could not confirm that the query stopped on PostgreSQL",
+                            ));
+                        }
+                    }
+                }
+            }
+            task
+        } else {
+            None
+        };
+        (outcome, cancel_task)
     };
 
     match outcome {
@@ -597,7 +654,7 @@ pub async fn run_query(
             Ok(())
         }
         Ok(true) => {
-            let cancel_task = drop_guard.trigger();
+            let cancel_task = cancel_task.or_else(|| drop_guard.trigger());
             drop(conn);
             if let Some(handle) = cancel_task {
                 let _ = handle.await;
@@ -605,12 +662,12 @@ pub async fn run_query(
             Ok(())
         }
         Err(err) => {
-            let cancel_task = drop_guard.trigger();
+            let cancel_task = cancel_task.or_else(|| drop_guard.trigger());
             drop(conn);
             if let Some(handle) = cancel_task {
                 let _ = handle.await;
             }
-            Err(err)
+            Err(resolved.map_error(err))
         }
     }
 }
@@ -642,9 +699,10 @@ impl Drop for CancelOnDrop {
 async fn prepare_checked_query(
     db_tx: &Transaction<'_>,
     checked_sql: &str,
+    param_types: &[Type],
 ) -> Result<(Statement, Vec<QueryColumn>, Option<SqlWrapperShift>), ConnectorError> {
     let stmt = db_tx
-        .prepare(checked_sql)
+        .prepare_typed(checked_sql, param_types)
         .await
         .map_err(|err| map_prepare_error(&err, checked_sql))?;
 
@@ -691,7 +749,7 @@ async fn prepare_checked_query(
     };
     let wrapped_sql = format!("{prefix}{inner}) AS _d2d_q({})", aliases.join(", "));
     let wrapped_stmt = db_tx
-        .prepare(&wrapped_sql)
+        .prepare_typed(&wrapped_sql, param_types)
         .await
         .map_err(|err| map_prepare_error_shifted(&err, checked_sql, Some(shift)))?;
 

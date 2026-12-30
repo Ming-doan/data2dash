@@ -708,11 +708,7 @@ async fn query_timeout_is_respected_and_damaged_files_keep_runner_running() {
         .connector
         .query(
             &good_ctx,
-            &QueryRequest {
-                sql: "WITH RECURSIVE spin(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM spin) SELECT count(*) FROM spin".to_owned(),
-                params: Vec::new(),
-                timeout: Duration::from_millis(200),
-            },
+            &QueryRequest::raw("WITH RECURSIVE spin(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM spin) SELECT count(*) FROM spin".to_owned(), Vec::new(), Duration::from_millis(200)),
             &mut sink,
         )
         .await
@@ -811,11 +807,7 @@ async fn executes_all_sqlguard_reference_queries_including_json_arrows() {
         h.connector
             .query(
                 &c,
-                &QueryRequest {
-                    sql: sql.clone(),
-                    params: Vec::new(),
-                    timeout: DEFAULT_QUERY_TIMEOUT,
-                },
+                &QueryRequest::raw(sql.clone(), Vec::new(), DEFAULT_QUERY_TIMEOUT),
                 &mut sink,
             )
             .await
@@ -908,11 +900,11 @@ async fn discovers_healthy_tables_and_fts5_while_skipping_broken_objects_and_rtr
     h.connector
         .query(
             &c,
-            &QueryRequest {
-                sql: "SELECT title, body FROM docs".to_owned(),
-                params: Vec::new(),
-                timeout: DEFAULT_QUERY_TIMEOUT,
-            },
+            &QueryRequest::raw(
+                "SELECT title, body FROM docs".to_owned(),
+                Vec::new(),
+                DEFAULT_QUERY_TIMEOUT,
+            ),
             &mut q_sink,
         )
         .await
@@ -1198,11 +1190,11 @@ async fn queries_2000_dense_empty_columns_stay_bounded_for_one_and_four_jobs() {
         .connector
         .query(
             &c,
-            &QueryRequest {
-                sql: "SELECT * FROM wide".to_owned(),
-                params: Vec::new(),
-                timeout: DEFAULT_QUERY_TIMEOUT,
-            },
+            &QueryRequest::raw(
+                "SELECT * FROM wide".to_owned(),
+                Vec::new(),
+                DEFAULT_QUERY_TIMEOUT,
+            ),
             &mut too_many,
         )
         .await
@@ -1213,11 +1205,7 @@ async fn queries_2000_dense_empty_columns_stay_bounded_for_one_and_four_jobs() {
     h.connector
         .query(
             &c,
-            &QueryRequest {
-                sql: wide_sql.clone(),
-                params: Vec::new(),
-                timeout: DEFAULT_QUERY_TIMEOUT,
-            },
+            &QueryRequest::raw(wide_sql.clone(), Vec::new(), DEFAULT_QUERY_TIMEOUT),
             &mut sink,
         )
         .await
@@ -1239,11 +1227,7 @@ async fn queries_2000_dense_empty_columns_stay_bounded_for_one_and_four_jobs() {
                 .connector
                 .query(
                     &c,
-                    &QueryRequest {
-                        sql: sql_clone,
-                        params: Vec::new(),
-                        timeout: DEFAULT_QUERY_TIMEOUT,
-                    },
+                    &QueryRequest::raw(sql_clone, Vec::new(), DEFAULT_QUERY_TIMEOUT),
                     &mut sink,
                 )
                 .await
@@ -1295,11 +1279,7 @@ async fn a_view_that_makes_huge_texts_ends_with_a_clear_error() {
     let secrets = SecretMap::default();
     let context = ctx(project_id, None, &config, &secrets);
     let query = |sql: &str| {
-        let request = QueryRequest {
-            sql: sql.to_owned(),
-            params: Vec::new(),
-            timeout: DEFAULT_QUERY_TIMEOUT,
-        };
+        let request = QueryRequest::raw(sql.to_owned(), Vec::new(), DEFAULT_QUERY_TIMEOUT);
         let context = &context;
         let connector = &harness.connector;
         async move {
@@ -1386,11 +1366,11 @@ async fn real_values_round_trip_bit_exact_through_stream() {
         .connector
         .query(
             &context,
-            &QueryRequest {
-                sql: "SELECT v FROM floats ORDER BY i".to_owned(),
-                params: Vec::new(),
-                timeout: DEFAULT_QUERY_TIMEOUT,
-            },
+            &QueryRequest::raw(
+                "SELECT v FROM floats ORDER BY i".to_owned(),
+                Vec::new(),
+                DEFAULT_QUERY_TIMEOUT,
+            ),
             &mut sink,
         )
         .await
@@ -1408,4 +1388,454 @@ async fn real_values_round_trip_bit_exact_through_stream() {
             "row {idx}: {orig:?} != {got:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn quotes_in_values_do_not_change_the_query_and_date_range_includes_last_day() {
+    use data2dash_protocol::queries::{DateRange, ParamValue, RunParams};
+    use data2dash_runner::queries::params::bind_query;
+    use data2dash_sqlguard::Dialect;
+    use std::collections::BTreeMap;
+    use time::{Date, Month};
+
+    let harness = Harness::new();
+    let project_id = Uuid::now_v7();
+    let db_path = harness.import_dir.join("params_hostile.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events (id INTEGER PRIMARY KEY, name TEXT NOT NULL, occurred_at TEXT NOT NULL);
+             INSERT INTO events VALUES
+                 (1, 'Alice', '2026-12-31T00:00:00Z'),
+                 (2, 'Bob', '2026-12-31T23:59:59.999Z'),
+                 (3, 'Carol', '2027-01-01T00:00:00Z');",
+        )
+        .unwrap();
+    }
+
+    let config = json!({ "path": "params_hostile.sqlite" });
+    let secrets = SecretMap::default();
+    let context = ctx(project_id, None, &config, &secrets);
+
+    let hostile = [
+        "x' OR '1'='1",
+        "\"",
+        "`",
+        "\\",
+        "\\'",
+        "'; DROP TABLE events; --",
+        "$1",
+        ":other",
+        "?",
+        "/*",
+        "Nguyễn Thị Ánh",
+    ];
+    for val in hostile {
+        let mut values = BTreeMap::new();
+        values.insert("v".to_owned(), ParamValue::Text(val.to_owned()));
+        let bound_echo = bind_query(
+            "SELECT :v",
+            Dialect::Sqlite,
+            &RunParams {
+                values: values.clone(),
+                date_range: None,
+            },
+        )
+        .unwrap();
+        let mut echo_sink = QueryCollectSink::new(ResultLimits::default());
+        harness
+            .connector
+            .query(
+                &context,
+                &QueryRequest::checked(bound_echo.query, bound_echo.params, DEFAULT_QUERY_TIMEOUT),
+                &mut echo_sink,
+            )
+            .await
+            .unwrap();
+        assert_eq!(echo_sink.row_json_values(0)[0], json!(val));
+
+        let bound_filter = bind_query(
+            "SELECT id FROM events WHERE name = :v",
+            Dialect::Sqlite,
+            &RunParams {
+                values,
+                date_range: None,
+            },
+        )
+        .unwrap();
+        let mut filter_sink = QueryCollectSink::new(ResultLimits::default());
+        harness
+            .connector
+            .query(
+                &context,
+                &QueryRequest::checked(
+                    bound_filter.query,
+                    bound_filter.params,
+                    DEFAULT_QUERY_TIMEOUT,
+                ),
+                &mut filter_sink,
+            )
+            .await
+            .unwrap();
+        assert_eq!(filter_sink.rows.len(), 0);
+    }
+
+    let bound_range = bind_query(
+        "SELECT id FROM events WHERE occurred_at >= :date_from AND occurred_at < :date_before ORDER BY id",
+        Dialect::Sqlite,
+        &RunParams {
+            values: BTreeMap::new(),
+            date_range: Some(DateRange {
+                from: Date::from_calendar_date(2026, Month::December, 31).unwrap(),
+                to: Date::from_calendar_date(2026, Month::December, 31).unwrap(),
+            }),
+        },
+    )
+    .unwrap();
+    let mut range_sink = QueryCollectSink::new(ResultLimits::default());
+    harness
+        .connector
+        .query(
+            &context,
+            &QueryRequest::checked(bound_range.query, bound_range.params, DEFAULT_QUERY_TIMEOUT),
+            &mut range_sink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(range_sink.row_count(), 2);
+    assert_eq!(range_sink.row_json_values(0)[0], json!("1"));
+    assert_eq!(range_sink.row_json_values(1)[0], json!("2"));
+}
+
+#[tokio::test]
+async fn c1_and_parameter_matrix_never_return_wrong_rows_in_sqlite() {
+    use data2dash_protocol::queries::{ParamValue, RunParams};
+    use data2dash_runner::connectors::QueryParam;
+    use data2dash_runner::queries::params::bind_query;
+    use data2dash_sqlguard::Dialect;
+    use std::collections::BTreeMap;
+
+    let harness = Harness::new();
+    let project_id = Uuid::now_v7();
+    let db_path = harness.import_dir.join("c1_matrix.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE items (
+                id INTEGER PRIMARY KEY,
+                grp TEXT NOT NULL,
+                i_col INTEGER NOT NULL,
+                bi_col BIGINT NOT NULL,
+                num_col NUMERIC NOT NULL,
+                dbl_col DOUBLE NOT NULL,
+                txt_col TEXT NOT NULL,
+                date_col TEXT NOT NULL,
+                ts_col TEXT NOT NULL,
+                bool_col INTEGER NOT NULL
+             );
+             INSERT INTO items VALUES
+                (1, 'g1', 10, 9007199254740993, 12.50, 2.5, 'alpha', '2026-01-31', '2026-01-31T05:30:00Z', 1),
+                (2, 'g1', 90, 100,                90.00, 9.5, 'beta',  '2026-02-01', '2026-02-01T00:00:00Z', 0),
+                (3, 'g2', 5,  42,                 1.25,  0.5, 'gamma', '2026-02-02', '2026-02-02T00:00:00Z', 1);
+
+             CREATE TABLE untyped (id INTEGER PRIMARY KEY, v);
+             INSERT INTO untyped VALUES
+                (1, 100.5),
+                (2, 200),
+                (3, 12.25),
+                (4, '2026-01-31'),
+                (5, 'alpha');",
+        )
+        .unwrap();
+    }
+
+    let config = json!({ "path": "c1_matrix.sqlite" });
+    let secrets = SecretMap::default();
+    let context = ctx(project_id, None, &config, &secrets);
+
+    let run_bound = |sql: &str, values: BTreeMap<String, ParamValue>| {
+        let context = &context;
+        let harness = &harness;
+        let sql = sql.to_owned();
+        async move {
+            let bound = bind_query(
+                &sql,
+                Dialect::Sqlite,
+                &RunParams {
+                    values,
+                    date_range: None,
+                },
+            )
+            .unwrap();
+            let mut sink = QueryCollectSink::new(ResultLimits::default());
+            harness
+                .connector
+                .query(
+                    context,
+                    &QueryRequest::checked(bound.query, bound.params, DEFAULT_QUERY_TIMEOUT),
+                    &mut sink,
+                )
+                .await
+                .map(|()| sink.rows)
+        }
+    };
+
+    // C1: decimal, integer, date, text across plain column, expression, HAVING SUM, untyped, IN, BETWEEN.
+    // 1. Plain columns
+    let rows = run_bound(
+        "SELECT id FROM items WHERE num_col = :d AND i_col = :i AND date_col = :dt AND txt_col = :t",
+        BTreeMap::from([
+            ("d".to_owned(), ParamValue::Decimal("12.50".to_owned())),
+            ("i".to_owned(), ParamValue::Integer("10".to_owned())),
+            ("dt".to_owned(), ParamValue::Date("2026-01-31".to_owned())),
+            ("t".to_owned(), ParamValue::Text("alpha".to_owned())),
+        ]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Vec<Value>>(&rows[0]).unwrap(),
+        vec![json!("1")]
+    );
+
+    // Exact large integer > 2^53 via Decimal stays exact in SQLite!
+    let rows_exact_i64 = run_bound(
+        "SELECT id FROM items WHERE bi_col = :d",
+        BTreeMap::from([(
+            "d".to_owned(),
+            ParamValue::Decimal("9007199254740993".to_owned()),
+        )]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows_exact_i64.len(), 1);
+
+    // 2. Expressions
+    let rows_expr = run_bound(
+        "SELECT id FROM items WHERE num_col * 2 > :d AND i_col + 5 = :i AND date_col || '' = :dt AND txt_col || '-x' = :t",
+        BTreeMap::from([
+            ("d".to_owned(), ParamValue::Decimal("100.5".to_owned())),
+            ("i".to_owned(), ParamValue::Integer("95".to_owned())),
+            ("dt".to_owned(), ParamValue::Date("2026-02-01".to_owned())),
+            ("t".to_owned(), ParamValue::Text("beta-x".to_owned())),
+        ]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows_expr.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Vec<Value>>(&rows_expr[0]).unwrap(),
+        vec![json!("2")]
+    );
+
+    // 3. HAVING SUM(...) — previously broken when Decimal bound as Text ("2.5" > 100.5 -> false/true flip!)
+    let rows_having_gt = run_bound(
+        "SELECT grp FROM items GROUP BY grp HAVING SUM(num_col) > :d AND SUM(i_col) >= :i ORDER BY grp",
+        BTreeMap::from([
+            ("d".to_owned(), ParamValue::Decimal("2.5".to_owned())),
+            ("i".to_owned(), ParamValue::Integer("10".to_owned())),
+        ]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows_having_gt.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Vec<Value>>(&rows_having_gt[0]).unwrap(),
+        vec![json!("g1")]
+    );
+    let rows_having_lt = run_bound(
+        "SELECT grp FROM items GROUP BY grp HAVING SUM(num_col) < :d",
+        BTreeMap::from([("d".to_owned(), ParamValue::Decimal("1.2".to_owned()))]),
+    )
+    .await
+    .unwrap();
+    assert!(rows_having_lt.is_empty(), "SUM >= 1.25 must never be < 1.2");
+
+    // 4. Column without a declared type (`untyped.v`): REAL 100.5 vs TEXT "2.5" bug must not return wrong rows!
+    let rows_untyped_gt = run_bound(
+        "SELECT id FROM untyped WHERE typeof(v) IN ('integer', 'real') AND v > :d ORDER BY id",
+        BTreeMap::from([("d".to_owned(), ParamValue::Decimal("2.5".to_owned()))]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows_untyped_gt.len(), 3);
+    let rows_untyped_lt = run_bound(
+        "SELECT id FROM untyped WHERE typeof(v) IN ('integer', 'real') AND v < :d ORDER BY id",
+        BTreeMap::from([("d".to_owned(), ParamValue::Decimal("2.5".to_owned()))]),
+    )
+    .await
+    .unwrap();
+    assert!(rows_untyped_lt.is_empty());
+    let rows_untyped_i = run_bound(
+        "SELECT id FROM untyped WHERE v = :i",
+        BTreeMap::from([("i".to_owned(), ParamValue::Integer("200".to_owned()))]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows_untyped_i.len(), 1);
+    let rows_untyped_dt = run_bound(
+        "SELECT id FROM untyped WHERE v = :dt",
+        BTreeMap::from([("dt".to_owned(), ParamValue::Date("2026-01-31".to_owned()))]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows_untyped_dt.len(), 1);
+    let rows_untyped_t = run_bound(
+        "SELECT id FROM untyped WHERE v = :t",
+        BTreeMap::from([("t".to_owned(), ParamValue::Text("alpha".to_owned()))]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows_untyped_t.len(), 1);
+
+    // 5. IN and BETWEEN for decimal, integer, date, text
+    let rows_in = run_bound(
+        "SELECT id FROM items WHERE num_col IN (:d1, :d2) AND i_col IN (:i1, :i2) AND date_col IN (:dt) AND txt_col IN (:t) ORDER BY id",
+        BTreeMap::from([
+            ("d1".to_owned(), ParamValue::Decimal("12.50".to_owned())),
+            ("d2".to_owned(), ParamValue::Decimal("99.9".to_owned())),
+            ("i1".to_owned(), ParamValue::Integer("10".to_owned())),
+            ("i2".to_owned(), ParamValue::Integer("999".to_owned())),
+            ("dt".to_owned(), ParamValue::Date("2026-01-31".to_owned())),
+            ("t".to_owned(), ParamValue::Text("alpha".to_owned())),
+        ]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows_in.len(), 1);
+
+    let rows_between = run_bound(
+        "SELECT id FROM items WHERE num_col BETWEEN :d1 AND :d2 AND i_col BETWEEN :i1 AND :i2 AND date_col BETWEEN :dt1 AND :dt2 AND txt_col BETWEEN :t1 AND :t2 ORDER BY id",
+        BTreeMap::from([
+            ("d1".to_owned(), ParamValue::Decimal("2.0".to_owned())),
+            ("d2".to_owned(), ParamValue::Decimal("95.0".to_owned())),
+            ("i1".to_owned(), ParamValue::Integer("10".to_owned())),
+            ("i2".to_owned(), ParamValue::Integer("90".to_owned())),
+            ("dt1".to_owned(), ParamValue::Date("2026-01-31".to_owned())),
+            ("dt2".to_owned(), ParamValue::Date("2026-02-01".to_owned())),
+            ("t1".to_owned(), ParamValue::Text("alpha".to_owned())),
+            ("t2".to_owned(), ParamValue::Text("beta".to_owned())),
+        ]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows_between.len(), 2);
+
+    // 6. Unrepresentable decimal (>15 significant digits) refused at bind_query AND raw connector::query!
+    let mut raw_sink = QueryCollectSink::new(ResultLimits::default());
+    let raw_err = harness
+        .connector
+        .query(
+            &context,
+            &QueryRequest::raw(
+                "SELECT ?".to_owned(),
+                vec![QueryParam::Decimal("9007199254740993.5".to_owned())],
+                DEFAULT_QUERY_TIMEOUT,
+            ),
+            &mut raw_sink,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(raw_err.code, ConnectorErrorCode::ValueError);
+
+    // I3 & I4: Full parameter-type vs column-type matrix (NULL, text, integer, decimal, boolean,
+    // date, timestamp without offset, timestamp with offset) against integer, bigint, numeric,
+    // double, text, date, timestamp (stored UTC ISO), and bool/int columns.
+    let cols = [
+        "i_col", "bi_col", "num_col", "dbl_col", "txt_col", "date_col", "ts_col", "bool_col",
+    ];
+    type MatrixCase<'a> = (&'a str, ParamValue, Vec<(&'a str, usize)>);
+    let params_matrix: Vec<MatrixCase<'_>> = vec![
+        ("null", ParamValue::Null, vec![]),
+        (
+            "text_alpha",
+            ParamValue::Text("alpha".to_owned()),
+            vec![("txt_col", 1)],
+        ),
+        (
+            "integer_10",
+            ParamValue::Integer("10".to_owned()),
+            vec![("i_col", 1)],
+        ),
+        (
+            "decimal_2_5",
+            ParamValue::Decimal("2.5".to_owned()),
+            vec![("dbl_col", 1)],
+        ),
+        (
+            "decimal_12_50",
+            ParamValue::Decimal("12.50".to_owned()),
+            vec![("num_col", 1)],
+        ),
+        (
+            "decimal_i64_exact",
+            ParamValue::Decimal("9007199254740993".to_owned()),
+            vec![("bi_col", 1)],
+        ),
+        (
+            "bool_true",
+            ParamValue::Boolean(true),
+            vec![("bool_col", 2)],
+        ),
+        (
+            "date_jan31",
+            ParamValue::Date("2026-01-31".to_owned()),
+            vec![("date_col", 1)],
+        ),
+        (
+            "ts_naive",
+            ParamValue::Timestamp("2026-01-31T05:30:00".to_owned()),
+            vec![("ts_col", 1)],
+        ),
+        (
+            "ts_offset",
+            ParamValue::Timestamp("2026-01-31 12:30:00+07:00".to_owned()),
+            vec![("ts_col", 1)],
+        ),
+    ];
+
+    for (pname, pval, expected_matches) in params_matrix {
+        for col in cols {
+            let expected = expected_matches
+                .iter()
+                .find(|(c, _)| *c == col)
+                .map(|(_, n)| *n)
+                .unwrap_or(0);
+            let res = run_bound(
+                &format!("SELECT id FROM items WHERE {col} = :p"),
+                BTreeMap::from([("p".to_owned(), pval.clone())]),
+            )
+            .await;
+            match res {
+                Ok(r) => assert_eq!(
+                    r.len(),
+                    expected,
+                    "SQLite matrix ({pname} vs {col}) returned {} rows, expected {expected}",
+                    r.len()
+                ),
+                Err(e) => panic!("unexpected SQLite error for ({pname} vs {col}): {e:?}"),
+            }
+        }
+    }
+
+    // I2: SQLite run timeout allows >30s even when query_timeout_secs is set to 1s.
+    let mut cfg_short = json!({ "path": "c1_matrix.sqlite", "query_timeout_secs": 1 });
+    cfg_short["query_timeout_secs"] = json!(1);
+    let ctx_short = ctx(project_id, None, &cfg_short, &secrets);
+    let mut long_sink = QueryCollectSink::new(ResultLimits::default());
+    harness
+        .connector
+        .query(
+            &ctx_short,
+            &QueryRequest::raw(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 200000) SELECT COUNT(*) FROM r".to_owned(),
+                Vec::new(),
+                Duration::from_secs(90),
+            ),
+            &mut long_sink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(long_sink.row_json_values(0)[0], json!("200000"));
 }

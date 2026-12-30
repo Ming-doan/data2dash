@@ -568,7 +568,7 @@ impl Connector for MemoryConnector {
         Box::pin(async move {
             self.validate_config(ctx.config)?;
             self.check_credentials(ctx)?;
-            let normalized = req.sql.trim().to_ascii_uppercase();
+            let normalized = req.raw_sql_for_test().trim().to_ascii_uppercase();
             for keyword in [
                 "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE",
             ] {

@@ -60,7 +60,7 @@
 //!   name or plain syntax then reaches it.
 //! - **Views**, which run whatever their definition calls.
 //! - **Other server versions.** The PostgreSQL names were checked against
-//!   version 18. The MySQL names are built into MySQL 8.0, 8.4 and 9.7 and
+//!   version 19. The MySQL names are built into MySQL 8.0, 8.4 and 9.7 and
 //!   `MariaDB` 10.6, 11.8 and 12.3. A version that lacks an allowed name, because
 //!   it is older or has dropped it, runs a user function of that name.
 //!

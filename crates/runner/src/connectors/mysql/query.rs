@@ -10,7 +10,8 @@ use super::{
     config::MysqlConfig,
     paging::{self, Keyset},
     session::{
-        RunningQuery, ServerKind, SessionInfo, disconnect_clean, map_driver_error, map_query_error,
+        KillOnDrop, RunningQuery, ServerKind, SessionInfo, disconnect_clean, map_driver_error,
+        map_query_error,
     },
     types::{
         decode_mysql_row_to_json, param_to_mysql, query_column_from_mysql, result_column_from_mysql,
@@ -19,7 +20,7 @@ use super::{
 use crate::connectors::{
     ConnectorError, DEFAULT_QUERY_MAX_BYTES, Flow, MAX_PREVIEW_OFFSET, OverLimit, PageCursor,
     PreviewPage, PreviewRequest, QueryRequest, ResultLimits, ResultSink, RowBudget, SortDirection,
-    SortSpec, map_guard_error, sort_not_allowed,
+    SortSpec, sort_not_allowed,
 };
 
 /// Name, key, type, length, whether NULL may be in it, and digits after the point of a column.
@@ -419,7 +420,7 @@ fn row_digest<'a>(columns: impl Iterator<Item = &'a PreviewColumn>) -> String {
 }
 
 pub async fn execute_query(
-    conn: Conn,
+    mut conn: Conn,
     req: &QueryRequest,
     info: &SessionInfo,
     sink: &mut dyn ResultSink,
@@ -427,22 +428,23 @@ pub async fn execute_query(
     kill_opts: Opts,
     deadline: tokio::time::Instant,
 ) -> Result<(), ConnectorError> {
-    let checked = data2dash_sqlguard::check(&req.sql, Dialect::MySql).map_err(map_guard_error)?;
+    let resolved = req.resolve_for_dialect(Dialect::MySql)?;
+    let sql = resolved.sql();
     let mysql_params: Vec<Value> = req
         .params
         .iter()
         .map(param_to_mysql)
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut running = RunningQuery::new(conn, kill_opts, info.connection_id);
+    let mut drop_guard = KillOnDrop::new(kill_opts, info.connection_id);
+    let query_in_flight = std::sync::atomic::AtomicBool::new(false);
 
     let run = async {
-        let sql = checked.sql();
-        let conn = running.conn();
         conn.query_drop("START TRANSACTION READ ONLY")
             .await
             .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
 
+        query_in_flight.store(true, std::sync::atomic::Ordering::Release);
         let result = conn
             .exec_iter(sql, Params::Positional(mysql_params))
             .await
@@ -485,6 +487,7 @@ pub async fn execute_query(
         } else {
             sink.columns(Vec::new()).await?;
         }
+        query_in_flight.store(false, std::sync::atomic::Ordering::Release);
 
         if !stopped {
             conn.query_drop("ROLLBACK")
@@ -495,33 +498,77 @@ pub async fn execute_query(
         Ok::<bool, ConnectorError>(stopped)
     };
 
-    let outcome = tokio::select! {
-        res = run => res,
-        () = cancel.cancelled() => Err(ConnectorError::cancelled()),
-        () = tokio::time::sleep_until(deadline) => Err(ConnectorError::new(
-            ConnectorErrorCode::QueryTimeout,
-            "query exceeded execution time limit",
-        )),
+    let (outcome, kill_task) = {
+        let mut run = std::pin::pin!(run);
+        let mut cancelled_by_token = false;
+        let mut timed_out = false;
+        let mut outcome = tokio::select! {
+            res = &mut run => res,
+            () = cancel.cancelled() => {
+                cancelled_by_token = true;
+                Err(ConnectorError::cancelled())
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                timed_out = true;
+                Err(ConnectorError::new(
+                    ConnectorErrorCode::QueryTimeout,
+                    "query exceeded execution time limit",
+                ))
+            }
+        };
+        let kill_task = if cancelled_by_token || timed_out {
+            let task = drop_guard.trigger();
+            // Keep `conn` open until MySQL reports ER_QUERY_INTERRUPTED (1317) or timeout (3024/1969)
+            // when a statement is actively executing; never confirm cancel if KILL QUERY could not stop it.
+            if query_in_flight.load(std::sync::atomic::Ordering::Acquire) {
+                match tokio::time::timeout(std::time::Duration::from_secs(6), &mut run).await {
+                    Ok(Ok(stopped)) => {
+                        outcome = Ok(stopped);
+                    }
+                    Ok(Err(run_err)) => {
+                        if cancelled_by_token && run_err.code != ConnectorErrorCode::Cancelled {
+                            outcome = Err(ConnectorError::cancel_unconfirmed(
+                                "could not confirm that the query stopped on MySQL",
+                            ));
+                        }
+                    }
+                    Err(_) => {
+                        if cancelled_by_token {
+                            outcome = Err(ConnectorError::cancel_unconfirmed(
+                                "could not confirm that the query stopped on MySQL",
+                            ));
+                        }
+                    }
+                }
+            }
+            task
+        } else {
+            None
+        };
+        (outcome, kill_task)
     };
 
     match outcome {
         Ok(false) => {
-            if let Some(conn) = running.finish() {
-                disconnect_clean(conn).await;
-            }
+            drop_guard.disarm();
+            disconnect_clean(conn).await;
             Ok(())
         }
         Ok(true) => {
-            running.kill().await;
+            let kill_task = kill_task.or_else(|| drop_guard.trigger());
+            if let Some(handle) = kill_task {
+                let _ = handle.await;
+            }
+            drop(conn);
             Ok(())
         }
         Err(err) => {
-            running.kill().await;
-            if cancel.is_cancelled() {
-                Err(ConnectorError::cancelled())
-            } else {
-                Err(err)
+            let kill_task = kill_task.or_else(|| drop_guard.trigger());
+            if let Some(handle) = kill_task {
+                let _ = handle.await;
             }
+            drop(conn);
+            Err(resolved.map_error(err))
         }
     }
 }

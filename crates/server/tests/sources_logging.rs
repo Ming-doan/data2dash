@@ -135,6 +135,7 @@ async fn source_secrets_never_appear_in_server_database_or_logs(db: PgPool) {
             &layout,
             data2dash_runner::launcher::UserSwitch::CurrentUser,
         ),
+        queries: Arc::new(data2dash_runner::queries::Engine::open(layout.results_dir()).unwrap()),
     });
     let client = Client {
         timing: FAST,

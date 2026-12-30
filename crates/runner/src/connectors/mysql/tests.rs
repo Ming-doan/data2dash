@@ -831,11 +831,7 @@ async fn connector_refuses_local_infile_packet_from_malicious_server() {
         project_dir: None,
         cancel: CancellationToken::new(),
     };
-    let req = QueryRequest {
-        sql: "SELECT 1".to_owned(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req = QueryRequest::raw("SELECT 1".to_owned(), Vec::new(), DEFAULT_QUERY_TIMEOUT);
     let mut sink = CollectSink::new(ResultLimits::default());
     let err = connector
         .query(&ctx, &req, &mut sink)
@@ -1063,11 +1059,7 @@ async fn kill_query_completes_even_when_caller_future_is_dropped() {
             cancel: cancel_task,
         };
         let mut sink = CollectSink::new(ResultLimits::default());
-        let req = QueryRequest {
-            sql: "SELECT 1".to_owned(),
-            params: Vec::new(),
-            timeout: Duration::from_secs(5),
-        };
+        let req = QueryRequest::raw("SELECT 1".to_owned(), Vec::new(), Duration::from_secs(5));
         let _ = connector.query(&ctx, &req, &mut sink).await;
     });
 
@@ -1215,11 +1207,7 @@ async fn cut_query_reads_no_more_rows_until_the_kill_is_answered() {
         max_rows: 5,
         ..ResultLimits::default()
     });
-    let req = QueryRequest {
-        sql: "SELECT 1".to_owned(),
-        params: Vec::new(),
-        timeout: Duration::from_secs(10),
-    };
+    let req = QueryRequest::raw("SELECT 1".to_owned(), Vec::new(), Duration::from_secs(10));
 
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -1291,11 +1279,11 @@ async fn session_setup_respects_query_timeout() {
         cancel: CancellationToken::new(),
     };
     let mut sink = CollectSink::new(ResultLimits::default());
-    let req = QueryRequest {
-        sql: "SELECT 1".to_owned(),
-        params: Vec::new(),
-        timeout: Duration::from_millis(150),
-    };
+    let req = QueryRequest::raw(
+        "SELECT 1".to_owned(),
+        Vec::new(),
+        Duration::from_millis(150),
+    );
 
     let err = tokio::time::timeout(
         Duration::from_secs(1),
@@ -1411,11 +1399,11 @@ async fn stalled_rollback_respects_timeout_kills_and_closes_connection() {
         cancel: CancellationToken::new(),
     };
     let mut sink = CollectSink::new(ResultLimits::default());
-    let req = QueryRequest {
-        sql: "SELECT 1".to_owned(),
-        params: Vec::new(),
-        timeout: Duration::from_millis(200),
-    };
+    let req = QueryRequest::raw(
+        "SELECT 1".to_owned(),
+        Vec::new(),
+        Duration::from_millis(200),
+    );
 
     let err = tokio::time::timeout(
         Duration::from_secs(1),

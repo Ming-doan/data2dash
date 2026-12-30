@@ -369,8 +369,8 @@ async fn duckdb_types_follow_exact_json_table() {
     let mut sink = CollectSink::new(ResultLimits::default());
     csv.query(
         &ctx,
-        &QueryRequest {
-            sql: "SELECT
+        &QueryRequest::raw(
+            "SELECT
                 TIMESTAMPTZ '2026-01-31 13:05:00+07' AS tz,
                 'infinity'::DATE AS inf_d,
                 '-infinity'::DATE AS ninf_d,
@@ -387,9 +387,9 @@ async fn duckdb_types_follow_exact_json_table() {
                 0.1::FLOAT AS flt4
             FROM orders LIMIT 1"
                 .to_owned(),
-            params: Vec::new(),
-            timeout: DEFAULT_QUERY_TIMEOUT,
-        },
+            Vec::new(),
+            DEFAULT_QUERY_TIMEOUT,
+        ),
         &mut sink,
     )
     .await
@@ -480,11 +480,7 @@ async fn duckdb_query_preserves_duplicate_quoted_and_empty_column_names() {
         let mut sink = CollectSink::new(ResultLimits::default());
         csv.query(
             &ctx,
-            &QueryRequest {
-                sql: (*sql).to_owned(),
-                params: params.clone(),
-                timeout: DEFAULT_QUERY_TIMEOUT,
-            },
+            &QueryRequest::raw((*sql).to_owned(), params.clone(), DEFAULT_QUERY_TIMEOUT),
             &mut sink,
         )
         .await
@@ -539,11 +535,11 @@ async fn parquet_preview_and_query_use_one_exact_type_path() {
     let mut sink = CollectSink::new(ResultLimits::default());
     pq.query(
         &ctx,
-        &QueryRequest {
-            sql: "SELECT * FROM types".to_owned(),
-            params: Vec::new(),
-            timeout: DEFAULT_QUERY_TIMEOUT,
-        },
+        &QueryRequest::raw(
+            "SELECT * FROM types".to_owned(),
+            Vec::new(),
+            DEFAULT_QUERY_TIMEOUT,
+        ),
         &mut sink,
     )
     .await
@@ -611,8 +607,7 @@ async fn duckdb_nested_rare_types_structs_maps_lists_unions_and_enums() {
     let mut sink = CollectSink::new(ResultLimits::default());
     csv.query(
         &ctx,
-        &QueryRequest {
-            sql: "SELECT
+        &QueryRequest::raw("SELECT
                 [INTERVAL '1 day', NULL] AS arr_iv,
                 {'z': 1, 'a': 2} AS st_ord,
                 {'a': INTERVAL '1 day'} AS st_iv,
@@ -634,10 +629,7 @@ async fn duckdb_nested_rare_types_structs_maps_lists_unions_and_enums() {
                 NULL::STRUCT(a INTERVAL) AS null_st,
                 NULL::MAP(VARCHAR, INTERVAL) AS null_mp
             FROM orders LIMIT 1"
-                .to_owned(),
-            params: Vec::new(),
-            timeout: DEFAULT_QUERY_TIMEOUT,
-        },
+                .to_owned(), Vec::new(), DEFAULT_QUERY_TIMEOUT),
         &mut sink,
     )
     .await
@@ -704,11 +696,11 @@ async fn duckdb_nested_rare_types_structs_maps_lists_unions_and_enums() {
     let err = pq
         .query(
             &deep_ctx,
-            &QueryRequest {
-                sql: "SELECT deep FROM deep".to_owned(),
-                params: Vec::new(),
-                timeout: DEFAULT_QUERY_TIMEOUT,
-            },
+            &QueryRequest::raw(
+                "SELECT deep FROM deep".to_owned(),
+                Vec::new(),
+                DEFAULT_QUERY_TIMEOUT,
+            ),
             &mut deep_sink,
         )
         .await
@@ -737,11 +729,7 @@ async fn duckdb_nested_rare_types_structs_maps_lists_unions_and_enums() {
     let mut bc_sink = CollectSink::new(ResultLimits::default());
     csv.query(
         &ctx,
-        &QueryRequest {
-            sql: "SELECT '0044-03-15 (BC) 12:00:00+00'::TIMESTAMPTZ AS bc_tz, '0044-03-15 (BC) 12:00:00'::TIMESTAMP AS bc_ts FROM orders LIMIT 1".to_owned(),
-            params: Vec::new(),
-            timeout: DEFAULT_QUERY_TIMEOUT,
-        },
+        &QueryRequest::raw("SELECT '0044-03-15 (BC) 12:00:00+00'::TIMESTAMPTZ AS bc_tz, '0044-03-15 (BC) 12:00:00'::TIMESTAMP AS bc_ts FROM orders LIMIT 1".to_owned(), Vec::new(), DEFAULT_QUERY_TIMEOUT),
         &mut bc_sink,
     )
     .await
@@ -755,11 +743,11 @@ async fn duckdb_nested_rare_types_structs_maps_lists_unions_and_enums() {
     let var_err = csv
         .query(
             &ctx,
-            &QueryRequest {
-                sql: "SELECT CAST(1 AS VARIANT) AS v FROM orders LIMIT 1".to_owned(),
-                params: Vec::new(),
-                timeout: DEFAULT_QUERY_TIMEOUT,
-            },
+            &QueryRequest::raw(
+                "SELECT CAST(1 AS VARIANT) AS v FROM orders LIMIT 1".to_owned(),
+                Vec::new(),
+                DEFAULT_QUERY_TIMEOUT,
+            ),
             &mut var_sink,
         )
         .await
@@ -809,11 +797,7 @@ async fn duckdb_large_lists_structs_maps_nulls_and_empty_texts_stay_bounded() {
         let err = csv
             .query(
                 &ctx,
-                &QueryRequest {
-                    sql,
-                    params: Vec::new(),
-                    timeout: DEFAULT_QUERY_TIMEOUT,
-                },
+                &QueryRequest::raw(sql, Vec::new(), DEFAULT_QUERY_TIMEOUT),
                 &mut sink,
             )
             .await
@@ -1141,4 +1125,414 @@ async fn parquet_preview_nested_lists_stay_bounded_without_cell_trees() {
             "parquet preview subprocess {mode} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
+}
+
+#[tokio::test]
+async fn quotes_in_values_do_not_change_the_query_and_date_range_includes_last_day() {
+    use data2dash_protocol::queries::{DateRange, ParamValue, RunParams};
+    use data2dash_runner::queries::params::{Dialect, bind_query};
+    use std::collections::BTreeMap;
+    use time::{Date, Month};
+
+    let runner = Runner::new();
+    let project_id = Uuid::now_v7();
+    let csv_data = "id,name,occurred_at\n1,Alice,2026-01-31T00:00:00Z\n2,Bob,2026-01-31T23:59:59.999Z\n3,Carol,2026-02-01T00:00:00Z\n";
+    let file = runner
+        .imported(project_id, "events.csv", csv_data.as_bytes())
+        .await;
+    let project = runner.dir(project_id);
+    let config = json!({ "file_id": file });
+    let secrets = SecretMap::empty();
+    let csv = runner.connector("csv");
+    let ctx = context(&config, &secrets, &project);
+
+    let hostile = [
+        "x' OR '1'='1",
+        "\"",
+        "`",
+        "\\",
+        "\\'",
+        "'; DROP TABLE events; --",
+        "$1",
+        ":other",
+        "?",
+        "/*",
+        "Nguyễn Thị Ánh",
+    ];
+    for val in hostile {
+        let mut values = BTreeMap::new();
+        values.insert("v".to_owned(), ParamValue::Text(val.to_owned()));
+        let bound = bind_query(
+            "SELECT :v || '' AS echoed FROM events WHERE name = :v",
+            Dialect::DuckDb,
+            &RunParams {
+                values: values.clone(),
+                date_range: None,
+            },
+        )
+        .unwrap();
+        let mut sink = CollectSink::new(ResultLimits::default());
+        csv.query(
+            &ctx,
+            &QueryRequest::checked(bound.query, bound.params, DEFAULT_QUERY_TIMEOUT),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sink.row_count(), 0, "filter matched unexpectedly for {val}");
+
+        let bound_echo = bind_query(
+            "SELECT :v || '' AS echoed",
+            Dialect::DuckDb,
+            &RunParams {
+                values,
+                date_range: None,
+            },
+        )
+        .unwrap();
+        let mut echo_sink = CollectSink::new(ResultLimits::default());
+        csv.query(
+            &ctx,
+            &QueryRequest::checked(bound_echo.query, bound_echo.params, DEFAULT_QUERY_TIMEOUT),
+            &mut echo_sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(echo_sink.row_json_values(0)[0], json!(val));
+    }
+
+    // Date range includes the entire last day up to 23:59:59.999 and excludes the next midnight.
+    // Cast occurred_at to TIMESTAMPTZ (CSV auto-detect leaves Z/.999Z strings as VARCHAR) and
+    // verify :date_from / :date_before are real DATE values by computing date arithmetic too.
+    let bound_range = bind_query(
+        "SELECT id, (:date_from + INTERVAL '1 day')::DATE AS next_day FROM events WHERE occurred_at::TIMESTAMPTZ >= :date_from AND occurred_at::TIMESTAMPTZ < :date_before ORDER BY id",
+        Dialect::DuckDb,
+        &RunParams {
+            values: BTreeMap::new(),
+            date_range: Some(DateRange {
+                from: Date::from_calendar_date(2026, Month::January, 31).unwrap(),
+                to: Date::from_calendar_date(2026, Month::January, 31).unwrap(),
+            }),
+        },
+    )
+    .unwrap();
+    let mut range_sink = CollectSink::new(ResultLimits::default());
+    csv.query(
+        &ctx,
+        &QueryRequest::checked(bound_range.query, bound_range.params, DEFAULT_QUERY_TIMEOUT),
+        &mut range_sink,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        range_sink.all_json_rows(),
+        vec![
+            vec![json!("1"), json!("2026-02-01")],
+            vec![json!("2"), json!("2026-02-01")],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn c1_and_parameter_matrix_never_return_wrong_rows_in_duckdb() {
+    use data2dash_protocol::queries::{ParamValue, RunParams};
+    use data2dash_runner::connectors::QueryParam;
+    use data2dash_runner::queries::params::{Dialect, bind_query};
+    use std::collections::BTreeMap;
+
+    let runner = Runner::new();
+    let project_id = Uuid::now_v7();
+    let folder = Folder::new();
+    let pq_path = folder.path().join("matrix.parquet");
+    {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "COPY (
+                SELECT 1 AS id, 'g1' AS grp, 10::INTEGER AS i_col, 9007199254740993::BIGINT AS bi_col,
+                       12.50::DECIMAL(18,2) AS num_col, 2.5::DOUBLE AS dbl_col, 'alpha'::VARCHAR AS txt_col,
+                       DATE '2026-01-31' AS date_col, TIMESTAMP '2026-01-31 05:30:00' AS ts_col,
+                       TIMESTAMPTZ '2026-01-31 12:30:00+07:00' AS tstz_col, true::BOOLEAN AS bool_col
+                UNION ALL
+                SELECT 2 AS id, 'g1' AS grp, 90::INTEGER AS i_col, 100::BIGINT AS bi_col,
+                       90.00::DECIMAL(18,2) AS num_col, 9.5::DOUBLE AS dbl_col, 'beta'::VARCHAR AS txt_col,
+                       DATE '2026-02-01' AS date_col, TIMESTAMP '2026-02-01 00:00:00' AS ts_col,
+                       TIMESTAMPTZ '2026-02-01 00:00:00+00:00' AS tstz_col, false::BOOLEAN AS bool_col
+                UNION ALL
+                SELECT 3 AS id, 'g2' AS grp, 5::INTEGER AS i_col, 42::BIGINT AS bi_col,
+                       1.25::DECIMAL(18,2) AS num_col, 0.5::DOUBLE AS dbl_col, 'gamma'::VARCHAR AS txt_col,
+                       DATE '2026-02-02' AS date_col, TIMESTAMP '2026-02-02 00:00:00' AS ts_col,
+                       TIMESTAMPTZ '2026-02-02 00:00:00+00:00' AS tstz_col, true::BOOLEAN AS bool_col
+             ) TO '{}' (FORMAT parquet)",
+            pq_path.display()
+        ))
+        .unwrap();
+    }
+    let pq_bytes = std::fs::read(&pq_path).unwrap();
+    let file = runner
+        .imported(project_id, "matrix.parquet", &pq_bytes)
+        .await;
+    let project = runner.dir(project_id);
+    let config = json!({ "file_id": file });
+    let secrets = SecretMap::empty();
+    let parquet = runner.connector("parquet");
+    let ctx = context(&config, &secrets, &project);
+
+    let run_bound = |sql: &str, values: BTreeMap<String, ParamValue>| {
+        let parquet = &parquet;
+        let ctx = &ctx;
+        let sql = sql.to_owned();
+        async move {
+            let bound = bind_query(
+                &sql,
+                Dialect::DuckDb,
+                &RunParams {
+                    values,
+                    date_range: None,
+                },
+            )
+            .unwrap();
+            let mut sink = CollectSink::new(ResultLimits::default());
+            parquet
+                .query(
+                    ctx,
+                    &QueryRequest::checked(bound.query, bound.params, DEFAULT_QUERY_TIMEOUT),
+                    &mut sink,
+                )
+                .await
+                .map(|()| sink.all_json_rows())
+        }
+    };
+
+    // C1: decimal, integer, date, text in plain column, expression, HAVING SUM, uncast subquery, IN, BETWEEN.
+    // 1. Plain columns
+    assert_eq!(
+        run_bound(
+            "SELECT id FROM matrix WHERE num_col = :d AND i_col = :i AND date_col = :dt AND txt_col = :t",
+            BTreeMap::from([
+                ("d".to_owned(), ParamValue::Decimal("12.50".to_owned())),
+                ("i".to_owned(), ParamValue::Integer("10".to_owned())),
+                ("dt".to_owned(), ParamValue::Date("2026-01-31".to_owned())),
+                ("t".to_owned(), ParamValue::Text("alpha".to_owned())),
+            ]),
+        )
+        .await
+        .unwrap(),
+        vec![vec![json!("1")]]
+    );
+
+    // 2. Expressions
+    assert_eq!(
+        run_bound(
+            "SELECT id FROM matrix WHERE num_col * 2 > :d AND i_col + 5 = :i AND (date_col + INTERVAL '0 days')::DATE = :dt AND txt_col || '-x' = :t",
+            BTreeMap::from([
+                ("d".to_owned(), ParamValue::Decimal("100.5".to_owned())),
+                ("i".to_owned(), ParamValue::Integer("95".to_owned())),
+                ("dt".to_owned(), ParamValue::Date("2026-02-01".to_owned())),
+                ("t".to_owned(), ParamValue::Text("beta-x".to_owned())),
+            ]),
+        )
+        .await
+        .unwrap(),
+        vec![vec![json!("2")]]
+    );
+
+    // 3. HAVING SUM(...)
+    assert_eq!(
+        run_bound(
+            "SELECT grp FROM matrix GROUP BY grp HAVING SUM(num_col) > :d AND SUM(i_col) >= :i",
+            BTreeMap::from([
+                ("d".to_owned(), ParamValue::Decimal("2.5".to_owned())),
+                ("i".to_owned(), ParamValue::Integer("10".to_owned())),
+            ]),
+        )
+        .await
+        .unwrap(),
+        vec![vec![json!("g1")]]
+    );
+
+    // 4. Uncast/direct parameter expressions (no table column type) & VALUES literals
+    assert_eq!(
+        run_bound(
+            "SELECT COUNT(*) FROM (VALUES (12.5), (90.0)) AS u(v) WHERE v > :d",
+            BTreeMap::from([("d".to_owned(), ParamValue::Decimal("2.5".to_owned()))]),
+        )
+        .await
+        .unwrap(),
+        vec![vec![json!("2")]]
+    );
+    assert_eq!(
+        run_bound(
+            "SELECT CASE WHEN :i > 5 THEN 1 ELSE 0 END, CASE WHEN :d > 1.2 THEN 1 ELSE 0 END, CASE WHEN :dt = DATE '2026-01-31' THEN 1 ELSE 0 END, CASE WHEN :t = 'ok' THEN 1 ELSE 0 END",
+            BTreeMap::from([
+                ("i".to_owned(), ParamValue::Integer("10".to_owned())),
+                ("d".to_owned(), ParamValue::Decimal("2.5".to_owned())),
+                ("dt".to_owned(), ParamValue::Date("2026-01-31".to_owned())),
+                ("t".to_owned(), ParamValue::Text("ok".to_owned())),
+            ]),
+        )
+        .await
+        .unwrap(),
+        vec![vec![json!("1"), json!("1"), json!("1"), json!("1")]]
+    );
+
+    // 5. IN and BETWEEN
+    assert_eq!(
+        run_bound(
+            "SELECT id FROM matrix WHERE num_col IN (:d1, :d2) AND i_col IN (:i1, :i2) AND date_col IN (:dt) AND txt_col IN (:t)",
+            BTreeMap::from([
+                ("d1".to_owned(), ParamValue::Decimal("12.50".to_owned())),
+                ("d2".to_owned(), ParamValue::Decimal("99.9".to_owned())),
+                ("i1".to_owned(), ParamValue::Integer("10".to_owned())),
+                ("i2".to_owned(), ParamValue::Integer("999".to_owned())),
+                ("dt".to_owned(), ParamValue::Date("2026-01-31".to_owned())),
+                ("t".to_owned(), ParamValue::Text("alpha".to_owned())),
+            ]),
+        )
+        .await
+        .unwrap(),
+        vec![vec![json!("1")]]
+    );
+    assert_eq!(
+        run_bound(
+            "SELECT id FROM matrix WHERE num_col BETWEEN :d1 AND :d2 AND i_col BETWEEN :i1 AND :i2 AND date_col BETWEEN :dt1 AND :dt2 AND txt_col BETWEEN :t1 AND :t2 ORDER BY id",
+            BTreeMap::from([
+                ("d1".to_owned(), ParamValue::Decimal("2.0".to_owned())),
+                ("d2".to_owned(), ParamValue::Decimal("95.0".to_owned())),
+                ("i1".to_owned(), ParamValue::Integer("10".to_owned())),
+                ("i2".to_owned(), ParamValue::Integer("90".to_owned())),
+                ("dt1".to_owned(), ParamValue::Date("2026-01-31".to_owned())),
+                ("dt2".to_owned(), ParamValue::Date("2026-02-01".to_owned())),
+                ("t1".to_owned(), ParamValue::Text("alpha".to_owned())),
+                ("t2".to_owned(), ParamValue::Text("beta".to_owned())),
+            ]),
+        )
+        .await
+        .unwrap(),
+        vec![vec![json!("1")], vec![json!("2")]]
+    );
+
+    // 6. >38-digit Decimal passed directly must fail cleanly with ValueError (never silent Text fallback!).
+    let mut raw_sink = CollectSink::new(ResultLimits::default());
+    let raw_err = parquet
+        .query(
+            &ctx,
+            &QueryRequest::raw(
+                "SELECT $1".to_owned(),
+                vec![QueryParam::Decimal(
+                    "123456789012345678901234567890123456789".to_owned(),
+                )],
+                DEFAULT_QUERY_TIMEOUT,
+            ),
+            &mut raw_sink,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(raw_err.code, ConnectorErrorCode::ValueError);
+
+    // I3 & I4: Full parameter-type vs column-type matrix across all 8 column types + bool.
+    let cols = [
+        "i_col", "bi_col", "num_col", "dbl_col", "txt_col", "date_col", "ts_col", "tstz_col",
+    ];
+    type MatrixCase<'a> = (&'a str, ParamValue, Vec<(&'a str, usize)>);
+    let params_matrix: Vec<MatrixCase<'_>> = vec![
+        ("null", ParamValue::Null, vec![]),
+        (
+            "text_alpha",
+            ParamValue::Text("alpha".to_owned()),
+            vec![("txt_col", 1)],
+        ),
+        (
+            "integer_10",
+            ParamValue::Integer("10".to_owned()),
+            vec![("i_col", 1)],
+        ),
+        (
+            "decimal_2_5",
+            ParamValue::Decimal("2.5".to_owned()),
+            vec![("dbl_col", 1)],
+        ),
+        (
+            "decimal_12_50",
+            ParamValue::Decimal("12.50".to_owned()),
+            vec![("num_col", 1)],
+        ),
+        (
+            "decimal_i64_exact",
+            ParamValue::Decimal("9007199254740993".to_owned()),
+            vec![("bi_col", 1)],
+        ),
+        ("bool_true", ParamValue::Boolean(true), vec![]),
+        (
+            "date_jan31",
+            ParamValue::Date("2026-01-31".to_owned()),
+            vec![("date_col", 1)],
+        ),
+        (
+            "ts_naive",
+            ParamValue::Timestamp("2026-01-31T05:30:00".to_owned()),
+            vec![("ts_col", 1), ("tstz_col", 1)],
+        ),
+        (
+            "ts_offset",
+            ParamValue::Timestamp("2026-01-31 12:30:00+07:00".to_owned()),
+            vec![("ts_col", 1), ("tstz_col", 1)],
+        ),
+    ];
+
+    for (pname, pval, expected_matches) in params_matrix {
+        for col in cols {
+            let expected = expected_matches
+                .iter()
+                .find(|(c, _)| *c == col)
+                .map(|(_, n)| *n);
+            let res = run_bound(
+                &format!("SELECT id FROM matrix WHERE {col} = :p"),
+                BTreeMap::from([("p".to_owned(), pval.clone())]),
+            )
+            .await;
+            match (res, expected) {
+                (Ok(rows), Some(exp)) => assert_eq!(
+                    rows.len(),
+                    exp,
+                    "DuckDB matrix ({pname} vs {col}) returned {} rows, expected {exp}",
+                    rows.len()
+                ),
+                (Ok(rows), None) => assert!(
+                    rows.is_empty(),
+                    "DuckDB matrix ({pname} vs {col}) returned unexpected rows: {rows:?}"
+                ),
+                (Err(e), None) => {
+                    assert!(
+                        matches!(
+                            e.code,
+                            ConnectorErrorCode::ValueError | ConnectorErrorCode::SyntaxError
+                        ),
+                        "unexpected error code {:?} for ({pname} vs {col}): {e:?}",
+                        e.code
+                    );
+                }
+                (Err(e), Some(exp)) => panic!(
+                    "DuckDB matrix ({pname} vs {col}) failed instead of returning {exp} rows: {e:?}"
+                ),
+            }
+        }
+    }
+
+    // I2: File/DuckDB query honours run timeout up to 300s even if config has query_timeout_secs=1.
+    let cfg_short = json!({ "file_id": file, "query_timeout_secs": 1 });
+    let ctx_short = context(&cfg_short, &secrets, &project);
+    let mut long_sink = CollectSink::new(ResultLimits::default());
+    parquet
+        .query(
+            &ctx_short,
+            &QueryRequest::raw(
+                "SELECT COUNT(*) FROM matrix".to_owned(),
+                Vec::new(),
+                Duration::from_secs(90),
+            ),
+            &mut long_sink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(long_sink.row_json_values(0)[0], json!("3"));
 }

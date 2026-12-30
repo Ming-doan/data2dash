@@ -12,7 +12,7 @@ pub mod result;
 pub mod source_secrets;
 pub mod sqlite;
 
-use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use data2dash_protocol::{
@@ -24,6 +24,7 @@ use data2dash_protocol::{
         DiscoverSummary, DiscoveredTable, ErrorPosition, SourceWarning, TestSourceAnswer,
     },
 };
+use data2dash_sqlguard::{CheckedQuery, Dialect};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -225,7 +226,26 @@ pub struct PreviewPage {
     pub total_rows_estimate: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+impl PreviewPage {
+    /// Parses a single stored JSON row line into JSON values (for test assertions).
+    #[must_use]
+    pub fn row_json_values(&self, index: usize) -> Vec<Value> {
+        let trimmed = self.rows[index]
+            .strip_suffix(b"\n")
+            .unwrap_or(&self.rows[index]);
+        serde_json::from_slice(trimmed).expect("stored preview row line must be valid JSON array")
+    }
+
+    /// Parses all stored JSON row lines into JSON values (for test assertions).
+    #[must_use]
+    pub fn all_json_rows(&self) -> Vec<Vec<Value>> {
+        (0..self.rows.len())
+            .map(|i| self.row_json_values(i))
+            .collect()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub enum QueryParam {
     Null,
     Boolean(bool),
@@ -238,17 +258,133 @@ pub enum QueryParam {
     Bytes(Vec<u8>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+impl fmt::Debug for QueryParam {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            Self::Null => return f.write_str("QueryParam::Null"),
+            Self::Boolean(_) => "Boolean",
+            Self::Int64(_) => "Int64",
+            Self::Float64(_) => "Float64",
+            Self::Decimal(_) => "Decimal",
+            Self::Text(_) => "Text",
+            Self::Date(_) => "Date",
+            Self::Timestamp(_) => "Timestamp",
+            Self::Bytes(_) => "Bytes",
+        };
+        write!(f, "QueryParam::{kind}([REDACTED])")
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum QuerySql {
+    Checked(CheckedQuery),
+    #[cfg(any(test, feature = "test-support"))]
+    Raw(String),
+}
+
+/// A validated query request sent to [`Connector::query`].
+#[derive(Clone, PartialEq)]
 pub struct QueryRequest {
-    pub sql: String,
+    query: QuerySql,
     pub params: Vec<QueryParam>,
     pub timeout: Duration,
 }
 
+impl fmt::Debug for QueryRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueryRequest")
+            .field("query", &"[REDACTED]")
+            .field("param_count", &self.params.len())
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+/// Database-facing SQL text resolved from a [`QueryRequest`], plus position mapping back to
+/// user SQL.
+pub struct ResolvedQuery<'a> {
+    sql: Cow<'a, str>,
+    checked: Option<&'a CheckedQuery>,
+}
+
+impl ResolvedQuery<'_> {
+    #[must_use]
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    #[must_use]
+    pub fn map_error(&self, mut err: ConnectorError) -> ConnectorError {
+        if let (Some(cq), Some(pos)) = (self.checked, err.position) {
+            let (line, column) = cq.user_position(u64::from(pos.line), u64::from(pos.column));
+            err.position = Some(ErrorPosition {
+                line: u32::try_from(line).unwrap_or(u32::MAX),
+                column: u32::try_from(column).unwrap_or(u32::MAX),
+            });
+        }
+        err
+    }
+}
+
 impl QueryRequest {
+    #[must_use]
+    pub fn checked(query: CheckedQuery, params: Vec<QueryParam>, timeout: Duration) -> Self {
+        Self {
+            query: QuerySql::Checked(query),
+            params,
+            timeout,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn raw(sql: impl Into<String>, params: Vec<QueryParam>, timeout: Duration) -> Self {
+        Self {
+            query: QuerySql::Raw(sql.into()),
+            params,
+            timeout,
+        }
+    }
+
     #[must_use]
     pub fn clamped_timeout(&self) -> Duration {
         self.timeout.min(MAX_QUERY_TIMEOUT)
+    }
+
+    pub fn resolve_for_dialect(
+        &self,
+        dialect: Dialect,
+    ) -> Result<ResolvedQuery<'_>, ConnectorError> {
+        match &self.query {
+            QuerySql::Checked(cq) => {
+                if cq.checked().dialect() != dialect {
+                    return Err(ConnectorError::invalid_config(
+                        "checked query dialect does not match connector dialect",
+                    ));
+                }
+                Ok(ResolvedQuery {
+                    sql: Cow::Borrowed(cq.checked().sql()),
+                    checked: Some(cq),
+                })
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            QuerySql::Raw(raw) => {
+                let checked = data2dash_sqlguard::check(raw, dialect).map_err(map_guard_error)?;
+                Ok(ResolvedQuery {
+                    sql: Cow::Owned(checked.sql().to_owned()),
+                    checked: None,
+                })
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn raw_sql_for_test(&self) -> &str {
+        match &self.query {
+            QuerySql::Checked(cq) => cq.checked().sql(),
+            QuerySql::Raw(raw) => raw.as_str(),
+        }
     }
 }
 
@@ -296,6 +432,16 @@ impl ConnectorError {
     #[must_use]
     pub fn cancelled() -> Self {
         Self::new(ConnectorErrorCode::Cancelled, "operation cancelled")
+    }
+
+    #[must_use]
+    pub fn cancel_unconfirmed(message: impl Into<String>) -> Self {
+        Self::new(ConnectorErrorCode::Internal, message).with_hint("queries.cancel_unconfirmed")
+    }
+
+    #[must_use]
+    pub fn is_cancel_unconfirmed(&self) -> bool {
+        self.hint_key.as_deref() == Some("queries.cancel_unconfirmed")
     }
 
     #[must_use]
@@ -426,6 +572,11 @@ pub trait Connector: Send + Sync + 'static {
         ctx: &'a ConnectorContext<'a>,
         req: &'a PreviewRequest,
     ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>>;
+
+    /// Whether [`Connector::query`] runs inside `data2dash-worker`.
+    fn uses_worker(&self) -> bool {
+        false
+    }
 
     /// A page for the browser. It is sorted only by one column, and only when an index of the
     /// source gives that order now. The catalog can be older than the source. A connector that

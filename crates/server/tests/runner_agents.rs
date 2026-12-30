@@ -248,6 +248,7 @@ fn runner_with_program(
         connectors: Arc::new(ConnectorRegistry::new()),
         files,
         agents: Arc::new(agents),
+        queries: Arc::new(data2dash_runner::queries::Engine::open(layout.results_dir()).unwrap()),
         scripts: data2dash_runner::scripts::unavailable_for_context(
             layout,
             UserSwitch::CurrentUser,

@@ -29,7 +29,7 @@ use self::import_dir::{resolve_import_path, validate_relative_path};
 use super::{
     CollectSink, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow,
     MAX_PREVIEW_OFFSET, PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam,
-    QueryRequest, ResultColumn, ResultSink, SortDirection, map_guard_error, validate_json_row_line,
+    QueryRequest, ResultColumn, ResultSink, SortDirection, validate_json_row_line,
 };
 use crate::{
     files::{Files, store},
@@ -281,10 +281,10 @@ fn param_to_worker(param: &QueryParam) -> Param {
         QueryParam::Boolean(b) => Param::Boolean(*b),
         QueryParam::Int64(n) => Param::Int64(*n),
         QueryParam::Float64(f) => Param::Float64(*f),
-        QueryParam::Decimal(s) | QueryParam::Text(s) | QueryParam::Timestamp(s) => {
-            Param::Text(s.clone())
-        }
-        QueryParam::Date(d) => Param::Text(d.to_string()),
+        QueryParam::Decimal(s) => Param::Decimal(s.clone()),
+        QueryParam::Text(s) => Param::Text(s.clone()),
+        QueryParam::Date(d) => Param::Date(*d),
+        QueryParam::Timestamp(s) => Param::Timestamp(s.clone()),
         QueryParam::Bytes(b) => Param::Bytes(b.clone()),
     }
 }
@@ -500,6 +500,10 @@ impl Connector for SqliteConnector {
         self.page(ctx, req, true)
     }
 
+    fn uses_worker(&self) -> bool {
+        true
+    }
+
     fn query<'a>(
         &'a self,
         ctx: &'a ConnectorContext<'a>,
@@ -507,8 +511,7 @@ impl Connector for SqliteConnector {
         sink: &'a mut dyn ResultSink,
     ) -> BoxFuture<'a, Result<(), ConnectorError>> {
         Box::pin(async move {
-            let checked =
-                data2dash_sqlguard::check(&req.sql, Dialect::Sqlite).map_err(map_guard_error)?;
+            let resolved = req.resolve_for_dialect(Dialect::Sqlite)?;
 
             let (target, ensured) =
                 self.resolve_target(ctx.config, ctx.project_dir, ctx.project_id)?;
@@ -522,13 +525,14 @@ impl Connector for SqliteConnector {
                 path: target.path,
                 sidecars: target.sidecars,
                 expected_id: target.expected_id,
-                sql: checked.sql().to_owned(),
+                sql: resolved.sql().to_owned(),
                 params: req.params.iter().map(param_to_worker).collect(),
                 timeout_ms: timeout_ms(timeout),
             };
             let mut told = Told::default();
             self.run_stream_job(ctx, project, job, timeout, sink, &mut told)
                 .await
+                .map_err(|err| resolved.map_error(err))
         })
     }
 }

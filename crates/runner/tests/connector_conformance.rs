@@ -85,6 +85,7 @@ fn memory_pair() -> (
             &layout,
             data2dash_runner::launcher::UserSwitch::CurrentUser,
         ),
+        queries: Arc::new(data2dash_runner::queries::Engine::open(layout.results_dir()).unwrap()),
     }));
 
     let (a_tx, mut b_rx) = mpsc::channel(16);

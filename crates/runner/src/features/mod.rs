@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod files;
 pub mod preview;
+pub mod queries;
 pub mod scripts;
 pub mod sources;
 
@@ -16,6 +17,7 @@ use crate::{
     files::Files,
     identity::Identity,
     projects::ProjectRegistry,
+    queries::Engine,
     scripts::ScriptRunner,
 };
 
@@ -28,6 +30,7 @@ pub struct FeatureContext {
     pub files: Arc<Files>,
     pub agents: Arc<Agents>,
     pub scripts: Arc<ScriptRunner>,
+    pub queries: Arc<Engine>,
 }
 
 /// The handlers of all features. One line per feature: `.merge(<name>::handlers(..))`.
@@ -38,4 +41,5 @@ pub fn handlers(context: FeatureContext) -> Handlers {
         .merge(preview::handlers(&context))
         .merge(agents::handlers(&context))
         .merge(scripts::handlers(&context))
+        .merge(queries::handlers(&context))
 }

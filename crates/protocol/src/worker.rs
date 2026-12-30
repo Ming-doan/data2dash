@@ -2,7 +2,7 @@
 //! of the worker, and one reply as JSON on its standard output. The paths are chosen by the runner
 //! and never come from a user.
 
-use std::path::PathBuf;
+use std::{fmt, path::PathBuf};
 
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -22,14 +22,35 @@ pub struct TableFile {
 }
 
 /// A bound value of a query.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub enum Param {
     Null,
     Boolean(bool),
     Int64(i64),
     Float64(f64),
+    Decimal(String),
     Text(String),
+    #[serde(with = "crate::queries::iso_date")]
+    Date(time::Date),
+    Timestamp(String),
     Bytes(Vec<u8>),
+}
+
+impl fmt::Debug for Param {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            Self::Null => return f.write_str("Param::Null"),
+            Self::Boolean(_) => "Boolean",
+            Self::Int64(_) => "Int64",
+            Self::Float64(_) => "Float64",
+            Self::Decimal(_) => "Decimal",
+            Self::Text(_) => "Text",
+            Self::Date(_) => "Date",
+            Self::Timestamp(_) => "Timestamp",
+            Self::Bytes(_) => "Bytes",
+        };
+        write!(f, "Param::{kind}([REDACTED])")
+    }
 }
 
 /// An uploaded file and how to read it.
