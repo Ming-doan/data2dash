@@ -20,7 +20,7 @@ use data2dash_runner::{
     layout::{MARKER, MARKER_TEXT},
 };
 use rustix::{
-    fd::{AsFd, OwnedFd},
+    fd::{AsFd, AsRawFd, OwnedFd},
     fs::{
         AtFlags, Dir, FileType, Mode, OFlags, Stat, chmodat, chownat, fchmod, fchown, fstat,
         mkdirat, openat, statat, unlinkat,
@@ -570,40 +570,7 @@ fn ensure_subdir<Fd: AsFd>(
             }
         }
         Err(rustix::io::Errno::ACCESS) => {
-            // Reclaim locked directories (e.g. chmod 0000 inside agent/) while pinning dev/ino first.
-            let path_fd = openat(
-                &parent,
-                name,
-                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|e| format!("openat(O_PATH) {name}: {e}"))?;
-            let before_st = fstat(&path_fd).map_err(|e| format!("fstat {name}: {e}"))?;
-            if FileType::from_raw_mode(before_st.st_mode) != FileType::Directory {
-                return Err(format!("{name} exists and is not a directory"));
-            }
-            if before_st.st_dev != parent_st.st_dev {
-                return Err(format!("{name} crosses a filesystem mount boundary"));
-            }
-            chownat(
-                &parent,
-                name,
-                Some(d2d_uid),
-                Some(d2d_gid),
-                AtFlags::SYMLINK_NOFOLLOW,
-            )
-            .map_err(|e| format!("chownat {name}: {e}"))?;
-            if (before_st.st_mode & 0o700) != 0o700 {
-                chmodat(&parent, name, Mode::from_raw_mode(0o700), AtFlags::empty())
-                    .map_err(|e| format!("chmodat {name}: {e}"))?;
-            }
-            let fd = open_dir_nofollow(&parent, Path::new(name))
-                .map_err(|e| format!("openat {name}: {e}"))?;
-            let after_st = fstat(&fd).map_err(|e| format!("fstat {name}: {e}"))?;
-            if after_st.st_dev != before_st.st_dev || after_st.st_ino != before_st.st_ino {
-                return Err(format!("{name} changed during permission reclaim"));
-            }
-            fd
+            reclaim_locked_dir(&parent, name, &parent_st, d2d_uid, d2d_gid, || {})?
         }
         Err(e) => return Err(format!("openat {name}: {e}")),
     };
@@ -626,6 +593,65 @@ fn open_dir_nofollow<Fd: AsFd>(parent: Fd, path: &Path) -> Result<OwnedFd, rusti
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
+}
+
+fn reclaim_locked_dir<Fd: AsFd>(
+    parent: Fd,
+    name: &str,
+    parent_st: &Stat,
+    d2d_uid: Uid,
+    d2d_gid: Gid,
+    after_pin: impl FnOnce(),
+) -> Result<OwnedFd, String> {
+    // Pin with O_PATH and perform all subsequent operations on that descriptor only.
+    let path_fd = openat(
+        &parent,
+        name,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("openat(O_PATH) {name}: {e}"))?;
+    let before_st = fstat(&path_fd).map_err(|e| format!("fstat {name}: {e}"))?;
+    if FileType::from_raw_mode(before_st.st_mode) != FileType::Directory {
+        return Err(format!("{name} exists and is not a directory"));
+    }
+    if before_st.st_dev != parent_st.st_dev {
+        return Err(format!("{name} crosses a filesystem mount boundary"));
+    }
+    after_pin();
+    chownat(
+        &path_fd,
+        "",
+        Some(d2d_uid),
+        Some(d2d_gid),
+        AtFlags::EMPTY_PATH,
+    )
+    .map_err(|e| format!("chownat {name}: {e}"))?;
+    let proc_fd_path = format!("/proc/self/fd/{}", path_fd.as_raw_fd());
+    if (before_st.st_mode & 0o700) != 0o700 {
+        chmodat(
+            rustix::fs::CWD,
+            &proc_fd_path,
+            Mode::from_raw_mode(0o700),
+            AtFlags::empty(),
+        )
+        .map_err(|e| format!("chmodat {name}: {e}"))?;
+    }
+    let fd = openat(
+        rustix::fs::CWD,
+        &proc_fd_path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("openat {name}: {e}"))?;
+    let after_st = fstat(&fd).map_err(|e| format!("fstat {name}: {e}"))?;
+    if FileType::from_raw_mode(after_st.st_mode) != FileType::Directory {
+        return Err(format!("{name} exists and is not a directory"));
+    }
+    if after_st.st_dev != before_st.st_dev || after_st.st_ino != before_st.st_ino {
+        return Err(format!("{name} changed during permission reclaim"));
+    }
+    Ok(fd)
 }
 
 fn verify_no_leaked_fds() -> Result<(), String> {
@@ -841,6 +867,46 @@ mod tests {
         if rustix::process::getuid().as_raw() == 0 {
             assert!(open_trusted_dir_checked(&tmp, &["link-leaf"]).is_err());
         }
+
+        drop(parent_fd);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reclaim_locked_dir_does_not_follow_swapped_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = env::temp_dir().join(format!("d2d-exec-reclaim-{}", uuid::Uuid::now_v7()));
+        let locked = tmp.join("locked");
+        let moved = tmp.join("moved");
+        let victim = tmp.join("victim");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(&victim, b"keep").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let parent_fd = open_dir_nofollow(rustix::fs::CWD, &tmp).unwrap();
+        let parent_st = fstat(&parent_fd).unwrap();
+        let uid = Uid::from_raw(rustix::process::getuid().as_raw());
+        let gid = Gid::from_raw(rustix::process::getgid().as_raw());
+
+        let fd = reclaim_locked_dir(&parent_fd, "locked", &parent_st, uid, gid, || {
+            fs::rename(&locked, &moved).unwrap();
+            symlink(&victim, &locked).unwrap();
+        })
+        .unwrap();
+        drop(fd);
+
+        let victim_mode = fs::symlink_metadata(&victim).unwrap().permissions().mode() & 0o777;
+        assert_eq!(victim_mode, 0o600);
+        let moved_mode = fs::symlink_metadata(&moved).unwrap().permissions().mode() & 0o777;
+        assert_eq!(moved_mode, 0o700);
+        assert!(
+            fs::symlink_metadata(&locked)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
 
         drop(parent_fd);
         let _ = fs::remove_dir_all(&tmp);

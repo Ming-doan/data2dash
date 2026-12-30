@@ -1157,6 +1157,37 @@ fn init_layout_and_prepare_project_refuse_untrusted_paths_in_docker_image() {
     assert!(output.status.success(), "stdout={stdout}\nstderr={stderr}");
 }
 
+#[test]
+#[ignore = "requires Docker daemon"]
+fn init_layout_reclaims_locked_agent_dir_in_docker_image() {
+    let output = Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "-u",
+            "0:0",
+            "--entrypoint",
+            "/bin/sh",
+            "--tmpfs",
+            "/var/lib/data2dash:uid=10001,gid=10001,mode=0711",
+            runner_image(),
+            "-c",
+        ])
+        .arg(
+            "set -eu
+             su -s /bin/sh d2d -c '/usr/local/libexec/data2dash-exec init-layout /var/lib/data2dash'
+             chown 15000:15000 /var/lib/data2dash/agent/home
+             chmod 0000 /var/lib/data2dash/agent/home
+             su -s /bin/sh d2d -c '/usr/local/libexec/data2dash-exec init-layout /var/lib/data2dash'
+             test \"$(stat -c '%u:%g:%a' /var/lib/data2dash/agent/home)\" = '10002:10002:700'",
+        )
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "stdout={stdout}\nstderr={stderr}");
+}
+
 fn deno_exec_spec(slot: u8, args: Vec<String>) -> String {
     let uid = 10100u32 + u32::from(slot);
     json!({
