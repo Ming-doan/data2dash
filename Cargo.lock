@@ -1005,7 +1005,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 name = "data2dash-protocol"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "ed25519-dalek",
  "futures-util",
@@ -1025,7 +1025,7 @@ dependencies = [
 name = "data2dash-runner"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chacha20poly1305",
  "data2dash-protocol",
@@ -1074,7 +1074,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "data2dash-protocol",
  "data2dash-runner",
@@ -1132,7 +1132,7 @@ dependencies = [
 name = "data2dash-worker"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "calamine",
  "csv",
  "data2dash-protocol",
