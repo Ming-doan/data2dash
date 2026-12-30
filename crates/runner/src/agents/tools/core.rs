@@ -485,6 +485,20 @@ impl ToolGroup for CoreToolGroup {
         ]
     }
 
+    fn has_tool(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "search_columns"
+                | "describe_tables"
+                | "validate_sql"
+                | "run_query"
+                | "save_query"
+                | "show_table"
+                | "show_chart"
+                | "ask_user"
+        )
+    }
+
     fn call<'a>(
         &'a self,
         name: &'a str,
@@ -531,6 +545,7 @@ async fn call_search_columns(args: JsonObject, ctx: ToolExecutionContext<'_>) ->
         &ctx,
         AgentSearchColumns {
             project_id: ctx.project_id,
+            user_id: ctx.user_id,
             query: input.query,
             source_id: input.source_id,
             limit: input.limit,
@@ -556,6 +571,7 @@ async fn call_describe_tables(args: JsonObject, ctx: ToolExecutionContext<'_>) -
         &ctx,
         AgentDescribeTables {
             project_id: ctx.project_id,
+            user_id: ctx.user_id,
             source_id: input.source_id,
             tables: input.tables,
         },
@@ -581,6 +597,7 @@ async fn call_validate_sql(args: JsonObject, ctx: ToolExecutionContext<'_>) -> C
         AgentGetSource {
             project_id: ctx.project_id,
             source_id: input.source_id,
+            user_id: ctx.user_id,
         },
     )
     .await
@@ -629,6 +646,12 @@ async fn call_run_query(args: JsonObject, ctx: ToolExecutionContext<'_>) -> Call
         Ok(v) => v,
         Err(e) => return e,
     };
+    if input.sql.len() > MAX_QUERY_SQL_BYTES {
+        return err_text("SQL query exceeds the 64 KiB byte limit.");
+    }
+    if input.sql.contains('\0') {
+        return err_text("SQL query must not contain NUL bytes.");
+    }
     let timeout_secs = input
         .timeout_secs
         .unwrap_or(DEFAULT_QUERY_TIMEOUT_SECS)
@@ -643,6 +666,7 @@ async fn call_run_query(args: JsonObject, ctx: ToolExecutionContext<'_>) -> Call
         AgentGetSource {
             project_id: ctx.project_id,
             source_id: input.source_id,
+            user_id: ctx.user_id,
         },
     )
     .await
@@ -720,30 +744,29 @@ async fn call_run_query(args: JsonObject, ctx: ToolExecutionContext<'_>) -> Call
         }
     };
 
-    // Best-effort recording to server `query_runs` so UI/saved queries can reference `run_id`.
-    if input.sql.len() <= MAX_QUERY_SQL_BYTES
-        && !input.sql.contains('\0')
-        && let Err(err) = rpc(
-            &ctx,
-            AgentRecordQueryRun {
-                run_id,
-                project_id: ctx.project_id,
-                source_id: source.source_id,
-                started_by: ctx.user_id,
-                sql: input.sql.clone(),
-                parameters: param_info,
-                state: end.state,
-                row_count: end.rows,
-                byte_count: end.bytes,
-                cut: end.cut,
-                error: end.error.clone(),
-                timeout_secs,
-                elapsed_ms: end.elapsed_ms,
-            },
-        )
-        .await
+    // Recording to server `query_runs` also re-checks current user query access before returning rows.
+    if let Err(err_res) = rpc(
+        &ctx,
+        AgentRecordQueryRun {
+            run_id,
+            project_id: ctx.project_id,
+            source_id: source.source_id,
+            started_by: ctx.user_id,
+            sql: input.sql.clone(),
+            parameters: param_info,
+            state: end.state,
+            row_count: end.rows,
+            byte_count: end.bytes,
+            cut: end.cut,
+            error: end.error.clone(),
+            timeout_secs,
+            elapsed_ms: end.elapsed_ms,
+        },
+    )
+    .await
     {
-        tracing::warn!("agent.record_query_run failed: {err:?}");
+        tracing::warn!("agent.record_query_run refused: {err_res:?}");
+        return err_res;
     }
 
     if end.state != EndState::Succeeded {
@@ -777,6 +800,7 @@ async fn call_save_query(args: JsonObject, ctx: ToolExecutionContext<'_>) -> Cal
         AgentGetSource {
             project_id: ctx.project_id,
             source_id: input.source_id,
+            user_id: ctx.user_id,
         },
     )
     .await

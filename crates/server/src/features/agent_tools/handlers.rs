@@ -94,18 +94,35 @@ async fn require_runner_project(
     Ok(())
 }
 
+async fn require_user_permission(
+    db: &PgPool,
+    user_id: Option<Uuid>,
+    project_id: Uuid,
+    permission: ProjectPermission,
+) -> Result<(), Failure> {
+    let Some(user_id) = user_id else {
+        return Ok(());
+    };
+    require_project_access(db, user_id, project_id, permission)
+        .await
+        .map(|_| ())
+        .map_err(|err| Failure::new(err.code().to_owned(), "user lacks query permission"))
+}
+
+async fn require_user_can_browse(
+    db: &PgPool,
+    user_id: Option<Uuid>,
+    project_id: Uuid,
+) -> Result<(), Failure> {
+    require_user_permission(db, user_id, project_id, ProjectPermission::BrowseSources).await
+}
+
 async fn require_user_can_query(
     db: &PgPool,
     user_id: Option<Uuid>,
     project_id: Uuid,
 ) -> Result<(), Failure> {
-    let Some(user_id) = user_id else {
-        return Ok(());
-    };
-    require_project_access(db, user_id, project_id, ProjectPermission::RunQueries)
-        .await
-        .map(|_| ())
-        .map_err(|err| Failure::new(err.code().to_owned(), "user lacks query permission"))
+    require_user_permission(db, user_id, project_id, ProjectPermission::RunQueries).await
 }
 
 async fn ensure_project_source(
@@ -129,6 +146,7 @@ async fn handle_search_columns(
     req: AgentSearchColumns,
 ) -> Result<AgentSearchColumnsAnswer, Failure> {
     require_runner_project(&state.db, identity, req.project_id).await?;
+    require_user_can_browse(&state.db, req.user_id, req.project_id).await?;
     if let Some(source_id) = req.source_id {
         ensure_project_source(&state.db, req.project_id, source_id).await?;
     }
@@ -150,6 +168,7 @@ async fn handle_describe_tables(
     req: AgentDescribeTables,
 ) -> Result<AgentDescribeTablesAnswer, Failure> {
     require_runner_project(&state.db, identity, req.project_id).await?;
+    require_user_can_browse(&state.db, req.user_id, req.project_id).await?;
     if let Some(source_id) = req.source_id {
         ensure_project_source(&state.db, req.project_id, source_id).await?;
     }
@@ -165,6 +184,7 @@ async fn handle_get_source(
     req: AgentGetSource,
 ) -> Result<AgentSourceInfo, Failure> {
     require_runner_project(&state.db, identity, req.project_id).await?;
+    require_user_can_query(&state.db, req.user_id, req.project_id).await?;
     let source = find_source(&state.db, req.project_id, req.source_id)
         .await
         .map_err(db_failure)?

@@ -77,6 +77,8 @@ pub enum ArtifactKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSearchColumns {
     pub project_id: Uuid,
+    #[serde(default)]
+    pub user_id: Option<Uuid>,
     pub query: String,
     #[serde(default)]
     pub source_id: Option<Uuid>,
@@ -126,6 +128,8 @@ pub struct AgentColumnMatch {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentDescribeTables {
     pub project_id: Uuid,
+    #[serde(default)]
+    pub user_id: Option<Uuid>,
     #[serde(default)]
     pub source_id: Option<Uuid>,
     pub tables: Vec<String>,
@@ -191,6 +195,8 @@ pub struct AgentForeignKey {
 pub struct AgentGetSource {
     pub project_id: Uuid,
     pub source_id: Uuid,
+    #[serde(default)]
+    pub user_id: Option<Uuid>,
 }
 
 impl Request for AgentGetSource {

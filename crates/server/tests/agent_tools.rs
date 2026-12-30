@@ -208,6 +208,7 @@ async fn runner_peer_rejects_foreign_or_unassigned_projects(db: PgPool) {
             .call(
                 AgentSearchColumns {
                     project_id: bad_project,
+                    user_id: Some(ada.account_id),
                     query: "orders".to_owned(),
                     source_id: None,
                     limit: None,
@@ -231,6 +232,7 @@ async fn runner_peer_rejects_foreign_or_unassigned_projects(db: PgPool) {
             AgentGetSource {
                 project_id: project_a,
                 source_id: source_bob,
+                user_id: Some(ada.account_id),
             },
             Duration::from_secs(5),
         )
@@ -271,6 +273,7 @@ async fn word_search_describe_record_and_save_query_work_over_peer(db: PgPool) {
         .call(
             AgentSearchColumns {
                 project_id,
+                user_id: Some(ada.account_id),
                 query: "customer email".to_owned(),
                 source_id: None,
                 limit: Some(10),
@@ -292,6 +295,7 @@ async fn word_search_describe_record_and_save_query_work_over_peer(db: PgPool) {
         .call(
             AgentSearchColumns {
                 project_id,
+                user_id: Some(ada.account_id),
                 query: "net revenue".to_owned(),
                 source_id: Some(source_id),
                 limit: None,
@@ -311,6 +315,7 @@ async fn word_search_describe_record_and_save_query_work_over_peer(db: PgPool) {
         .call(
             AgentDescribeTables {
                 project_id,
+                user_id: Some(ada.account_id),
                 source_id: None,
                 tables: vec!["public.orders".to_owned(), "customers".to_owned()],
             },
@@ -331,12 +336,13 @@ async fn word_search_describe_record_and_save_query_work_over_peer(db: PgPool) {
     assert_eq!(orders.foreign_keys.len(), 1);
     assert_eq!(orders.foreign_keys[0].to_table, "customers");
 
-    // 3. GetSource returns non-secret source config.
+    // 3. GetSource returns non-secret source config, and rejects Viewer across catalog/query RPCs.
     let src = peer
         .call(
             AgentGetSource {
                 project_id,
                 source_id,
+                user_id: Some(ada.account_id),
             },
             Duration::from_secs(5),
         )
@@ -346,6 +352,83 @@ async fn word_search_describe_record_and_save_query_work_over_peer(db: PgPool) {
         .await
         .unwrap();
     assert_eq!(src.kind, "postgres");
+
+    let err = peer
+        .call(
+            AgentGetSource {
+                project_id,
+                source_id,
+                user_id: Some(viewer.account_id),
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap()
+        .answer()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CallError::Failed(ref f) if f.code == "forbidden"));
+
+    let err = peer
+        .call(
+            AgentSearchColumns {
+                project_id,
+                user_id: Some(viewer.account_id),
+                query: "orders".to_owned(),
+                source_id: None,
+                limit: None,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap()
+        .answer()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CallError::Failed(ref f) if f.code == "forbidden"));
+
+    let err = peer
+        .call(
+            AgentDescribeTables {
+                project_id,
+                user_id: Some(viewer.account_id),
+                source_id: None,
+                tables: vec!["orders".to_owned()],
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap()
+        .answer()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CallError::Failed(ref f) if f.code == "forbidden"));
+
+    let err = peer
+        .call(
+            AgentRecordQueryRun {
+                run_id: Uuid::now_v7(),
+                project_id,
+                source_id,
+                started_by: Some(viewer.account_id),
+                sql: "SELECT 1".to_owned(),
+                parameters: Vec::new(),
+                state: EndState::Succeeded,
+                row_count: 1,
+                byte_count: 1,
+                cut: None,
+                error: None,
+                timeout_secs: 30,
+                elapsed_ms: 5,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap()
+        .answer()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CallError::Failed(ref f) if f.code == "forbidden"));
 
     // 4. RecordQueryRun inserts into query_runs (and is idempotent).
     let run_id = Uuid::now_v7();
