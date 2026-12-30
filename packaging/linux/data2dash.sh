@@ -332,7 +332,9 @@ cmd_setup() {
     [ -n "$code" ] || code=$(printf '%s\n' "$plan" | sed -n 's/^PAIRING_CODE=//p')
     plan=
 
-    [ -n "$cpus" ] && [ -n "$memory" ] && [ -n "$auth" ] || die "Setup produced an incomplete plan."
+    if [ -z "$cpus" ] || [ -z "$memory" ] || [ -z "$auth" ]; then
+        die "Setup produced an incomplete plan."
+    fi
     [ -z "$planned_dir" ] || data_dir=$planned_dir
     ensure_data_dir
 
