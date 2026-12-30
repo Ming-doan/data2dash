@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildEChartsOption, type QueryColumnDto, readChartThemeColors } from './spec'
+import { buildEChartsOption, formatCellValue, type QueryColumnDto, readChartThemeColors } from './spec'
 
 const col = (name: string, canonical_type: QueryColumnDto['canonical_type']): QueryColumnDto => ({
   name,
@@ -24,5 +24,13 @@ describe('buildEChartsOption', () => {
       readChartThemeColors(),
     )
     expect((option.xAxis as { data: string[] }).data).toEqual(['Jan', 'Jan', 'Feb', 'Feb'])
+  })
+})
+
+describe('formatCellValue', () => {
+  it('does not group years and formats decimals that arrive as text', () => {
+    expect(formatCellValue(2024)).toBe('2024')
+    expect(formatCellValue('1234.50', 'currency')).toBe(formatCellValue(1234.5, 'currency'))
+    expect(formatCellValue('0.25', 'percent')).toBe(formatCellValue(0.25, 'percent'))
   })
 })

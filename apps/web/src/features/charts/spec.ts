@@ -18,24 +18,30 @@ export function isNumericColumn(col: QueryColumnDto | undefined): boolean {
 
 export function formatCellValue(value: unknown, format?: NumberFormat | null): string {
   if (value === null || value === undefined) return ''
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) return String(value)
+  // Decimals arrive as text to keep their precision; read them only when a format asks for it.
+  const shown = typeof value === 'string' && format ? (toNumeric(value) ?? value) : value
+  if (typeof shown === 'number') {
+    if (!Number.isFinite(shown)) return String(shown)
     if (format === 'currency') {
       return new Intl.NumberFormat(undefined, {
         style: 'currency',
         currency: 'USD',
         maximumFractionDigits: 2,
-      }).format(value)
+      }).format(shown)
     }
     if (format === 'percent') {
       return new Intl.NumberFormat(undefined, {
         style: 'percent',
         maximumFractionDigits: 2,
-      }).format(value)
+      }).format(shown)
     }
-    return new Intl.NumberFormat(undefined, { maximumFractionDigits: 4 }).format(value)
+    return new Intl.NumberFormat(undefined, {
+      maximumFractionDigits: 4,
+      // Years and short IDs are not written as 2,024.
+      useGrouping: 'min2',
+    }).format(shown)
   }
-  return String(value)
+  return String(shown)
 }
 
 export function toNumeric(value: unknown): number | null {
