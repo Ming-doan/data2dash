@@ -54,6 +54,11 @@ ENV D2D_WEB_DIR=/app/web
 # The runner image that /install.sh starts. The release sets it to the runner of the same commit.
 ARG RUNNER_IMAGE=
 ENV D2D_RUNNER_IMAGE=${RUNNER_IMAGE}
+# Native Linux packages published for tagged releases.
+ARG RUNNER_PACKAGES_URL=
+ARG RUNNER_VERSION=
+ENV D2D_RUNNER_PACKAGES_URL=${RUNNER_PACKAGES_URL}
+ENV D2D_RUNNER_VERSION=${RUNNER_VERSION}
 EXPOSE 8081
 # Healthy means that the database answers too.
 HEALTHCHECK --interval=10s --timeout=5s --start-period=30s \

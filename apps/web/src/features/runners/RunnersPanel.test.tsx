@@ -53,12 +53,27 @@ const unpaired = () =>
     pairing_expires_at: '2026-12-28T20:10:00Z',
   })
 
+const NATIVE_LINUX = {
+  version: '0.4.0',
+  checksums_url: 'https://github.com/Ming-doan/data2dash/releases/download/v0.4.0/SHA256SUMS',
+  deb_amd64_url:
+    'https://github.com/Ming-doan/data2dash/releases/download/v0.4.0/data2dash-runner_0.4.0-1_amd64.deb',
+  deb_arm64_url:
+    'https://github.com/Ming-doan/data2dash/releases/download/v0.4.0/data2dash-runner_0.4.0-1_arm64.deb',
+  rpm_amd64_url:
+    'https://github.com/Ming-doan/data2dash/releases/download/v0.4.0/data2dash-runner-0.4.0-1.x86_64.rpm',
+  rpm_arm64_url:
+    'https://github.com/Ming-doan/data2dash/releases/download/v0.4.0/data2dash-runner-0.4.0-1.aarch64.rpm',
+  attestation_repo: 'Ming-doan/data2dash',
+}
+
 /** The server behind the page: the runners, the projects and what the page asked for. */
 const server = {
   runners: [] as Runner[],
   projects: [] as (typeof PROJECT)[],
   codeSeconds: 600,
   hasImage: true,
+  nativeLinux: NATIVE_LINUX as typeof NATIVE_LINUX | null,
   listFails: false,
   calls: [] as { method: string; path: string; body: unknown }[],
 }
@@ -114,6 +129,7 @@ async function answer(request: Request): Promise<Response> {
         shell: `curl -fsSL ${ORIGIN}/install.sh | sh`,
         powershell: `irm ${ORIGIN}/install.ps1 | iex`,
         has_runner_image: server.hasImage,
+        native_linux: server.nativeLinux,
       })
     case 'POST /api/v1/runners': {
       const created = { ...unpaired(), name: body.name }
@@ -222,6 +238,7 @@ describe('Runner settings', () => {
       projects: [],
       codeSeconds: 600,
       hasImage: true,
+      nativeLinux: NATIVE_LINUX,
       listFails: false,
       calls: [],
     })
@@ -278,6 +295,24 @@ describe('Runner settings', () => {
 
     await until(() => find('install-shell'))
     expect(find('install-shell')?.textContent).toBe(`curl -fsSL ${ORIGIN}/install.sh | sh`)
+    const linuxSystemd = await until(() =>
+      [...document.querySelectorAll<HTMLElement>('[role="tab"]')].find(
+        (tab) => tab.textContent === 'Linux (systemd)',
+      ),
+    )
+    linuxSystemd.click()
+    await until(() => find('install-native-linux'))
+    expect(find('install-native-deb')?.textContent).toContain('dpkg --print-architecture')
+    expect(find('install-native-deb')?.textContent).toContain('data2dash-runner_0.4.0-1_')
+    expect(find('install-native-deb')?.textContent).toContain(
+      `sudo data2dash setup --server-url ${ORIGIN}`,
+    )
+    expect(find('install-native-rpm')?.textContent).toContain('uname -m')
+    expect(find('install-native-rpm')?.textContent).toContain('data2dash-runner-0.4.0-1.')
+    expect(find('install-native-attest')?.textContent).toContain(
+      'gh attestation verify data2dash-runner_* --repo Ming-doan/data2dash',
+    )
+
     const powershell = await until(() =>
       [...document.querySelectorAll<HTMLElement>('[role="tab"]')].find(
         (tab) => tab.textContent === 'Windows PowerShell',
@@ -350,6 +385,25 @@ describe('Runner settings', () => {
 
     const warning = await until(() => find('runner-no-image'))
     expect(warning.textContent).toContain('D2D_RUNNER_IMAGE')
+  })
+
+  it('shows a fallback setup command in Linux (systemd) when packages are not configured', async () => {
+    server.nativeLinux = null
+    open('/settings?tab=runner')
+    await click('runner-add')
+    await click('runner-name-submit')
+
+    const linuxSystemd = await until(() =>
+      [...document.querySelectorAll<HTMLElement>('[role="tab"]')].find(
+        (tab) => tab.textContent === 'Linux (systemd)',
+      ),
+    )
+    linuxSystemd.click()
+    const unavailable = await until(() => find('native-packages-unavailable'))
+    expect(unavailable.textContent).toContain('native package links')
+    expect(find('install-native-fallback')?.textContent).toBe(
+      `sudo data2dash setup --server-url ${ORIGIN}`,
+    )
   })
 
   it('follows the runner over the websocket, without a reload', async () => {

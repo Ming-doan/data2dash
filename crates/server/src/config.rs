@@ -44,6 +44,10 @@ pub struct Config {
     /// The image that `/install.sh` and `/install.ps1` start. The release build of the server
     /// image sets it to the runner of the same commit.
     pub runner_image: Option<String>,
+    /// Base URL where native `.deb`/`.rpm` packages and `SHA256SUMS` are published.
+    pub runner_packages_url: Option<String>,
+    /// Version of the native runner packages (without leading `v`).
+    pub runner_version: Option<String>,
     pub mail: MailConfig,
     pub signup: Signup,
     /// The apps at Google and GitHub for login.
@@ -91,6 +95,12 @@ impl Config {
             password_hashes_max: limit("D2D_PASSWORD_HASHES_MAX", default_password_hashes())?,
             project_members_max: limit("D2D_PROJECT_MEMBERS_MAX", DEFAULT_PROJECT_MEMBERS_MAX)?,
             runner_image: optional("D2D_RUNNER_IMAGE").map(image_name).transpose()?,
+            runner_packages_url: optional("D2D_RUNNER_PACKAGES_URL")
+                .map(packages_url)
+                .transpose()?,
+            runner_version: optional("D2D_RUNNER_VERSION")
+                .map(runner_version)
+                .transpose()?,
             mail: MailConfig::read(optional)?,
             signup: Signup::read(optional)?,
             oauth: OauthClients::read(optional)?,
@@ -153,6 +163,62 @@ fn image_name(name: String) -> Result<String, ConfigError> {
     Err(ConfigError::Invalid("D2D_RUNNER_IMAGE", reason))
 }
 
+fn packages_url(raw: String) -> Result<String, ConfigError> {
+    let invalid = |reason: &str| ConfigError::Invalid("D2D_RUNNER_PACKAGES_URL", reason.into());
+    if raw.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | ';' | '&' | '|' | '`' | '$' | '(' | ')' | '<' | '>' | '\\'
+            )
+    }) {
+        return Err(invalid("it contains unsafe characters"));
+    }
+    let url = Url::parse(&raw).map_err(|error| invalid(&error.to_string()))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(invalid("it must start with http:// or https://"));
+    }
+    if url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid(
+            "it must be an HTTP(S) URL without credentials, query, or fragment",
+        ));
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn runner_version(raw: String) -> Result<String, ConfigError> {
+    let invalid = |reason: &str| ConfigError::Invalid("D2D_RUNNER_VERSION", reason.into());
+    let trimmed = raw.trim();
+    let (core, pre) = match trimmed.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (trimmed, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(invalid("expected semver X.Y.Z or X.Y.Z-prerelease"));
+    }
+    if let Some(pre) = pre
+        && (pre.is_empty()
+            || pre.starts_with('.')
+            || pre.ends_with('.')
+            || !pre
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')))
+    {
+        return Err(invalid("invalid prerelease suffix"));
+    }
+    Ok(trimmed.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +256,8 @@ mod tests {
         assert_eq!(config.mail.port, 587);
         assert!(!config.signup.allows("ada@example.com"));
         assert!(config.runner_image.is_none());
+        assert!(config.runner_packages_url.is_none());
+        assert!(config.runner_version.is_none());
     }
 
     #[test]
@@ -284,6 +352,18 @@ mod tests {
             ("D2D_SIGNUP_ALLOWED_EMAILS", "not-an-address"),
             ("D2D_RUNNER_IMAGE", "runner; echo no"),
             ("D2D_RUNNER_IMAGE", "--privileged"),
+            (
+                "D2D_RUNNER_PACKAGES_URL",
+                "https://github.com/example/repo;rm",
+            ),
+            (
+                "D2D_RUNNER_PACKAGES_URL",
+                "https://user:pass@github.com/example/repo",
+            ),
+            ("D2D_RUNNER_PACKAGES_URL", "ftp://example.com/pkg"),
+            ("D2D_RUNNER_VERSION", "v0.1.0"),
+            ("D2D_RUNNER_VERSION", "0.1"),
+            ("D2D_RUNNER_VERSION", "0.1.0;id"),
         ] {
             let mut variables = REQUIRED.to_vec();
             variables.retain(|(key, _)| *key != name);

@@ -45,6 +45,15 @@ async fn main() -> ExitCode {
             return run_health().await;
         }
         let rest: Vec<String> = args.collect();
+        if sub == "remap-ownership" {
+            return match data2dash_runner::migrate::run_cli(&rest) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(reason) => {
+                    eprintln!("Error: {reason}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         if matches!(
             sub.as_str(),
             "wizard"

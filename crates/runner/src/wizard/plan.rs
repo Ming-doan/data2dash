@@ -10,8 +10,9 @@ use super::{
     config_store::{AgentKind, AiConfig, AuthMethod},
     prompt::{PromptIo, prompt_choice, prompt_yes_no},
     questions::{
-        DEFAULT_CONTAINER_NAME, DEFAULT_VOLUME_NAME, Machine, ask, ask_cpus, ask_memory,
-        ask_method, ask_name, ask_place, check_folder, check_name, provider_from_flags,
+        DEFAULT_CONTAINER_NAME, DEFAULT_NATIVE_DATA_DIR, DEFAULT_VOLUME_NAME, Machine, ask,
+        ask_cpus, ask_memory, ask_method, ask_name, ask_place, check_folder, check_name,
+        provider_from_flags,
     },
 };
 use crate::connect::ServerAddress;
@@ -71,10 +72,16 @@ fn ask_plan(
 
     heading(io, "Step 4 of 6: Size and place");
     let machine = Machine::of(opts)?;
+    let capacity_subject = if opts.native {
+        "This machine has"
+    } else {
+        "Docker can use"
+    };
     io.print(&format!(
-        "Docker can use {} CPU cores and {:.1} GB of memory here.",
+        "{capacity_subject} {} CPU cores and {:.1} GB of memory{}.",
         machine.cpus,
-        machine.memory_mb as f64 / 1024.0
+        machine.memory_mb as f64 / 1024.0,
+        if opts.native { "" } else { " here" }
     ));
     io.print("Recommended: 4 cores and 8 GB. Minimum: 2 cores and 4 GB.");
     let cpus = match opts.cpus {
@@ -93,10 +100,24 @@ fn ask_plan(
     };
     let (data_kind, data_source) = match place_from_flags(opts)? {
         Some(place) => place,
+        None if opts.native => (
+            DataKind::Bind,
+            opts.existing_data_source
+                .as_deref()
+                .map(check_folder)
+                .transpose()?
+                .unwrap_or_else(|| DEFAULT_NATIVE_DATA_DIR.to_owned()),
+        ),
         None => ask_place(existing_place(opts), io)?,
     };
     let container_name = match &opts.container_name {
         Some(name) => check_name(name)?,
+        None if opts.native => opts
+            .existing_name
+            .as_deref()
+            .map(check_name)
+            .transpose()?
+            .unwrap_or_else(|| DEFAULT_CONTAINER_NAME.to_owned()),
         None => {
             let default = opts.existing_name.as_deref();
             ask_name(default.unwrap_or(DEFAULT_CONTAINER_NAME), io)?
@@ -202,6 +223,7 @@ fn plan_from_flags(opts: &WizardOptions) -> Result<SetupPlan, String> {
     let (data_kind, data_source) = match (place_from_flags(opts)?, existing_place(opts)) {
         (Some(place), _) => place,
         (None, Some((kind, source))) => (kind, source.to_owned()),
+        (None, None) if opts.native => (DataKind::Bind, DEFAULT_NATIVE_DATA_DIR.to_owned()),
         (None, None) => (DataKind::Volume, DEFAULT_VOLUME_NAME.to_owned()),
     };
     Ok(SetupPlan {
@@ -266,9 +288,11 @@ fn print_summary(
         DataKind::Bind => "folder",
     };
     let sign_in = plan.sign_in.as_ref();
-    let mut rows = vec![
-        ("Server", server.to_string()),
-        ("Runner", plan.container_name.clone()),
+    let mut rows = vec![("Server", server.to_string())];
+    if !opts.native {
+        rows.push(("Runner", plan.container_name.clone()));
+    }
+    rows.extend([
         ("Pairing", if new_code { "new" } else { "kept" }.to_owned()),
         ("AI program", plan.agent.label().to_owned()),
         (
@@ -277,7 +301,7 @@ fn print_summary(
                 .map_or("kept", |login| login.auth_method.label())
                 .to_owned(),
         ),
-    ];
+    ]);
     if let Some((url, model)) =
         sign_in.and_then(|login| login.provider_url.clone().zip(login.model.clone()))
     {
@@ -288,7 +312,14 @@ fn print_summary(
         "Size",
         format!("{} CPU cores, {} GB of memory", plan.cpus, plan.memory_gb),
     ));
-    rows.push(("Data", format!("{place} {}", plan.data_source)));
+    rows.push((
+        "Data",
+        if opts.native {
+            plan.data_source.clone()
+        } else {
+            format!("{place} {}", plan.data_source)
+        },
+    ));
     for (name, value) in rows {
         io.print(&format!("  {name:<11} {value}"));
     }

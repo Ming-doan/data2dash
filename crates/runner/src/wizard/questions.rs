@@ -9,6 +9,7 @@ use super::{
 
 pub const DEFAULT_CONTAINER_NAME: &str = "data2dash-runner";
 pub const DEFAULT_VOLUME_NAME: &str = "data2dash-data";
+pub const DEFAULT_NATIVE_DATA_DIR: &str = "/var/lib/data2dash";
 const MIN_MEMORY_GB: u32 = 4;
 
 /// The limits of the machine, and what fits it.

@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 
 use super::{
     Failure,
-    args::{Command, WizardOptions, parse_command},
+    args::{Command, DataKind, WizardOptions, parse_command},
     azure::{normalize_azure_v1_url, normalize_custom_provider_url, render_codex_config},
     config_store::{AgentKind, AiConfig, AuthMethod, load_api_key, store_api_key},
     ops::{AiProgramOps, Slot},
@@ -439,6 +439,37 @@ fn a_second_run_keeps_pairing_and_sign_in_by_default() {
         assert_eq!(plan.sign_in, None);
         assert_eq!(plan.pairing_code, None);
     }
+}
+
+#[test]
+fn native_wizard_skips_docker_questions_and_uses_native_data_dir() {
+    let mut io = ScriptedPrompt::new(["7Q2M-0XKD-93TB", "1", "3", "", "", ""], []);
+    let opts = WizardOptions {
+        native: true,
+        ..host()
+    };
+    let plan = plan(&opts, &mut io).unwrap();
+    assert_eq!(plan.data_kind, DataKind::Bind);
+    assert_eq!(plan.data_source, "/var/lib/data2dash");
+    assert_eq!(plan.container_name, "data2dash-runner");
+    assert_eq!(plan.cpus, 4);
+    assert_eq!(plan.memory_gb, 8);
+    let shown = io.outputs.join("\n");
+    assert!(shown.contains("This machine has 4 CPU cores"), "{shown}");
+    assert!(!shown.contains("Docker"), "{shown}");
+
+    let non_interactive = WizardOptions {
+        native: true,
+        non_interactive: true,
+        pairing_code_ready: true,
+        api_key_ready: true,
+        agent: Some(AgentKind::Claude),
+        ..host()
+    };
+    let ni_plan =
+        collect_plan(&non_interactive, &server(), &mut ScriptedPrompt::default()).unwrap();
+    assert_eq!(ni_plan.data_kind, DataKind::Bind);
+    assert_eq!(ni_plan.data_source, "/var/lib/data2dash");
 }
 
 #[tokio::test]

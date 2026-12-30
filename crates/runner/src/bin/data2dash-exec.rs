@@ -1,7 +1,9 @@
 //! Privileged helper binary (`data2dash-exec`) in 100% safe Rust.
 
 use std::{
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     os::unix::process::CommandExt,
     path::Path,
     process::{Command, ExitCode},
@@ -9,20 +11,18 @@ use std::{
 
 use data2dash_runner::{
     launcher::{
-        ids::{
-            AGENT_GID, AGENT_UID, D2D_GID, D2D_UID, PROJECT_GID_MAX, PROJECT_GID_MIN, SANDBOX_UID,
-            SCRIPT_UID_MAX, SCRIPT_UID_MIN, is_env_key_allowed,
-        },
+        ids::{ResolvedIds, is_env_key_allowed, is_gid_used, read_host_used_gids},
         spec::{EXEC_SPEC_ENV, ExecRequest, FsLock},
     },
-    layout::{check_owned, mark},
+    layout::{MARKER, MARKER_TEXT},
 };
 use rustix::{
     fd::{AsFd, OwnedFd},
     fs::{
-        AtFlags, FileType, Mode, OFlags, chmodat, chownat, fchmod, fchown, mkdirat, openat, statat,
-        unlinkat,
+        AtFlags, Dir, FileType, Mode, OFlags, Stat, chmodat, chownat, fchmod, fchown, fstat,
+        mkdirat, openat, statat, unlinkat,
     },
+    io::write as posix_write,
     process::{
         DumpableBehavior, Pid, Resource, Rlimit, Signal, chdir, getpgrp, getpid, getppid,
         getrlimit, getuid, kill_process_group, set_dumpable_behavior, setpgid, setrlimit, umask,
@@ -67,6 +67,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
     }
 }
 
+const TRUSTED_DATA_DIR: &str = "/var/lib/data2dash";
+
 fn usage() -> String {
     "usage: data2dash-exec <run [--same-user] [--foreground] | kill <pid> <term|kill> | init-layout <dir> | prepare-project <dir> <uuid> <gid>>".to_owned()
 }
@@ -75,13 +77,18 @@ fn cmd_run(same_user: bool, foreground: bool) -> Result<(), String> {
     let caller_uid = getuid().as_raw();
     let caps = capabilities(None).map_err(|e| format!("capget failed: {e}"))?;
 
-    if same_user {
+    let ids = if same_user {
         if caller_uid != 0 && (!caps.permitted.is_empty() || !caps.effective.is_empty()) {
             return Err("--same-user is forbidden when capabilities are present".to_owned());
         }
-    } else if caller_uid != D2D_UID {
-        return Err(format!("caller UID must be {D2D_UID}"));
-    }
+        None
+    } else {
+        let ids = ResolvedIds::resolve().map_err(|e| e.to_string())?;
+        if caller_uid != ids.d2d_uid {
+            return Err(format!("caller UID must be {}", ids.d2d_uid));
+        }
+        Some(ids)
+    };
 
     let raw_spec = Zeroizing::new(
         env::var(EXEC_SPEC_ENV).map_err(|_| format!("{EXEC_SPEC_ENV} is required"))?,
@@ -90,20 +97,27 @@ fn cmd_run(same_user: bool, foreground: bool) -> Result<(), String> {
         serde_json::from_str(&raw_spec).map_err(|_| "invalid exec spec".to_owned())?;
     drop(raw_spec);
 
-    if !same_user {
+    if let Some(ids) = ids {
         match spec.uid {
-            AGENT_UID => {
-                if spec.gid != AGENT_GID {
+            uid if uid == ids.agent_uid => {
+                if spec.gid != ids.agent_gid {
                     return Err("invalid agent GID".to_owned());
                 }
             }
-            SANDBOX_UID => {
-                if !(PROJECT_GID_MIN..=PROJECT_GID_MAX).contains(&spec.gid) {
+            uid if uid == ids.sandbox_uid => {
+                if !ids.is_valid_project_gid(spec.gid) {
                     return Err("invalid project GID".to_owned());
                 }
+                let used = read_host_used_gids().map_err(|e| e.to_string())?;
+                if is_gid_used(spec.gid, &used) {
+                    return Err(format!(
+                        "project GID {} collides with a host group",
+                        spec.gid
+                    ));
+                }
             }
-            uid if (SCRIPT_UID_MIN..=SCRIPT_UID_MAX).contains(&uid) => {
-                if spec.gid != uid {
+            uid if ids.is_script_uid(uid) => {
+                if !ids.is_valid_script_pair(uid, spec.gid) {
                     return Err("invalid script sandbox GID".to_owned());
                 }
             }
@@ -146,11 +160,15 @@ fn cmd_run(same_user: bool, foreground: bool) -> Result<(), String> {
         .map_err(|e| format!("PR_SET_DUMPABLE failed: {e}"))?;
     set_no_new_privs(true).map_err(|e| format!("PR_SET_NO_NEW_PRIVS failed: {e}"))?;
 
-    if (SCRIPT_UID_MIN..=SCRIPT_UID_MAX).contains(&spec.uid) || spec.fs_lock.is_some() {
+    let is_script = ids.is_some_and(|ids| ids.is_script_uid(spec.uid));
+    if is_script || spec.fs_lock.is_some() {
         apply_fs_lock(&spec)?;
     }
 
     chdir(&spec.cwd).map_err(|e| format!("chdir {} failed: {e}", spec.cwd.display()))?;
+    if !same_user {
+        verify_no_leaked_fds()?;
+    }
 
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args);
@@ -223,17 +241,17 @@ fn cmd_kill(pid_str: &str, sig_str: &str) -> Result<(), String> {
         ));
     }
 
-    if caller_uid == D2D_UID && (!caps.permitted.is_empty() || !caps.effective.is_empty()) {
-        let valid_target = uids.iter().all(|&uid| {
-            uid == AGENT_UID
-                || uid == SANDBOX_UID
-                || (SCRIPT_UID_MIN..=SCRIPT_UID_MAX).contains(&uid)
-        });
+    if caller_uid != 0 && (!caps.permitted.is_empty() || !caps.effective.is_empty()) {
+        let ids = ResolvedIds::resolve().map_err(|e| e.to_string())?;
+        if caller_uid != ids.d2d_uid {
+            return Err("unsupported caller UID".to_owned());
+        }
+        let valid_target = uids
+            .iter()
+            .all(|&uid| uid == ids.agent_uid || uid == ids.sandbox_uid || ids.is_script_uid(uid));
         if !valid_target {
             return Err("refusing to signal process not owned by agent or sandbox".to_owned());
         }
-    } else if caller_uid != 0 && (!caps.permitted.is_empty() || !caps.effective.is_empty()) {
-        return Err("unsupported caller UID".to_owned());
     } else {
         let same_uid = uids.iter().all(|&uid| uid == caller_uid);
         if !same_uid {
@@ -272,63 +290,100 @@ fn parse_proc_status(status: &str) -> Result<(i32, [u32; 4]), String> {
 }
 
 fn cmd_init_layout(data_dir: &Path) -> Result<(), String> {
-    require_d2d_caller()?;
-    let d2d_uid = Uid::from_raw(D2D_UID);
-    let d2d_gid = Gid::from_raw(D2D_GID);
-    let agent_uid = Uid::from_raw(AGENT_UID);
-    let agent_gid = Gid::from_raw(AGENT_GID);
+    let ids = require_d2d_caller()?;
+    let d2d_uid = Uid::from_raw(ids.d2d_uid);
+    let d2d_gid = Gid::from_raw(ids.d2d_gid);
+    let agent_uid = Uid::from_raw(ids.agent_uid);
+    let agent_gid = Gid::from_raw(ids.agent_gid);
 
-    check_owned(data_dir).map_err(|e| e.to_string())?;
-    if !data_dir.exists() {
-        fs::create_dir_all(data_dir)
-            .map_err(|e| format!("create {} failed: {e}", data_dir.display()))?;
-    }
-    let root_fd = open_dir_nofollow(rustix::fs::CWD, data_dir)?;
+    let root_fd = open_trusted_data_dir(data_dir)?;
+    check_owned_fd(&root_fd, data_dir)?;
     fchown(&root_fd, Some(d2d_uid), Some(d2d_gid)).map_err(|e| format!("chown root: {e}"))?;
     fchmod(&root_fd, Mode::from_raw_mode(0o711)).map_err(|e| format!("chmod root: {e}"))?;
-    mark(data_dir).map_err(|e| e.to_string())?;
+    mark_fd(&root_fd, d2d_uid, d2d_gid)?;
 
     for (name, mode) in [("secrets", 0o700), ("state", 0o700), ("projects", 0o711)] {
-        let fd = ensure_subdir(&root_fd, name, mode, d2d_uid, d2d_gid)?;
+        let fd = ensure_subdir(&root_fd, name, mode, d2d_uid, d2d_gid, d2d_uid, d2d_gid)?;
         drop(fd);
     }
 
     // agent/ is d2d:agent 0750 so agent can traverse it without replacing empty/ or planting symlinks.
-    let agent_fd = ensure_subdir(&root_fd, "agent", 0o750, d2d_uid, agent_gid)?;
+    let agent_fd = ensure_subdir(
+        &root_fd, "agent", 0o750, d2d_uid, agent_gid, d2d_uid, d2d_gid,
+    )?;
     for name in ["bin", "home", "tmp"] {
-        let child = ensure_subdir(&agent_fd, name, 0o700, agent_uid, agent_gid)?;
+        let child = ensure_subdir(
+            &agent_fd, name, 0o700, agent_uid, agent_gid, d2d_uid, d2d_gid,
+        )?;
         drop(child);
     }
-    let empty_fd = ensure_subdir(&agent_fd, "empty", 0o550, d2d_uid, agent_gid)?;
+    let empty_fd = ensure_subdir(
+        &agent_fd, "empty", 0o550, d2d_uid, agent_gid, d2d_uid, d2d_gid,
+    )?;
     drop(empty_fd);
     Ok(())
 }
 
 fn cmd_prepare_project(data_dir: &Path, project_uuid: &str, gid_str: &str) -> Result<(), String> {
-    require_d2d_caller()?;
+    let ids = require_d2d_caller()?;
+    let root_fd = open_trusted_data_dir(data_dir)?;
+    let root_st = fstat(&root_fd).map_err(|e| format!("fstat {}: {e}", data_dir.display()))?;
+    if root_st.st_uid != ids.d2d_uid {
+        return Err(format!(
+            "{} is owned by uid {}, expected {}",
+            data_dir.display(),
+            root_st.st_uid,
+            ids.d2d_uid
+        ));
+    }
+    match statat(&root_fd, MARKER, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile => {
+            return Err(format!(
+                "{MARKER} inside {} is not a regular file",
+                data_dir.display()
+            ));
+        }
+        Ok(_) | Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => return Err(format!("statat {MARKER}: {e}")),
+    }
+
     let uuid = uuid::Uuid::parse_str(project_uuid)
         .map_err(|_| "invalid project UUID".to_owned())?
         .to_string();
     let gid_raw: u32 = gid_str
         .parse()
         .map_err(|_| "invalid project GID".to_owned())?;
-    if !(PROJECT_GID_MIN..=PROJECT_GID_MAX).contains(&gid_raw) {
+    if !ids.is_valid_project_gid(gid_raw) {
         return Err(format!(
-            "project GID {gid_raw} outside {PROJECT_GID_MIN}..={PROJECT_GID_MAX}"
+            "project GID {gid_raw} outside {}..={}",
+            ids.project_gid_min, ids.project_gid_max
         ));
     }
+    let used = read_host_used_gids().map_err(|e| e.to_string())?;
+    if is_gid_used(gid_raw, &used) {
+        return Err(format!("project GID {gid_raw} collides with a host group"));
+    }
 
-    let d2d_uid = Uid::from_raw(D2D_UID);
-    let d2d_gid = Gid::from_raw(D2D_GID);
+    let d2d_uid = Uid::from_raw(ids.d2d_uid);
+    let d2d_gid = Gid::from_raw(ids.d2d_gid);
     let proj_gid = Gid::from_raw(gid_raw);
 
-    let root_fd = open_dir_nofollow(rustix::fs::CWD, data_dir)?;
-    let projects_fd = ensure_subdir(&root_fd, "projects", 0o711, d2d_uid, d2d_gid)?;
-    let proj_fd = ensure_subdir(&projects_fd, &uuid, 0o750, d2d_uid, proj_gid)?;
+    let projects_fd = ensure_subdir(
+        &root_fd, "projects", 0o711, d2d_uid, d2d_gid, d2d_uid, d2d_gid,
+    )?;
+    let proj_fd = ensure_subdir(
+        &projects_fd,
+        &uuid,
+        0o750,
+        d2d_uid,
+        proj_gid,
+        d2d_uid,
+        d2d_gid,
+    )?;
     // Setgid on both: what the runner writes in `data/` belongs to the project, so that its
     // sandbox user can read it.
-    let data_fd = ensure_subdir(&proj_fd, "data", 0o750, d2d_uid, proj_gid)?;
-    let work_fd = ensure_subdir(&proj_fd, "work", 0o770, d2d_uid, proj_gid)?;
+    let data_fd = ensure_subdir(&proj_fd, "data", 0o750, d2d_uid, proj_gid, d2d_uid, d2d_gid)?;
+    let work_fd = ensure_subdir(&proj_fd, "work", 0o770, d2d_uid, proj_gid, d2d_uid, d2d_gid)?;
     // Match effective GID to proj_gid so Linux fchmod preserves S_ISGID without CAP_FSETID.
     set_thread_res_gid(None, Some(proj_gid), None)
         .map_err(|e| format!("set egid {gid_raw}: {e}"))?;
@@ -341,12 +396,159 @@ fn cmd_prepare_project(data_dir: &Path, project_uuid: &str, gid_str: &str) -> Re
     Ok(())
 }
 
-fn require_d2d_caller() -> Result<(), String> {
+fn require_d2d_caller() -> Result<ResolvedIds, String> {
+    let ids = ResolvedIds::resolve().map_err(|e| e.to_string())?;
     let caller_uid = getuid().as_raw();
-    if caller_uid != D2D_UID {
-        return Err(format!("caller UID must be {D2D_UID}"));
+    if caller_uid != ids.d2d_uid {
+        return Err(format!("caller UID must be {}", ids.d2d_uid));
+    }
+    Ok(ids)
+}
+
+fn open_trusted_data_dir(data_dir: &Path) -> Result<OwnedFd, String> {
+    if data_dir.as_os_str() != OsStr::new(TRUSTED_DATA_DIR) {
+        return Err(format!(
+            "refusing untrusted data dir {}: only {TRUSTED_DATA_DIR} is allowed",
+            data_dir.display()
+        ));
+    }
+    open_trusted_dir_checked(Path::new("/"), &["var", "lib", "data2dash"])
+}
+
+fn open_trusted_dir_checked(root_path: &Path, components: &[&str]) -> Result<OwnedFd, String> {
+    let mut cur = openat(
+        rustix::fs::CWD,
+        root_path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("open {} failed: {e}", root_path.display()))?;
+    let root_st = fstat(&cur).map_err(|e| format!("fstat {} failed: {e}", root_path.display()))?;
+    verify_trusted_parent_stat(&root_st, &root_path.display().to_string())?;
+
+    let (leaf, parents) = components
+        .split_last()
+        .ok_or_else(|| "missing target leaf directory".to_owned())?;
+
+    let mut walked = root_path.to_path_buf();
+    for &comp in parents {
+        walked.push(comp);
+        cur = openat(
+            &cur,
+            comp,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("open {} failed: {e}", walked.display()))?;
+        let st = fstat(&cur).map_err(|e| format!("fstat {} failed: {e}", walked.display()))?;
+        verify_trusted_parent_stat(&st, &walked.display().to_string())?;
+    }
+
+    walked.push(leaf);
+    openat(
+        &cur,
+        *leaf,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("open {} failed: {e}", walked.display()))
+}
+
+fn verify_trusted_parent_stat(st: &Stat, name: &str) -> Result<(), String> {
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        return Err(format!("{name} is not a directory"));
+    }
+    if st.st_uid != 0 {
+        return Err(format!(
+            "{name} is owned by uid {}, expected root (0)",
+            st.st_uid
+        ));
+    }
+    if (st.st_mode & 0o002) != 0 {
+        return Err(format!(
+            "{name} is world-writable (mode {:04o})",
+            st.st_mode & 0o7777
+        ));
+    }
+    if (st.st_mode & 0o020) != 0 && st.st_gid != 0 {
+        return Err(format!(
+            "{name} is writable by non-root gid {} (mode {:04o})",
+            st.st_gid,
+            st.st_mode & 0o7777
+        ));
     }
     Ok(())
+}
+
+fn check_owned_fd(root_fd: &OwnedFd, display_path: &Path) -> Result<(), String> {
+    match statat(root_fd, MARKER, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => return Ok(()),
+        Ok(_) => {
+            return Err(format!(
+                "{} inside {} is not a regular file",
+                MARKER,
+                display_path.display()
+            ));
+        }
+        Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => return Err(format!("statat {MARKER} failed: {e}")),
+    }
+
+    let scan_fd = openat(
+        root_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("reopen {} failed: {e}", display_path.display()))?;
+    let mut dir = Dir::read_from(&scan_fd)
+        .map_err(|e| format!("read {} failed: {e}", display_path.display()))?;
+    for entry in &mut dir {
+        let entry = entry.map_err(|e| format!("scan {} failed: {e}", display_path.display()))?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            return Err(format!(
+                "{} has files that do not belong to a Data2Dash runner. Nothing was changed. Use a new or empty folder",
+                display_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn mark_fd(root_fd: &OwnedFd, d2d_uid: Uid, d2d_gid: Gid) -> Result<(), String> {
+    match openat(
+        root_fd,
+        MARKER,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o644),
+    ) {
+        Ok(fd) => {
+            let mut written = 0usize;
+            let bytes = MARKER_TEXT.as_bytes();
+            while written < bytes.len() {
+                let n = posix_write(&fd, &bytes[written..])
+                    .map_err(|e| format!("write {MARKER}: {e}"))?;
+                if n == 0 {
+                    return Err(format!("short write to {MARKER}"));
+                }
+                written += n;
+            }
+            fchown(&fd, Some(d2d_uid), Some(d2d_gid))
+                .map_err(|e| format!("fchown {MARKER}: {e}"))?;
+            fchmod(&fd, Mode::from_raw_mode(0o644)).map_err(|e| format!("fchmod {MARKER}: {e}"))?;
+            Ok(())
+        }
+        Err(rustix::io::Errno::EXIST) => {
+            let st = statat(root_fd, MARKER, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| format!("statat {MARKER}: {e}"))?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                return Err(format!("{MARKER} is not a regular file"));
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("create {MARKER}: {e}")),
+    }
 }
 
 fn ensure_subdir<Fd: AsFd>(
@@ -355,53 +557,127 @@ fn ensure_subdir<Fd: AsFd>(
     mode: u32,
     uid: Uid,
     gid: Gid,
+    d2d_uid: Uid,
+    d2d_gid: Gid,
 ) -> Result<OwnedFd, String> {
-    match mkdirat(&parent, name, Mode::from_raw_mode(mode & 0o777)) {
-        Ok(()) => {}
-        Err(rustix::io::Errno::EXIST) => {
+    let parent_st = fstat(&parent).map_err(|e| format!("fstat parent of {name}: {e}"))?;
+
+    let fd = match open_dir_nofollow(&parent, Path::new(name)) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => {
+            match mkdirat(&parent, name, Mode::from_raw_mode(mode & 0o777)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(e) => return Err(format!("mkdirat {name}: {e}")),
+            }
+            open_dir_nofollow(&parent, Path::new(name))
+                .map_err(|e| format!("openat {name}: {e}"))?
+        }
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
             let st = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|e| format!("statat {name}: {e}"))?;
-            match FileType::from_raw_mode(st.st_mode) {
-                FileType::Directory => {
-                    // Reclaim ownership first in case mode is 0000/0700 under another UID.
-                    chownat(
-                        &parent,
-                        name,
-                        Some(Uid::from_raw(D2D_UID)),
-                        Some(Gid::from_raw(D2D_GID)),
-                        AtFlags::SYMLINK_NOFOLLOW,
-                    )
-                    .map_err(|e| format!("chownat {name}: {e}"))?;
-                    if (st.st_mode & 0o700) != 0o700 {
-                        chmodat(&parent, name, Mode::from_raw_mode(0o700), AtFlags::empty())
-                            .map_err(|e| format!("chmodat {name}: {e}"))?;
-                    }
-                }
-                FileType::Symlink => {
-                    unlinkat(&parent, name, AtFlags::empty())
-                        .map_err(|e| format!("unlinkat symlink {name}: {e}"))?;
-                    mkdirat(&parent, name, Mode::from_raw_mode(mode & 0o777))
-                        .map_err(|e| format!("mkdirat {name}: {e}"))?;
-                }
-                _ => return Err(format!("{name} exists and is not a directory")),
+            if FileType::from_raw_mode(st.st_mode) == FileType::Symlink {
+                unlinkat(&parent, name, AtFlags::empty())
+                    .map_err(|e| format!("unlinkat symlink {name}: {e}"))?;
+                mkdirat(&parent, name, Mode::from_raw_mode(mode & 0o777))
+                    .map_err(|e| format!("mkdirat {name}: {e}"))?;
+                open_dir_nofollow(&parent, Path::new(name))
+                    .map_err(|e| format!("openat {name}: {e}"))?
+            } else {
+                return Err(format!("{name} exists and is not a directory"));
             }
         }
-        Err(e) => return Err(format!("mkdirat {name}: {e}")),
+        Err(rustix::io::Errno::ACCESS) => {
+            // Reclaim locked directories (e.g. chmod 0000 inside agent/) while pinning dev/ino first.
+            let path_fd = openat(
+                &parent,
+                name,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| format!("openat(O_PATH) {name}: {e}"))?;
+            let before_st = fstat(&path_fd).map_err(|e| format!("fstat {name}: {e}"))?;
+            if FileType::from_raw_mode(before_st.st_mode) != FileType::Directory {
+                return Err(format!("{name} exists and is not a directory"));
+            }
+            if before_st.st_dev != parent_st.st_dev {
+                return Err(format!("{name} crosses a filesystem mount boundary"));
+            }
+            chownat(
+                &parent,
+                name,
+                Some(d2d_uid),
+                Some(d2d_gid),
+                AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .map_err(|e| format!("chownat {name}: {e}"))?;
+            if (before_st.st_mode & 0o700) != 0o700 {
+                chmodat(&parent, name, Mode::from_raw_mode(0o700), AtFlags::empty())
+                    .map_err(|e| format!("chmodat {name}: {e}"))?;
+            }
+            let fd = open_dir_nofollow(&parent, Path::new(name))
+                .map_err(|e| format!("openat {name}: {e}"))?;
+            let after_st = fstat(&fd).map_err(|e| format!("fstat {name}: {e}"))?;
+            if after_st.st_dev != before_st.st_dev || after_st.st_ino != before_st.st_ino {
+                return Err(format!("{name} changed during permission reclaim"));
+            }
+            fd
+        }
+        Err(e) => return Err(format!("openat {name}: {e}")),
+    };
+
+    let child_st = fstat(&fd).map_err(|e| format!("fstat {name}: {e}"))?;
+    if child_st.st_dev != parent_st.st_dev {
+        return Err(format!("{name} crosses a filesystem mount boundary"));
     }
-    let fd = open_dir_nofollow(parent, Path::new(name))?;
+
+    fchown(&fd, Some(d2d_uid), Some(d2d_gid)).map_err(|e| format!("fchown {name}: {e}"))?;
     fchmod(&fd, Mode::from_raw_mode(mode)).map_err(|e| format!("fchmod {name}: {e}"))?;
     fchown(&fd, Some(uid), Some(gid)).map_err(|e| format!("fchown {name}: {e}"))?;
     Ok(fd)
 }
 
-fn open_dir_nofollow<Fd: AsFd>(parent: Fd, path: &Path) -> Result<OwnedFd, String> {
+fn open_dir_nofollow<Fd: AsFd>(parent: Fd, path: &Path) -> Result<OwnedFd, rustix::io::Errno> {
     openat(
         parent,
         path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| format!("openat {}: {e}", path.display()))
+}
+
+fn verify_no_leaked_fds() -> Result<(), String> {
+    let Ok(entries) = fs::read_dir("/proc/self/fd") else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let Ok(fd_num) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        if fd_num < 3 {
+            continue;
+        }
+        let Ok(info) = fs::read_to_string(format!("/proc/self/fdinfo/{fd_num}")) else {
+            continue;
+        };
+        if fdinfo_is_non_cloexec(&info) {
+            return Err(format!(
+                "refusing to exec with inherited non-cloexec fd {fd_num}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn fdinfo_is_non_cloexec(info: &str) -> bool {
+    let cloexec_bit = OFlags::CLOEXEC.bits();
+    for line in info.lines() {
+        if let Some(oct) = line.strip_prefix("flags:")
+            && let Ok(flags) = u32::from_str_radix(oct.trim(), 8)
+        {
+            return (flags & cloexec_bit) == 0;
+        }
+    }
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -485,4 +761,119 @@ fn apply_fs_lock(spec: &ExecRequest) -> Result<(), String> {
 #[cfg(not(target_os = "linux"))]
 fn apply_fs_lock(_spec: &ExecRequest) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn zeroed_stat(mode: u32, uid: u32, gid: u32) -> Stat {
+        let mut st = fstat(std::io::stdout()).expect("fstat stdout");
+        st.st_mode = mode;
+        st.st_uid = uid;
+        st.st_gid = gid;
+        st
+    }
+
+    #[test]
+    fn open_trusted_data_dir_rejects_non_canonical_paths() {
+        for bad in [
+            "/usr/local/sbin",
+            "/data",
+            "/folder",
+            "data2dash",
+            "/var/lib/../lib/data2dash",
+            "/var/lib/data2dash/..",
+            "/var/lib/data2dash/",
+            "",
+        ] {
+            let err = open_trusted_data_dir(Path::new(bad)).unwrap_err();
+            assert!(
+                err.contains("refusing untrusted data dir"),
+                "for {bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_trusted_parent_stat_checks_uid_and_writable_bits() {
+        let dir_mode = 0o040755;
+        assert!(verify_trusted_parent_stat(&zeroed_stat(dir_mode, 0, 0), "/var").is_ok());
+        assert!(verify_trusted_parent_stat(&zeroed_stat(0o040775, 0, 0), "/var").is_ok());
+        assert!(verify_trusted_parent_stat(&zeroed_stat(dir_mode, 1000, 0), "/var").is_err());
+        assert!(verify_trusted_parent_stat(&zeroed_stat(0o040777, 0, 0), "/var").is_err());
+        assert!(verify_trusted_parent_stat(&zeroed_stat(0o040775, 0, 100), "/var").is_err());
+        assert!(verify_trusted_parent_stat(&zeroed_stat(0o100755, 0, 0), "/var").is_err());
+    }
+
+    #[test]
+    fn check_owned_fd_and_mark_fd_reject_foreign_and_symlink_markers() {
+        let tmp = env::temp_dir().join(format!("d2d-exec-test-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&tmp).unwrap();
+        let fd = open_dir_nofollow(rustix::fs::CWD, &tmp).unwrap();
+        assert!(check_owned_fd(&fd, &tmp).is_ok());
+
+        let uid = Uid::from_raw(rustix::process::getuid().as_raw());
+        let gid = Gid::from_raw(rustix::process::getgid().as_raw());
+        mark_fd(&fd, uid, gid).unwrap();
+        assert!(check_owned_fd(&fd, &tmp).is_ok());
+
+        // Existing marker metadata and mode are preserved (e.g. Docker host bind-mount metadata).
+        fs::write(tmp.join(MARKER), b"installation=test-id\n").unwrap();
+        mark_fd(&fd, uid, gid).unwrap();
+        assert_eq!(
+            fs::read_to_string(tmp.join(MARKER)).unwrap(),
+            "installation=test-id\n"
+        );
+
+        fs::remove_file(tmp.join(MARKER)).unwrap();
+        symlink("/etc/passwd", tmp.join(MARKER)).unwrap();
+        assert!(check_owned_fd(&fd, &tmp).is_err());
+        assert!(mark_fd(&fd, uid, gid).is_err());
+
+        fs::remove_file(tmp.join(MARKER)).unwrap();
+        fs::write(tmp.join("foreign.txt"), b"x").unwrap();
+        assert!(check_owned_fd(&fd, &tmp).is_err());
+
+        drop(fd);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ensure_subdir_unlinks_symlink_and_open_trusted_dir_rejects_symlink_step() {
+        let tmp = env::temp_dir().join(format!("d2d-exec-dir-{}", uuid::Uuid::now_v7()));
+        let victim = tmp.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        let parent_fd = open_dir_nofollow(rustix::fs::CWD, &tmp).unwrap();
+
+        symlink(&victim, tmp.join("projects")).unwrap();
+        let uid = Uid::from_raw(rustix::process::getuid().as_raw());
+        let gid = Gid::from_raw(rustix::process::getgid().as_raw());
+        let sub_fd = ensure_subdir(&parent_fd, "projects", 0o711, uid, gid, uid, gid).unwrap();
+        drop(sub_fd);
+        assert!(fs::symlink_metadata(tmp.join("projects")).unwrap().is_dir());
+
+        symlink(&victim, tmp.join("link-leaf")).unwrap();
+        if rustix::process::getuid().as_raw() == 0 {
+            assert!(open_trusted_dir_checked(&tmp, &["link-leaf"]).is_err());
+        }
+
+        drop(parent_fd);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fdinfo_is_non_cloexec_distinguishes_cloexec_and_leaked_fds() {
+        use std::os::fd::AsRawFd;
+        let f = fs::File::open("/dev/null").unwrap();
+        let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd())).unwrap();
+        assert!(!fdinfo_is_non_cloexec(&info));
+        assert!(fdinfo_is_non_cloexec(
+            "pos:\t0\nflags:\t0100002\nmnt_id:\t27\n"
+        ));
+        assert!(!fdinfo_is_non_cloexec(
+            "pos:\t0\nflags:\t02100000\nmnt_id:\t26\n"
+        ));
+    }
 }

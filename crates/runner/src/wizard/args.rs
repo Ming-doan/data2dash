@@ -86,6 +86,7 @@ impl DataKind {
 
 #[derive(Clone, Debug, Default)]
 pub struct WizardOptions {
+    pub native: bool,
     pub non_interactive: bool,
     pub plan: Option<PathBuf>,
     pub server_url: Option<String>,
@@ -250,6 +251,7 @@ fn parse_wizard_args(
             };
 
         match flag {
+            "--native" => opts.native = true,
             "--non-interactive" => opts.non_interactive = true,
             "--api-key-stdin" => opts.api_key_stdin = true,
             "--pairing-code-stdin" => opts.pairing_code_stdin = true,
@@ -342,6 +344,9 @@ fn parse_wizard_args(
     }
     if opts.volume.is_some() && opts.data_dir_host.is_some() {
         return Err("cannot pass both --volume and --data-dir".to_owned());
+    }
+    if opts.native && opts.volume.is_some() {
+        return Err("cannot use --volume with --native".to_owned());
     }
 
     Ok((opts, vendor_args))

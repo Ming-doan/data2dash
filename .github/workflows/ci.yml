@@ -164,8 +164,8 @@ jobs:
 
   integration-test:
     name: Integration tests (${{ matrix.group }})
-    # `docker` builds the runner image that the container tests start.
-    needs: [integration-groups, docker]
+    # `docker` builds the runner image and `packages` builds the native .deb/.rpm packages.
+    needs: [integration-groups, docker, packages]
     strategy:
       fail-fast: false
       matrix:
@@ -211,6 +211,22 @@ jobs:
           set -euo pipefail
           docker load --input "${RUNNER_TEMP}/runner-image.tar.zst"
           echo "D2D_TEST_RUNNER_IMAGE=data2dash-runner:ci" >> "$GITHUB_ENV"
+
+      - name: Download native runner packages
+        if: matrix.group == 'native-systemd'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-runner-packages
+          path: ${{ runner.temp }}/packages
+
+      - name: Export native runner package paths
+        if: matrix.group == 'native-systemd'
+        run: |
+          set -euo pipefail
+          deb=$(ls "${RUNNER_TEMP}/packages"/data2dash-runner_*.deb)
+          rpm=$(ls "${RUNNER_TEMP}/packages"/data2dash-runner-*.rpm)
+          echo "D2D_TEST_DEB_PATH=${deb}" >> "$GITHUB_ENV"
+          echo "D2D_TEST_RPM_PATH=${rpm}" >> "$GITHUB_ENV"
 
       - name: Start the databases of the SQL guard tests
         if: matrix.group == 'databases'
@@ -420,6 +436,43 @@ jobs:
           test "$health" = healthy
           curl -fsS http://127.0.0.1:8081/ > /dev/null
 
+  packages:
+    name: Native package build (amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build .deb and .rpm packages
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: packaging/linux/Dockerfile.build
+          platforms: linux/amd64
+          build-args: |
+            CARGO_BUILD_JOBS=2
+            PKG_VERSION=0.1.0
+          outputs: type=local,dest=${{ runner.temp }}/packages
+          cache-from: type=gha,scope=pkg-amd64
+          cache-to: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=pkg-amd64' || '' }}
+
+      - name: Upload packages for integration tests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-runner-packages
+          path: ${{ runner.temp }}/packages/*
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
   ci-ok:
     name: ci-ok
     needs:
@@ -431,6 +484,7 @@ jobs:
       - e2e
       - secret-scan
       - docker
+      - packages
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

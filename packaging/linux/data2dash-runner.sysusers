@@ -1,0 +1,8 @@
+# Dedicated least-privilege accounts for the native Data2Dash runner.
+u data2dash - "Data2Dash runner" /var/lib/data2dash /usr/sbin/nologin
+u data2dash-agent - "Data2Dash AI agent" /var/lib/data2dash/agent/home /usr/sbin/nologin
+u data2dash-sandbox - "Data2Dash sandbox" /nonexistent /usr/sbin/nologin
+u data2dash-script-0 - "Data2Dash script slot 0" /dev/null/deno /usr/sbin/nologin
+u data2dash-script-1 - "Data2Dash script slot 1" /dev/null/deno /usr/sbin/nologin
+u data2dash-script-2 - "Data2Dash script slot 2" /dev/null/deno /usr/sbin/nologin
+u data2dash-script-3 - "Data2Dash script slot 3" /dev/null/deno /usr/sbin/nologin
