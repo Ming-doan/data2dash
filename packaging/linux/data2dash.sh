@@ -256,7 +256,9 @@ install_ca_file_if_needed() {
     src_ca=${1:-}
     [ -n "$src_ca" ] || return 0
     check_single_line "$src_ca" "CA certificate path"
-    [ -f "$src_ca" ] && [ -r "$src_ca" ] || die "CA certificate file $src_ca cannot be read."
+    if [ ! -f "$src_ca" ] || [ ! -r "$src_ca" ]; then
+        die "CA certificate file $src_ca cannot be read."
+    fi
     if [ "$src_ca" = "$CA_STORE_FILE" ]; then
         ca_file=$CA_STORE_FILE
         return 0
