@@ -66,6 +66,8 @@ export const projectsVi: MatchDictionary<typeof projectsEn> = {
       newDashboard: 'Bảng điều khiển mới',
       newDashboardDesc: 'Bắt đầu cuộc trò chuyện mới để khám phá dữ liệu và tạo bảng điều khiển.',
       openDashboard: 'Mở',
+      viewerNotice: 'Người xem không thể mở bảng điều khiển. Hãy xin chủ dự án quyền chỉnh sửa.',
+      chatsError: 'Không thể tải bảng điều khiển: {{ reason }}',
       creatingDashboard: 'Đang tạo...',
     },
   },

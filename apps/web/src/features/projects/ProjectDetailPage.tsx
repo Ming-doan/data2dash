@@ -42,6 +42,9 @@ function ProjectDetailContent(props: { projectId: string; dashboardId?: string |
   const [chats, setChats] = createSignal<ChatSummary[]>([])
   const [openDashboardIds, setOpenDashboardIds] = createSignal<string[]>([])
   const [creating, setCreating] = createSignal(false)
+  const [createError, setCreateError] = createSignal<unknown>(null)
+  const [chatsError, setChatsError] = createSignal<unknown>(null)
+  const [chatsReload, setChatsReload] = createSignal(0)
   const [sourcesCount, setSourcesCount] = createSignal<number>(1)
   const [agent, setAgent] = createSignal<RunnerAgent | undefined>(undefined)
 
@@ -71,12 +74,32 @@ function ProjectDetailContent(props: { projectId: string; dashboardId?: string |
     }
   }
 
+  // Every chat route needs the right to run queries, which a viewer does not have.
+  const canChat = () => {
+    try {
+      return project().role !== 'viewer'
+    } catch {
+      return false
+    }
+  }
+
+  createEffect(
+    () => [canChat() ? props.projectId : null, chatsReload()] as const,
+    ([projectId]) => {
+      setChatsError(null)
+      if (!projectId) {
+        setChats([])
+        return
+      }
+      void listChats(projectId)
+        .then((list) => setChats(list))
+        .catch((error: unknown) => setChatsError(() => error))
+    },
+  )
+
   createEffect(
     () => props.projectId,
     (projectId) => {
-      void listChats(projectId)
-        .then((list) => setChats(list))
-        .catch(() => setChats([]))
       void listSources(projectId)
         .then((list) => setSourcesCount(list.length))
         .catch(() => setSourcesCount(1))
@@ -145,6 +168,7 @@ function ProjectDetailContent(props: { projectId: string; dashboardId?: string |
   const handleNewDashboard = async () => {
     if (creating()) return
     setCreating(true)
+    setCreateError(null)
     try {
       const created = await createChat(props.projectId)
       setChats((prev) => [created, ...prev])
@@ -152,6 +176,8 @@ function ProjectDetailContent(props: { projectId: string; dashboardId?: string |
         prev.includes(created.dashboard_id) ? prev : [...prev, created.dashboard_id],
       )
       navigate(`/projects/${props.projectId}/dashboards/${created.dashboard_id}`)
+    } catch (error) {
+      setCreateError(() => error)
     } finally {
       setCreating(false)
     }
@@ -271,6 +297,7 @@ function ProjectDetailContent(props: { projectId: string; dashboardId?: string |
             ariaLabel={t('projects.detail.tabsLabel')}
             data-testid="project-tabs"
             trailingAction={
+              <Show when={canChat()}>
               <Button
                 size="sm"
                 variant="primary"
@@ -281,13 +308,52 @@ function ProjectDetailContent(props: { projectId: string; dashboardId?: string |
               >
                 {t('projects.detail.newDashboard')}
               </Button>
+              </Show>
             }
           />
+
+          <Show when={createError()}>
+            {(error) => (
+              <p
+                class="m-0 px-4 pt-3 text-sm text-status-err"
+                role="alert"
+                data-testid="dashboard-create-error"
+              >
+                {translateApiError(t, error())}
+              </p>
+            )}
+          </Show>
 
           <Show
             when={activeChatId()}
             fallback={
               <div class="p-4" data-testid="dashboards-grid">
+                <Show when={!canChat()}>
+                  <p class="m-0 text-sm text-text-muted" data-testid="dashboards-viewer-notice">
+                    {t('projects.detail.viewerNotice')}
+                  </p>
+                </Show>
+                <Show when={chatsError()}>
+                  {(error) => (
+                    <div
+                      class="mb-3 flex flex-col items-start gap-2 rounded-sm border border-status-err bg-status-err-bg p-4"
+                      data-testid="dashboards-error"
+                    >
+                      <p class="m-0 text-sm text-status-err">
+                        {t('projects.detail.chatsError', { reason: translateApiError(t, error()) })}
+                      </p>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => setChatsReload((n) => n + 1)}
+                        data-testid="dashboards-retry"
+                      >
+                        {t('projects.retry')}
+                      </Button>
+                    </div>
+                  )}
+                </Show>
+                <Show when={canChat() && !chatsError()}>
                 <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                   <For each={chats()}>
                     {(chat) => (
@@ -327,6 +393,7 @@ function ProjectDetailContent(props: { projectId: string; dashboardId?: string |
                     <p class="m-0 text-xs text-text-muted">{t('projects.detail.newDashboardDesc')}</p>
                   </button>
                 </div>
+                </Show>
               </div>
             }
           >

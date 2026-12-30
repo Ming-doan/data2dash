@@ -64,6 +64,8 @@ export const projectsEn = {
       newDashboardDesc: 'Start a new chat to explore data and build a dashboard.',
       openDashboard: 'Open',
       creatingDashboard: 'Creating...',
+      viewerNotice: 'Viewers cannot open dashboards. Ask the project owner for editor access.',
+      chatsError: 'Could not load dashboards: {{ reason }}',
     },
   },
 } as const
