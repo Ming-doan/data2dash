@@ -703,11 +703,7 @@ async fn query_timeout_is_respected_and_damaged_files_keep_runner_running() {
         .connector
         .query(
             &good_ctx,
-            &QueryRequest {
-                sql: "WITH RECURSIVE spin(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM spin) SELECT count(*) FROM spin".to_owned(),
-                params: Vec::new(),
-                timeout: Duration::from_millis(200),
-            },
+            &QueryRequest::raw("WITH RECURSIVE spin(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM spin) SELECT count(*) FROM spin".to_owned(), Vec::new(), Duration::from_millis(200)),
             &mut sink,
         )
         .await
@@ -806,11 +802,7 @@ async fn executes_all_sqlguard_reference_queries_including_json_arrows() {
         h.connector
             .query(
                 &c,
-                &QueryRequest {
-                    sql: sql.clone(),
-                    params: Vec::new(),
-                    timeout: DEFAULT_QUERY_TIMEOUT,
-                },
+                &QueryRequest::raw(sql.clone(), Vec::new(), DEFAULT_QUERY_TIMEOUT),
                 &mut sink,
             )
             .await
@@ -903,11 +895,11 @@ async fn discovers_healthy_tables_and_fts5_while_skipping_broken_objects_and_rtr
     h.connector
         .query(
             &c,
-            &QueryRequest {
-                sql: "SELECT title, body FROM docs".to_owned(),
-                params: Vec::new(),
-                timeout: DEFAULT_QUERY_TIMEOUT,
-            },
+            &QueryRequest::raw(
+                "SELECT title, body FROM docs".to_owned(),
+                Vec::new(),
+                DEFAULT_QUERY_TIMEOUT,
+            ),
             &mut q_sink,
         )
         .await
@@ -1193,11 +1185,11 @@ async fn queries_2000_dense_empty_columns_stay_bounded_for_one_and_four_jobs() {
         .connector
         .query(
             &c,
-            &QueryRequest {
-                sql: "SELECT * FROM wide".to_owned(),
-                params: Vec::new(),
-                timeout: DEFAULT_QUERY_TIMEOUT,
-            },
+            &QueryRequest::raw(
+                "SELECT * FROM wide".to_owned(),
+                Vec::new(),
+                DEFAULT_QUERY_TIMEOUT,
+            ),
             &mut too_many,
         )
         .await
@@ -1208,11 +1200,7 @@ async fn queries_2000_dense_empty_columns_stay_bounded_for_one_and_four_jobs() {
     h.connector
         .query(
             &c,
-            &QueryRequest {
-                sql: wide_sql.clone(),
-                params: Vec::new(),
-                timeout: DEFAULT_QUERY_TIMEOUT,
-            },
+            &QueryRequest::raw(wide_sql.clone(), Vec::new(), DEFAULT_QUERY_TIMEOUT),
             &mut sink,
         )
         .await
@@ -1234,11 +1222,7 @@ async fn queries_2000_dense_empty_columns_stay_bounded_for_one_and_four_jobs() {
                 .connector
                 .query(
                     &c,
-                    &QueryRequest {
-                        sql: sql_clone,
-                        params: Vec::new(),
-                        timeout: DEFAULT_QUERY_TIMEOUT,
-                    },
+                    &QueryRequest::raw(sql_clone, Vec::new(), DEFAULT_QUERY_TIMEOUT),
                     &mut sink,
                 )
                 .await
@@ -1290,11 +1274,7 @@ async fn a_view_that_makes_huge_texts_ends_with_a_clear_error() {
     let secrets = SecretMap::default();
     let context = ctx(project_id, None, &config, &secrets);
     let query = |sql: &str| {
-        let request = QueryRequest {
-            sql: sql.to_owned(),
-            params: Vec::new(),
-            timeout: DEFAULT_QUERY_TIMEOUT,
-        };
+        let request = QueryRequest::raw(sql.to_owned(), Vec::new(), DEFAULT_QUERY_TIMEOUT);
         let context = &context;
         let connector = &harness.connector;
         async move {
@@ -1381,11 +1361,11 @@ async fn real_values_round_trip_bit_exact_through_stream() {
         .connector
         .query(
             &context,
-            &QueryRequest {
-                sql: "SELECT v FROM floats ORDER BY i".to_owned(),
-                params: Vec::new(),
-                timeout: DEFAULT_QUERY_TIMEOUT,
-            },
+            &QueryRequest::raw(
+                "SELECT v FROM floats ORDER BY i".to_owned(),
+                Vec::new(),
+                DEFAULT_QUERY_TIMEOUT,
+            ),
             &mut sink,
         )
         .await
@@ -1403,4 +1383,121 @@ async fn real_values_round_trip_bit_exact_through_stream() {
             "row {idx}: {orig:?} != {got:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn quotes_in_values_do_not_change_the_query_and_date_range_includes_last_day() {
+    use data2dash_protocol::queries::{DateRange, ParamValue, RunParams};
+    use data2dash_runner::queries::params::bind_query;
+    use data2dash_sqlguard::Dialect;
+    use std::collections::BTreeMap;
+    use time::{Date, Month};
+
+    let harness = Harness::new();
+    let project_id = Uuid::now_v7();
+    let db_path = harness.import_dir.join("params_hostile.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events (id INTEGER PRIMARY KEY, name TEXT NOT NULL, occurred_at TEXT NOT NULL);
+             INSERT INTO events VALUES
+                 (1, 'Alice', '2026-12-31T00:00:00Z'),
+                 (2, 'Bob', '2026-12-31T23:59:59.999Z'),
+                 (3, 'Carol', '2027-01-01T00:00:00Z');",
+        )
+        .unwrap();
+    }
+
+    let config = json!({ "path": "params_hostile.sqlite" });
+    let secrets = SecretMap::default();
+    let context = ctx(project_id, None, &config, &secrets);
+
+    let hostile = [
+        "x' OR '1'='1",
+        "\"",
+        "`",
+        "\\",
+        "\\'",
+        "'; DROP TABLE events; --",
+        "$1",
+        ":other",
+        "?",
+        "/*",
+        "Nguyễn Thị Ánh",
+    ];
+    for val in hostile {
+        let mut values = BTreeMap::new();
+        values.insert("v".to_owned(), ParamValue::Text(val.to_owned()));
+        let bound_echo = bind_query(
+            "SELECT :v",
+            Dialect::Sqlite,
+            &RunParams {
+                values: values.clone(),
+                date_range: None,
+            },
+        )
+        .unwrap();
+        let mut echo_sink = QueryCollectSink::new(ResultLimits::default());
+        harness
+            .connector
+            .query(
+                &context,
+                &QueryRequest::checked(bound_echo.query, bound_echo.params, DEFAULT_QUERY_TIMEOUT),
+                &mut echo_sink,
+            )
+            .await
+            .unwrap();
+        assert_eq!(echo_sink.row_json_values(0)[0], json!(val));
+
+        let bound_filter = bind_query(
+            "SELECT id FROM events WHERE name = :v",
+            Dialect::Sqlite,
+            &RunParams {
+                values,
+                date_range: None,
+            },
+        )
+        .unwrap();
+        let mut filter_sink = QueryCollectSink::new(ResultLimits::default());
+        harness
+            .connector
+            .query(
+                &context,
+                &QueryRequest::checked(
+                    bound_filter.query,
+                    bound_filter.params,
+                    DEFAULT_QUERY_TIMEOUT,
+                ),
+                &mut filter_sink,
+            )
+            .await
+            .unwrap();
+        assert_eq!(filter_sink.rows.len(), 0);
+    }
+
+    let bound_range = bind_query(
+        "SELECT id FROM events WHERE occurred_at >= :date_from AND occurred_at < :date_before ORDER BY id",
+        Dialect::Sqlite,
+        &RunParams {
+            values: BTreeMap::new(),
+            date_range: Some(DateRange {
+                from: Date::from_calendar_date(2026, Month::December, 31).unwrap(),
+                to: Date::from_calendar_date(2026, Month::December, 31).unwrap(),
+            }),
+        },
+    )
+    .unwrap();
+    let mut range_sink = QueryCollectSink::new(ResultLimits::default());
+    harness
+        .connector
+        .query(
+            &context,
+            &QueryRequest::checked(bound_range.query, bound_range.params, DEFAULT_QUERY_TIMEOUT),
+            &mut range_sink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(range_sink.row_count(), 2);
+    assert_eq!(range_sink.row_json_values(0)[0], json!("1"));
+    assert_eq!(range_sink.row_json_values(1)[0], json!("2"));
 }

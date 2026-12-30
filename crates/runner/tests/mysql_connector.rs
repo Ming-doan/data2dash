@@ -627,11 +627,7 @@ async fn verify_image(image: &str) {
     connector
         .query(
             &ctx_ro,
-            &QueryRequest {
-                sql: "SELECT u64_val, dec_val, zero_date, zero_dt, ts_utc, flt4, bit_val, bit64_val, json_val, enum_val, set_val, year_val, time_over_24, neg_time, utf8_text, utf8_bin_text, bin_val, blob_val FROM analytics.special_types".to_owned(),
-                params: Vec::new(),
-                timeout: DEFAULT_QUERY_TIMEOUT,
-            },
+            &QueryRequest::raw("SELECT u64_val, dec_val, zero_date, zero_dt, ts_utc, flt4, bit_val, bit64_val, json_val, enum_val, set_val, year_val, time_over_24, neg_time, utf8_text, utf8_bin_text, bin_val, blob_val FROM analytics.special_types".to_owned(), Vec::new(), DEFAULT_QUERY_TIMEOUT),
             &mut q_sink,
         )
         .await
@@ -862,11 +858,11 @@ async fn verify_image(image: &str) {
     let timeout_err = connector
         .query(
             &ctx_ro,
-            &QueryRequest {
-                sql: fixture.slow_query_sql.clone(),
-                params: Vec::new(),
-                timeout: Duration::from_millis(200),
-            },
+            &QueryRequest::raw(
+                fixture.slow_query_sql.clone(),
+                Vec::new(),
+                Duration::from_millis(200),
+            ),
             &mut to_sink,
         )
         .await
@@ -892,16 +888,16 @@ async fn verify_image(image: &str) {
     let mut c_sink = CollectSink::new(ResultLimits::default());
     let mut ok_sink = CollectSink::new(ResultLimits::default());
 
-    let req_cancel = QueryRequest {
-        sql: fixture.slow_query_sql.clone(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
-    let req_ok = QueryRequest {
-        sql: "SELECT COUNT(*) FROM analytics.orders".to_owned(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req_cancel = QueryRequest::raw(
+        fixture.slow_query_sql.clone(),
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
+    let req_ok = QueryRequest::raw(
+        "SELECT COUNT(*) FROM analytics.orders".to_owned(),
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
 
     let (res_cancel, res_ok) = tokio::join!(
         connector.query(&ctx_cancelled, &req_cancel, &mut c_sink),
@@ -1013,11 +1009,7 @@ async fn run_query(
     sql: &str,
 ) -> Result<Vec<Vec<Value>>, ConnectorError> {
     let mut sink = CollectSink::new(ResultLimits::default());
-    let request = QueryRequest {
-        sql: sql.to_owned(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let request = QueryRequest::raw(sql.to_owned(), Vec::new(), DEFAULT_QUERY_TIMEOUT);
     connector.query(ctx, &request, &mut sink).await?;
     Ok(sink.all_json_rows())
 }
@@ -1391,11 +1383,11 @@ async fn a_60_mb_row_is_refused() {
     let err = connector
         .query(
             &ctx,
-            &QueryRequest {
-                sql: "SELECT REPEAT('x', 60000000)".to_owned(),
-                params: Vec::new(),
-                timeout: DEFAULT_QUERY_TIMEOUT,
-            },
+            &QueryRequest::raw(
+                "SELECT REPEAT('x', 60000000)".to_owned(),
+                Vec::new(),
+                DEFAULT_QUERY_TIMEOUT,
+            ),
             &mut sink,
         )
         .await
@@ -1490,13 +1482,13 @@ async fn cancel_leaves_no_process() {
             project_dir: None,
             cancel,
         };
-        let req_cancel = QueryRequest {
-            sql: format!(
+        let req_cancel = QueryRequest::raw(
+            format!(
                 "WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM d WHERE n < 10) SELECT COUNT(*), '{marker_cancel}' FROM d a, d b, d c, d d1, d e, d f, d g, d h, d i"
             ),
-            params: Vec::new(),
-            timeout: DEFAULT_QUERY_TIMEOUT,
-        };
+            Vec::new(),
+            DEFAULT_QUERY_TIMEOUT,
+        );
         let mut sink_cancel = CollectSink::new(ResultLimits::default());
         let q_fut = connector.query(&ctx_cancel, &req_cancel, &mut sink_cancel);
         let mon_fut = async {
@@ -1529,13 +1521,13 @@ async fn cancel_leaves_no_process() {
             project_dir: None,
             cancel: CancellationToken::new(),
         };
-        let req_drop = QueryRequest {
-            sql: format!(
+        let req_drop = QueryRequest::raw(
+            format!(
                 "WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM d WHERE n < 10) SELECT COUNT(*), '{marker_drop}' FROM d a, d b, d c, d d1, d e, d f, d g, d h, d i"
             ),
-            params: Vec::new(),
-            timeout: DEFAULT_QUERY_TIMEOUT,
-        };
+            Vec::new(),
+            DEFAULT_QUERY_TIMEOUT,
+        );
         let mut sink_drop = CollectSink::new(ResultLimits::default());
         {
             let fut = connector.query(&ctx_drop, &req_drop, &mut sink_drop);
@@ -1571,13 +1563,13 @@ async fn cancel_leaves_no_process() {
         };
         // MySQL builds the hash table of one side before the first row. With nine tables that
         // takes longer than the query timeout, seven still give far more rows than it can send.
-        let req_cut = QueryRequest {
-            sql: format!(
+        let req_cut = QueryRequest::raw(
+            format!(
                 "WITH RECURSIVE d(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM d WHERE n < 10) SELECT a.n, '{marker_cut}' FROM d a, d b, d c, d d1, d e, d f, d g"
             ),
-            params: Vec::new(),
-            timeout: DEFAULT_QUERY_TIMEOUT,
-        };
+            Vec::new(),
+            DEFAULT_QUERY_TIMEOUT,
+        );
         let mut sink_cut = CollectSink::new(ResultLimits {
             max_rows: 5,
             ..ResultLimits::default()
@@ -1713,11 +1705,11 @@ async fn preview_100_4mb_rows_stays_bounded() {
                 let err = connector
                     .query(
                         &ctx,
-                        &QueryRequest {
-                            sql: "SELECT id, body FROM analytics.row_31mb".to_owned(),
-                            params: Vec::new(),
-                            timeout: DEFAULT_QUERY_TIMEOUT,
-                        },
+                        &QueryRequest::raw(
+                            "SELECT id, body FROM analytics.row_31mb".to_owned(),
+                            Vec::new(),
+                            DEFAULT_QUERY_TIMEOUT,
+                        ),
                         &mut sink,
                     )
                     .await
@@ -1784,5 +1776,152 @@ async fn preview_100_4mb_rows_stays_bounded() {
             out.status.success(),
             "preview_100_4mb_rows_stays_bounded[{mode}] failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon (MySQL 9.7 and MariaDB 12.3)"]
+async fn quotes_in_values_do_not_change_the_query() {
+    use data2dash_protocol::queries::{DateRange, ParamValue, RunParams};
+    use data2dash_runner::queries::params::bind_query;
+    use data2dash_sqlguard::Dialect;
+    use std::collections::BTreeMap;
+    use time::{Date, Month};
+
+    let hostile = [
+        "x' OR '1'='1",
+        "\"",
+        "`",
+        "\\",
+        "\\'",
+        "'; DROP TABLE events; --",
+        "$1",
+        ":other",
+        "?",
+        "/*",
+        "Nguyễn Thị Ánh",
+    ];
+
+    for image in ["mysql:9.7", "mariadb:12.3"] {
+        for no_backslash in [false, true] {
+            let extra: &[&str] = if no_backslash {
+                &["--sql-mode=NO_BACKSLASH_ESCAPES"]
+            } else {
+                &[]
+            };
+            let c = MysqlContainer::start_with_args(image, extra).await;
+            c.seed().await;
+            let mut root = c.root_conn().await;
+            root.query_drop(
+                "CREATE TABLE analytics.param_events (id INT PRIMARY KEY, name VARCHAR(100) NOT NULL, occurred_at DATETIME(3) NOT NULL)",
+            )
+            .await
+            .unwrap();
+            root.query_drop(
+                "INSERT INTO analytics.param_events VALUES \
+                 (1, 'Alice', '2026-12-31 00:00:00.000'), \
+                 (2, 'Bob', '2026-12-31 23:59:59.999'), \
+                 (3, 'Carol', '2027-01-01 00:00:00.000')",
+            )
+            .await
+            .unwrap();
+            let _ = root.disconnect().await;
+
+            let config = tls_config(&c, "d2d_ro", Some("analytics"));
+            let secrets = SecretMap::from_pairs([("password", "testpass1")]);
+            let connector = MysqlConnector::new();
+            let ctx = ConnectorContext {
+                project_id: Uuid::now_v7(),
+                source_id: None,
+                config: &config,
+                secrets: &secrets,
+                project_dir: None,
+                cancel: CancellationToken::new(),
+            };
+
+            for val in hostile {
+                let mut values = BTreeMap::new();
+                values.insert("v".to_owned(), ParamValue::Text(val.to_owned()));
+
+                let bound_echo = bind_query(
+                    "SELECT CONCAT(:v)",
+                    Dialect::MySql,
+                    &RunParams {
+                        values: values.clone(),
+                        date_range: None,
+                    },
+                )
+                .unwrap();
+                let mut echo_sink = CollectSink::new(ResultLimits::default());
+                connector
+                    .query(
+                        &ctx,
+                        &QueryRequest::checked(
+                            bound_echo.query,
+                            bound_echo.params,
+                            DEFAULT_QUERY_TIMEOUT,
+                        ),
+                        &mut echo_sink,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(echo_sink.row_json_values(0)[0], json!(val));
+
+                let bound_filter = bind_query(
+                    "SELECT id FROM analytics.param_events WHERE name = :v",
+                    Dialect::MySql,
+                    &RunParams {
+                        values,
+                        date_range: None,
+                    },
+                )
+                .unwrap();
+                let mut filter_sink = CollectSink::new(ResultLimits::default());
+                connector
+                    .query(
+                        &ctx,
+                        &QueryRequest::checked(
+                            bound_filter.query,
+                            bound_filter.params,
+                            DEFAULT_QUERY_TIMEOUT,
+                        ),
+                        &mut filter_sink,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(filter_sink.row_count(), 0);
+            }
+
+            let bound_range = bind_query(
+                "SELECT id FROM analytics.param_events \
+                 WHERE occurred_at >= :date_from AND occurred_at < :date_before ORDER BY id",
+                Dialect::MySql,
+                &RunParams {
+                    values: BTreeMap::new(),
+                    date_range: Some(DateRange {
+                        from: Date::from_calendar_date(2026, Month::December, 31).unwrap(),
+                        to: Date::from_calendar_date(2026, Month::December, 31).unwrap(),
+                    }),
+                },
+            )
+            .unwrap();
+            let mut range_sink = CollectSink::new(ResultLimits::default());
+            connector
+                .query(
+                    &ctx,
+                    &QueryRequest::checked(
+                        bound_range.query,
+                        bound_range.params,
+                        DEFAULT_QUERY_TIMEOUT,
+                    ),
+                    &mut range_sink,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                range_sink.all_json_rows(),
+                vec![vec![json!("1")], vec![json!("2")]]
+            );
+        }
     }
 }

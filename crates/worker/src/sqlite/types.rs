@@ -90,7 +90,8 @@ pub fn param_to_sqlite(param: &Param) -> Value {
         Param::Boolean(b) => Value::Integer(i64::from(*b)),
         Param::Int64(n) => Value::Integer(*n),
         Param::Float64(f) => Value::Real(*f),
-        Param::Text(s) => Value::Text(s.clone()),
+        Param::Decimal(s) | Param::Text(s) | Param::Timestamp(s) => Value::Text(s.clone()),
+        Param::Date(d) => Value::Text(d.to_string()),
         Param::Bytes(b) => Value::Blob(b.clone()),
     }
 }

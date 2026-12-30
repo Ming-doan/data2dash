@@ -33,9 +33,13 @@ use duckdb::{
     },
     core::{LogicalTypeHandle, LogicalTypeId},
     params_from_iter,
-    types::Value,
+    types::{Decimal as DuckDecimal, TimeUnit as DuckTimeUnit, Value},
 };
 use serde::Deserialize;
+use time::{
+    OffsetDateTime, PrimitiveDateTime,
+    format_description::well_known::{Iso8601, Rfc3339},
+};
 
 use crate::{
     engine::{identifier, path_literal},
@@ -130,6 +134,7 @@ fn prepare_views(connection: &Connection, tables: &[TableFile]) -> Result<()> {
 }
 
 fn convert_params(params: &[Param]) -> Vec<Value> {
+    const UNIX_EPOCH_JULIAN: i32 = 2_440_588;
     params
         .iter()
         .map(|param| match param {
@@ -137,10 +142,69 @@ fn convert_params(params: &[Param]) -> Vec<Value> {
             Param::Boolean(value) => Value::Boolean(*value),
             Param::Int64(value) => Value::BigInt(*value),
             Param::Float64(value) => Value::Double(*value),
+            Param::Decimal(value) => parse_duckdb_decimal(value)
+                .map_or_else(|| Value::Text(value.clone()), Value::Decimal),
             Param::Text(value) => Value::Text(value.clone()),
+            Param::Date(date) => Value::Date32(date.to_julian_day() - UNIX_EPOCH_JULIAN),
+            Param::Timestamp(value) => parse_duckdb_timestamp_micros(value).map_or_else(
+                || Value::Text(value.clone()),
+                |us| Value::Timestamp(DuckTimeUnit::Microsecond, us),
+            ),
             Param::Bytes(value) => Value::Blob(value.clone()),
         })
         .collect()
+}
+
+fn parse_duckdb_decimal(raw: &str) -> Option<DuckDecimal> {
+    let s = raw.trim();
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let (int_part, frac_part) = rest.split_once('.').unwrap_or((rest, ""));
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let scale = u8::try_from(frac_part.len()).ok()?;
+    let int_trimmed = int_part.trim_start_matches('0');
+    let digits_len = int_trimmed.len() + frac_part.len();
+    let width = u8::try_from(digits_len.max(frac_part.len()).max(1)).ok()?;
+    if width > 38 {
+        return None;
+    }
+    let mut combined = String::with_capacity(digits_len);
+    combined.push_str(int_trimmed);
+    combined.push_str(frac_part);
+    let unsigned_val: i128 = if combined.is_empty() {
+        0
+    } else {
+        combined.parse().ok()?
+    };
+    let val = if neg { -unsigned_val } else { unsigned_val };
+    DuckDecimal::new(width, scale, val).ok()
+}
+
+fn parse_duckdb_timestamp_micros(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if let Ok(odt) = OffsetDateTime::parse(s, &Rfc3339) {
+        return i64::try_from(odt.unix_timestamp_nanos() / 1_000).ok();
+    }
+    if let Ok(pdt) = PrimitiveDateTime::parse(s, &Iso8601::DATE_TIME) {
+        return i64::try_from(pdt.assume_utc().unix_timestamp_nanos() / 1_000).ok();
+    }
+    if let Some((d_str, t_str)) = s.split_once(' ') {
+        let joined = format!("{d_str}T{t_str}");
+        if let Ok(pdt) = PrimitiveDateTime::parse(&joined, &Iso8601::DATE_TIME) {
+            return i64::try_from(pdt.assume_utc().unix_timestamp_nanos() / 1_000).ok();
+        }
+    }
+    None
 }
 
 fn unsupported_type_error(message: impl Into<String>) -> JobError {

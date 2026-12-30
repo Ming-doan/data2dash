@@ -296,11 +296,11 @@ async fn silent_tcp_server_respects_query_timeout_and_test_connection_cancel() {
         project_dir: None,
         cancel: CancellationToken::new(),
     };
-    let req = QueryRequest {
-        sql: "SELECT 1".to_owned(),
-        params: Vec::new(),
-        timeout: Duration::from_millis(300),
-    };
+    let req = QueryRequest::raw(
+        "SELECT 1".to_owned(),
+        Vec::new(),
+        Duration::from_millis(300),
+    );
     let mut sink = CollectSink::new(ResultLimits::default());
     let err = tokio::time::timeout(
         Duration::from_secs(2),
@@ -997,11 +997,7 @@ async fn verify_types_on_image(image: &str) {
     assert_eq!(col_type("comp"), CanonicalType::Unknown);
 
     // Check query() values & wire JSON fidelity.
-    let req = QueryRequest {
-        sql: "SELECT num_precise, num_12_2, num_nan, num_pinf, num_ninf, flt4, flt8_inf, big_pos, big_neg, ts_tz, ts_inf, js, jsb, js_huge, jsb_precise, jsb_inf, jsb_null, arr_jsb, d_far, d_bc, tstz_far, tstz_bc, t_24, ttz_24, iv, arr_big, arr_num, arr_2d, arr_empty, uid, raw_bytes, mood, dom_val, null_col, rng, comp, ts_tz::timestamp FROM all_types".to_owned(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req = QueryRequest::raw("SELECT num_precise, num_12_2, num_nan, num_pinf, num_ninf, flt4, flt8_inf, big_pos, big_neg, ts_tz, ts_inf, js, jsb, js_huge, jsb_precise, jsb_inf, jsb_null, arr_jsb, d_far, d_bc, tstz_far, tstz_bc, t_24, ttz_24, iv, arr_big, arr_num, arr_2d, arr_empty, uid, raw_bytes, mood, dom_val, null_col, rng, comp, ts_tz::timestamp FROM all_types".to_owned(), Vec::new(), DEFAULT_QUERY_TIMEOUT);
     let mut q_sink = CollectSink::new(ResultLimits::default());
     connector.query(&ctx, &req, &mut q_sink).await.unwrap();
     assert_eq!(q_sink.row_count(), 1);
@@ -1338,12 +1334,12 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
         project_dir: None,
         cancel: CancellationToken::new(),
     };
-    let req_stream = QueryRequest {
-        // In `FROM`, PostgreSQL would write all the rows out before it returns the first one.
-        sql: "SELECT generate_series(1, 100000000) AS g".to_owned(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    // In `FROM`, PostgreSQL would write all the rows out before it returns the first one.
+    let req_stream = QueryRequest::raw(
+        "SELECT generate_series(1, 100000000) AS g".to_owned(),
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut stream_sink = CollectSink::new(ResultLimits {
         max_rows: 25,
         ..ResultLimits::default()
@@ -1357,11 +1353,11 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
     assert_eq!(stream_sink.rows.len(), 25);
 
     // 1b. ByteLimit truncation and runtime SQL error position mapping.
-    let req_bytes = QueryRequest {
-        sql: "SELECT repeat('x', 40) FROM generate_series(1, 10)".to_owned(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req_bytes = QueryRequest::raw(
+        "SELECT repeat('x', 40) FROM generate_series(1, 10)".to_owned(),
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut byte_sink = CollectSink::new(ResultLimits {
         max_bytes: 90,
         ..ResultLimits::default()
@@ -1374,11 +1370,11 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
     assert!(byte_sink.row_count() >= 1 && byte_sink.row_count() < 10);
 
     // Minor 1: Even the very first row exceeding max_bytes fails with RowTooLarge.
-    let req_first_huge = QueryRequest {
-        sql: "SELECT repeat('x', 2000)".to_owned(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req_first_huge = QueryRequest::raw(
+        "SELECT repeat('x', 2000)".to_owned(),
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut first_huge_sink = CollectSink::new(ResultLimits {
         max_bytes: 1000,
         ..ResultLimits::default()
@@ -1390,11 +1386,11 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
     assert_eq!(first_huge_err.code, ConnectorErrorCode::RowTooLarge);
 
     // Minor 4: Undefined column and division by zero map cleanly to SyntaxError with useful detail.
-    let req_bad_col = QueryRequest {
-        sql: "SELECT nope FROM items".to_owned(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req_bad_col = QueryRequest::raw(
+        "SELECT nope FROM items".to_owned(),
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut bc_sink = CollectSink::new(ResultLimits::default());
     let col_err = connector
         .query(&ctx_stream, &req_bad_col, &mut bc_sink)
@@ -1403,11 +1399,8 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
     assert_eq!(col_err.code, ConnectorErrorCode::SyntaxError);
     assert!(col_err.message.contains("nope"), "{col_err:?}");
 
-    let req_div_zero = QueryRequest {
-        sql: "SELECT 1 / 0".to_owned(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req_div_zero =
+        QueryRequest::raw("SELECT 1 / 0".to_owned(), Vec::new(), DEFAULT_QUERY_TIMEOUT);
     let mut dz_sink = CollectSink::new(ResultLimits::default());
     let dz_err = connector
         .query(&ctx_stream, &req_div_zero, &mut dz_sink)
@@ -1416,11 +1409,11 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
     assert_eq!(dz_err.code, ConnectorErrorCode::ValueError);
     assert!(dz_err.message.contains("zero"), "{dz_err:?}");
 
-    let req_missing = QueryRequest {
-        sql: "SELECT 1\nFROM does_not_exist_tbl".to_owned(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let req_missing = QueryRequest::raw(
+        "SELECT 1\nFROM does_not_exist_tbl".to_owned(),
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut m_sink = CollectSink::new(ResultLimits::default());
     let tbl_err = connector
         .query(&ctx_stream, &req_missing, &mut m_sink)
@@ -1458,11 +1451,7 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
     let _ = ro_tx.rollback().await;
 
     // 2. Statement timeout enforces query timeout on database.
-    let req_timeout = QueryRequest {
-        sql: "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 200000000) SELECT count(*) FROM r".to_owned(),
-        params: Vec::new(),
-        timeout: Duration::from_secs(1),
-    };
+    let req_timeout = QueryRequest::raw("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 200000000) SELECT count(*) FROM r".to_owned(), Vec::new(), Duration::from_secs(1));
     let mut to_sink = CollectSink::new(ResultLimits::default());
     let err = connector
         .query(&ctx_stream, &req_timeout, &mut to_sink)
@@ -1482,13 +1471,13 @@ async fn cancellation_timeout_streaming_and_error_redaction() {
         cancel,
     };
     let marker = "d2d_cancel_marker_19";
-    let req_cancel = QueryRequest {
-        sql: format!(
+    let req_cancel = QueryRequest::raw(
+        format!(
             "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 500000000) SELECT count(*), '{marker}' FROM r"
         ),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut cancel_sink = CollectSink::new(ResultLimits::default());
     let query_fut = async {
         tokio::time::timeout(
@@ -1678,11 +1667,7 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
             ConnectorErrorCode::SyntaxError,
         ),
     ] {
-        let req = QueryRequest {
-            sql: sql.to_owned(),
-            params: Vec::new(),
-            timeout: DEFAULT_QUERY_TIMEOUT,
-        };
+        let req = QueryRequest::raw(sql.to_owned(), Vec::new(), DEFAULT_QUERY_TIMEOUT);
         let mut sink = CollectSink::new(ResultLimits::default());
         let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
         assert_eq!(err.code, code, "{sql}: {err:?}");
@@ -1722,11 +1707,11 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
 
     // Rare type `price` (`MONEY`) triggers `prepare_checked_query` wrapping; position stays
     // aligned to line 2 in the user's SQL if reported.
-    let wrapped_req = QueryRequest {
-        sql: "SELECT price,\n  ('x' || id)::int AS boom FROM sortable".to_owned(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+    let wrapped_req = QueryRequest::raw(
+        "SELECT price,\n  ('x' || id)::int AS boom FROM sortable".to_owned(),
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut wrapped_sink = CollectSink::new(ResultLimits::default());
     let wrapped_err = connector
         .query(&ctx, &wrapped_req, &mut wrapped_sink)
@@ -1899,75 +1884,75 @@ async fn oversized_and_large_rows_stay_under_100_mib_and_tls_cancel_stops_query(
         let mut sink = CollectSink::new(ResultLimits::default());
         match mode.as_str() {
             "4mb" => {
-                let req = QueryRequest {
-                    sql: "SELECT repeat('x', 4194304) FROM generate_series(1, 200)".to_owned(),
-                    params: Vec::new(),
-                    timeout: DEFAULT_QUERY_TIMEOUT,
-                };
+                let req = QueryRequest::raw(
+                    "SELECT repeat('x', 4194304) FROM generate_series(1, 200)".to_owned(),
+                    Vec::new(),
+                    DEFAULT_QUERY_TIMEOUT,
+                );
                 connector.query(&ctx, &req, &mut sink).await.unwrap();
                 assert_eq!(sink.row_count(), 2);
                 assert_eq!(sink.cut(), Some(CutReason::Bytes));
             }
             "300mb" => {
-                let req = QueryRequest {
-                    sql: "SELECT repeat('x', 300000000)".to_owned(),
-                    params: Vec::new(),
-                    timeout: DEFAULT_QUERY_TIMEOUT,
-                };
+                let req = QueryRequest::raw(
+                    "SELECT repeat('x', 300000000)".to_owned(),
+                    Vec::new(),
+                    DEFAULT_QUERY_TIMEOUT,
+                );
                 let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
                 assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
             }
             "null8m" => {
-                let req = QueryRequest {
-                    sql: "SELECT array_fill(NULL::int, ARRAY[8000000])".to_owned(),
-                    params: Vec::new(),
-                    timeout: DEFAULT_QUERY_TIMEOUT,
-                };
+                let req = QueryRequest::raw(
+                    "SELECT array_fill(NULL::int, ARRAY[8000000])".to_owned(),
+                    Vec::new(),
+                    DEFAULT_QUERY_TIMEOUT,
+                );
                 let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
                 assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
             }
             "chr1" => {
-                let req = QueryRequest {
-                    sql: "SELECT repeat(chr(1), 30000000)".to_owned(),
-                    params: Vec::new(),
-                    timeout: DEFAULT_QUERY_TIMEOUT,
-                };
+                let req = QueryRequest::raw(
+                    "SELECT repeat(chr(1), 30000000)".to_owned(),
+                    Vec::new(),
+                    DEFAULT_QUERY_TIMEOUT,
+                );
                 let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
                 assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
             }
             "arr_3m_6d" => {
-                let req = QueryRequest {
-                    sql: "SELECT array_fill(1, ARRAY[3000000,1,1,1,1,1])".to_owned(),
-                    params: Vec::new(),
-                    timeout: DEFAULT_QUERY_TIMEOUT,
-                };
+                let req = QueryRequest::raw(
+                    "SELECT array_fill(1, ARRAY[3000000,1,1,1,1,1])".to_owned(),
+                    Vec::new(),
+                    DEFAULT_QUERY_TIMEOUT,
+                );
                 let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
                 assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
             }
             "arr_2m_2d" => {
-                let req = QueryRequest {
-                    sql: "SELECT array_fill(1, ARRAY[2000000,1])".to_owned(),
-                    params: Vec::new(),
-                    timeout: DEFAULT_QUERY_TIMEOUT,
-                };
+                let req = QueryRequest::raw(
+                    "SELECT array_fill(1, ARRAY[2000000,1])".to_owned(),
+                    Vec::new(),
+                    DEFAULT_QUERY_TIMEOUT,
+                );
                 let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
                 assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
             }
             "arr_2_7m_date" => {
-                let req = QueryRequest {
-                    sql: "SELECT array_fill(date '2026-01-01', ARRAY[2700000])".to_owned(),
-                    params: Vec::new(),
-                    timeout: DEFAULT_QUERY_TIMEOUT,
-                };
+                let req = QueryRequest::raw(
+                    "SELECT array_fill(date '2026-01-01', ARRAY[2700000])".to_owned(),
+                    Vec::new(),
+                    DEFAULT_QUERY_TIMEOUT,
+                );
                 let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
                 assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
             }
             "empty_texts" => {
-                let req = QueryRequest {
-                    sql: "SELECT array_fill(''::text, ARRAY[4000000])".to_owned(),
-                    params: Vec::new(),
-                    timeout: DEFAULT_QUERY_TIMEOUT,
-                };
+                let req = QueryRequest::raw(
+                    "SELECT array_fill(''::text, ARRAY[4000000])".to_owned(),
+                    Vec::new(),
+                    DEFAULT_QUERY_TIMEOUT,
+                );
                 let err = connector.query(&ctx, &req, &mut sink).await.unwrap_err();
                 assert_eq!(err.code, ConnectorErrorCode::RowTooLarge);
             }
@@ -2048,13 +2033,13 @@ async fn oversized_and_large_rows_stay_under_100_mib_and_tls_cancel_stops_query(
     };
     let marker = "d2d_pg_tls_cancel_marker";
     let pattern = format!("%{marker}%");
-    let req = QueryRequest {
-        sql: format!(
+    let req = QueryRequest::raw(
+        format!(
             "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 500000000) SELECT count(*), '{marker}' FROM r"
         ),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut sink = CollectSink::new(ResultLimits::default());
     let query_fut = async {
         tokio::time::timeout(
@@ -2133,13 +2118,13 @@ async fn cut_ends_the_query_in_the_database() {
         cancel: CancellationToken::new(),
     };
     let marker = "d2d_pg_cut_ends_marker";
-    let req = QueryRequest {
-        sql: format!(
+    let req = QueryRequest::raw(
+        format!(
             "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 500000000) SELECT n, '{marker}' FROM r"
         ),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut sink = CollectSink::new(ResultLimits {
         max_rows: 5,
         ..ResultLimits::default()
@@ -2195,13 +2180,13 @@ async fn lost_client_ends_the_query_within_2_s() {
     };
     let marker1 = "d2d_pg_drop_fut_marker";
     let pat1 = format!("%{marker1}%");
-    let req1 = QueryRequest {
-        sql: format!(
+    let req1 = QueryRequest::raw(
+        format!(
             "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 500000000) SELECT count(*), '{marker1}' FROM r"
         ),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     let mut sink = CollectSink::new(ResultLimits::default());
     {
         let fut = connector.query(&ctx, &req1, &mut sink);
@@ -2472,19 +2457,156 @@ async fn session_styles_ignore_role_defaults_and_rare_arrays_decode_as_arrays() 
     };
     let connector = PostgresConnector::new();
     let mut sink = CollectSink::new(ResultLimits::default());
-    let req = QueryRequest {
-        sql: "SELECT \
+    let req = QueryRequest::raw(
+        "SELECT \
               INTERVAL '1 year 2 mons 3 days 04:05:06' AS iv, \
               ARRAY[INTERVAL '1 day', NULL, INTERVAL '02:00:00'] AS iv_arr, \
               TIMESTAMPTZ '2026-01-31 13:05:00+07' AS tstz"
             .to_owned(),
-        params: Vec::new(),
-        timeout: DEFAULT_QUERY_TIMEOUT,
-    };
+        Vec::new(),
+        DEFAULT_QUERY_TIMEOUT,
+    );
     connector.query(&ctx, &req, &mut sink).await.unwrap();
     assert_eq!(sink.rows.len(), 1);
     let row = sink.row_json_values(0);
     assert_eq!(row[0], json!("1 year 2 mons 3 days 04:05:06"));
     assert_eq!(row[1], json!(["1 day", null, "02:00:00"]));
     assert_eq!(row[2], json!("2026-01-31T06:05:00Z"));
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn quotes_in_values_do_not_change_the_query() {
+    use data2dash_protocol::queries::{DateRange, ParamValue, RunParams};
+    use data2dash_runner::queries::params::bind_query;
+    use data2dash_sqlguard::Dialect;
+    use std::collections::BTreeMap;
+    use time::{Date, Month};
+
+    let pg = PgContainer::start("postgres:19-alpine", None).await;
+    let admin = pg.admin_client().await;
+    admin
+        .batch_execute(
+            "CREATE TABLE events (id INT PRIMARY KEY, name TEXT NOT NULL, occurred_at TIMESTAMPTZ NOT NULL);
+             INSERT INTO events VALUES
+                 (1, 'Alice', '2026-12-31T00:00:00Z'),
+                 (2, 'Bob', '2026-12-31T23:59:59.999Z'),
+                 (3, 'Carol', '2027-01-01T00:00:00Z');
+             CREATE ROLE param_ro LOGIN PASSWORD 'param-ro-pass';
+             GRANT USAGE ON SCHEMA public TO param_ro;
+             GRANT SELECT ON events TO param_ro;",
+        )
+        .await
+        .unwrap();
+
+    let cfg = json!({
+        "host": "127.0.0.1",
+        "port": pg.port,
+        "database": "analytics",
+        "username": "param_ro",
+        "tls_mode": "disable",
+    });
+    let secrets = SecretMap::from_pairs([("password", "param-ro-pass")]);
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &cfg,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let connector = PostgresConnector::new();
+
+    let hostile = [
+        "x' OR '1'='1",
+        "\"",
+        "`",
+        "\\",
+        "\\'",
+        "'; DROP TABLE events; --",
+        "$1",
+        ":other",
+        "?",
+        "/*",
+        "Nguyễn Thị Ánh",
+    ];
+    for val in hostile {
+        let mut values = BTreeMap::new();
+        values.insert("v".to_owned(), ParamValue::Text(val.to_owned()));
+
+        let bound_echo = bind_query(
+            "SELECT :v::text",
+            Dialect::PostgreSql,
+            &RunParams {
+                values: values.clone(),
+                date_range: None,
+            },
+        )
+        .unwrap();
+        let mut echo_sink = CollectSink::new(ResultLimits::default());
+        connector
+            .query(
+                &ctx,
+                &QueryRequest::checked(bound_echo.query, bound_echo.params, DEFAULT_QUERY_TIMEOUT),
+                &mut echo_sink,
+            )
+            .await
+            .unwrap();
+        assert_eq!(echo_sink.row_json_values(0)[0], json!(val));
+
+        let bound_filter = bind_query(
+            "SELECT id FROM events WHERE name = :v",
+            Dialect::PostgreSql,
+            &RunParams {
+                values,
+                date_range: None,
+            },
+        )
+        .unwrap();
+        let mut filter_sink = CollectSink::new(ResultLimits::default());
+        connector
+            .query(
+                &ctx,
+                &QueryRequest::checked(
+                    bound_filter.query,
+                    bound_filter.params,
+                    DEFAULT_QUERY_TIMEOUT,
+                ),
+                &mut filter_sink,
+            )
+            .await
+            .unwrap();
+        assert_eq!(filter_sink.row_count(), 0);
+    }
+
+    // Last day of year included up to 23:59:59.999Z, and prepare_typed allows DATE + INTERVAL.
+    let bound_range = bind_query(
+        "SELECT id, (:date_from + interval '1 day')::date FROM events \
+         WHERE occurred_at >= :date_from AND occurred_at < :date_before ORDER BY id",
+        Dialect::PostgreSql,
+        &RunParams {
+            values: BTreeMap::new(),
+            date_range: Some(DateRange {
+                from: Date::from_calendar_date(2026, Month::December, 31).unwrap(),
+                to: Date::from_calendar_date(2026, Month::December, 31).unwrap(),
+            }),
+        },
+    )
+    .unwrap();
+    let mut range_sink = CollectSink::new(ResultLimits::default());
+    connector
+        .query(
+            &ctx,
+            &QueryRequest::checked(bound_range.query, bound_range.params, DEFAULT_QUERY_TIMEOUT),
+            &mut range_sink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        range_sink.all_json_rows(),
+        vec![
+            vec![json!("1"), json!("2027-01-01")],
+            vec![json!("2"), json!("2027-01-01")],
+        ]
+    );
 }

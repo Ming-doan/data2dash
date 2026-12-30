@@ -9,7 +9,7 @@ use std::{
 use bytes::BytesMut;
 use data2dash_protocol::sources::CanonicalType;
 use time::{
-    Date, OffsetDateTime, PrimitiveDateTime, Time,
+    Date, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset,
     format_description::well_known::{Iso8601, Rfc3339},
 };
 use tokio_postgres::{
@@ -760,14 +760,16 @@ impl ToSql for BoundParam<'_> {
             },
             QueryParam::Date(d) => match *ty {
                 Type::DATE => d.to_sql(ty, out),
+                Type::TIMESTAMP => PrimitiveDateTime::new(*d, Time::MIDNIGHT).to_sql(ty, out),
+                Type::TIMESTAMPTZ => PrimitiveDateTime::new(*d, Time::MIDNIGHT)
+                    .assume_utc()
+                    .to_sql(ty, out),
                 Type::TEXT | Type::VARCHAR | Type::UNKNOWN => d.to_string().to_sql(ty, out),
                 _ => Err("date parameter is incompatible with PostgreSQL column type".into()),
             },
             QueryParam::Timestamp(s) => match *ty {
-                Type::TIMESTAMPTZ => OffsetDateTime::parse(s.trim(), &Rfc3339)?.to_sql(ty, out),
-                Type::TIMESTAMP => {
-                    PrimitiveDateTime::parse(s.trim(), &Iso8601::DATE_TIME)?.to_sql(ty, out)
-                }
+                Type::TIMESTAMPTZ => parse_pg_offset_dt(s.trim())?.to_sql(ty, out),
+                Type::TIMESTAMP => parse_pg_primitive_dt(s.trim())?.to_sql(ty, out),
                 Type::TEXT | Type::VARCHAR | Type::UNKNOWN => s.to_sql(ty, out),
                 _ => Err("timestamp parameter is incompatible with PostgreSQL column type".into()),
             },
@@ -828,6 +830,27 @@ impl ToSql for BoundParam<'_> {
     }
 
     to_sql_checked!();
+}
+
+fn parse_pg_offset_dt(s: &str) -> Result<OffsetDateTime, Box<dyn StdError + Sync + Send>> {
+    if let Ok(odt) = OffsetDateTime::parse(s, &Rfc3339) {
+        return Ok(odt);
+    }
+    Ok(parse_pg_primitive_dt(s)?.assume_utc())
+}
+
+fn parse_pg_primitive_dt(s: &str) -> Result<PrimitiveDateTime, Box<dyn StdError + Sync + Send>> {
+    if let Ok(pdt) = PrimitiveDateTime::parse(s, &Iso8601::DATE_TIME) {
+        return Ok(pdt);
+    }
+    if let Some((d, t)) = s.split_once(' ') {
+        let joined = format!("{d}T{t}");
+        if let Ok(pdt) = PrimitiveDateTime::parse(&joined, &Iso8601::DATE_TIME) {
+            return Ok(pdt);
+        }
+    }
+    let odt = OffsetDateTime::parse(s, &Rfc3339)?.to_offset(UtcOffset::UTC);
+    Ok(PrimitiveDateTime::new(odt.date(), odt.time()))
 }
 
 fn encode_numeric_from_str(

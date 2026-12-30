@@ -16,7 +16,7 @@ use super::{
 use crate::connectors::{
     ConnectorError, DEFAULT_QUERY_MAX_BYTES, Flow, MAX_PREVIEW_OFFSET, OverLimit, PageCursor,
     PreviewPage, PreviewRequest, QueryRequest, ResultLimits, ResultSink, RowBudget, SortDirection,
-    SortSpec, map_guard_error,
+    SortSpec,
 };
 
 /// The server compares only the first `max_sort_length` bytes of a text, 1024 by default.
@@ -328,7 +328,8 @@ pub async fn execute_query(
     kill_opts: Opts,
     deadline: tokio::time::Instant,
 ) -> Result<(), ConnectorError> {
-    let checked = data2dash_sqlguard::check(&req.sql, Dialect::MySql).map_err(map_guard_error)?;
+    let resolved = req.resolve_for_dialect(Dialect::MySql)?;
+    let sql = resolved.sql();
     let mysql_params: Vec<Value> = req
         .params
         .iter()
@@ -338,7 +339,6 @@ pub async fn execute_query(
     let mut running = RunningQuery::new(conn, kill_opts, info.connection_id);
 
     let run = async {
-        let sql = checked.sql();
         let conn = running.conn();
         conn.query_drop("START TRANSACTION READ ONLY")
             .await
@@ -421,7 +421,7 @@ pub async fn execute_query(
             if cancel.is_cancelled() {
                 Err(ConnectorError::cancelled())
             } else {
-                Err(err)
+                Err(resolved.map_error(err))
             }
         }
     }

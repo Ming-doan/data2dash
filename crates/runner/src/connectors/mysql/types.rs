@@ -3,6 +3,10 @@ use mysql_async::{
     Column, Row, Value,
     consts::{ColumnFlags, ColumnType},
 };
+use time::{
+    OffsetDateTime, PrimitiveDateTime, UtcOffset,
+    format_description::well_known::{Iso8601, Rfc3339},
+};
 
 use crate::connectors::{
     ConnectorError, JsonRowWriter, QueryColumn, QueryParam, ResultColumn, RowBudgetExceeded,
@@ -505,10 +509,39 @@ pub fn param_to_mysql(param: &QueryParam) -> Result<Value, ConnectorError> {
             }
             Ok(Value::Double(*f))
         }
-        QueryParam::Decimal(s) | QueryParam::Text(s) | QueryParam::Timestamp(s) => {
-            Ok(Value::Bytes(s.as_bytes().to_vec()))
-        }
+        QueryParam::Decimal(s) | QueryParam::Text(s) => Ok(Value::Bytes(s.as_bytes().to_vec())),
         QueryParam::Date(d) => Ok(Value::Bytes(d.to_string().into_bytes())),
+        QueryParam::Timestamp(s) => Ok(Value::Bytes(format_mysql_timestamp_utc(s).into_bytes())),
         QueryParam::Bytes(b) => Ok(Value::Bytes(b.clone())),
     }
+}
+
+fn format_mysql_timestamp_utc(raw: &str) -> String {
+    let s = raw.trim();
+    if let Ok(odt) = OffsetDateTime::parse(s, &Rfc3339) {
+        let utc = odt.to_offset(UtcOffset::UTC);
+        return format_datetime(
+            utc.year() as u16,
+            utc.month() as u8,
+            utc.day(),
+            utc.hour(),
+            utc.minute(),
+            utc.second(),
+            utc.microsecond(),
+        )
+        .replacen('T', " ", 1);
+    }
+    if let Ok(pdt) = PrimitiveDateTime::parse(s, &Iso8601::DATE_TIME) {
+        return format_datetime(
+            pdt.year() as u16,
+            pdt.month() as u8,
+            pdt.day(),
+            pdt.hour(),
+            pdt.minute(),
+            pdt.second(),
+            pdt.microsecond(),
+        )
+        .replacen('T', " ", 1);
+    }
+    s.replacen('T', " ", 1)
 }

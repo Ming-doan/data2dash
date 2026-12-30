@@ -20,8 +20,7 @@ use uuid::Uuid;
 use super::{
     CollectSink, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow,
     MAX_PREVIEW_OFFSET, PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam,
-    QueryRequest, ResultColumn, ResultSink, SortDirection, TableRef, map_guard_error,
-    validate_json_row_line,
+    QueryRequest, ResultColumn, ResultSink, SortDirection, TableRef, validate_json_row_line,
 };
 use crate::{
     files::{Files, store},
@@ -253,10 +252,10 @@ fn param(param: &QueryParam) -> Param {
         QueryParam::Boolean(value) => Param::Boolean(*value),
         QueryParam::Int64(value) => Param::Int64(*value),
         QueryParam::Float64(value) => Param::Float64(*value),
-        QueryParam::Decimal(value) | QueryParam::Text(value) | QueryParam::Timestamp(value) => {
-            Param::Text(value.clone())
-        }
-        QueryParam::Date(value) => Param::Text(value.to_string()),
+        QueryParam::Decimal(value) => Param::Decimal(value.clone()),
+        QueryParam::Text(value) => Param::Text(value.clone()),
+        QueryParam::Date(value) => Param::Date(*value),
+        QueryParam::Timestamp(value) => Param::Timestamp(value.clone()),
         QueryParam::Bytes(value) => Param::Bytes(value.clone()),
     }
 }
@@ -448,6 +447,10 @@ impl Connector for FileConnector {
         })
     }
 
+    fn uses_worker(&self) -> bool {
+        true
+    }
+
     fn query<'a>(
         &'a self,
         ctx: &'a ConnectorContext<'a>,
@@ -455,16 +458,16 @@ impl Connector for FileConnector {
         sink: &'a mut dyn ResultSink,
     ) -> BoxFuture<'a, Result<(), ConnectorError>> {
         Box::pin(async move {
-            let sql =
-                data2dash_sqlguard::check(&req.sql, Dialect::DuckDb).map_err(map_guard_error)?;
+            let resolved = req.resolve_for_dialect(Dialect::DuckDb)?;
             let ready = self.open(ctx.config, ctx.project_dir)?;
             let job = Job::Query {
                 tables: ready.files,
-                sql: sql.sql().to_owned(),
+                sql: resolved.sql().to_owned(),
                 params: req.params.iter().map(param).collect(),
             };
             self.run_stream_job(ctx, ready.project, job, req.clamped_timeout(), sink)
                 .await
+                .map_err(|err| resolved.map_error(err))
         })
     }
 }

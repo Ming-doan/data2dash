@@ -595,6 +595,12 @@ fn map_error(
     }
 
     let summary = err.to_string();
+    if summary.starts_with("error serializing parameter") {
+        return ConnectorError::new(
+            ConnectorErrorCode::ValueError,
+            "a parameter value is not valid for this column type",
+        );
+    }
     if summary == "authentication error" {
         return ConnectorError::authentication_failed(
             "authentication failed for PostgreSQL source",

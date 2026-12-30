@@ -133,7 +133,7 @@ pub struct DateRange {
     pub to: time::Date,
 }
 
-mod iso_date {
+pub(crate) mod iso_date {
     use serde::{Deserialize, Deserializer, Serializer, de};
     use time::Date;
     use time::macros::format_description;
