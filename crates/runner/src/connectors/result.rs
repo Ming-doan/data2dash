@@ -4,12 +4,13 @@
 use std::io::Write;
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
-use data2dash_protocol::sources::{CanonicalType, ConnectorErrorCode, ErrorPosition};
+use data2dash_protocol::sources::{ConnectorErrorCode, ErrorPosition};
 use data2dash_sqlguard::{ErrorCode as GuardErrorCode, GuardError};
 use futures_util::future::BoxFuture;
 use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub use data2dash_protocol::queries::{CutReason, QueryColumn};
 
 use super::{CellValue, ConnectorError, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS};
 
@@ -46,28 +47,10 @@ impl Default for ResultLimits {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CutReason {
-    Rows,
-    Bytes,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow {
     More,
     Stop,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QueryColumn {
-    pub name: String,
-    pub data_type: String,
-    pub canonical_type: CanonicalType,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub precision: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scale: Option<i32>,
 }
 
 /// Destination for a connector's streaming query output.
@@ -809,6 +792,8 @@ impl ResultSink for CollectSink {
 
 #[cfg(test)]
 mod tests {
+    use data2dash_protocol::sources::CanonicalType;
+
     use super::*;
 
     #[test]

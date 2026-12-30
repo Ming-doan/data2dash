@@ -9,6 +9,7 @@ pub mod identity;
 pub mod limits;
 pub mod message;
 pub mod peer;
+pub mod queries;
 pub mod request;
 pub mod runners;
 pub mod scripts;
