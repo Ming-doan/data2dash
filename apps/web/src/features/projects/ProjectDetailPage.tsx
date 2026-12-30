@@ -128,10 +128,10 @@ function ProjectDetailContent(props: { projectId: string; dashboardId?: string |
     return items
   })
 
-  const activeChat = createMemo(() => {
+  const activeChatId = createMemo(() => {
     const dashId = props.dashboardId
     if (!dashId) return undefined
-    return chats().find((c) => c.dashboard_id === dashId || c.id === dashId)
+    return chats().find((c) => c.dashboard_id === dashId || c.id === dashId)?.id
   })
 
   const handleSelectTab = (id: string) => {
@@ -285,7 +285,7 @@ function ProjectDetailContent(props: { projectId: string; dashboardId?: string |
           />
 
           <Show
-            when={props.dashboardId ? activeChat() : undefined}
+            when={activeChatId()}
             fallback={
               <div class="p-4" data-testid="dashboards-grid">
                 <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -330,11 +330,11 @@ function ProjectDetailContent(props: { projectId: string; dashboardId?: string |
               </div>
             }
           >
-            {(chat) => (
+            {(chatId) => (
               <div class="min-h-96 flex-1">
                 <ChatPane
                   projectId={props.projectId}
-                  chatId={chat().id}
+                  chatId={chatId()}
                   hasRunner={project().runner_id !== null}
                   runnerOnline={runnerOnline()}
                   sourcesCount={sourcesCount()}
