@@ -591,13 +591,34 @@ pub async fn run_query(
         Ok::<bool, ConnectorError>(stopped)
     };
 
-    let outcome = tokio::select! {
-        res = run => res,
-        () = ctx.cancel.cancelled() => Err(ConnectorError::cancelled()),
-        () = tokio::time::sleep_until(deadline) => Err(ConnectorError::new(
-            ConnectorErrorCode::QueryTimeout,
-            "PostgreSQL query exceeded timeout",
-        )),
+    let (outcome, cancel_task) = {
+        let mut run = std::pin::pin!(run);
+        let mut interrupted = false;
+        let outcome = tokio::select! {
+            res = &mut run => res,
+            () = ctx.cancel.cancelled() => {
+                interrupted = true;
+                Err(ConnectorError::cancelled())
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                interrupted = true;
+                Err(ConnectorError::new(
+                    ConnectorErrorCode::QueryTimeout,
+                    "PostgreSQL query exceeded timeout",
+                ))
+            }
+        };
+        let cancel_task = if interrupted {
+            let task = drop_guard.trigger();
+            // Keep `conn` alive while PostgreSQL handles CancelRequest and confirms backend
+            // termination over the query socket (SQLSTATE 57014) so callers never see stop
+            // done while the query is still active in `pg_stat_activity`.
+            let _ = tokio::time::timeout(Duration::from_secs(6), &mut run).await;
+            task
+        } else {
+            None
+        };
+        (outcome, cancel_task)
     };
 
     match outcome {
@@ -606,7 +627,7 @@ pub async fn run_query(
             Ok(())
         }
         Ok(true) => {
-            let cancel_task = drop_guard.trigger();
+            let cancel_task = cancel_task.or_else(|| drop_guard.trigger());
             drop(conn);
             if let Some(handle) = cancel_task {
                 let _ = handle.await;
@@ -614,7 +635,7 @@ pub async fn run_query(
             Ok(())
         }
         Err(err) => {
-            let cancel_task = drop_guard.trigger();
+            let cancel_task = cancel_task.or_else(|| drop_guard.trigger());
             drop(conn);
             if let Some(handle) = cancel_task {
                 let _ = handle.await;
