@@ -138,6 +138,9 @@ fn message(chat_id: Uuid, text: &str) -> RunTurn {
         chat_id,
         project_id: Uuid::nil(),
         text: text.to_owned(),
+        user_id: None,
+        context: None,
+        tool_groups: Vec::new(),
     }
 }
 

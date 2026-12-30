@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use super::{
     AgentAdapter, AgentError, AgentEvent, ChatRow, Chats, Login, Turn, login_home, stored_login,
+    tools::{self, ToolHost},
 };
 use crate::{
     layout::DataLayout,
@@ -56,6 +57,7 @@ pub struct Agents {
     chats: Chats,
     limits: TurnLimits,
     adapters: Vec<(AgentKind, Arc<dyn AgentAdapter>)>,
+    tool_host: Option<Arc<ToolHost>>,
     /// Running and waiting turns together.
     places: Arc<Semaphore>,
     running: Arc<Semaphore>,
@@ -102,10 +104,17 @@ impl Agents {
             chats,
             limits,
             adapters,
+            tool_host: None,
             places: Arc::new(Semaphore::new(limits.at_once + limits.waiting)),
             running: Arc::new(Semaphore::new(limits.at_once)),
             busy_chats: Mutex::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_tools(mut self, tool_host: Arc<ToolHost>) -> Self {
+        self.tool_host = Some(tool_host);
+        self
     }
 
     pub async fn status(&self) -> AgentStatus {
@@ -234,12 +243,27 @@ impl Agents {
             login: config.auth_method,
             session: super::SessionId(String::new()),
         };
+
+        let (tool_tx, mut tool_rx) = mpsc::channel(EVENTS);
+        let mut registration = match &self.tool_host {
+            Some(host) => Some(host.register_turn(&turn, tool_tx)?),
+            None => None,
+        };
+        let tools = registration
+            .as_mut()
+            .and_then(tools::TurnRegistration::take_tool_server);
+        let instructions = if self.tool_host.is_some() || turn.context.is_some() {
+            tools::prompt::build(turn.context.as_ref())
+        } else {
+            INSTRUCTIONS.to_owned()
+        };
+
         let message = Turn {
             login: stored_login(&self.layout, &config)?,
             session: row.map(|row| row.session),
             text: turn.text,
-            instructions: INSTRUCTIONS.to_owned(),
-            tools: None,
+            instructions,
+            tools,
         };
 
         let cancel = CancellationToken::new();
@@ -252,12 +276,16 @@ impl Agents {
         let mut reason = None;
         let mut done = None;
         let mut open = true;
+        let mut ready_seen = false;
 
         // Sending is in the same `select!`, so that a slow reader cannot hold up the limits.
         while done.is_none() || (reason.is_none() && (open || waiting_event.is_some())) {
             tokio::select! {
                 result = &mut run, if done.is_none() => {
                     done = Some(result);
+                    if let Some(reg) = registration.as_mut() {
+                        reg.revoke();
+                    }
                     // The program is gone. What is left to do is only reading.
                     slot.take();
                     receiver.close();
@@ -269,7 +297,13 @@ impl Agents {
                         row_to_save.session = session;
                         tracing::debug!(%version, "the AI program is ready");
                         match self.chats.save(&row_to_save) {
-                            Ok(()) => waiting_event = Some(TurnEvent::Started { model }),
+                            Ok(()) => {
+                                if let Some(reg) = &registration {
+                                    reg.activate();
+                                }
+                                ready_seen = true;
+                                waiting_event = Some(TurnEvent::Started { model });
+                            }
                             Err(error) => reason = Some(error),
                         }
                     }
@@ -284,6 +318,11 @@ impl Agents {
                         }
                     }
                 },
+                tool_event = tool_rx.recv(), if ready_seen && waiting_event.is_none() && reason.is_none() && done.is_none() => {
+                    if let Some(event) = tool_event {
+                        waiting_event = Some(event);
+                    }
+                }
                 permit = output.reserve(), if waiting_event.is_some() && reason.is_none() => {
                     match (permit, waiting_event.take()) {
                         (Ok(permit), Some(event)) => permit.send(event),
@@ -299,8 +338,22 @@ impl Agents {
             if reason.is_some() {
                 // What is left is read and dropped, so that the adapter can end.
                 waiting_event = None;
+                if let Some(reg) = registration.as_mut() {
+                    reg.revoke();
+                }
                 cancel.cancel();
             }
+        }
+
+        if reason.is_none() && ready_seen {
+            while let Ok(event) = tool_rx.try_recv() {
+                if output.send(event).await.is_err() {
+                    break;
+                }
+            }
+        }
+        if let Some(mut reg) = registration {
+            reg.revoke();
         }
 
         match (reason, done) {

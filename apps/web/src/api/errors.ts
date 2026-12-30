@@ -100,6 +100,8 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.agent_chat_busy')
     case 'agent_not_supported':
       return t('errors.agent_not_supported')
+    case 'agent_tool_failed':
+      return t('errors.agent_tool_failed')
     case 'agent_failed':
       return t('errors.agent_failed')
     case 'runner_name_invalid':

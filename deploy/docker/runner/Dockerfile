@@ -25,26 +25,29 @@ RUN find crates -type f ! -name Cargo.toml -delete && \
     for crate in crates/*; do \
         mkdir -p "$crate/src" && touch "$crate/src/lib.rs" && echo 'fn main() {}' >"$crate/src/main.rs"; \
     done && \
-    mkdir crates/runner/src/bin && echo 'fn main() {}' >crates/runner/src/bin/data2dash-exec.rs
+    mkdir crates/runner/src/bin && \
+    echo 'fn main() {}' >crates/runner/src/bin/data2dash-exec.rs && \
+    echo 'fn main() {}' >crates/runner/src/bin/data2dash-mcp-bridge.rs
 
 # No cache mounts here: a mount is not part of the exported layer cache.
 FROM rust-base AS rust-builder
 COPY --from=manifests /app ./
 # Cargo compares file times, so the empty crates must not stay in `target`.
 RUN cargo build --release --locked -p data2dash-runner -p data2dash-worker \
-        --bin data2dash-runner --bin data2dash-exec --bin data2dash-worker && \
+        --bin data2dash-runner --bin data2dash-exec --bin data2dash-mcp-bridge --bin data2dash-worker && \
     cargo clean --release -p data2dash-protocol -p data2dash-runner -p data2dash-sqlguard \
         -p data2dash-worker && \
     rm -rf crates
 
 COPY crates ./crates
 RUN cargo build --release --locked -p data2dash-runner -p data2dash-worker \
-        --bin data2dash-runner --bin data2dash-exec --bin data2dash-worker && \
+        --bin data2dash-runner --bin data2dash-exec --bin data2dash-mcp-bridge --bin data2dash-worker && \
     mkdir -p /usr/local/libexec && \
     cp target/release/data2dash-runner /usr/local/bin/data2dash-runner && \
     cp target/release/data2dash-exec /usr/local/libexec/data2dash-exec && \
+    cp target/release/data2dash-mcp-bridge /usr/local/bin/data2dash-mcp-bridge && \
     cp target/release/data2dash-worker /usr/local/bin/data2dash-worker && \
-    strip /usr/local/bin/data2dash-runner /usr/local/libexec/data2dash-exec /usr/local/bin/data2dash-worker && \
+    strip /usr/local/bin/data2dash-runner /usr/local/libexec/data2dash-exec /usr/local/bin/data2dash-mcp-bridge /usr/local/bin/data2dash-worker && \
     rm -rf target
 
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime
@@ -66,6 +69,7 @@ RUN apt-get update && \
 COPY --from=deno-bin --chown=root:root --chmod=0711 /deno /usr/local/bin/deno
 COPY --from=rust-builder /usr/local/bin/data2dash-runner /usr/local/bin/data2dash-runner
 COPY --from=rust-builder /usr/local/libexec/data2dash-exec /usr/local/libexec/data2dash-exec
+COPY --from=rust-builder --chown=root:root --chmod=0755 /usr/local/bin/data2dash-mcp-bridge /usr/local/bin/data2dash-mcp-bridge
 # The sandbox user runs it, so it is open to everyone. It can do nothing that its user cannot.
 COPY --from=rust-builder --chmod=0755 /usr/local/bin/data2dash-worker /usr/local/bin/data2dash-worker
 COPY --chown=root:root --chmod=0444 crates/runner/sandbox/harness.ts crates/runner/sandbox/blocked.js crates/runner/sandbox/import_map.json /usr/local/share/data2dash/sandbox/
@@ -86,6 +90,7 @@ RUN chmod 0755 /usr/local/share/data2dash && \
         /var/lib/data2dash/agent/bin \
         /var/lib/data2dash/agent/home \
         /var/lib/data2dash/agent/tmp \
+        /var/lib/data2dash/agent/mcp \
         /var/lib/data2dash/agent/empty \
         /run/data2dash/tmp && \
     printf 'This folder belongs to a Data2Dash runner. Do not delete this file.\n' \
@@ -93,8 +98,9 @@ RUN chmod 0755 /usr/local/share/data2dash && \
     chown d2d:d2d /var/lib/data2dash/.data2dash-runner /var/lib/data2dash /var/lib/data2dash/secrets /var/lib/data2dash/state /var/lib/data2dash/projects && \
     chmod 0711 /var/lib/data2dash /var/lib/data2dash/projects && \
     chmod 0700 /var/lib/data2dash/secrets /var/lib/data2dash/state && \
-    chown d2d:agent /var/lib/data2dash/agent /var/lib/data2dash/agent/empty && \
+    chown d2d:agent /var/lib/data2dash/agent /var/lib/data2dash/agent/empty /var/lib/data2dash/agent/mcp && \
     chmod 0750 /var/lib/data2dash/agent && \
+    chmod 2750 /var/lib/data2dash/agent/mcp && \
     chmod 0550 /var/lib/data2dash/agent/empty && \
     chown agent:agent /var/lib/data2dash/agent/bin /var/lib/data2dash/agent/home /var/lib/data2dash/agent/tmp && \
     chmod 0700 /var/lib/data2dash/agent/bin /var/lib/data2dash/agent/home /var/lib/data2dash/agent/tmp && \

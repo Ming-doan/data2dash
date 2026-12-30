@@ -88,6 +88,7 @@ export const shellVi: MatchDictionary<typeof shellEn> = {
     agent_busy: 'Runner đang xử lý quá nhiều tin nhắn. Hãy thử lại sau.',
     agent_chat_busy: 'Cuộc trò chuyện này vẫn đang trả lời. Hãy chờ trả lời xong.',
     agent_not_supported: 'Chưa dùng được chương trình AI này.',
+    agent_tool_failed: 'Một công cụ của chương trình AI gặp lỗi. Hãy thử lại.',
     agent_failed: 'Chương trình AI dừng vì lỗi. Hãy thử lại.',
     runner_name_invalid: 'Hãy nhập tên có từ 1 đến 60 ký tự.',
     runner_already_paired: 'Runner này đã được ghép nối. Hãy thu hồi nó để ghép nối lại.',

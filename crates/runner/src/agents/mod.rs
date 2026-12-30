@@ -8,6 +8,7 @@ mod error;
 mod probe;
 #[cfg(test)]
 mod tests;
+pub mod tools;
 mod turns;
 
 use std::path::{Path, PathBuf};

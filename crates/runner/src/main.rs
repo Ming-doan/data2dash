@@ -10,6 +10,7 @@ use data2dash_runner::{
     agents::{
         Agents, Chats, TurnLimits,
         claude::{ClaudeAdapter, ClaudeOptions},
+        tools::ToolHost,
     },
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
@@ -132,7 +133,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let user_switch = helper
         .clone()
         .map_or(UserSwitch::CurrentUser, UserSwitch::Helper);
-    let agents = Arc::new(open_agents(&layout, user_switch.clone())?);
     let scripts = Arc::new(ScriptRunner::new(
         Launcher::new(layout.clone(), user_switch.clone()),
         config_from_env(),
@@ -144,13 +144,25 @@ async fn run() -> Result<(), Box<dyn Error>> {
     result_store.recover()?;
     clean_up_results_every_hour(result_store.clone());
     let queries = Arc::new(QueryEngine::new(result_store));
-    let worker = Arc::new(Worker::new(Launcher::new(layout.clone(), user_switch)));
-    let files = Arc::new(Files::new(layout, Arc::clone(&projects), worker));
+    let worker = Arc::new(Worker::new(Launcher::new(
+        layout.clone(),
+        user_switch.clone(),
+    )));
+    let files = Arc::new(Files::new(layout.clone(), Arc::clone(&projects), worker));
     files.recover();
     clean_up_every_hour(Arc::clone(&files));
     let connectors = Arc::new(built_in(&files));
 
     let (status_tx, status_rx) = watch::channel(Status::Connecting);
+    let tool_host = ToolHost::bind(
+        &layout,
+        Arc::clone(&queries),
+        Arc::clone(&connectors),
+        Arc::clone(&source_secrets),
+        Arc::clone(&projects),
+        status_rx.clone(),
+    )?;
+    let agents = Arc::new(open_agents(&layout, user_switch, tool_host)?);
     let _health_server = health_socket
         .map(|path| HealthServer::bind(&path, status_rx, fingerprint))
         .transpose()?;
@@ -207,7 +219,11 @@ fn clean_up_results_every_hour(results: ResultStore) {
     });
 }
 
-fn open_agents(layout: &DataLayout, switch: UserSwitch) -> Result<Agents, Box<dyn Error>> {
+fn open_agents(
+    layout: &DataLayout,
+    switch: UserSwitch,
+    tool_host: Arc<ToolHost>,
+) -> Result<Agents, Box<dyn Error>> {
     let launcher = Launcher::new(layout.clone(), switch);
     let claude = ClaudeAdapter::new(layout.clone(), launcher, ClaudeOptions::default());
     Ok(Agents::new(
@@ -215,5 +231,6 @@ fn open_agents(layout: &DataLayout, switch: UserSwitch) -> Result<Agents, Box<dy
         Chats::open(layout)?,
         TurnLimits::default(),
         vec![(AgentKind::Claude, Arc::new(claude))],
-    ))
+    )
+    .with_tools(tool_host))
 }

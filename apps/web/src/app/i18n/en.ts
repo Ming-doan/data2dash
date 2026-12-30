@@ -85,6 +85,7 @@ export const shellEn = {
     agent_busy: 'The runner has too many messages at once. Try again later.',
     agent_chat_busy: 'This chat is still answering. Wait for it to finish.',
     agent_not_supported: 'This AI program cannot be used yet.',
+    agent_tool_failed: 'A tool used by the AI program failed. Try again.',
     agent_failed: 'The AI program stopped with an error. Try again.',
     runner_name_invalid: 'Enter a name with 1 to 60 characters.',
     runner_already_paired: 'This runner is already paired. Revoke it to pair again.',
