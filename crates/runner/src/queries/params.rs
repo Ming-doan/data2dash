@@ -145,17 +145,80 @@ fn is_valid_timestamp(s: &str) -> bool {
     if s.is_empty() || s.contains('\0') {
         return false;
     }
-    if OffsetDateTime::parse(s, &Rfc3339).is_ok() {
-        return true;
+    let normalized = if let Some((date_part, time_part)) = s.split_once(' ') {
+        format!("{date_part}T{time_part}")
+    } else {
+        s.to_owned()
+    };
+    let has_offset = normalized
+        .split_once(['T', 't'])
+        .is_some_and(|(_, time_part)| time_part.contains(['Z', 'z', '+', '-']));
+    if has_offset {
+        OffsetDateTime::parse(&normalized, &Rfc3339).is_ok()
+    } else {
+        PrimitiveDateTime::parse(&normalized, &Iso8601::DATE_TIME).is_ok()
     }
-    if PrimitiveDateTime::parse(s, &Iso8601::DATE_TIME).is_ok() {
-        return true;
+}
+
+fn check_decimal_for_dialect(name: &str, s: &str, dialect: Dialect) -> Result<(), RunError> {
+    let trimmed = s.trim();
+    let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, trimmed)
+    };
+    let (int_raw, frac_raw) = rest.split_once('.').unwrap_or((rest, ""));
+    let int_trimmed = int_raw.trim_start_matches('0');
+    let frac_trimmed = frac_raw.trim_end_matches('0');
+
+    match dialect {
+        Dialect::Sqlite => {
+            if int_trimmed.is_empty() && frac_trimmed.is_empty() {
+                return Ok(());
+            }
+            if frac_trimmed.is_empty() {
+                let signed = if neg {
+                    format!("-{int_trimmed}")
+                } else {
+                    int_trimmed.to_owned()
+                };
+                if signed.parse::<i64>().is_ok() {
+                    return Ok(());
+                }
+            }
+            let sig_digits = if !int_trimmed.is_empty() {
+                if frac_trimmed.is_empty() {
+                    int_trimmed.trim_end_matches('0').len()
+                } else {
+                    int_trimmed.len() + frac_trimmed.len()
+                }
+            } else {
+                frac_trimmed.trim_start_matches('0').len()
+            };
+            let parsed_ok = trimmed
+                .parse::<f64>()
+                .is_ok_and(|f| f.is_finite() && f != 0.0);
+            if sig_digits > 15 || !parsed_ok {
+                return Err(invalid_param(format!(
+                    "parameter '{name}' exceeds SQLite numeric precision"
+                )));
+            }
+            Ok(())
+        }
+        Dialect::DuckDb => {
+            let digits_len = int_trimmed.len() + frac_trimmed.len();
+            let width = digits_len.max(frac_trimmed.len()).max(1);
+            if width > 38 {
+                return Err(invalid_param(format!(
+                    "parameter '{name}' exceeds DuckDB decimal precision"
+                )));
+            }
+            Ok(())
+        }
+        Dialect::PostgreSql | Dialect::MySql => Ok(()),
     }
-    if let Some((date_part, time_part)) = s.split_once(' ') {
-        let joined = format!("{date_part}T{time_part}");
-        return PrimitiveDateTime::parse(&joined, &Iso8601::DATE_TIME).is_ok();
-    }
-    false
 }
 
 /// Maps a [`GuardError`] into a [`RunError`] while preserving user-text `(line, column)`.
@@ -272,6 +335,9 @@ pub fn bind_query(
                 let (param, kind) = parsed.get(other).ok_or_else(|| {
                     run_error("missing_parameter", format!("missing parameter '{other}'"))
                 })?;
+                if let QueryParam::Decimal(s) = param {
+                    check_decimal_for_dialect(other, s, dialect)?;
+                }
                 bound.push(param.clone());
                 if seen_info.insert(name.clone()) {
                     info.push(ParameterInfo {
@@ -662,5 +728,124 @@ mod tests {
                 column: 30
             })
         );
+    }
+
+    #[test]
+    fn sqlite_refuses_unrepresentable_decimals_and_duckdb_rejects_over_38_digits() {
+        for ok in [
+            "0",
+            "42",
+            "-9223372036854775808",
+            "9007199254740993",
+            "12.345",
+        ] {
+            let mut values = BTreeMap::new();
+            values.insert("v".to_owned(), ParamValue::Decimal(ok.to_owned()));
+            bind_query(
+                "SELECT :v",
+                Dialect::Sqlite,
+                &RunParams {
+                    values,
+                    date_range: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("SQLite should accept decimal {ok}: {e:?}"));
+        }
+
+        for bad in [
+            "9007199254740993.5",
+            "1234567890123456.1",
+            "0.1234567890123456",
+            "1e500",
+        ] {
+            let mut values = BTreeMap::new();
+            values.insert("v".to_owned(), ParamValue::Decimal(bad.to_owned()));
+            let err = bind_query(
+                "SELECT :v",
+                Dialect::Sqlite,
+                &RunParams {
+                    values,
+                    date_range: None,
+                },
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err.code, "invalid_parameter", "SQLite should refuse {bad}");
+        }
+
+        let max_38 = "12345678901234567890123456789012345678";
+        let too_long_39 = "123456789012345678901234567890123456789";
+        let mut ok_values = BTreeMap::new();
+        ok_values.insert("v".to_owned(), ParamValue::Decimal(max_38.to_owned()));
+        bind_query(
+            "SELECT :v",
+            Dialect::DuckDb,
+            &RunParams {
+                values: ok_values,
+                date_range: None,
+            },
+        )
+        .unwrap();
+
+        let mut bad_values = BTreeMap::new();
+        bad_values.insert("v".to_owned(), ParamValue::Decimal(too_long_39.to_owned()));
+        let err = bind_query(
+            "SELECT :v",
+            Dialect::DuckDb,
+            &RunParams {
+                values: bad_values,
+                date_range: None,
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.code, "invalid_parameter");
+    }
+
+    #[test]
+    fn timestamps_preserve_explicit_offsets_with_t_or_space_and_reject_bad_offsets() {
+        for ok in [
+            "2026-01-31T12:30:00",
+            "2026-01-31 12:30:00",
+            "2026-01-31T12:30:00Z",
+            "2026-01-31 12:30:00Z",
+            "2026-01-31 12:30:00+07:00",
+            "2026-01-31T12:30:00-05:30",
+        ] {
+            let mut values = BTreeMap::new();
+            values.insert("ts".to_owned(), ParamValue::Timestamp(ok.to_owned()));
+            bind_query(
+                "SELECT :ts",
+                Dialect::PostgreSql,
+                &RunParams {
+                    values,
+                    date_range: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("valid timestamp {ok} failed: {e:?}"));
+        }
+
+        for bad in [
+            "2026-01-31 12:30:00+25:00",
+            "2026-01-31T12:30:00-99:00",
+            "2026-01-31 12:30:00+07:99",
+        ] {
+            let mut values = BTreeMap::new();
+            values.insert("ts".to_owned(), ParamValue::Timestamp(bad.to_owned()));
+            let err = bind_query(
+                "SELECT :ts",
+                Dialect::PostgreSql,
+                &RunParams {
+                    values,
+                    date_range: None,
+                },
+            )
+            .err()
+            .unwrap();
+            assert_eq!(
+                err.code, "invalid_parameter",
+                "invalid offset {bad} accepted"
+            );
+        }
     }
 }

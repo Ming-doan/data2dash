@@ -14,6 +14,7 @@ use std::{
 use data2dash_protocol::queries::{
     MAX_PAGE_BYTES, MAX_PAGE_ROWS, QueryColumn, ResultHeader, RowsPage, RunError,
 };
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -679,16 +680,32 @@ impl ResultWriter {
 
     /// Commits `.part` to `.ndjson` and applies retention caps.
     pub fn finish(mut self) -> Result<PathBuf, StoreError> {
+        let ready_rows = {
+            let inner = self.store.lock().expect("result store mutex poisoned");
+            inner
+                .entries
+                .get(&self.key)
+                .map_or(0, |entry| entry.ready_rows)
+        };
+        let footer = serde_json::to_vec(&ResultFooter { rows: ready_rows })
+            .map_err(|e| StoreError::Internal(format!("cannot encode result footer: {e}")))?;
+        let mut footer_line = footer;
+        footer_line.push(b'\n');
+        if let Err(err) = self.write_all_checked(&footer_line) {
+            self.cleanup_failed_write();
+            return Err(err);
+        }
+
         let Some(mut file) = self.file.take() else {
             return Err(StoreError::Internal(
                 "result writer already closed".to_owned(),
             ));
         };
-        if let Err(err) = file.flush() {
+        if let Err(err) = file.flush().and_then(|()| file.sync_all()) {
             drop(file);
             self.cleanup_failed_write();
             return Err(StoreError::Internal(format!(
-                "failed to flush query result: {err}"
+                "failed to sync query result: {err}"
             )));
         }
         drop(file);
@@ -705,6 +722,7 @@ impl ResultWriter {
 
         let mut finished_bytes = None;
         if let Some(entry) = inner.entries.get_mut(&self.key) {
+            entry.bytes = entry.bytes.saturating_add(footer_line.len() as u64);
             entry.path = self.final_path.clone();
             entry.state = EntryState::Ready { finished_at: now };
             finished_bytes = Some(entry.bytes);
@@ -855,6 +873,12 @@ impl OpenedPage {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResultFooter {
+    rows: u64,
+}
+
 struct IndexedFile {
     ready_rows: u64,
     header_end: u64,
@@ -862,13 +886,16 @@ struct IndexedFile {
 }
 
 fn index_finished_file(path: &Path, total_len: u64) -> Result<IndexedFile, StoreError> {
+    if total_len == 0 {
+        return Err(StoreError::Internal("empty result file".to_owned()));
+    }
     let file = File::open(path)
         .map_err(|e| StoreError::Internal(format!("cannot open recovered result: {e}")))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
 
     let mut pos: u64 = 0;
-    let mut header_end: Option<u64> = None;
-    let mut row_offsets = Vec::new();
+    let mut last_byte: u8 = 0;
+    let mut line_ends: Vec<u64> = Vec::new();
 
     loop {
         let buf = reader
@@ -878,35 +905,58 @@ fn index_finished_file(path: &Path, total_len: u64) -> Result<IndexedFile, Store
             break;
         }
         let chunk_len = buf.len();
+        last_byte = buf[chunk_len - 1];
         for (i, &byte) in buf.iter().enumerate() {
             if byte == b'\n' {
-                let end = pos + (i as u64) + 1;
-                if header_end.is_none() {
-                    header_end = Some(end);
-                    row_offsets.push(end);
-                } else {
-                    row_offsets.push(end);
-                }
+                line_ends.push(pos + (i as u64) + 1);
             }
         }
         pos += chunk_len as u64;
         reader.consume(chunk_len);
     }
 
-    let Some(header_end) = header_end else {
+    if pos != total_len || last_byte != b'\n' {
         return Err(StoreError::Internal(
-            "corrupted result file without header".to_owned(),
+            "incomplete or truncated result file".to_owned(),
         ));
-    };
-    if pos != total_len {
-        return Err(StoreError::Internal("result file size mismatch".to_owned()));
+    }
+    if line_ends.len() < 2 {
+        return Err(StoreError::Internal(
+            "corrupted result file without header or end marker".to_owned(),
+        ));
     }
 
-    let ready_rows = (row_offsets.len().saturating_sub(1)) as u64;
+    let footer_start = line_ends[line_ends.len() - 2];
+    let footer_end = line_ends[line_ends.len() - 1];
+    let footer_len = footer_end.saturating_sub(footer_start);
+    if footer_len == 0 || footer_len > 128 {
+        return Err(StoreError::Internal(
+            "corrupted result end marker".to_owned(),
+        ));
+    }
+
+    let mut file = reader.into_inner();
+    file.seek(SeekFrom::Start(footer_start))
+        .map_err(|e| StoreError::Internal(format!("cannot seek result end marker: {e}")))?;
+    let mut footer_buf = vec![0u8; footer_len as usize];
+    file.read_exact(&mut footer_buf)
+        .map_err(|e| StoreError::Internal(format!("cannot read result end marker: {e}")))?;
+    let footer: ResultFooter = serde_json::from_slice(&footer_buf)
+        .map_err(|_| StoreError::Internal("invalid result end marker".to_owned()))?;
+
+    let actual_rows = (line_ends.len() - 2) as u64;
+    if footer.rows != actual_rows {
+        return Err(StoreError::Internal(
+            "result row count does not match end marker".to_owned(),
+        ));
+    }
+
+    let header_end = line_ends[0];
+    line_ends.pop(); // Exclude the end-marker line from readable row offsets.
     Ok(IndexedFile {
-        ready_rows,
+        ready_rows: actual_rows,
         header_end,
-        row_offsets,
+        row_offsets: line_ends,
     })
 }
 
@@ -1244,5 +1294,78 @@ pub(crate) mod tests {
             store.open_page(project_id, run2, 0, 10),
             Err(StoreError::NotFound)
         ));
+    }
+
+    #[test]
+    fn truncated_or_unterminated_finished_file_is_never_served_after_recover() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("results");
+        let project_id = Uuid::now_v7();
+        let ok_id = Uuid::now_v7();
+        let cut_mid_id = Uuid::now_v7();
+        let cut_line_id = Uuid::now_v7();
+
+        let rows: Vec<String> = (0..1000).map(|i| format!("[{i},\"row-{i}\"]\n")).collect();
+        let row_refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+
+        let store1 = ResultStore::open(&root).unwrap();
+        let ok_path = write_sample_result(&store1, project_id, ok_id, &row_refs);
+        let cut_mid_path = write_sample_result(&store1, project_id, cut_mid_id, &row_refs);
+        let cut_line_path = write_sample_result(&store1, project_id, cut_line_id, &row_refs);
+
+        // Cut mid-line.
+        let mid_len = fs::metadata(&cut_mid_path).unwrap().len() / 2;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&cut_mid_path)
+            .unwrap()
+            .set_len(mid_len)
+            .unwrap();
+
+        // Cut right on a line boundary before the {"rows":1000} end marker.
+        let line_content = fs::read_to_string(&cut_line_path).unwrap();
+        let boundary_bytes = line_content
+            .lines()
+            .take(501) // header + 500 rows
+            .map(|l| l.len() + 1)
+            .sum::<usize>() as u64;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&cut_line_path)
+            .unwrap()
+            .set_len(boundary_bytes)
+            .unwrap();
+
+        let store2 = ResultStore::open(&root).unwrap();
+        store2.recover().unwrap();
+
+        assert!(ok_path.exists());
+        assert!(!cut_mid_path.exists());
+        assert!(!cut_line_path.exists());
+        assert!(store2.contains_ready(project_id, ok_id));
+        assert!(!store2.contains_ready(project_id, cut_mid_id));
+        assert!(!store2.contains_ready(project_id, cut_line_id));
+
+        assert!(matches!(
+            store2.open_page(project_id, cut_mid_id, 0, 10),
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            store2.open_page(project_id, cut_line_id, 0, 10),
+            Err(StoreError::NotFound)
+        ));
+
+        let page1 = store2.open_page(project_id, ok_id, 0, 500).unwrap();
+        assert_eq!(page1.page.count, 500);
+        assert_eq!(page1.page.ready, 1000);
+        assert!(page1.page.complete);
+
+        let page2 = store2.open_page(project_id, ok_id, 500, 500).unwrap();
+        assert_eq!(page2.page.count, 500);
+        assert_eq!(page2.page.ready, 1000);
+        assert!(page2.page.complete);
+        let body = String::from_utf8(page2.read_all_bytes().unwrap()).unwrap();
+        assert!(!body.contains("\"rows\":1000"));
+        assert!(body.ends_with("[999,\"row-999\"]\n"));
     }
 }

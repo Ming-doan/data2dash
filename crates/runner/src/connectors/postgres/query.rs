@@ -1,6 +1,9 @@
 //! Read-only preview pagination and SQL-guarded streaming query execution for PostgreSQL.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use data2dash_protocol::sources::ConnectorErrorCode;
 use data2dash_sqlguard::Dialect;
@@ -508,10 +511,12 @@ pub async fn run_query(
         .iter()
         .map(|p| match p {
             QueryParam::Date(_) => Type::DATE,
+            QueryParam::Decimal(_) => Type::NUMERIC,
             _ => Type::UNKNOWN,
         })
         .collect();
 
+    let query_started = std::sync::atomic::AtomicBool::new(false);
     let run = async {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -521,6 +526,7 @@ pub async fn run_query(
             ));
         }
         let db_tx = tls::begin_read_only_tx(&mut conn.client, remaining).await?;
+        query_started.store(true, Ordering::Release);
 
         let (stmt, result_columns, shift) =
             prepare_checked_query(&db_tx, checked_sql, &param_types).await?;
@@ -593,27 +599,48 @@ pub async fn run_query(
 
     let (outcome, cancel_task) = {
         let mut run = std::pin::pin!(run);
-        let mut interrupted = false;
-        let outcome = tokio::select! {
+        let mut cancelled_by_token = false;
+        let mut timed_out = false;
+        let mut outcome = tokio::select! {
             res = &mut run => res,
             () = ctx.cancel.cancelled() => {
-                interrupted = true;
+                cancelled_by_token = true;
                 Err(ConnectorError::cancelled())
             }
             () = tokio::time::sleep_until(deadline) => {
-                interrupted = true;
+                timed_out = true;
                 Err(ConnectorError::new(
                     ConnectorErrorCode::QueryTimeout,
                     "PostgreSQL query exceeded timeout",
                 ))
             }
         };
-        let cancel_task = if interrupted {
+        let cancel_task = if cancelled_by_token || timed_out {
             let task = drop_guard.trigger();
-            // Keep `conn` alive while PostgreSQL handles CancelRequest and confirms backend
-            // termination over the query socket (SQLSTATE 57014) so callers never see stop
-            // done while the query is still active in `pg_stat_activity`.
-            let _ = tokio::time::timeout(Duration::from_secs(6), &mut run).await;
+            if query_started.load(Ordering::Acquire) {
+                // Keep `conn` alive while PostgreSQL handles CancelRequest and confirms backend
+                // termination over the query socket (SQLSTATE 57014). If the main socket breaks
+                // or times out without 57014 during cancel, report cancel_unconfirmed.
+                match tokio::time::timeout(Duration::from_secs(6), &mut run).await {
+                    Ok(Ok(stopped)) => {
+                        outcome = Ok(stopped);
+                    }
+                    Ok(Err(run_err)) => {
+                        if cancelled_by_token && run_err.code != ConnectorErrorCode::Cancelled {
+                            outcome = Err(ConnectorError::cancel_unconfirmed(
+                                "could not confirm that the query stopped on PostgreSQL",
+                            ));
+                        }
+                    }
+                    Err(_) => {
+                        if cancelled_by_token {
+                            outcome = Err(ConnectorError::cancel_unconfirmed(
+                                "could not confirm that the query stopped on PostgreSQL",
+                            ));
+                        }
+                    }
+                }
+            }
             task
         } else {
             None

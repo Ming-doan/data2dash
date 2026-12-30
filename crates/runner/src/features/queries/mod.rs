@@ -152,23 +152,49 @@ async fn handle_run_query(
         }
     };
 
+    struct CancelOnDrop<'a> {
+        engine: &'a crate::queries::Engine,
+        project_id: uuid::Uuid,
+        run_id: uuid::Uuid,
+        disarmed: bool,
+    }
+    impl Drop for CancelOnDrop<'_> {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                let _ = self.engine.cancel(self.project_id, self.run_id);
+            }
+        }
+    }
+
+    let mut cancel_guard = CancelOnDrop {
+        engine: &context.queries,
+        project_id: req.project_id,
+        run_id: req.run_id,
+        disarmed: false,
+    };
+
     let (mut events, mut waiter) = handle.split();
     loop {
         tokio::select! {
             biased;
             () = incoming.stop().cancelled() => {
                 let _ = context.queries.cancel(req.project_id, req.run_id);
-                return Ok(waiter.wait_end().await);
+                let end = waiter.wait_end().await;
+                cancel_guard.disarmed = true;
+                return Ok(end);
             }
             ev = events.next_event() => {
                 if let Some(ev) = ev
                     && incoming.emit(&ev).await.is_err()
                 {
                     let _ = context.queries.cancel(req.project_id, req.run_id);
-                    return Ok(waiter.wait_end().await);
+                    let end = waiter.wait_end().await;
+                    cancel_guard.disarmed = true;
+                    return Ok(end);
                 }
             }
             end = waiter.wait_end() => {
+                cancel_guard.disarmed = true;
                 while let Some(ev) = events.try_next_event() {
                     let _ = incoming.emit(&ev).await;
                 }
@@ -612,5 +638,174 @@ mod tests {
         assert!(page.complete);
         let text = String::from_utf8(raw).unwrap();
         assert!(text.ends_with("\n[1]\n"));
+    }
+
+    #[tokio::test]
+    async fn dropping_handler_cancels_running_query_via_drop_guard() {
+        struct HangUntilCancelConnector {
+            started: Arc<tokio::sync::Notify>,
+            cancelled: Arc<tokio::sync::Notify>,
+        }
+
+        impl Connector for HangUntilCancelConnector {
+            fn descriptor(&self) -> ConnectorDescriptor {
+                ConnectorDescriptor {
+                    kind: "hang_pg".to_owned(),
+                    display_name_key: "hang".to_owned(),
+                    description_key: "hang".to_owned(),
+                    category: data2dash_protocol::sources::ConnectorCategory::Database,
+                    dialect: Some(SqlDialect::PostgreSql),
+                    hierarchy: data2dash_protocol::sources::CatalogHierarchy::TableOnly,
+                    supports_preview: false,
+                    supports_query: true,
+                    fields: Vec::new(),
+                    presets: Vec::new(),
+                    connection_url: None,
+                    file_input: None,
+                    read_only_sql: None,
+                }
+            }
+
+            fn validate_config(&self, _config: &Value) -> Result<(), ConnectorError> {
+                Ok(())
+            }
+
+            fn static_warnings(
+                &self,
+                _config: &Value,
+            ) -> Vec<data2dash_protocol::sources::SourceWarning> {
+                Vec::new()
+            }
+
+            fn test_connection<'a>(
+                &'a self,
+                _ctx: &'a ConnectorContext<'a>,
+            ) -> BoxFuture<'a, Result<data2dash_protocol::sources::TestSourceAnswer, ConnectorError>>
+            {
+                Box::pin(async { unreachable!() })
+            }
+
+            fn discover<'a>(
+                &'a self,
+                _ctx: &'a ConnectorContext<'a>,
+                _sink: &'a mut dyn DiscoverSink,
+            ) -> BoxFuture<'a, Result<data2dash_protocol::sources::DiscoverSummary, ConnectorError>>
+            {
+                Box::pin(async { unreachable!() })
+            }
+
+            fn preview_page<'a>(
+                &'a self,
+                _ctx: &'a ConnectorContext<'a>,
+                _req: &'a PreviewRequest,
+            ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
+                Box::pin(async { unreachable!() })
+            }
+
+            fn query<'a>(
+                &'a self,
+                ctx: &'a ConnectorContext<'a>,
+                _req: &'a QueryRequest,
+                _sink: &'a mut dyn ResultSink,
+            ) -> BoxFuture<'a, Result<(), ConnectorError>> {
+                Box::pin(async move {
+                    self.started.notify_waiters();
+                    ctx.cancel.cancelled().await;
+                    self.cancelled.notify_waiters();
+                    Err(ConnectorError::cancelled())
+                })
+            }
+        }
+
+        let dir = tempfile_dir::TempDirGuard::new();
+        let layout = DataLayout::init(&dir.0, None).unwrap();
+        let identity = IdentityFiles::open(layout.root())
+            .unwrap()
+            .identity()
+            .unwrap();
+        let secrets = Arc::new(SecretStore::open(&layout.secrets_dir()).unwrap());
+        let projects = Arc::new(ProjectRegistry::open(&layout, None).unwrap());
+        let mut registry = ConnectorRegistry::new();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(tokio::sync::Notify::new());
+        registry.register(Arc::new(HangUntilCancelConnector {
+            started: started.clone(),
+            cancelled: cancelled.clone(),
+        }));
+        let files = Files::for_tests(&layout, &projects);
+        let store = ResultStore::open(layout.results_dir()).unwrap();
+        let queries = Arc::new(Engine::new(store));
+
+        let handlers = Arc::new(crate::features::handlers(FeatureContext {
+            identity: Arc::new(identity),
+            source_secrets: Arc::new(SourceSecrets::new(secrets)),
+            projects,
+            connectors: Arc::new(registry),
+            files,
+            agents: Arc::new(Agents::new(
+                layout.clone(),
+                Chats::open(&layout).unwrap(),
+                TurnLimits::default(),
+                Vec::new(),
+            )),
+            scripts: unavailable_for_context(&layout, crate::launcher::UserSwitch::CurrentUser),
+            queries: queries.clone(),
+        }));
+
+        let (a_tx, mut b_rx) = mpsc::channel(32);
+        let (b_tx, mut a_rx) = mpsc::channel(32);
+        let t_a = Transport::new(
+            tokio_util::sync::PollSender::new(a_tx).sink_map_err(|_| TransportError::Lost),
+            stream::poll_fn(move |cx| a_rx.poll_recv(cx).map(|item| item.map(Ok))),
+        );
+        let t_b = Transport::new(
+            tokio_util::sync::PollSender::new(b_tx).sink_map_err(|_| TransportError::Lost),
+            stream::poll_fn(move |cx| b_rx.poll_recv(cx).map(|item| item.map(Ok))),
+        );
+        let (peer, client_conn) = Peer::new(t_a, 1, Arc::new(Handlers::new()), Timing::default());
+        let (_server_peer, server_conn) = Peer::new(t_b, 1, handlers, Timing::default());
+        let client_task = tokio::spawn(client_conn.run());
+        let server_task = tokio::spawn(server_conn.run());
+
+        let plan = serde_json::to_vec(&QueryPlan::Source {
+            source_id: Uuid::now_v7(),
+            kind: "hang_pg".to_owned(),
+            config: json!({}),
+            sql: "SELECT 1".to_owned(),
+            params: RunParams::default(),
+        })
+        .unwrap();
+        let project_id = Uuid::now_v7();
+        let run_id = Uuid::now_v7();
+        let call = peer
+            .call(
+                RunQuery {
+                    run_id,
+                    project_id,
+                    owner: RunOwner::System,
+                    timeout_secs: 30,
+                    max_rows: 100,
+                    max_bytes: 1024 * 1024,
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        call.send(Bytes::from(plan)).await.unwrap();
+        call.end_input().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await
+            .expect("query should start executing");
+
+        // Abort the server handler task directly as if the RPC connection task dropped mid-handler.
+        server_task.abort();
+        drop(call);
+        drop(peer);
+        client_task.abort();
+
+        tokio::time::timeout(Duration::from_secs(3), cancelled.notified())
+            .await
+            .expect("dropping handle_run_query must cancel active engine run");
     }
 }

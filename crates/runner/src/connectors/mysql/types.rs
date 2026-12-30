@@ -518,20 +518,29 @@ pub fn param_to_mysql(param: &QueryParam) -> Result<Value, ConnectorError> {
 
 fn format_mysql_timestamp_utc(raw: &str) -> String {
     let s = raw.trim();
-    if let Ok(odt) = OffsetDateTime::parse(s, &Rfc3339) {
-        let utc = odt.to_offset(UtcOffset::UTC);
-        return format_datetime(
-            utc.year() as u16,
-            utc.month() as u8,
-            utc.day(),
-            utc.hour(),
-            utc.minute(),
-            utc.second(),
-            utc.microsecond(),
-        )
-        .replacen('T', " ", 1);
-    }
-    if let Ok(pdt) = PrimitiveDateTime::parse(s, &Iso8601::DATE_TIME) {
+    let normalized = if let Some((d, t)) = s.split_once(' ') {
+        format!("{d}T{t}")
+    } else {
+        s.to_owned()
+    };
+    let has_offset = normalized
+        .split_once(['T', 't'])
+        .is_some_and(|(_, t)| t.contains(['Z', 'z', '+', '-']));
+    if has_offset {
+        if let Ok(odt) = OffsetDateTime::parse(&normalized, &Rfc3339) {
+            let utc = odt.to_offset(UtcOffset::UTC);
+            return format_datetime(
+                utc.year() as u16,
+                utc.month() as u8,
+                utc.day(),
+                utc.hour(),
+                utc.minute(),
+                utc.second(),
+                utc.microsecond(),
+            )
+            .replacen('T', " ", 1);
+        }
+    } else if let Ok(pdt) = PrimitiveDateTime::parse(&normalized, &Iso8601::DATE_TIME) {
         return format_datetime(
             pdt.year() as u16,
             pdt.month() as u8,

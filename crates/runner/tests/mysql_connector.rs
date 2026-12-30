@@ -924,7 +924,13 @@ async fn verify_image(image: &str) {
     verify_sorted_preview_has_no_repeats(&connector, &ctx_ro).await;
     verify_keyset_pages(&connector, &ctx_ro, &c).await;
     verify_errors_hide_row_values(&connector, &ctx_ro, c.is_mariadb).await;
-    verify_timeout_setting_limits_queries(&connector, &ctx_ro, &fixture.slow_query_sql).await;
+    verify_timeout_setting_limits_queries(
+        &connector,
+        &ctx_ro,
+        &fixture.slow_query_sql,
+        c.is_mariadb,
+    )
+    .await;
     verify_global_select_has_no_warning(&connector, &c).await;
     if c.is_mariadb && !image.contains("10.6") {
         verify_public_grant_warns(&connector, &c).await;
@@ -1163,6 +1169,7 @@ async fn verify_timeout_setting_limits_queries(
     connector: &MysqlConnector,
     ctx: &ConnectorContext<'_>,
     slow_sql: &str,
+    is_mariadb: bool,
 ) {
     let mut config = ctx.config.clone();
     config["query_timeout_secs"] = json!(1);
@@ -1175,9 +1182,34 @@ async fn verify_timeout_setting_limits_queries(
         cancel: CancellationToken::new(),
     };
     let started = Instant::now();
-    let err = run_query(connector, &ctx, slow_sql).await.unwrap_err();
+    let mut sink = CollectSink::new(ResultLimits::default());
+    let err = connector
+        .query(
+            &ctx,
+            &QueryRequest::raw(slow_sql.to_owned(), Vec::new(), Duration::from_secs(1)),
+            &mut sink,
+        )
+        .await
+        .unwrap_err();
     assert_eq!(err.code, ConnectorErrorCode::QueryTimeout);
     assert!(started.elapsed() < Duration::from_secs(15));
+
+    // Session setup configures DB execution limit to the supplied run timeout (90s).
+    let opts = MysqlConfig::parse(&config)
+        .unwrap()
+        .build_opts(ctx.secrets.get("password").unwrap())
+        .unwrap();
+    let (mut session, _) = open_readonly_session(opts, Duration::from_secs(90), &ctx.cancel)
+        .await
+        .unwrap();
+    let var_sql = if is_mariadb {
+        "SELECT CAST(@@SESSION.max_statement_time AS SIGNED)"
+    } else {
+        "SELECT CAST(@@SESSION.max_execution_time AS SIGNED)"
+    };
+    let val: Option<i64> = session.query_first(var_sql).await.unwrap();
+    let _ = session.disconnect().await;
+    assert_eq!(val, Some(if is_mariadb { 90 } else { 90_000 }));
 }
 
 async fn warning_codes(
@@ -2429,4 +2461,436 @@ async fn queries_stop_on_cancel_lost_call_and_sigterm() {
     assert!(wait_res.success(), "runner exited with {wait_res}");
     assert_eq!(active_sleep_count(&db).await, 0);
     proc_peer.close(CloseReason::new(CloseReason::STOPPING, "test done"));
+}
+
+async fn verify_i1_and_parameter_matrix_for_image(image: &str) {
+    use data2dash_protocol::queries::{
+        EndState, ParamValue, RunEnd, RunEvent, RunOwner, RunParams,
+    };
+    use data2dash_runner::queries::{Engine as QueryEngine, params::Dialect, params::bind_query};
+    use std::collections::BTreeMap;
+
+    let db = MysqlContainer::start_with_args(image, &[]).await;
+    {
+        let mut conn = db.root_conn().await;
+        conn.query_drop("CREATE DATABASE IF NOT EXISTS analytics")
+            .await
+            .unwrap();
+        conn.query_drop("CREATE USER 'ro_ok'@'%' IDENTIFIED BY 'ro-pass'")
+            .await
+            .unwrap();
+        conn.query_drop("GRANT SELECT ON analytics.* TO 'ro_ok'@'%'")
+            .await
+            .unwrap();
+        conn.query_drop(
+            "CREATE USER 'limited_ro'@'%' IDENTIFIED BY 'limited-pass' WITH MAX_USER_CONNECTIONS 1",
+        )
+        .await
+        .unwrap();
+        conn.query_drop("GRANT SELECT ON analytics.* TO 'limited_ro'@'%'")
+            .await
+            .unwrap();
+        conn.query_drop(
+            "CREATE TABLE analytics.matrix (
+                id INT PRIMARY KEY,
+                i_col INT NOT NULL,
+                bi_col BIGINT NOT NULL,
+                num_col DECIMAL(18,2) NOT NULL,
+                dbl_col DOUBLE NOT NULL,
+                txt_col VARCHAR(64) NOT NULL,
+                date_col DATE NOT NULL,
+                ts_col DATETIME(6) NOT NULL,
+                tstz_col TIMESTAMP(6) NOT NULL
+             )",
+        )
+        .await
+        .unwrap();
+        conn.query_drop(
+            "INSERT INTO analytics.matrix VALUES
+                (1, 10, 9007199254740993, 12.50, 2.5, 'alpha', '2026-01-31', '2026-01-31 05:30:00.000000', '2026-01-31 05:30:00.000000'),
+                (2, 90, 100,              90.00, 9.5, 'beta',  '2026-02-01', '2026-02-01 00:00:00.000000', '2026-02-01 00:00:00.000000')",
+        )
+        .await
+        .unwrap();
+        let _ = conn.disconnect().await;
+    }
+
+    async fn active_sleep_count(db: &MysqlContainer, user: &str) -> i64 {
+        let mut conn = db.root_conn().await;
+        let count: Option<i64> = conn
+            .exec_first(
+                "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+                 WHERE USER = ? AND INFO LIKE '%RECURSIVE%' AND ID <> CONNECTION_ID()",
+                (user,),
+            )
+            .await
+            .unwrap();
+        let _ = conn.disconnect().await;
+        count.unwrap_or(0)
+    }
+
+    async fn wait_for_sleep_count(db: &MysqlContainer, user: &str, want: i64, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        loop {
+            if active_sleep_count(db, user).await >= want {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {want} running queries for {user}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    let connector = Arc::new(MysqlConnector::new());
+    let dir = TempDir::new("mysql-i1-matrix");
+    let layout = DataLayout::init(dir.path(), None).unwrap();
+    let queries = Arc::new(QueryEngine::open(layout.results_dir()).unwrap());
+
+    let slow_sql = "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 400) \
+         SELECT COUNT(*) FROM r a JOIN r b ON 1 = 1 JOIN r c ON 1 = 1 JOIN r d ON 1 = 1";
+
+    // Part 1 (I1): Normal cancel waits for the query to end on the server and returns Cancelled.
+    {
+        let project_id = Uuid::now_v7();
+        let run_id = Uuid::now_v7();
+        let mut handle = queries
+            .submit(data2dash_runner::queries::RunSpec {
+                run_id,
+                project_id,
+                owner: RunOwner::System,
+                timeout_secs: 30,
+                max_rows: 100,
+                max_bytes: 1024 * 1024,
+                source: data2dash_runner::queries::RunSource {
+                    connector: connector.clone(),
+                    source_id: Some(Uuid::now_v7()),
+                    config: json!({
+                        "host": "127.0.0.1",
+                        "port": db.port,
+                        "database": "analytics",
+                        "username": "ro_ok",
+                        "tls_mode": "disable",
+                    }),
+                    secrets: SecretMap::from_pairs([("password", "ro-pass")]),
+                    project_dir: None,
+                    query: bind_query(slow_sql, Dialect::MySql, &RunParams::default()).unwrap(),
+                },
+            })
+            .unwrap();
+        assert!(matches!(handle.next_event().await, Some(RunEvent::Running)));
+        wait_for_sleep_count(&db, "ro_ok", 1, Duration::from_secs(5)).await;
+        assert!(queries.cancel(project_id, run_id));
+        let end = handle.wait_end().await;
+        assert_eq!(end.state, EndState::Cancelled);
+        assert_eq!(active_sleep_count(&db, "ro_ok").await, 0);
+    }
+
+    // Part 2 (I1): With MAX_USER_CONNECTIONS 1, KILL QUERY cannot open a 2nd connection and the
+    // running statement does not exit cleanly; slot must stay held (blocking 5th per-project query)
+    // until cancel_unconfirmed fires after 5s!
+    {
+        let project_id = Uuid::now_v7();
+        let limited_run_id = Uuid::now_v7();
+        let mut limited_handle = queries
+            .submit(data2dash_runner::queries::RunSpec {
+                run_id: limited_run_id,
+                project_id,
+                owner: RunOwner::System,
+                timeout_secs: 60,
+                max_rows: 100,
+                max_bytes: 1024 * 1024,
+                source: data2dash_runner::queries::RunSource {
+                    connector: connector.clone(),
+                    source_id: Some(Uuid::now_v7()),
+                    config: json!({
+                        "host": "127.0.0.1",
+                        "port": db.port,
+                        "database": "analytics",
+                        "username": "limited_ro",
+                        "tls_mode": "disable",
+                    }),
+                    secrets: SecretMap::from_pairs([("password", "limited-pass")]),
+                    project_dir: None,
+                    query: bind_query(slow_sql, Dialect::MySql, &RunParams::default()).unwrap(),
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            limited_handle.next_event().await,
+            Some(RunEvent::Running)
+        ));
+        wait_for_sleep_count(&db, "limited_ro", 1, Duration::from_secs(5)).await;
+
+        // Fill remaining 3 project slots with slow ro_ok queries.
+        let mut filler_ids = Vec::new();
+        let mut filler_handles = Vec::new();
+        for _ in 0..3 {
+            let fid = Uuid::now_v7();
+            let mut h = queries
+                .submit(data2dash_runner::queries::RunSpec {
+                    run_id: fid,
+                    project_id,
+                    owner: RunOwner::System,
+                    timeout_secs: 60,
+                    max_rows: 100,
+                    max_bytes: 1024 * 1024,
+                    source: data2dash_runner::queries::RunSource {
+                        connector: connector.clone(),
+                        source_id: Some(Uuid::now_v7()),
+                        config: json!({
+                            "host": "127.0.0.1",
+                            "port": db.port,
+                            "database": "analytics",
+                            "username": "ro_ok",
+                            "tls_mode": "disable",
+                        }),
+                        secrets: SecretMap::from_pairs([("password", "ro-pass")]),
+                        project_dir: None,
+                        query: bind_query(slow_sql, Dialect::MySql, &RunParams::default()).unwrap(),
+                    },
+                })
+                .unwrap();
+            assert!(matches!(h.next_event().await, Some(RunEvent::Running)));
+            filler_ids.push(fid);
+            filler_handles.push(h);
+        }
+
+        // 5th query on same project must wait in queue.
+        let mut fifth = queries
+            .submit(data2dash_runner::queries::RunSpec {
+                run_id: Uuid::now_v7(),
+                project_id,
+                owner: RunOwner::System,
+                timeout_secs: 30,
+                max_rows: 100,
+                max_bytes: 1024 * 1024,
+                source: data2dash_runner::queries::RunSource {
+                    connector: connector.clone(),
+                    source_id: Some(Uuid::now_v7()),
+                    config: json!({
+                        "host": "127.0.0.1",
+                        "port": db.port,
+                        "database": "analytics",
+                        "username": "ro_ok",
+                        "tls_mode": "disable",
+                    }),
+                    secrets: SecretMap::from_pairs([("password", "ro-pass")]),
+                    project_dir: None,
+                    query: bind_query("SELECT 1", Dialect::MySql, &RunParams::default()).unwrap(),
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            fifth.next_event().await,
+            Some(RunEvent::Waiting { position: 1 })
+        ));
+
+        let cancel_at = Instant::now();
+        assert!(queries.cancel(project_id, limited_run_id));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Must NOT settle in 7ms while limited_ro query still runs; 5th query must still be waiting!
+        assert!(fifth.try_next_event().is_none());
+
+        let end: RunEnd = limited_handle.wait_end().await;
+        assert!(
+            cancel_at.elapsed() >= Duration::from_secs(4),
+            "{image}: cancel settled too fast while KILL QUERY was blocked: {:?}",
+            end
+        );
+        assert_eq!(end.state, EndState::Failed);
+        assert_eq!(
+            end.error.as_ref().map(|e| e.code.as_str()),
+            Some("cancel_unconfirmed")
+        );
+
+        // Once cancel_unconfirmed frees the slot, the 5th query immediately runs and succeeds!
+        let fifth_end = fifth.wait_end().await;
+        assert_eq!(fifth_end.state, EndState::Succeeded);
+
+        for fid in filler_ids {
+            assert!(queries.cancel(project_id, fid));
+        }
+        for mut h in filler_handles {
+            let _ = h.wait_end().await;
+        }
+
+        // Clean up the limited_ro server connection if still tearing down.
+        let mut admin = db.root_conn().await;
+        let pids: Vec<u64> = admin
+            .query("SELECT ID FROM information_schema.PROCESSLIST WHERE USER = 'limited_ro'")
+            .await
+            .unwrap();
+        for pid in pids {
+            let _ = admin.query_drop(format!("KILL {pid}")).await;
+        }
+        let _ = admin.disconnect().await;
+    }
+
+    // Part 3 (I2, I3 & I4): Run timeout sets DB limit past query_timeout_secs=1, and full
+    // parameter-type vs column-type matrix.
+    if !db.is_mariadb {
+        let mut conn = db.root_conn().await;
+        conn.query_drop("GRANT SELECT ON performance_schema.session_variables TO 'ro_ok'@'%'")
+            .await
+            .unwrap();
+        let _ = conn.disconnect().await;
+    }
+    let cfg = json!({
+        "host": "127.0.0.1",
+        "port": db.port,
+        "database": "analytics",
+        "username": "ro_ok",
+        "tls_mode": "disable",
+        "query_timeout_secs": 1,
+    });
+    let secrets = SecretMap::from_pairs([("password", "ro-pass")]);
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &cfg,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+    let (var_sql, expected_var) = if db.is_mariadb {
+        (
+            "SELECT VARIABLE_VALUE FROM information_schema.SESSION_VARIABLES WHERE UPPER(VARIABLE_NAME) = 'MAX_STATEMENT_TIME'",
+            "90",
+        )
+    } else {
+        (
+            "SELECT VARIABLE_VALUE FROM performance_schema.session_variables WHERE VARIABLE_NAME = 'max_execution_time'",
+            "90000",
+        )
+    };
+    let mut i2_sink = CollectSink::new(ResultLimits::default());
+    connector
+        .query(
+            &ctx,
+            &QueryRequest::raw(var_sql.to_owned(), Vec::new(), Duration::from_secs(90)),
+            &mut i2_sink,
+        )
+        .await
+        .unwrap();
+    let got_var = i2_sink.row_json_values(0)[0].as_str().unwrap().to_owned();
+    assert!(
+        got_var == expected_var || got_var.starts_with(&format!("{expected_var}.")),
+        "{image}: expected session limit {expected_var}, got {got_var}"
+    );
+
+    let cols = [
+        "i_col", "bi_col", "num_col", "dbl_col", "txt_col", "date_col", "ts_col", "tstz_col",
+    ];
+    type MatrixCase<'a> = (&'a str, ParamValue, Vec<(&'a str, usize)>);
+    let params_matrix: Vec<MatrixCase<'_>> = vec![
+        ("null", ParamValue::Null, vec![]),
+        (
+            "text_alpha",
+            ParamValue::Text("alpha".to_owned()),
+            vec![("txt_col", 1)],
+        ),
+        (
+            "integer_10",
+            ParamValue::Integer("10".to_owned()),
+            vec![("i_col", 1)],
+        ),
+        (
+            "decimal_2_5",
+            ParamValue::Decimal("2.5".to_owned()),
+            vec![("dbl_col", 1)],
+        ),
+        (
+            "decimal_12_50",
+            ParamValue::Decimal("12.50".to_owned()),
+            vec![("num_col", 1)],
+        ),
+        (
+            "decimal_i64_exact",
+            ParamValue::Decimal("9007199254740993".to_owned()),
+            vec![("bi_col", 1)],
+        ),
+        ("bool_true", ParamValue::Boolean(true), vec![]),
+        (
+            "date_jan31",
+            ParamValue::Date("2026-01-31".to_owned()),
+            vec![("date_col", 1)],
+        ),
+        (
+            "ts_naive",
+            ParamValue::Timestamp("2026-01-31T05:30:00".to_owned()),
+            vec![("ts_col", 1), ("tstz_col", 1)],
+        ),
+        (
+            "ts_offset",
+            ParamValue::Timestamp("2026-01-31 12:30:00+07:00".to_owned()),
+            vec![("ts_col", 1), ("tstz_col", 1)],
+        ),
+    ];
+
+    for (pname, pval, expected_matches) in params_matrix {
+        for col in cols {
+            let expected = expected_matches
+                .iter()
+                .find(|(c, _)| *c == col)
+                .map(|(_, n)| *n);
+            let bound = bind_query(
+                &format!("SELECT id FROM analytics.matrix WHERE {col} = :p"),
+                Dialect::MySql,
+                &RunParams {
+                    values: BTreeMap::from([("p".to_owned(), pval.clone())]),
+                    date_range: None,
+                },
+            )
+            .unwrap();
+            let mut sink = CollectSink::new(ResultLimits::default());
+            let res = connector
+                .query(
+                    &ctx,
+                    &QueryRequest::checked(bound.query, bound.params, DEFAULT_QUERY_TIMEOUT),
+                    &mut sink,
+                )
+                .await;
+            match (res, expected) {
+                (Ok(()), Some(exp)) => assert_eq!(
+                    sink.row_count(),
+                    exp as u64,
+                    "{image} matrix ({pname} vs {col}) returned {} rows, expected {exp}",
+                    sink.row_count()
+                ),
+                (Ok(()), None) => assert_eq!(
+                    sink.row_count(),
+                    0,
+                    "{image} matrix ({pname} vs {col}) returned wrong rows: {:?}",
+                    sink.rows
+                ),
+                (Err(e), None) => {
+                    assert!(
+                        matches!(
+                            e.code,
+                            ConnectorErrorCode::ValueError | ConnectorErrorCode::SyntaxError
+                        ),
+                        "{image}: unexpected error {:?} for ({pname} vs {col})",
+                        e
+                    );
+                }
+                (Err(e), Some(exp)) => panic!(
+                    "{image} matrix ({pname} vs {col}) failed instead of returning {exp} rows: {e:?}"
+                ),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn mysql_i1_max_user_connections_one_and_parameter_matrix() {
+    verify_i1_and_parameter_matrix_for_image("mysql:8.0").await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn mariadb_i1_max_user_connections_one_and_parameter_matrix() {
+    verify_i1_and_parameter_matrix_for_image("mariadb:12.3").await;
 }

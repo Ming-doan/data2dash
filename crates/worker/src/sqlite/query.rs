@@ -350,6 +350,11 @@ fn stream_rows_inner(
         ));
     }
 
+    let sqlite_params: Vec<_> = params
+        .iter()
+        .map(param_to_sqlite)
+        .collect::<Result<Vec<_>, _>>()?;
+
     let columns = columns_from_stmt(&stmt);
     let width = columns.len();
     if let Err(io_err) = write_control_line(
@@ -362,7 +367,6 @@ fn stream_rows_inner(
         return Ok(Err(io_err));
     }
 
-    let sqlite_params: Vec<_> = params.iter().map(param_to_sqlite).collect();
     let rows_cursor = stmt
         .query(params_from_iter(sqlite_params))
         .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;

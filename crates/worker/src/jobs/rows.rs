@@ -141,24 +141,34 @@ fn prepare_views(connection: &Connection, tables: &[TableFile]) -> Result<()> {
     Ok(())
 }
 
-fn convert_params(params: &[Param]) -> Vec<Value> {
+fn convert_params(params: &[Param]) -> Result<Vec<Value>> {
     const UNIX_EPOCH_JULIAN: i32 = 2_440_588;
     params
         .iter()
         .map(|param| match param {
-            Param::Null => Value::Null,
-            Param::Boolean(value) => Value::Boolean(*value),
-            Param::Int64(value) => Value::BigInt(*value),
-            Param::Float64(value) => Value::Double(*value),
-            Param::Decimal(value) => parse_duckdb_decimal(value)
-                .map_or_else(|| Value::Text(value.clone()), Value::Decimal),
-            Param::Text(value) => Value::Text(value.clone()),
-            Param::Date(date) => Value::Date32(date.to_julian_day() - UNIX_EPOCH_JULIAN),
-            Param::Timestamp(value) => parse_duckdb_timestamp_micros(value).map_or_else(
-                || Value::Text(value.clone()),
-                |us| Value::Timestamp(DuckTimeUnit::Microsecond, us),
-            ),
-            Param::Bytes(value) => Value::Blob(value.clone()),
+            Param::Null => Ok(Value::Null),
+            Param::Boolean(value) => Ok(Value::Boolean(*value)),
+            Param::Int64(value) => Ok(Value::BigInt(*value)),
+            Param::Float64(value) => Ok(Value::Double(*value)),
+            Param::Decimal(value) => {
+                parse_duckdb_decimal(value)
+                    .map(Value::Decimal)
+                    .ok_or_else(|| JobError::Query {
+                        kind: QueryErrorKind::Value,
+                        message: "decimal parameter exceeds DuckDB 38-digit precision".to_owned(),
+                        position: None,
+                    })
+            }
+            Param::Text(value) => Ok(Value::Text(value.clone())),
+            Param::Date(date) => Ok(Value::Date32(date.to_julian_day() - UNIX_EPOCH_JULIAN)),
+            Param::Timestamp(value) => parse_duckdb_timestamp_micros(value)
+                .map(|us| Value::Timestamp(DuckTimeUnit::Microsecond, us))
+                .ok_or_else(|| JobError::Query {
+                    kind: QueryErrorKind::Value,
+                    message: "timestamp parameter has invalid format".to_owned(),
+                    position: None,
+                }),
+            Param::Bytes(value) => Ok(Value::Blob(value.clone())),
         })
         .collect()
 }
@@ -175,20 +185,22 @@ fn parse_duckdb_decimal(raw: &str) -> Option<DuckDecimal> {
     let (int_part, frac_part) = rest.split_once('.').unwrap_or((rest, ""));
     if (int_part.is_empty() && frac_part.is_empty())
         || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || (rest.contains('.') && frac_part.is_empty())
         || !frac_part.bytes().all(|b| b.is_ascii_digit())
     {
         return None;
     }
-    let scale = u8::try_from(frac_part.len()).ok()?;
     let int_trimmed = int_part.trim_start_matches('0');
-    let digits_len = int_trimmed.len() + frac_part.len();
-    let width = u8::try_from(digits_len.max(frac_part.len()).max(1)).ok()?;
+    let frac_trimmed = frac_part.trim_end_matches('0');
+    let scale = u8::try_from(frac_trimmed.len()).ok()?;
+    let digits_len = int_trimmed.len() + frac_trimmed.len();
+    let width = u8::try_from(digits_len.max(frac_trimmed.len()).max(1)).ok()?;
     if width > 38 {
         return None;
     }
     let mut combined = String::with_capacity(digits_len);
     combined.push_str(int_trimmed);
-    combined.push_str(frac_part);
+    combined.push_str(frac_trimmed);
     let unsigned_val: i128 = if combined.is_empty() {
         0
     } else {
@@ -200,19 +212,21 @@ fn parse_duckdb_decimal(raw: &str) -> Option<DuckDecimal> {
 
 fn parse_duckdb_timestamp_micros(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    if let Ok(odt) = OffsetDateTime::parse(s, &Rfc3339) {
-        return i64::try_from(odt.unix_timestamp_nanos() / 1_000).ok();
+    let normalized = if let Some((d_str, t_str)) = s.split_once(' ') {
+        format!("{d_str}T{t_str}")
+    } else {
+        s.to_owned()
+    };
+    let has_offset = normalized
+        .split_once(['T', 't'])
+        .is_some_and(|(_, t)| t.contains(['Z', 'z', '+', '-']));
+    if has_offset {
+        let odt = OffsetDateTime::parse(&normalized, &Rfc3339).ok()?;
+        i64::try_from(odt.unix_timestamp_nanos() / 1_000).ok()
+    } else {
+        let pdt = PrimitiveDateTime::parse(&normalized, &Iso8601::DATE_TIME).ok()?;
+        i64::try_from(pdt.assume_utc().unix_timestamp_nanos() / 1_000).ok()
     }
-    if let Ok(pdt) = PrimitiveDateTime::parse(s, &Iso8601::DATE_TIME) {
-        return i64::try_from(pdt.assume_utc().unix_timestamp_nanos() / 1_000).ok();
-    }
-    if let Some((d_str, t_str)) = s.split_once(' ') {
-        let joined = format!("{d_str}T{t_str}");
-        if let Ok(pdt) = PrimitiveDateTime::parse(&joined, &Iso8601::DATE_TIME) {
-            return i64::try_from(pdt.assume_utc().unix_timestamp_nanos() / 1_000).ok();
-        }
-    }
-    None
 }
 
 fn unsupported_type_error(message: impl Into<String>) -> JobError {
@@ -502,7 +516,7 @@ fn prepare_and_stream(
     out: &mut dyn Write,
 ) -> Result<Option<std::io::Error>> {
     prepare_views(connection, tables)?;
-    let params = convert_params(params);
+    let params = convert_params(params)?;
     prepare_and_stream_sql(connection, sql, &params, usize::MAX, out)
 }
 
