@@ -1,5 +1,6 @@
 pub mod config;
 pub mod discover;
+mod paging;
 pub mod query;
 pub mod session;
 pub mod types;
@@ -81,6 +82,35 @@ fn load_password(ctx: &ConnectorContext<'_>) -> Result<String, ConnectorError> {
         .get("password")
         .map(ToOwned::to_owned)
         .ok_or_else(|| ConnectorError::missing_secret("missing required source password"))
+}
+
+fn preview<'a>(
+    ctx: &'a ConnectorContext<'a>,
+    req: &'a PreviewRequest,
+    browse: bool,
+) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
+    Box::pin(async move {
+        let cfg = MysqlConfig::parse(ctx.config)?;
+        let password = load_password(ctx)?;
+        let opts = cfg.build_opts(&password)?;
+        let kill_opts = opts.clone();
+        let timeout = Duration::from_secs(cfg.query_timeout_secs).min(DEFAULT_QUERY_TIMEOUT);
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let (conn, info) =
+            open_readonly_session_until(opts, timeout, deadline, &ctx.cancel).await?;
+        execute_preview(
+            conn,
+            &cfg,
+            req,
+            browse,
+            &info,
+            &ctx.cancel,
+            kill_opts,
+            deadline,
+        )
+        .await
+    })
 }
 
 impl Connector for MysqlConnector {
@@ -184,18 +214,15 @@ impl Connector for MysqlConnector {
         ctx: &'a ConnectorContext<'a>,
         req: &'a PreviewRequest,
     ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
-        Box::pin(async move {
-            let cfg = MysqlConfig::parse(ctx.config)?;
-            let password = load_password(ctx)?;
-            let opts = cfg.build_opts(&password)?;
-            let kill_opts = opts.clone();
-            let timeout = Duration::from_secs(cfg.query_timeout_secs).min(DEFAULT_QUERY_TIMEOUT);
+        preview(ctx, req, false)
+    }
 
-            let deadline = tokio::time::Instant::now() + timeout;
-            let (conn, info) =
-                open_readonly_session_until(opts, timeout, deadline, &ctx.cancel).await?;
-            execute_preview(conn, &cfg, req, &info, &ctx.cancel, kill_opts, deadline).await
-        })
+    fn browse_page<'a>(
+        &'a self,
+        ctx: &'a ConnectorContext<'a>,
+        req: &'a PreviewRequest,
+    ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
+        preview(ctx, req, true)
     }
 
     fn query<'a>(

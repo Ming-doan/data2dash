@@ -142,6 +142,21 @@ export const shellVi: MatchDictionary<typeof shellEn> = {
     invalid_catalog: 'Runner đã gửi danh sách bảng không hợp lệ.',
     catalog_too_large: 'Nguồn này có quá nhiều bảng hoặc cột.',
     selection_invalid: 'Hãy chọn ít nhất một bảng có trong nguồn.',
+    preview_table_gone:
+      'Không tìm thấy bảng. Bảng đã bị xóa hoặc đổi tên, hoặc tài khoản của nguồn này không được thấy bảng. Hãy đọc lại nguồn.',
+    preview_no_right: 'Tài khoản của nguồn này không được đọc bảng. Hãy cấp quyền đọc rồi thử lại.',
+    preview_timeout: 'Cơ sở dữ liệu phản hồi quá lâu. Hãy thử lại, hoặc mở bảng mà không sắp xếp.',
+    preview_unreachable:
+      'Runner không kết nối được cơ sở dữ liệu. Hãy kiểm tra cơ sở dữ liệu đang chạy rồi thử lại.',
+    preview_login_failed:
+      'Cơ sở dữ liệu từ chối đăng nhập của nguồn này. Chủ dự án cần kiểm tra tên và mật khẩu.',
+    preview_tls_failed:
+      'Kết nối mã hóa đến cơ sở dữ liệu thất bại. Chủ dự án cần kiểm tra cài đặt mã hóa.',
+    preview_file_unreadable: 'Không đọc được tệp của nguồn này. Chủ dự án cần kiểm tra nguồn.',
+    preview_cursor_invalid: 'Không còn đọc được trang này. Hãy về trang đầu.',
+    preview_row_too_large: 'Có một dòng quá lớn để hiển thị.',
+    preview_failed: 'Không đọc được các dòng. Hãy thử lại.',
+    sort_not_allowed: 'Chỉ sắp xếp được cột có chỉ mục. Hãy đọc lại nguồn.',
     source_not_ready: 'Danh sách bảng của nguồn này chưa đọc xong.',
     discovery_interrupted: 'Việc đọc các bảng bị gián đoạn. Hãy làm mới nguồn.',
     description_too_long: 'Hãy nhập mô tả tối đa 2.000 ký tự.',

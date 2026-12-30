@@ -156,11 +156,12 @@ impl From<RowBudgetExceeded> for PgWriteError {
     }
 }
 
-/// Decodes one PostgreSQL [`Row`] straight into compact JSON (`[c0,c1,...]\n`) inside `buf`,
+/// Decodes the first `width` columns of a PostgreSQL [`Row`] straight into compact JSON (`[c0,c1,...]\n`) inside `buf`,
 /// stopping immediately if writing the next byte would exceed `max_bytes`. Never allocates a
 /// [`CellValue`] tree for scalars or arrays.
 pub fn decode_row_to_json(
     row: &Row,
+    width: usize,
     buf: &mut Vec<u8>,
     max_bytes: usize,
 ) -> Result<Result<(), RowBudgetExceeded>, ConnectorError> {
@@ -169,7 +170,7 @@ pub fn decode_row_to_json(
         Err(exceeded) => return Ok(Err(exceeded)),
     };
     let cols = row.columns();
-    for (idx, col) in cols.iter().enumerate() {
+    for (idx, col) in cols.iter().take(width).enumerate() {
         if writer.begin_cell().is_err() {
             return Ok(Err(RowBudgetExceeded));
         }

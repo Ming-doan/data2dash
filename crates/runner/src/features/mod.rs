@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod files;
+pub mod preview;
 pub mod queries;
 pub mod scripts;
 pub mod sources;
@@ -37,6 +38,7 @@ pub fn handlers(context: FeatureContext) -> Handlers {
     Handlers::new()
         .merge(sources::handlers(&context))
         .merge(files::handlers(&context))
+        .merge(preview::handlers(&context))
         .merge(agents::handlers(&context))
         .merge(scripts::handlers(&context))
         .merge(queries::handlers(&context))

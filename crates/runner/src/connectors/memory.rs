@@ -482,6 +482,15 @@ impl Connector for MemoryConnector {
         })
     }
 
+    fn browse_page<'a>(
+        &'a self,
+        ctx: &'a ConnectorContext<'a>,
+        req: &'a PreviewRequest,
+    ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
+        // Sorted in memory, so every column is in order.
+        self.preview_page(ctx, req)
+    }
+
     fn preview_page<'a>(
         &'a self,
         ctx: &'a ConnectorContext<'a>,

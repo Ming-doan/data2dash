@@ -6,10 +6,10 @@ use std::{io::Write, path::PathBuf};
 
 use data2dash_protocol::{
     files::{CellRange, FileErrorCode, FileFormat},
-    worker::{Job, Reply},
+    worker::Job,
 };
 use rust_xlsxwriter::{ExcelDateTime, Format, Workbook};
-use support::{Folder, column, source, texts};
+use support::{Folder, Reply, column, source, texts};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 /// A title, an empty row, a table, an empty row and a second table, as people make them.

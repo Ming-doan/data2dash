@@ -317,6 +317,7 @@ fn format_decimal_float(value: f64) -> String {
 
 pub fn decode_mysql_row_to_json(
     row: &Row,
+    cols: &[Column],
     buf: &mut Vec<u8>,
     max_bytes: usize,
 ) -> Result<Result<(), RowBudgetExceeded>, ConnectorError> {
@@ -324,7 +325,6 @@ pub fn decode_mysql_row_to_json(
         Ok(w) => w,
         Err(exceeded) => return Ok(Err(exceeded)),
     };
-    let cols = row.columns_ref();
     for (idx, col) in cols.iter().enumerate() {
         if writer.begin_cell().is_err() {
             return Ok(Err(RowBudgetExceeded));

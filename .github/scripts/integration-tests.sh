@@ -7,6 +7,8 @@ INTEGRATION_GROUPS=(
   "docker-isolation:docker_isolation"
   "databases:postgres_connector"
   "databases:mysql_connector"
+  "databases:postgres_paging"
+  "databases:mysql_paging"
   "databases:readonly_db"
   "databases:params_db"
   "server-runner:runner_container"

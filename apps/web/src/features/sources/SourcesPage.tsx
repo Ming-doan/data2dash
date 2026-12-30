@@ -1,13 +1,13 @@
 import { useParams } from '@solidjs/router'
 import { Show } from 'solid-js'
 import IconArrowLeft from '~icons/lucide/arrow-left'
-import IconPlus from '~icons/lucide/plus'
 import IconSettings from '~icons/lucide/settings'
 import { Button } from '../../components'
 import { useI18n } from '../../i18n/context'
 import { ProjectRunner } from '../runners/ProjectRunner'
+import { ExploreSources } from './explore/ExploreSources'
 import { ProjectFrame } from './ProjectFrame'
-import { SourceList } from './SourceList'
+import { SourcesTabs } from './SourcesTabs'
 
 export default function SourcesPage() {
   const { t } = useI18n()
@@ -17,6 +17,11 @@ export default function SourcesPage() {
     <ProjectFrame projectId={params.projectId} data-testid="project-sources-page">
       {(project) => (
         <>
+          <SourcesTabs
+            projectId={project().id}
+            current="sources"
+            canAdd={project().role === 'owner'}
+          />
           <div class="flex flex-wrap items-center justify-between gap-4 px-4 py-5">
             <div class="min-w-0">
               <h1 class="m-0 text-lg font-bold tracking-tight text-text">{t('sources.title')}</h1>
@@ -41,17 +46,6 @@ export default function SourcesPage() {
               >
                 {t('sources.projectSettings')}
               </Button>
-              <Show when={project().role === 'owner'}>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  href={`/projects/${project().id}/sources/new`}
-                  leadingIcon={<IconPlus class="size-3.5" aria-hidden="true" />}
-                  data-testid="add-source"
-                >
-                  {t('sources.add')}
-                </Button>
-              </Show>
             </div>
           </div>
           <ProjectRunner project={project()} />
@@ -64,7 +58,7 @@ export default function SourcesPage() {
               </p>
             }
           >
-            <SourceList projectId={project().id} canManage={project().role === 'owner'} />
+            <ExploreSources projectId={project().id} canManage={project().role === 'owner'} />
           </Show>
         </>
       )}

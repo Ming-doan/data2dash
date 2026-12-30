@@ -12,7 +12,9 @@ use data2dash_protocol::sources::{
 use tokio_postgres::Transaction;
 
 use super::{
-    PostgresConfig, TlsMode, require_password,
+    PostgresConfig, TlsMode,
+    paging::ORDERED_COLUMNS,
+    require_password,
     tls::{self, DEFAULT_CONNECT_TIMEOUT, map_driver_error},
     tls_disabled_warning, warnings,
 };
@@ -98,12 +100,7 @@ pk_cols AS (
     WHERE i.indisprimary AND i.indisvalid AND u.ord <= i.indnkeyatts
 ),
 indexed_cols AS (
-    SELECT DISTINCT
-        i.indrelid,
-        u.attnum
-    FROM pg_index i
-    CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS u(attnum, ord)
-    WHERE i.indisvalid AND u.ord <= i.indnkeyatts
+    SELECT DISTINCT indrelid, attnum FROM ({ordered_columns}) ordered
 )
 SELECT
     c.oid AS table_oid,
@@ -286,7 +283,10 @@ async fn load_catalog_metadata(tx: &Transaction<'_>) -> Result<CatalogMetadata, 
     }
 
     let col_rows = tx
-        .query(COLUMNS_QUERY, &[])
+        .query(
+            &COLUMNS_QUERY.replace("{ordered_columns}", ORDERED_COLUMNS),
+            &[],
+        )
         .await
         .map_err(|err| map_driver_error(&err))?;
 

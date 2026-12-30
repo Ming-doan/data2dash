@@ -7,7 +7,7 @@ use sqlx::{PgConnection, PgExecutor, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::selection::TableSelection;
+use super::{search::CatalogMatch, selection::TableSelection};
 
 pub const MAX_SOURCES_PER_PROJECT: i64 = 50;
 
@@ -802,11 +802,7 @@ pub async fn list_tables(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<CatalogTableRow>, sqlx::Error> {
-    let escaped_search = search.map(|s| {
-        s.replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_")
-    });
+    let escaped_search = search.map(escape_like);
     sqlx::query_as!(
         CatalogTableRow,
         r#"SELECT t.id, t.source_id, t.schema_id, s.database_name, s.schema_name,
@@ -827,6 +823,75 @@ pub async fn list_tables(
     )
     .fetch_all(db)
     .await
+}
+
+pub async fn find_table(
+    db: &PgPool,
+    source_id: Uuid,
+    table_id: Uuid,
+) -> Result<Option<CatalogTableRow>, sqlx::Error> {
+    sqlx::query_as!(
+        CatalogTableRow,
+        r#"SELECT t.id, t.source_id, t.schema_id, s.database_name, s.schema_name,
+                  t.name, t.kind, t.row_estimate, t.source_comment, t.user_description,
+                  (SELECT count(*) FROM catalog_columns c WHERE c.table_id = t.id) AS "column_count!"
+           FROM catalog_tables t
+           JOIN catalog_schemas s ON s.id = t.schema_id
+           WHERE t.id = $1 AND t.source_id = $2"#,
+        table_id,
+        source_id
+    )
+    .fetch_optional(db)
+    .await
+}
+
+/// Tables and columns of the project whose name holds the text. Tables come first.
+pub(super) async fn search_catalog(
+    db: &PgPool,
+    project_id: Uuid,
+    text: &str,
+    limit: i64,
+) -> Result<Vec<CatalogMatch>, sqlx::Error> {
+    let pattern = format!("%{}%", escape_like(text));
+    sqlx::query_as!(
+        CatalogMatch,
+        r#"SELECT m.source_id AS "source_id!", m.schema_id AS "schema_id!",
+                  m.database_name AS "database_name!", m.schema_name AS "schema_name!",
+                  m.table_id AS "table_id!", m.table_name AS "table_name!",
+                  m.table_kind AS "table_kind!", m.column_id AS "column_id?",
+                  m.column_name AS "column_name?"
+           FROM (
+               SELECT src.name AS source_name, t.source_id, t.schema_id, s.database_name,
+                      s.schema_name, t.id AS table_id, t.name AS table_name, t.kind AS table_kind,
+                      NULL::uuid AS column_id, NULL::text AS column_name, 0 AS position
+               FROM sources src
+               JOIN catalog_tables t ON t.source_id = src.id
+               JOIN catalog_schemas s ON s.id = t.schema_id
+               WHERE src.project_id = $1 AND t.name ILIKE $2 ESCAPE '\'
+               UNION ALL
+               SELECT src.name, t.source_id, t.schema_id, s.database_name,
+                      s.schema_name, t.id, t.name, t.kind, c.id, c.name, c.ordinal_position
+               FROM sources src
+               JOIN catalog_tables t ON t.source_id = src.id
+               JOIN catalog_schemas s ON s.id = t.schema_id
+               JOIN catalog_columns c ON c.table_id = t.id
+               WHERE src.project_id = $1 AND c.name ILIKE $2 ESCAPE '\'
+           ) m
+           ORDER BY (m.column_id IS NOT NULL), m.source_name, m.database_name, m.schema_name,
+                    m.table_name, m.table_id, m.position
+           LIMIT $3"#,
+        project_id,
+        pattern,
+        limit
+    )
+    .fetch_all(db)
+    .await
+}
+
+fn escape_like(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 pub async fn table_exists(
