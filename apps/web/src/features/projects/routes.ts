@@ -18,4 +18,8 @@ export const projectRoutes = defineRoutes([
     path: '/projects/:projectId',
     component: ProjectDetailPage,
   }),
+  defineRoute({
+    path: '/projects/:projectId/dashboards/:dashboardId',
+    component: ProjectDetailPage,
+  }),
 ])
