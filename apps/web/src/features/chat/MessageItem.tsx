@@ -16,7 +16,9 @@ export interface MessageItemProps {
   busy?: boolean | undefined
   onCancel: (turnId: string) => void
   onRetry: (turnId: string) => void
-  onAnswerAsk: (answer: string) => void
+  onAnswerAsk: (answer: string) => Promise<boolean>
+  /** Why the last stop, retry or answer on this turn failed. */
+  error?: unknown
 }
 
 export function MessageItem(props: MessageItemProps) {
@@ -152,6 +154,14 @@ export function MessageItem(props: MessageItemProps) {
             </div>
           </Show>
         </div>
+      </Show>
+
+      <Show when={props.error}>
+        {(error) => (
+          <p class="m-0 text-xs text-status-err" role="alert" data-testid="turn-action-error">
+            {translateApiError(t, error())}
+          </p>
+        )}
       </Show>
     </article>
   )

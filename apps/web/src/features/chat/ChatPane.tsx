@@ -34,6 +34,9 @@ export function ChatPane(props: ChatPaneProps) {
   )
   const [draft, setDraft] = createSignal('')
   const [sendError, setSendError] = createSignal<unknown>(null)
+  const [actionError, setActionError] = createSignal<{ turnId: string; error: unknown } | null>(
+    null,
+  )
   const [scrollTop, setScrollTop] = createSignal(0)
   const [viewportHeight, setViewportHeight] = createSignal(640)
 
@@ -75,6 +78,20 @@ export function ChatPane(props: ChatPaneProps) {
       setSendError(err)
     }
   }
+
+  // Returns whether it worked, so that typed text is only thrown away after success.
+  const runAction = async (turnId: string, action: () => Promise<void>) => {
+    setActionError(null)
+    try {
+      await action()
+      return true
+    } catch (error) {
+      setActionError({ turnId, error })
+      return false
+    }
+  }
+
+  const stop = (turnId: string) => void runAction(turnId, () => stream.cancel(turnId))
 
   const handleFormSubmit = (event: SubmitEvent) => {
     event.preventDefault()
@@ -146,9 +163,10 @@ export function ChatPane(props: ChatPaneProps) {
                     <MessageItem
                       turn={turn()}
                       busy={stream.sending() || stream.retryingTurn()}
-                      onCancel={(id) => void stream.cancel(id)}
-                      onRetry={(id) => void stream.retry(id)}
-                      onAnswerAsk={(answer) => void stream.send(answer)}
+                      error={actionError()?.turnId === turn().id ? actionError()?.error : undefined}
+                      onCancel={stop}
+                      onRetry={(id) => void runAction(id, () => stream.retry(id))}
+                      onAnswerAsk={(answer) => runAction(turn().id, () => stream.send(answer))}
                     />
                   )}
                 </For>
@@ -192,7 +210,7 @@ export function ChatPane(props: ChatPaneProps) {
                 <Button
                   type="button"
                   variant="secondary"
-                  onClick={() => void stream.cancel(turn().id)}
+                  onClick={() => stop(turn().id)}
                   leadingIcon={<IconSquare class="size-3.5" aria-hidden="true" />}
                   data-testid="chat-stop"
                 >

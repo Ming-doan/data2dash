@@ -6,7 +6,7 @@ import type { AskPromptDto } from './api'
 export interface AskUserCardProps {
   prompt: AskPromptDto
   disabled?: boolean | undefined
-  onAnswer: (answer: string) => void
+  onAnswer: (answer: string) => Promise<boolean>
 }
 
 export function AskUserCard(props: AskUserCardProps) {
@@ -17,8 +17,9 @@ export function AskUserCard(props: AskUserCardProps) {
     event.preventDefault()
     const trimmed = custom().trim()
     if (!trimmed || props.disabled) return
-    setCustom('')
-    props.onAnswer(trimmed)
+    void props.onAnswer(trimmed).then((sent) => {
+      if (sent) setCustom('')
+    })
   }
 
   return (
@@ -35,7 +36,7 @@ export function AskUserCard(props: AskUserCardProps) {
                 size="sm"
                 variant="secondary"
                 disabled={props.disabled}
-                onClick={() => props.onAnswer(option)}
+                onClick={() => void props.onAnswer(option)}
                 data-testid="ask-user-option"
               >
                 {option}
