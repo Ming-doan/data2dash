@@ -21,6 +21,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/sources/oauth/{provider}/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Receives the OAuth callback for a data source, seals the token for the project's runner,
+         *     drops the plaintext token from the server, and redirects back to the web app via URL fragment.
+         */
+        get: operations["source_oauth_callback"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1": {
         parameters: {
             query?: never;
@@ -672,6 +692,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/sources/oauth/{provider}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns whether a source OAuth provider is configured and any public Picker client parameters. */
+        get: operations["get_oauth_config"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/sources/oauth/{provider}/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Starts an OAuth authorization flow for adding or reconnecting a cloud source. */
+        post: operations["start_source_oauth"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{project_id}/sources/test": {
         parameters: {
             query?: never;
@@ -1201,6 +1255,7 @@ export interface components {
             file_input: components["schemas"]["FileInputSpecDto"] | null;
             hierarchy: components["schemas"]["CatalogHierarchyDto"];
             kind: string;
+            oauth: components["schemas"]["OauthSpecDto"] | null;
             presets: components["schemas"]["ConnectorPresetDto"][];
             read_only_sql: string | null;
             supports_preview: boolean;
@@ -1454,6 +1509,10 @@ export interface components {
         NewRunner: {
             pairing: components["schemas"]["NewPairingCode"];
             runner: components["schemas"]["Runner"];
+        };
+        OauthSpecDto: {
+            picker: boolean;
+            provider: string;
         };
         PageColumn: {
             canonical_type: string;
@@ -1714,6 +1773,16 @@ export interface components {
             updated_at: string;
             warnings: components["schemas"]["SourceWarningDto"][];
         };
+        SourceOAuthAuthorize: {
+            url: string;
+        };
+        SourceOAuthConfig: {
+            app_id: string | null;
+            configured: boolean;
+            picker_key: string | null;
+        };
+        /** @enum {string} */
+        SourceOAuthProvider: "google";
         SourceWarningDto: {
             code: components["schemas"]["WarningCodeDto"];
             details?: unknown;
@@ -1725,6 +1794,12 @@ export interface components {
         StartLogin: {
             /** @description The path of the web app to open after the login. Default `/app`. */
             next?: string | null;
+        };
+        StartSourceOAuth: {
+            kind: string;
+            next?: string | null;
+            /** Format: uuid */
+            source_id?: string | null;
         };
         /** @description One table as the user wants it. */
         TableChoice: {
@@ -1840,6 +1915,30 @@ export interface operations {
             header?: never;
             path: {
                 provider: components["schemas"]["Provider"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of the web app */
+            303: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    source_oauth_callback: {
+        parameters: {
+            query?: {
+                state?: string;
+                code?: string;
+                error?: string;
+            };
+            header?: never;
+            path: {
+                provider: components["schemas"]["SourceOAuthProvider"];
             };
             cookie?: never;
         };
@@ -3225,6 +3324,70 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Source"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_oauth_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                provider: components["schemas"]["SourceOAuthProvider"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceOAuthConfig"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    start_source_oauth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                provider: components["schemas"]["SourceOAuthProvider"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartSourceOAuth"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceOAuthAuthorize"];
                 };
             };
             "4XX": {

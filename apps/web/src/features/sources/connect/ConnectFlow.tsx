@@ -4,7 +4,7 @@ import { translateApiError } from '../../../api/errors'
 import { StepForm } from '../../../components'
 import { useI18n } from '../../../i18n/context'
 import type { Runner } from '../../runners/api'
-import { type Connector, saveSelection } from '../api'
+import { type Connector, type Envelope, getSource, saveSelection } from '../api'
 import { connectorText } from '../connectorText'
 import { sealSourceSecret } from '../crypto'
 import { createUpload } from '../files/createUpload'
@@ -20,6 +20,7 @@ import {
   withoutSecrets,
 } from '../form/formModel'
 import { NameField, nameAllowed } from '../NameField'
+import { OAuthConnectionPanel } from '../oauth/OAuthConnectionPanel'
 import { ReadOnlySql } from '../ReadOnlySql'
 import { freeName } from '../sourceName'
 import { Warnings } from '../Warnings'
@@ -42,11 +43,13 @@ export function ConnectFlow(props: {
   connector: Connector
   runner: Runner | undefined
   takenNames: readonly string[]
+  reconnectSourceId?: string | undefined
 }) {
   const { t } = useI18n()
   const navigate = useNavigate()
   const projectId = untrack(() => props.projectId)
   const connector = untrack(() => props.connector)
+  const reconnectSourceId = untrack(() => props.reconnectSourceId)
   const files = fileFields(connector)
   const configFields = connector.fields.filter(
     (field) => field.key !== connector.connection_url?.field,
@@ -59,10 +62,31 @@ export function ConnectFlow(props: {
   const [excluded, setExcluded] = createSignal<ReadonlySet<string>>(new Set())
   const [busy, setBusy] = createSignal(false)
   const [problem, setProblem] = createSignal<string>()
+  const [oauthEnvelope, setOauthEnvelope] = createSignal<Envelope>()
+  const [pickerToken, setPickerToken] = createSignal<string>()
+  const [pickedName, setPickedName] = createSignal<string>()
   const upload = createUpload(projectId, files.extensions)
   const test = createTest(projectId)
-  const saved = createSaved(projectId)
+  const saved = createSaved(projectId, reconnectSourceId)
   let prepared: Prepared | undefined
+
+  if (reconnectSourceId) {
+    void getSource(projectId, reconnectSourceId).then(
+      (existing) => {
+        setName(existing.name)
+        setTyped((now) => {
+          const next = { ...now }
+          if (existing.config && typeof existing.config === 'object') {
+            for (const [k, v] of Object.entries(existing.config as Record<string, unknown>)) {
+              if (k in next) next[k] = typeof v === 'boolean' ? v : String(v ?? '')
+            }
+          }
+          return next
+        })
+      },
+      () => undefined,
+    )
+  }
 
   const values = (): Values => {
     const state = upload.state()
@@ -75,6 +99,12 @@ export function ConnectFlow(props: {
 
   const detailsValid = () => {
     const current = values()
+    if (connector.oauth) {
+      if (!oauthEnvelope()) return false
+      return !typedFields(connector)
+        .filter((field) => !field.secret)
+        .some((field) => fieldIssue(field, current))
+    }
     if (typedFields(connector).some((field) => fieldIssue(field, current))) return false
     if (!files.upload?.required && !files.importPath) return true
     return [files.upload, files.importPath].some((field) => field && current[field.key])
@@ -117,7 +147,14 @@ export function ConnectFlow(props: {
     const config = buildConfig(configFields, current)
     const secrets = buildSecrets(configFields, current)
     const next: Prepared = { kind: connector.kind, config }
-    if (Object.keys(secrets).length > 0) {
+    if (connector.oauth) {
+      const envelope = oauthEnvelope()
+      if (!envelope) {
+        setProblem(t('sources.oauth.connectRequired'))
+        return
+      }
+      next.envelope = envelope
+    } else if (Object.keys(secrets).length > 0) {
       const keys = props.runner?.keys
       if (!keys) {
         setProblem(t('sources.runnerNotReady'))
@@ -199,6 +236,35 @@ export function ConnectFlow(props: {
     />
   )
 
+  const oauthPanel = () => {
+    const oauth = connector.oauth
+    if (!oauth) return undefined
+    return (
+      <OAuthConnectionPanel
+        projectId={projectId}
+        kind={connector.kind}
+        provider={oauth.provider}
+        needsPicker={oauth.picker}
+        reconnectSourceId={reconnectSourceId}
+        spreadsheetId={String(typed().spreadsheet_id ?? '')}
+        pickedName={pickedName()}
+        hasEnvelope={oauthEnvelope() !== undefined}
+        pickerToken={pickerToken()}
+        onAuthorized={({ envelope, pickerToken: token }) => {
+          setOauthEnvelope(envelope)
+          if (token) setPickerToken(token)
+        }}
+        onPicked={(sheet) => {
+          setTyped((now) => ({ ...now, spreadsheet_id: sheet.id }))
+          setPickedName(sheet.name)
+          if (!typedName()) {
+            setName(freeName(sheet.name, props.takenNames))
+          }
+        }}
+      />
+    )
+  }
+
   const details = () => (
     <div class="flex min-w-0 flex-col gap-5">
       <ConnectorForm
@@ -207,6 +273,7 @@ export function ConnectFlow(props: {
         onValues={(patch) => setTyped((now) => ({ ...now, ...patch }))}
         urlText={urlText()}
         onUrlText={setUrlText}
+        oauthPanel={connector.oauth ? oauthPanel : undefined}
         fileSource={files.upload || files.importPath ? fileSource : undefined}
       />
       <Show when={connector.read_only_sql}>{(sql) => <ReadOnlySql sql={sql()} />}</Show>

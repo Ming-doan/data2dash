@@ -91,7 +91,7 @@ fn cookie_prefix(config: &Config) -> &'static str {
     if config.is_https() { "__Host-" } else { "" }
 }
 
-pub(super) fn cookie(config: &Config, name: &str, value: &str, max_age: u64) -> HeaderValue {
+pub(crate) fn cookie(config: &Config, name: &str, value: &str, max_age: u64) -> HeaderValue {
     let prefix = cookie_prefix(config);
     let cookie = format!(
         "{prefix}{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; Secure; SameSite=Lax"
@@ -160,7 +160,7 @@ pub fn token_from<'a>(headers: &'a HeaderMap, config: &Config) -> Option<&'a str
     read_cookie(headers, config, SESSION_COOKIE)
 }
 
-pub(super) fn read_cookie<'a>(
+pub(crate) fn read_cookie<'a>(
     headers: &'a HeaderMap,
     config: &Config,
     wanted: &str,

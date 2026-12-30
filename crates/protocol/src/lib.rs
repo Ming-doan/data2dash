@@ -9,6 +9,7 @@ pub mod identity;
 pub mod keyset;
 pub mod limits;
 pub mod message;
+pub mod oauth;
 pub mod peer;
 pub mod preview;
 pub mod queries;

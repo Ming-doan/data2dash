@@ -55,6 +55,51 @@
         }
       }
     },
+    "/api/sources/oauth/{provider}/callback": {
+      "get": {
+        "summary": "Receives the OAuth callback for a data source, seals the token for the project's runner,\ndrops the plaintext token from the server, and redirects back to the web app via URL fragment.",
+        "operationId": "source_oauth_callback",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/SourceOAuthProvider"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "A page of the web app"
+          }
+        }
+      }
+    },
     "/api/v1": {
       "get": {
         "summary": "Name and version of the server.",
@@ -1754,6 +1799,106 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Source"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/sources/oauth/{provider}": {
+      "get": {
+        "summary": "Returns whether a source OAuth provider is configured and any public Picker client parameters.",
+        "operationId": "get_oauth_config",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/SourceOAuthProvider"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceOAuthConfig"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/sources/oauth/{provider}/start": {
+      "post": {
+        "summary": "Starts an OAuth authorization flow for adding or reconnecting a cloud source.",
+        "operationId": "start_source_oauth",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/SourceOAuthProvider"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartSourceOAuth"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceOAuthAuthorize"
                 }
               }
             }
@@ -3521,6 +3666,7 @@
           "presets",
           "connection_url",
           "file_input",
+          "oauth",
           "read_only_sql"
         ],
         "properties": {
@@ -3574,6 +3720,16 @@
           },
           "kind": {
             "type": "string"
+          },
+          "oauth": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OauthSpecDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "presets": {
             "type": "array",
@@ -4496,6 +4652,21 @@
           }
         }
       },
+      "OauthSpecDto": {
+        "type": "object",
+        "required": [
+          "provider",
+          "picker"
+        ],
+        "properties": {
+          "picker": {
+            "type": "boolean"
+          },
+          "provider": {
+            "type": "string"
+          }
+        }
+      },
       "PageColumn": {
         "type": "object",
         "required": [
@@ -5355,6 +5526,48 @@
           }
         }
       },
+      "SourceOAuthAuthorize": {
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "SourceOAuthConfig": {
+        "type": "object",
+        "required": [
+          "configured",
+          "picker_key",
+          "app_id"
+        ],
+        "properties": {
+          "app_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "picker_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SourceOAuthProvider": {
+        "type": "string",
+        "enum": [
+          "google"
+        ]
+      },
       "SourceWarningDto": {
         "type": "object",
         "required": [
@@ -5393,6 +5606,30 @@
               "null"
             ],
             "description": "The path of the web app to open after the login. Default `/app`."
+          }
+        }
+      },
+      "StartSourceOAuth": {
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
           }
         }
       },

@@ -99,6 +99,11 @@ impl JobDir {
     }
 
     #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    #[must_use]
     pub fn out(&self) -> PathBuf {
         self.0.join("out")
     }
@@ -160,7 +165,10 @@ impl Worker {
         cancel: &CancellationToken,
     ) -> Result<Reply, WorkerError> {
         let (slots, process_memory) = match job {
-            Job::Preview(_) | Job::Import { .. } => (&self.heavy, PROCESS_MEMORY_BYTES),
+            Job::Preview(_)
+            | Job::Import { .. }
+            | Job::PreviewSheetValues(_)
+            | Job::ImportSheetValues { .. } => (&self.heavy, PROCESS_MEMORY_BYTES),
             Job::SqliteDiscover { .. } => (&self.heavy, SQLITE_PROCESS_MEMORY_BYTES),
             Job::Page { .. } | Job::Query { .. } => (&self.light, PROCESS_MEMORY_BYTES),
             Job::SqliteTest { .. } | Job::SqlitePage { .. } | Job::SqliteQuery { .. } => {

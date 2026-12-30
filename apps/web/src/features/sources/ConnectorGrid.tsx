@@ -44,6 +44,7 @@ export function ConnectorGrid(props: { connectors: readonly Connector[]; href: s
               <li class="flex">
                 <a
                   href={`${props.href}?kind=${encodeURIComponent(connector.kind)}`}
+                  rel={connector.oauth?.picker ? 'external' : undefined}
                   class="flex min-w-0 flex-1 items-start gap-3 p-3 -outline-offset-2 hover:bg-surface-hover"
                   data-testid={`connector-${connector.kind}`}
                 >

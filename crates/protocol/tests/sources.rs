@@ -151,6 +151,7 @@ fn all_protocol_messages_round_trip_json() {
             tables: false,
             import_field: Some("path".to_owned()),
         }),
+        oauth: None,
         read_only_sql: Some("CREATE ROLE reader;".to_owned()),
     };
     round_trip(&vec![descriptor]);

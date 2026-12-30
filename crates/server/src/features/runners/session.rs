@@ -7,6 +7,7 @@ use data2dash_protocol::{
     handshake::{AuthChannel, HandshakeError, receive_hello, send},
     limits::HANDSHAKE_LIMIT,
     message::{Refused, Welcome, refusal},
+    oauth::RefreshOAuthToken,
     runners::RevokeSelf,
     transport::{CloseReason, Transport, TransportError},
     version::{Outdated, negotiate},
@@ -17,7 +18,14 @@ use super::{
     auth::{AuthError, Authenticated, RunnerIdentity, Sighting},
     registry::{Runners, Status, publish, revoked},
 };
-use crate::{features::live::Hub, http::client_ip::ClientIp, state::AppState};
+use crate::{
+    features::{
+        live::Hub,
+        sources::{RefreshFailure, SourceOAuthProvider},
+    },
+    http::client_ip::ClientIp,
+    state::AppState,
+};
 
 struct Accepted {
     runner: Authenticated,
@@ -165,30 +173,56 @@ fn stopping() -> CloseReason {
 }
 
 fn runner_handlers(state: AppState, identity: RunnerIdentity) -> Arc<Handlers> {
+    let revoke_state = state.clone();
+    let refresh_state = state;
     Arc::new(
-        Handlers::new().on(move |_: RevokeSelf, _: Incoming<RevokeSelf>| {
-            let state = state.clone();
-            async move {
-                let found = state
-                    .runners
-                    .auth
-                    .revoke(identity)
-                    .await
-                    .map_err(|error| {
-                        tracing::error!(%error, runner_id = %identity.runner_id, "runner self-revoke failed");
-                        Failure::new(Failure::INTERNAL, "database error")
-                    })?;
-                if found {
-                    tracing::info!(runner_id = %identity.runner_id, "a runner revoked itself");
-                    state.connections.spawn(async move {
-                        // Allow the protocol `Done` frame to flush before closing the socket.
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        state.runners.revoked(identity, &state.live);
-                    });
+        Handlers::new()
+            .on(move |_: RevokeSelf, _: Incoming<RevokeSelf>| {
+                let state = revoke_state.clone();
+                async move {
+                    let found = state
+                        .runners
+                        .auth
+                        .revoke(identity)
+                        .await
+                        .map_err(|error| {
+                            tracing::error!(%error, runner_id = %identity.runner_id, "runner self-revoke failed");
+                            Failure::new(Failure::INTERNAL, "database error")
+                        })?;
+                    if found {
+                        tracing::info!(runner_id = %identity.runner_id, "a runner revoked itself");
+                        state.connections.spawn(async move {
+                            // Allow the protocol `Done` frame to flush before closing the socket.
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            state.runners.revoked(identity, &state.live);
+                        });
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-        }),
+            })
+            .on(move |req: RefreshOAuthToken, _: Incoming<RefreshOAuthToken>| {
+                let state = refresh_state.clone();
+                async move {
+                    let provider = SourceOAuthProvider::named(&req.provider)
+                        .ok_or_else(|| Failure::new("oauth_not_configured", "unknown provider"))?;
+                    let client = match provider {
+                        SourceOAuthProvider::Google => state.config.oauth.google(),
+                    }
+                    .ok_or_else(|| Failure::new("oauth_not_configured", "provider is not configured"))?;
+                    state
+                        .source_oauth
+                        .refresh(provider, client, &req.refresh_token)
+                        .await
+                        .map_err(|err| match err {
+                            RefreshFailure::Revoked => {
+                                Failure::new("oauth_revoked", "Google access was revoked or expired")
+                            }
+                            RefreshFailure::Failed => {
+                                Failure::new("oauth_failed", "could not renew Google access token")
+                            }
+                        })
+                }
+            }),
     )
 }
 

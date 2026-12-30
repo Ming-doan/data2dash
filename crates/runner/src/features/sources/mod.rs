@@ -222,6 +222,10 @@ async fn handle_delete_secret(
     req: DeleteSourceSecret,
 ) -> Result<DeleteSourceSecretAnswer, Failure> {
     context.files.release_source(req.source_id)?;
+    crate::connectors::google_sheets::store::remove_source_everywhere(
+        context.files.layout(),
+        req.source_id,
+    );
     let deleted = context
         .source_secrets
         .delete(req.source_id)

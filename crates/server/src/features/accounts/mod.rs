@@ -25,9 +25,11 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 pub(crate) use address::normalize as normalize_email;
 pub(crate) use capped_store::CappedStore;
 pub use config::Signup;
-pub use oauth::OauthClients;
-pub use session::{CurrentUser, renew_cookie, session_ended};
-pub(crate) use token::{generate as generate_token, hash as hash_token};
+pub(crate) use oauth::answer as oauth_answer;
+pub use oauth::{Client as OauthClient, OauthClients};
+pub use session::{CurrentUser, SetCookie, renew_cookie, session_ended};
+pub(crate) use session::{cookie as build_cookie, read_cookie, with_cookie};
+pub(crate) use token::{generate as generate_token, hash as hash_token, hex as hex_token};
 
 use self::{limits::Limits, oauth::Gateway, password::Passwords, session::SessionEnds};
 use crate::{http::rate_limit, state::AppState};
