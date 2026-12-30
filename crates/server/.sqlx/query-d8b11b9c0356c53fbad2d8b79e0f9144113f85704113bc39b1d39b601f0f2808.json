@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE chat_turns\n             SET last_seq = $2,\n                 answer_text = CASE\n                     WHEN $3::text IS NOT NULL THEN $3\n                     WHEN $4::text IS NOT NULL THEN answer_text || $4\n                     ELSE answer_text\n                 END,\n                 ask_prompt = COALESCE($5, ask_prompt),\n                 status = $6,\n                 error_code = $7,\n                 started_at = CASE WHEN $8 THEN COALESCE(started_at, now()) ELSE started_at END,\n                 finished_at = CASE WHEN $9 THEN COALESCE(finished_at, now()) ELSE finished_at END\n             WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Bool",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d8b11b9c0356c53fbad2d8b79e0f9144113f85704113bc39b1d39b601f0f2808"
+}

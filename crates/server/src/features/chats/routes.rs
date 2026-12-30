@@ -280,7 +280,8 @@ pub(super) async fn send_message(
                     turn.id,
                     &event,
                     queries::EventUpdate {
-                        answer_text: None,
+                        append_answer_text: None,
+                        replace_answer_text: None,
                         ask_prompt: None,
                         step_started: None,
                         step_finished: None,
@@ -337,7 +338,8 @@ pub(super) async fn send_message(
                     turn.id,
                     &event,
                     queries::EventUpdate {
-                        answer_text: None,
+                        append_answer_text: None,
+                        replace_answer_text: None,
                         ask_prompt: None,
                         step_started: None,
                         step_finished: None,

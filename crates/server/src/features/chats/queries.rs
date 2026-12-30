@@ -114,7 +114,8 @@ pub enum RetryTurnOutcome {
 }
 
 pub struct EventUpdate<'a> {
-    pub answer_text: Option<&'a str>,
+    pub append_answer_text: Option<&'a str>,
+    pub replace_answer_text: Option<&'a str>,
     pub ask_prompt: Option<&'a AskPromptDto>,
     pub step_started: Option<StepStarted<'a>>,
     pub step_finished: Option<(&'a str, bool)>,
@@ -778,16 +779,21 @@ pub async fn record_event(
         sqlx::query!(
             "UPDATE chat_turns
              SET last_seq = $2,
-                 answer_text = COALESCE($3, answer_text),
-                 ask_prompt = COALESCE($4, ask_prompt),
-                 status = $5,
-                 error_code = $6,
-                 started_at = CASE WHEN $7 THEN COALESCE(started_at, now()) ELSE started_at END,
-                 finished_at = CASE WHEN $8 THEN COALESCE(finished_at, now()) ELSE finished_at END
+                 answer_text = CASE
+                     WHEN $3::text IS NOT NULL THEN $3
+                     WHEN $4::text IS NOT NULL THEN answer_text || $4
+                     ELSE answer_text
+                 END,
+                 ask_prompt = COALESCE($5, ask_prompt),
+                 status = $6,
+                 error_code = $7,
+                 started_at = CASE WHEN $8 THEN COALESCE(started_at, now()) ELSE started_at END,
+                 finished_at = CASE WHEN $9 THEN COALESCE(finished_at, now()) ELSE finished_at END
              WHERE id = $1",
             turn_id,
             seq,
-            update.answer_text,
+            update.replace_answer_text,
+            update.append_answer_text,
             ask_prompt_json,
             status.status.as_str(),
             status.error_code,
@@ -800,12 +806,17 @@ pub async fn record_event(
         sqlx::query!(
             "UPDATE chat_turns
              SET last_seq = $2,
-                 answer_text = COALESCE($3, answer_text),
-                 ask_prompt = COALESCE($4, ask_prompt)
+                 answer_text = CASE
+                     WHEN $3::text IS NOT NULL THEN $3
+                     WHEN $4::text IS NOT NULL THEN answer_text || $4
+                     ELSE answer_text
+                 END,
+                 ask_prompt = COALESCE($5, ask_prompt)
              WHERE id = $1",
             turn_id,
             seq,
-            update.answer_text,
+            update.replace_answer_text,
+            update.append_answer_text,
             ask_prompt_json,
         )
         .execute(&mut *tx)

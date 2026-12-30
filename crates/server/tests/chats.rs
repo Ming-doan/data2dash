@@ -190,7 +190,7 @@ impl ChatEnv {
                 tokio::time::Instant::now() < deadline,
                 "timed out waiting for turn {turn_id} to reach {expected:?}"
             );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 }
@@ -1310,4 +1310,156 @@ async fn non_advancing_and_hung_artifact_read_is_bounded_and_cancellable(db: PgP
     .await
     .expect("cancelling during hung ReadRows must succeed quickly");
     assert_eq!(cancelled["status"], "cancelled");
+}
+
+#[sqlx::test]
+async fn runaway_runner_events_text_and_oversized_metadata_are_bounded(db: PgPool) {
+    let env = ChatEnv::new(db).await;
+    let run_wide_cols_id = Uuid::now_v7();
+
+    let handlers = Handlers::new()
+        .on(move |req: RunTurn, incoming: Incoming<RunTurn>| async move {
+            if req.text == "runaway_text" {
+                // Stream > 300 KiB of text in 16 KiB chunks.
+                let chunk = "a".repeat(16 * 1024);
+                for _ in 0..20 {
+                    if incoming
+                        .emit(&TurnEvent::Text {
+                            block: 0,
+                            text: chunk.clone(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                return Ok::<_, Failure>(TurnDone::default());
+            }
+
+            if req.text == "oversized_fields" {
+                // Huge tool input (> 32 KiB) and huge AskUser question/options must be bounded
+                // below the 1 MiB /ws/app frame limit.
+                let huge_input = json!({ "blob": "x".repeat(100_000) });
+                incoming
+                    .emit(&TurnEvent::ToolStarted {
+                        call_id: "c_big".to_owned(),
+                        tool: "run_query".to_owned(),
+                        input: Some(huge_input),
+                    })
+                    .await?;
+                incoming
+                    .emit(&TurnEvent::ToolFinished {
+                        call_id: "c_big".to_owned(),
+                        ok: true,
+                    })
+                    .await?;
+                incoming
+                    .emit(&TurnEvent::Artifact {
+                        kind: ArtifactKind::Table,
+                        run_id: run_wide_cols_id,
+                        saved_query_id: None,
+                        title: "Wide".to_owned(),
+                        spec: Box::new(table_spec("Wide", &["c0"])),
+                    })
+                    .await?;
+                incoming
+                    .emit(&TurnEvent::AskUser {
+                        question: "q".repeat(10_000),
+                        options: (0..50).map(|i| format!("opt_{i}_{}", "z".repeat(500))).collect(),
+                    })
+                    .await?;
+                return Ok::<_, Failure>(TurnDone::default());
+            }
+
+            Ok::<_, Failure>(TurnDone::default())
+        })
+        .on(move |req: ReadRows, incoming: Incoming<ReadRows>| async move {
+            assert_eq!(req.run_id, run_wide_cols_id);
+            // ~120 KiB of column metadata + 50 rows of ~20 KiB each (~1 MiB total).
+            let columns: Vec<QueryColumn> = (0..500)
+                .map(|i| QueryColumn {
+                    name: format!("col_{i:03}_{}", "k".repeat(160)),
+                    data_type: "text".to_owned(),
+                    canonical_type: CanonicalType::Text,
+                    precision: None,
+                    scale: None,
+                })
+                .collect();
+            let header = ResultHeader { columns };
+            let mut payload = serde_json::to_vec(&header).unwrap();
+            payload.push(b'\n');
+            let cell = "v".repeat(20_000);
+            for _ in 0..50 {
+                payload.extend_from_slice(format!("[\"{cell}\"]\n").as_bytes());
+            }
+            for chunk in payload.chunks(PIECE_BYTES as usize) {
+                incoming.send(Bytes::copy_from_slice(chunk)).await?;
+            }
+            Ok::<_, Failure>(RowsPage {
+                count: 50,
+                next_offset: None,
+                ready: 50,
+                complete: true,
+            })
+        });
+
+    let _runner = env.connect_runner(handlers).await;
+    let mut ws = env.open_browser().await;
+
+    // 1. Runaway text stops cleanly at or below 256 KiB.
+    let chat1 = env.create_chat(Some("Runaway")).await;
+    let chat1_id: Uuid = chat1["id"].as_str().unwrap().parse().unwrap();
+    let (_, r1) = env
+        .api(
+            reqwest::Method::POST,
+            &format!("/chats/{chat1_id}/messages"),
+            Some(json!({ "text": "runaway_text" })),
+        )
+        .await;
+    let t1: Uuid = r1["turn"]["id"].as_str().unwrap().parse().unwrap();
+    let turn1 = env
+        .wait_turn_status(chat1_id, t1, &["succeeded", "failed"])
+        .await;
+    assert_eq!(turn1["status"], "failed");
+    assert!(turn1["answer_text"].as_str().unwrap().len() <= 256 * 1024);
+
+    // 2. Oversized tool input / AskUser / columns + rows stay bounded and WS stays intact.
+    let chat2 = env.create_chat(Some("Oversized")).await;
+    let chat2_id: Uuid = chat2["id"].as_str().unwrap().parse().unwrap();
+    let (_, r2) = env
+        .api(
+            reqwest::Method::POST,
+            &format!("/chats/{chat2_id}/messages"),
+            Some(json!({ "text": "oversized_fields" })),
+        )
+        .await;
+    let t2: Uuid = r2["turn"]["id"].as_str().unwrap().parse().unwrap();
+    let turn2 = env.wait_turn_status(chat2_id, t2, &["waiting_user"]).await;
+
+    assert!(turn2["steps"][0]["input"].is_null());
+    assert!(turn2["ask_prompt"]["question"].as_str().unwrap().chars().count() <= 2_000);
+    assert!(turn2["ask_prompt"]["options"].as_array().unwrap().len() <= 20);
+
+    let res = &turn2["results"][0];
+    assert_eq!(res["truncated"], true);
+    let combined_bytes = serde_json::to_vec(&res["spec"]).unwrap().len()
+        + serde_json::to_vec(&res["columns"]).unwrap().len()
+        + serde_json::to_vec(&res["rows"]).unwrap().len();
+    assert!(
+        combined_bytes <= 1_048_576,
+        "combined result bytes {combined_bytes} exceeded 1 MiB"
+    );
+
+    // Verify WS delivered every event for t2 under 256 KiB (well below 1 MiB /ws/app limit).
+    loop {
+        let msg = browser::next_event(&mut ws).await;
+        if msg["type"] == "chat_turn_event" && msg["turn_id"] == t2.to_string() {
+            let frame_len = serde_json::to_vec(&msg).unwrap().len();
+            assert!(frame_len < 256 * 1024, "WS frame too large: {frame_len}");
+            if msg["event"]["type"] == "finished" {
+                break;
+            }
+        }
+    }
 }
