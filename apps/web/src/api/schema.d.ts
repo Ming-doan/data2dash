@@ -637,6 +637,75 @@ export interface paths {
         patch: operations["change_member_role"];
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/query-runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists query runs in a project, newest first, with SQL cut to 500 characters. */
+        get: operations["list_query_runs"];
+        put?: never;
+        /** Starts a read-only SQL query run against a project data source. */
+        post: operations["start_query_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/query-runs/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns a single query run with its full SQL text. */
+        get: operations["get_query_run"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/query-runs/{run_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Requests cancellation of an open query run, or returns `200` if it already finished. */
+        post: operations["cancel_query_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/query-runs/{run_id}/rows": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Streams one page of result rows for a running or succeeded query run. */
+        get: operations["get_query_run_rows"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{project_id}/sources": {
         parameters: {
             query?: never;
@@ -1013,6 +1082,8 @@ export interface components {
         Authorize: {
             url: string;
         };
+        /** @enum {string} */
+        CanonicalTypeDto: "boolean" | "int64" | "uint64" | "float64" | "decimal" | "text" | "date" | "time" | "timestamp" | "timestamp_tz" | "uuid" | "json" | "binary" | "array" | "unknown";
         CatalogColumn: {
             canonical_type: string;
             data_type: string;
@@ -1187,11 +1258,19 @@ export interface components {
             email: string;
             password: string;
         };
+        /** @enum {string} */
+        CutReasonDto: "rows" | "bytes";
         /**
          * @description Which of the two numbers of a date such as `01/02/2026` is the day.
          * @enum {string}
          */
         DateOrder: "dmy" | "mdy";
+        DateRangeInput: {
+            /** @description Inclusive start date (`YYYY-MM-DD`). */
+            from: string;
+            /** @description Inclusive end date (`YYYY-MM-DD`). */
+            to: string;
+        };
         DeleteAccount: {
             /** @description Must match the account's email address. */
             confirm_email: string;
@@ -1386,6 +1465,38 @@ export interface components {
             pairing: components["schemas"]["NewPairingCode"];
             runner: components["schemas"]["Runner"];
         };
+        ParamValueInput: {
+            /** @enum {string} */
+            type: "null";
+        } | {
+            /** @enum {string} */
+            type: "text";
+            value: string;
+        } | {
+            /** @enum {string} */
+            type: "integer";
+            value: string;
+        } | {
+            /** @enum {string} */
+            type: "decimal";
+            value: string;
+        } | {
+            /** @enum {string} */
+            type: "boolean";
+            value: boolean;
+        } | {
+            /** @enum {string} */
+            type: "date";
+            value: string;
+        } | {
+            /** @enum {string} */
+            type: "timestamp";
+            value: string;
+        };
+        ParameterInfoDto: {
+            kind: string;
+            name: string;
+        };
         PasswordChange: {
             current_password: string;
             new_password: string;
@@ -1448,6 +1559,66 @@ export interface components {
         Providers: {
             providers: components["schemas"]["Provider"][];
         };
+        QueryColumnDto: {
+            canonical_type: components["schemas"]["CanonicalTypeDto"];
+            data_type: string;
+            name: string;
+            /** Format: int32 */
+            precision: number | null;
+            /** Format: int32 */
+            scale: number | null;
+        };
+        QueryRowsPage: {
+            columns: components["schemas"]["QueryColumnDto"][];
+            complete: boolean;
+            /** Format: int64 */
+            next_offset: number | null;
+            rows: unknown[][];
+            /** Format: int64 */
+            rows_ready: number;
+        };
+        QueryRun: {
+            /** Format: int64 */
+            byte_count: number;
+            /** Format: date-time */
+            created_at: string;
+            cut: components["schemas"]["CutReasonDto"] | null;
+            /** Format: int64 */
+            elapsed_ms: number | null;
+            error: components["schemas"]["QueryRunError"] | null;
+            /** Format: date-time */
+            finished_at: string | null;
+            /** Format: uuid */
+            id: string;
+            parameters: components["schemas"]["ParameterInfoDto"][];
+            /** Format: int32 */
+            position: number | null;
+            /** Format: int64 */
+            row_count: number;
+            /** Format: date-time */
+            rows_expire_at: string | null;
+            /** Format: int64 */
+            rows_ready: number;
+            /** Format: uuid */
+            source_id: string | null;
+            sql: string;
+            /** Format: date-time */
+            started_at: string | null;
+            started_by: components["schemas"]["RunStarter"] | null;
+            state: components["schemas"]["QueryRunState"];
+        };
+        QueryRunError: {
+            code: string;
+            message: string;
+            position: components["schemas"]["ErrorPositionDto"] | null;
+        };
+        /** @enum {string} */
+        QueryRunState: "waiting" | "running" | "succeeded" | "failed" | "cancelled";
+        QueryRunsPage: {
+            /** Format: uuid */
+            next_before: string | null;
+            runs: components["schemas"]["QueryRun"][];
+        };
         ReadFileInput: {
             options?: components["schemas"]["ReadOptions"];
             /**
@@ -1463,6 +1634,11 @@ export interface components {
             encoding?: components["schemas"]["TextEncoding"] | null;
             /** @description Empty means the detected tables. */
             tables?: components["schemas"]["TableChoice"][];
+        };
+        RunStarter: {
+            /** Format: uuid */
+            id: string;
+            name: string | null;
         };
         Runner: {
             /**
@@ -1624,6 +1800,17 @@ export interface components {
         StartLogin: {
             /** @description The path of the web app to open after the login. Default `/app`. */
             next?: string | null;
+        };
+        StartQueryRun: {
+            date_range?: components["schemas"]["DateRangeInput"] | null;
+            params?: {
+                [key: string]: components["schemas"]["ParamValueInput"];
+            };
+            /** Format: uuid */
+            source_id: string;
+            sql: string;
+            /** Format: int32 */
+            timeout_secs?: number | null;
         };
         /** @description One table as the user wants it. */
         TableChoice: {
@@ -3031,6 +3218,174 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProjectMember"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_query_runs: {
+        parameters: {
+            query?: {
+                limit?: number;
+                before?: string;
+                source_id?: string;
+                mine?: boolean;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueryRunsPage"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    start_query_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartQueryRun"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueryRun"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_query_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueryRun"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    cancel_query_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueryRun"];
+                };
+            };
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueryRun"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_query_run_rows: {
+        parameters: {
+            query?: {
+                offset?: number;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueryRowsPage"];
                 };
             };
             "4XX": {
