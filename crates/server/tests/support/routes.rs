@@ -175,6 +175,21 @@ pub const ROUTES: &[(&str, &str, RouteAccess)] = &[
         Project(BrowseSources),
     ),
     (
+        "GET",
+        "/api/v1/projects/{project_id}/sources/{source_id}/tables/{table_id}",
+        Project(BrowseSources),
+    ),
+    (
+        "POST",
+        "/api/v1/projects/{project_id}/sources/{source_id}/tables/{table_id}/rows",
+        Project(BrowseSources),
+    ),
+    (
+        "GET",
+        "/api/v1/projects/{project_id}/catalog-search",
+        Project(BrowseSources),
+    ),
+    (
         "PATCH",
         "/api/v1/projects/{project_id}/sources/{source_id}/tables/{table_id}",
         Project(EditDescriptions),

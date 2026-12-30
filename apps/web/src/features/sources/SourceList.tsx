@@ -8,7 +8,7 @@ import { listSources, refreshSource, type Source } from './api'
 import { LoadError, PageLoading } from './LoadState'
 import { Warnings } from './Warnings'
 
-/** The sources of a project with their state. The tree with the tables is a later screen. */
+/** The sources of a project with their state. */
 export function SourceList(props: { projectId: string; canManage: boolean }) {
   const { t } = useI18n()
   const socket = useLiveSocket()

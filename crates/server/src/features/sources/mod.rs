@@ -5,8 +5,12 @@ mod deletions;
 mod discovery;
 mod queries;
 mod routes;
+mod rows;
+mod search;
 mod selection;
 mod types;
+
+use std::time::Duration;
 
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -20,11 +24,22 @@ pub(crate) use self::{
     routes::require_project_runner,
     types::ErrorPositionDto,
 };
-use crate::state::AppState;
+use crate::{http::rate_limit, state::AppState};
+
+/// Each visitor address may read this many pages of rows at once, then one a second.
+const ROWS_BURST: u32 = 30;
+const ROWS_REPLENISH: Duration = Duration::from_secs(1);
 
 /// Source and catalog routes, all behind the login gate and `require_project_access`.
 pub fn routes() -> OpenApiRouter<AppState> {
+    // Each page is a query on the database of the user.
+    let rows = OpenApiRouter::new()
+        .routes(routes!(rows::preview_rows))
+        .layer(rate_limit::per_client(ROWS_REPLENISH, ROWS_BURST));
+
     OpenApiRouter::new()
+        .merge(rows)
+        .routes(routes!(search::search_catalog))
         .routes(routes!(routes::list_connectors))
         .routes(routes!(routes::list_import_files))
         .routes(routes!(routes::test_transient_source))
@@ -40,6 +55,6 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::list_schemas))
         .routes(routes!(routes::list_tables))
         .routes(routes!(routes::list_columns))
-        .routes(routes!(routes::update_table_description))
+        .routes(routes!(routes::get_table, routes::update_table_description))
         .routes(routes!(routes::update_column_description))
 }

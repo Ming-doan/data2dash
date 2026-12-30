@@ -222,6 +222,28 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.selection_invalid')
     case 'source_not_ready':
       return t('errors.source_not_ready')
+    case 'preview_table_gone':
+      return t('errors.preview_table_gone')
+    case 'preview_no_right':
+      return t('errors.preview_no_right')
+    case 'preview_timeout':
+      return t('errors.preview_timeout')
+    case 'preview_unreachable':
+      return t('errors.preview_unreachable')
+    case 'preview_login_failed':
+      return t('errors.preview_login_failed')
+    case 'preview_tls_failed':
+      return t('errors.preview_tls_failed')
+    case 'preview_file_unreadable':
+      return t('errors.preview_file_unreadable')
+    case 'preview_cursor_invalid':
+      return t('errors.preview_cursor_invalid')
+    case 'preview_row_too_large':
+      return t('errors.preview_row_too_large')
+    case 'preview_failed':
+      return t('errors.preview_failed')
+    case 'sort_not_allowed':
+      return t('errors.sort_not_allowed')
     case 'overloaded':
       return t('errors.overloaded')
     case 'too_many_queries':

@@ -138,6 +138,22 @@ export const shellEn = {
     invalid_catalog: 'The runner sent a list of tables that is not valid.',
     catalog_too_large: 'This source has too many tables or columns.',
     selection_invalid: 'Choose at least one table that the source has.',
+    preview_table_gone:
+      'The table could not be found. It was removed or renamed, or the login of this source may not see it. Read the source again.',
+    preview_no_right:
+      'The login of this source may not read this table. Give it the right to read, then retry.',
+    preview_timeout: 'The database took too long. Retry, or open the table without sorting.',
+    preview_unreachable: 'The runner cannot reach the database. Check that it runs, then retry.',
+    preview_login_failed:
+      'The database refused the login of this source. The owner must check the name and password.',
+    preview_tls_failed:
+      'The encrypted connection to the database failed. The owner must check the encryption settings.',
+    preview_file_unreadable:
+      'The file of this source could not be read. The owner must check the source.',
+    preview_cursor_invalid: 'This page can no longer be read. Go back to the first page.',
+    preview_row_too_large: 'One row is too large to show.',
+    preview_failed: 'The rows could not be read. Retry.',
+    sort_not_allowed: 'Only a column with an index can be sorted. Read the source again.',
     source_not_ready: 'The tables of this source are not read yet.',
     discovery_interrupted: 'Reading the tables was interrupted. Refresh the source.',
     description_too_long: 'Enter a description with at most 2,000 characters.',

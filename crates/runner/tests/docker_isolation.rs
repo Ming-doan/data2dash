@@ -15,7 +15,7 @@ use data2dash_protocol::{
     message::{Auth, Message, Welcome, encode},
     scripts::{RunScript, ScriptErrorCode, ScriptEvent},
     transport::{CloseReason, Frame, Transport, TransportError},
-    worker::{Job, JobRequest, Reply, Source, TableFile},
+    worker::{Job, JobRequest, Reply, Source, StreamEnd, StreamHeader, TableFile},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json, value::to_raw_value};
@@ -912,17 +912,40 @@ fn init_layout_resists_planted_symlinks_and_locks_agent_parent() {
 }
 
 /// One job of the worker, started as the runner starts it.
+/// The reply of a job that does not stream.
 fn run_worker(container: &str, gid: u32, work: &str, job: Job) -> Reply {
+    serde_json::from_slice(&worker_output(container, gid, work, job)).unwrap()
+}
+
+/// The rows of a job that streams them, or the line that says why there are none.
+fn run_stream(container: &str, gid: u32, work: &str, job: Job) -> Result<Vec<Value>, StreamEnd> {
+    let output = worker_output(container, gid, work, job);
+    let mut rows = Vec::new();
+    let mut lines = std::str::from_utf8(&output).unwrap().lines();
+    let first = lines.next().expect("a line of the stream");
+    if let Ok(end) = serde_json::from_str::<StreamEnd>(first) {
+        return Err(end);
+    }
+    serde_json::from_str::<StreamHeader>(first).expect("a header of the stream");
+    for line in lines {
+        if line.starts_with('[') {
+            rows.push(serde_json::from_str(line).unwrap());
+            continue;
+        }
+        return match serde_json::from_str(line).unwrap() {
+            StreamEnd::Ok {} => Ok(rows),
+            end => Err(end),
+        };
+    }
+    panic!("missing stream end line")
+}
+
+fn worker_output(container: &str, gid: u32, work: &str, job: Job) -> Vec<u8> {
     let request = JobRequest {
         work: work.into(),
         memory_bytes: 256 * 1024 * 1024,
         job,
     };
-    let is_streaming = request.job.is_streaming();
-    let is_sqlite = matches!(
-        request.job,
-        Job::SqlitePage { .. } | Job::SqliteQuery { .. }
-    );
     let request = serde_json::to_string(&request).unwrap();
     let spec = json!({
         "uid": 10003,
@@ -950,92 +973,7 @@ fn run_worker(container: &str, gid: u32, work: &str, job: Job) -> Reply {
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
-    if !is_streaming {
-        return serde_json::from_slice(&out.stdout).unwrap();
-    }
-    collect_stream_reply(&out.stdout, is_sqlite)
-}
-
-fn collect_stream_reply(bytes: &[u8], is_sqlite: bool) -> Reply {
-    use base64::{Engine as _, prelude::BASE64_STANDARD};
-    use data2dash_protocol::worker::{Rows, SqliteCell, SqliteRows, StreamEnd, StreamHeader};
-    let text = std::str::from_utf8(bytes).expect("stream output must be utf-8");
-    let mut lines = text.lines();
-    let first = lines.next().expect("missing stream start line");
-    if let Ok(end) = serde_json::from_str::<StreamEnd>(first) {
-        return match end {
-            StreamEnd::QueryError { message, .. } => Reply::Query(message),
-            StreamEnd::FileError { error } => Reply::File(error),
-            StreamEnd::SqliteError { error } => Reply::SqliteError(error),
-            StreamEnd::Ok {} => panic!("unexpected ok without columns"),
-        };
-    }
-    let header: StreamHeader = serde_json::from_str(first).expect("valid stream header");
-    let mut duck_rows = Vec::new();
-    let mut sqlite_rows = Vec::new();
-    for line in lines {
-        if line.starts_with('[') {
-            let vals: Vec<serde_json::Value> = serde_json::from_str(line).unwrap();
-            if is_sqlite {
-                let row = vals
-                    .into_iter()
-                    .zip(header.columns.iter())
-                    .map(|(v, col)| match v {
-                        serde_json::Value::Null => SqliteCell::Null,
-                        serde_json::Value::Number(n) => n
-                            .as_i64()
-                            .map(SqliteCell::Int64)
-                            .unwrap_or_else(|| SqliteCell::Float64(n.as_f64().unwrap())),
-                        serde_json::Value::String(s) => match col.canonical_type {
-                            data2dash_protocol::sources::CanonicalType::Int64 => s
-                                .parse::<i64>()
-                                .map(SqliteCell::Int64)
-                                .unwrap_or(SqliteCell::Text(s)),
-                            data2dash_protocol::sources::CanonicalType::Binary => BASE64_STANDARD
-                                .decode(&s)
-                                .map(SqliteCell::Bytes)
-                                .unwrap_or(SqliteCell::Text(s)),
-                            _ => SqliteCell::Text(s),
-                        },
-                        other => panic!("unexpected sqlite stream value: {other:?}"),
-                    })
-                    .collect();
-                sqlite_rows.push(row);
-            } else {
-                let row = vals
-                    .into_iter()
-                    .map(|v| match v {
-                        serde_json::Value::Null => None,
-                        serde_json::Value::String(s) => Some(s),
-                        other => Some(other.to_string()),
-                    })
-                    .collect();
-                duck_rows.push(row);
-            }
-        } else {
-            let end: StreamEnd = serde_json::from_str(line).unwrap();
-            return match end {
-                StreamEnd::Ok {} if is_sqlite => Reply::SqliteRows(SqliteRows {
-                    columns: header.columns,
-                    rows: sqlite_rows,
-                    bytes: bytes.len() as u64,
-                    cut: None,
-                    has_more: false,
-                    row_estimate: None,
-                }),
-                StreamEnd::Ok {} => Reply::Rows(Rows {
-                    columns: header.columns,
-                    rows: duck_rows,
-                    bytes: bytes.len() as u64,
-                    cut: None,
-                }),
-                StreamEnd::QueryError { message, .. } => Reply::Query(message),
-                StreamEnd::FileError { error } => Reply::File(error),
-                StreamEnd::SqliteError { error } => Reply::SqliteError(error),
-            };
-        }
-    }
-    panic!("missing stream end line")
+    out.stdout
 }
 
 #[test]
@@ -1117,18 +1055,18 @@ fn the_worker_reads_the_files_of_its_project_as_the_sandbox_user() {
         sql,
         params: Vec::new(),
     };
-    let reply = run_worker(&name, 20000, &work, query("SELECT code FROM a".to_owned()));
-    let Reply::Rows(rows) = reply else {
-        panic!("no rows: {reply:?}");
-    };
-    assert_eq!(rows.rows, [[Some("007".to_owned())]]);
+    let rows = run_stream(&name, 20000, &work, query("SELECT code FROM a".to_owned()));
+    assert_eq!(rows.expect("rows"), [json!(["007"])]);
     for sql in [
         format!("SELECT * FROM read_csv('{}')", file(proj_b)),
         "SELECT * FROM read_text('/var/lib/data2dash/secrets/secrets.key')".to_owned(),
         "SELECT * FROM read_csv('http://127.0.0.1:9/a.csv')".to_owned(),
     ] {
-        let reply = run_worker(&name, 20000, &work, query(sql.clone()));
-        assert!(matches!(reply, Reply::Query(_)), "{sql}: {reply:?}");
+        let reply = run_stream(&name, 20000, &work, query(sql.clone()));
+        assert!(
+            matches!(reply, Err(StreamEnd::QueryError { .. })),
+            "{sql}: {reply:?}"
+        );
     }
 }
 
@@ -1878,7 +1816,7 @@ fn sqlite_runner_container_enforces_readonly_import_mount_and_sandbox_user() {
     assert_eq!(disc.tables.len(), 1);
     assert_eq!(disc.tables[0].name, "items");
 
-    let q = run_worker(
+    let q = run_stream(
         &name,
         20000,
         &work,
@@ -1891,10 +1829,7 @@ fn sqlite_runner_container_enforces_readonly_import_mount_and_sandbox_user() {
             timeout_ms: 10_000,
         },
     );
-    assert!(
-        matches!(q, Reply::SqliteRows(ref r) if r.rows.len() == 1),
-        "{q:?}"
-    );
+    assert_eq!(q.expect("rows").len(), 1);
 
     // Symlink escaping /data/import and another project's SQLite file are both refused by sandbox
     for forbidden in [

@@ -95,4 +95,16 @@ describe('Tree', () => {
       view.dispose()
     }
   })
+
+  it('moves to the item that starts with what is typed', () => {
+    const view = mount(() => <Tree label="Schema" nodes={NODES} defaultExpandedIds={['src']} />)
+
+    try {
+      view.items()[0]?.focus()
+      press('u')
+      expect(document.activeElement?.textContent).toBe('users')
+    } finally {
+      view.dispose()
+    }
+  })
 })

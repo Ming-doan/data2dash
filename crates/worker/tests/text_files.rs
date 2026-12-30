@@ -7,9 +7,9 @@ use data2dash_protocol::{
         CellRange, ColumnChoice, ColumnIssue, ColumnType, DateOrder, FileErrorCode, FileFormat,
         TableChoice, TextEncoding,
     },
-    worker::{Job, Reply},
+    worker::Job,
 };
-use support::{Folder, column, source, texts};
+use support::{Folder, Reply, column, source, texts};
 
 const VIETNAMESE: &str = "tên,thành phố\nNguyễn Thị Hằng,Đà Nẵng\nTrần Văn Đức,Huế\n";
 

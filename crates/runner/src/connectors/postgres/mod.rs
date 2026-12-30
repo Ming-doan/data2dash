@@ -2,6 +2,7 @@
 
 pub mod discovery;
 pub mod frames;
+mod paging;
 pub mod query;
 pub mod tls;
 pub mod types;
@@ -502,7 +503,15 @@ impl Connector for PostgresConnector {
         ctx: &'a ConnectorContext<'a>,
         req: &'a PreviewRequest,
     ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
-        Box::pin(async move { query::preview_page(ctx, req).await })
+        Box::pin(async move { query::preview_page(ctx, req, false).await })
+    }
+
+    fn browse_page<'a>(
+        &'a self,
+        ctx: &'a ConnectorContext<'a>,
+        req: &'a PreviewRequest,
+    ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
+        Box::pin(async move { query::preview_page(ctx, req, true).await })
     }
 
     fn query<'a>(

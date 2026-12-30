@@ -8,9 +8,6 @@ use rusqlite::{ErrorCode, types::Value};
 
 use super::{sqlite_error, sqlite_error_at};
 
-pub const PREVIEW_MAX_CELL_BYTES: usize = 4096;
-pub const PREVIEW_TEXT_TRUNCATE_BYTES: usize = 1024;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorStage {
     Open,

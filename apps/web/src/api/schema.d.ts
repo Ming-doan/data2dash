@@ -387,6 +387,23 @@ export interface paths {
         patch: operations["update_project"];
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/catalog-search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Finds tables and columns whose name holds the text, without loading the tree. */
+        get: operations["search_catalog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{project_id}/connectors": {
         parameters: {
             query?: never;
@@ -853,7 +870,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** Returns one discovered table. */
+        get: operations["get_table"];
         put?: never;
         post?: never;
         delete?: never;
@@ -874,6 +892,26 @@ export interface paths {
         get: operations["list_columns"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/sources/{source_id}/tables/{table_id}/rows": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reads one page of rows. A POST, because the page marker holds values of a row, and those must
+         *     not be in an address.
+         */
+        post: operations["preview_rows"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1104,6 +1142,24 @@ export interface components {
         };
         /** @enum {string} */
         CatalogHierarchyDto: "database_schema_table" | "database_table" | "table_only";
+        CatalogMatch: {
+            /**
+             * Format: uuid
+             * @description The column that matched. Without it the name of the table matched.
+             */
+            column_id: string | null;
+            column_name: string | null;
+            database_name: string;
+            /** Format: uuid */
+            schema_id: string;
+            schema_name: string;
+            /** Format: uuid */
+            source_id: string;
+            /** Format: uuid */
+            table_id: string;
+            table_kind: string;
+            table_name: string;
+        };
         CatalogSchema: {
             database_name: string;
             /** Format: uuid */
@@ -1111,6 +1167,12 @@ export interface components {
             schema_name: string;
             /** Format: uuid */
             source_id: string;
+        };
+        CatalogSearch: {
+            /** @description Tables first, then columns. */
+            matches: components["schemas"]["CatalogMatch"][];
+            /** @description There are more matches than these. */
+            more: boolean;
         };
         CatalogTable: {
             /** Format: int64 */
@@ -1257,6 +1319,13 @@ export interface components {
         Credentials: {
             email: string;
             password: string;
+        };
+        /** @description A cell that does not hold its whole value. */
+        CutCell: {
+            /** Format: int32 */
+            column: number;
+            /** Format: int32 */
+            row: number;
         };
         /** @enum {string} */
         CutReasonDto: "rows" | "bytes";
@@ -1465,6 +1534,11 @@ export interface components {
             pairing: components["schemas"]["NewPairingCode"];
             runner: components["schemas"]["Runner"];
         };
+        PageColumn: {
+            canonical_type: string;
+            data_type: string;
+            name: string;
+        };
         ParamValueInput: {
             /** @enum {string} */
             type: "null";
@@ -1635,6 +1709,33 @@ export interface components {
             /** @description Empty means the detected tables. */
             tables?: components["schemas"]["TableChoice"][];
         };
+        RowsPage: {
+            columns: components["schemas"]["PageColumn"][];
+            cut: components["schemas"]["CutCell"][];
+            /** @description The marker of the next page, when there is one that can be read. */
+            next: string | null;
+            /** @description There are more rows, but pages by offset end here. */
+            offset_limit_reached: boolean;
+            /** @description 64-bit integers and decimals are text. Bytes are base64. */
+            rows: Record<string, never>[][];
+            /** Format: int64 */
+            total_rows_estimate: number | null;
+        };
+        RowsRequest: {
+            /** @description `next` of the page before. Without it the answer is the first page. */
+            cursor?: string | null;
+            sort?: components["schemas"]["RowsSort"] | null;
+        };
+        RowsSort: {
+            /**
+             * Format: uuid
+             * @description A column of the table with an index.
+             */
+            column_id: string;
+            direction: components["schemas"]["RowsSortDirection"];
+        };
+        /** @enum {string} */
+        RowsSortDirection: "asc" | "desc";
         RunStarter: {
             /** Format: uuid */
             id: string;
@@ -2697,6 +2798,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Project"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    search_catalog: {
+        parameters: {
+            query: {
+                search: string;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogSearch"];
                 };
             };
             "4XX": {
@@ -3777,6 +3909,37 @@ export interface operations {
             };
         };
     };
+    get_table: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                source_id: string;
+                table_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogTable"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     update_table_description: {
         parameters: {
             query?: never;
@@ -3831,6 +3994,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CatalogColumn"][];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    preview_rows: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                source_id: string;
+                table_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RowsRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RowsPage"];
                 };
             };
             "4XX": {

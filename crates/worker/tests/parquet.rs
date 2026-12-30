@@ -5,10 +5,10 @@ mod support;
 use data2dash_protocol::{
     files::{FileErrorCode, FileFormat},
     sources::CanonicalType,
-    worker::{Job, Reply},
+    worker::Job,
 };
 use duckdb::Connection;
-use support::{Folder, column, source, texts};
+use support::{Folder, Reply, column, source, texts};
 
 #[test]
 fn converts_and_cleans_the_names() {

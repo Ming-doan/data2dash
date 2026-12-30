@@ -20,7 +20,8 @@ use uuid::Uuid;
 use super::{
     CollectSink, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow,
     MAX_PREVIEW_OFFSET, PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam,
-    QueryRequest, ResultColumn, ResultSink, SortDirection, TableRef, validate_json_row_line,
+    QueryRequest, ResultColumn, ResultSink, SortDirection, TableRef, sort_not_allowed,
+    validate_json_row_line,
 };
 use crate::{
     files::{Files, store},
@@ -123,6 +124,76 @@ impl FileConnector {
             file_id,
             files: store::table_files(project, &state),
             tables: state.tables,
+        })
+    }
+
+    /// `short` reads only the start of a long value.
+    fn page<'a>(
+        &'a self,
+        ctx: &'a ConnectorContext<'a>,
+        req: &'a PreviewRequest,
+        short: bool,
+    ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
+        Box::pin(async move {
+            let ready = self.open(ctx.config, ctx.project_dir)?;
+            let index = table_index(&ready.tables, &req.table)?;
+            let table = &ready.tables[index];
+            let offset = match &req.cursor {
+                None => 0,
+                Some(PageCursor::Offset(offset)) if *offset <= MAX_PREVIEW_OFFSET => *offset,
+                Some(_) => return Err(ConnectorError::invalid_config("invalid page cursor")),
+            };
+            let mut sort = Vec::with_capacity(req.sort.len());
+            for spec in &req.sort {
+                if !table
+                    .columns
+                    .iter()
+                    .any(|column| column.name == spec.column)
+                {
+                    return Err(ConnectorError::invalid_config("unknown sort column"));
+                }
+                sort.push((spec.column.clone(), spec.direction == SortDirection::Desc));
+            }
+            let page_size = req.clamped_page_size();
+            let job = Job::Page {
+                table: ready.files[index].clone(),
+                offset,
+                limit: page_size.saturating_add(1),
+                sort,
+                short,
+            };
+            let mut sink = CollectSink::for_preview(page_size);
+            let mut stopped_by_oversized_next = false;
+            match self
+                .run_stream_job(ctx, ready.project, job, PAGE_TIMEOUT, &mut sink)
+                .await
+            {
+                Ok(()) => {}
+                Err(err)
+                    if err.code == ConnectorErrorCode::RowTooLarge && !sink.rows.is_empty() =>
+                {
+                    stopped_by_oversized_next = true;
+                }
+                Err(err) => return Err(err),
+            }
+            let next = offset + sink.rows.len() as u64;
+            let more = sink.cut().is_some() || stopped_by_oversized_next;
+            let columns = sink
+                .columns
+                .into_iter()
+                .map(|col| ResultColumn {
+                    name: col.name,
+                    data_type: col.data_type,
+                    canonical_type: col.canonical_type,
+                })
+                .collect();
+            Ok(PreviewPage {
+                columns,
+                rows: sink.rows,
+                next_cursor: (more && next <= MAX_PREVIEW_OFFSET)
+                    .then_some(PageCursor::Offset(next)),
+                total_rows_estimate: Some(table.row_count),
+            })
         })
     }
 
@@ -385,66 +456,19 @@ impl Connector for FileConnector {
         ctx: &'a ConnectorContext<'a>,
         req: &'a PreviewRequest,
     ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
-        Box::pin(async move {
-            let ready = self.open(ctx.config, ctx.project_dir)?;
-            let index = table_index(&ready.tables, &req.table)?;
-            let table = &ready.tables[index];
-            let offset = match &req.cursor {
-                None => 0,
-                Some(PageCursor::Offset(offset)) if *offset <= MAX_PREVIEW_OFFSET => *offset,
-                Some(_) => return Err(ConnectorError::invalid_config("invalid page cursor")),
-            };
-            let mut sort = Vec::with_capacity(req.sort.len());
-            for spec in &req.sort {
-                if !table
-                    .columns
-                    .iter()
-                    .any(|column| column.name == spec.column)
-                {
-                    return Err(ConnectorError::invalid_config("unknown sort column"));
-                }
-                sort.push((spec.column.clone(), spec.direction == SortDirection::Desc));
-            }
-            let page_size = req.clamped_page_size();
-            let job = Job::Page {
-                table: ready.files[index].clone(),
-                offset,
-                limit: page_size.saturating_add(1),
-                sort,
-            };
-            let mut sink = CollectSink::for_preview(page_size);
-            let mut stopped_by_oversized_next = false;
-            match self
-                .run_stream_job(ctx, ready.project, job, PAGE_TIMEOUT, &mut sink)
-                .await
-            {
-                Ok(()) => {}
-                Err(err)
-                    if err.code == ConnectorErrorCode::RowTooLarge && !sink.rows.is_empty() =>
-                {
-                    stopped_by_oversized_next = true;
-                }
-                Err(err) => return Err(err),
-            }
-            let next = offset + sink.rows.len() as u64;
-            let more = sink.cut().is_some() || stopped_by_oversized_next;
-            let columns = sink
-                .columns
-                .into_iter()
-                .map(|col| ResultColumn {
-                    name: col.name,
-                    data_type: col.data_type,
-                    canonical_type: col.canonical_type,
-                })
-                .collect();
-            Ok(PreviewPage {
-                columns,
-                rows: sink.rows,
-                next_cursor: (more && next <= MAX_PREVIEW_OFFSET)
-                    .then_some(PageCursor::Offset(next)),
-                total_rows_estimate: Some(table.row_count),
-            })
-        })
+        self.page(ctx, req, false)
+    }
+
+    fn browse_page<'a>(
+        &'a self,
+        ctx: &'a ConnectorContext<'a>,
+        req: &'a PreviewRequest,
+    ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
+        // A file has no index that gives an order.
+        if !req.sort.is_empty() {
+            return Box::pin(async { Err(sort_not_allowed()) });
+        }
+        self.page(ctx, req, true)
     }
 
     fn uses_worker(&self) -> bool {

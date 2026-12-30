@@ -9,6 +9,7 @@ use std::io::Write;
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use data2dash_protocol::{
     files::FileErrorCode,
+    preview::SOURCE_VALUE_BYTES,
     sources::{CanonicalType, ErrorPosition},
     worker::{ColumnInfo, Param, QueryErrorKind, StreamEnd, StreamHeader, TableFile},
 };
@@ -59,6 +60,7 @@ pub fn stream_page(
     offset: u64,
     limit: u32,
     sort: &[(String, bool)],
+    short: bool,
     out: &mut dyn Write,
 ) -> std::io::Result<()> {
     let order: Vec<String> = sort
@@ -77,7 +79,13 @@ pub fn stream_page(
         "SELECT * FROM read_parquet({}) {order} LIMIT {limit} OFFSET {offset}",
         path_literal(&table.path)
     );
-    match prepare_and_stream_sql(connection, &sql, &[], out) {
+    // Far enough to see that the cell of a long value has to be cut.
+    let cell_bytes = if short {
+        SOURCE_VALUE_BYTES
+    } else {
+        usize::MAX
+    };
+    match prepare_and_stream_sql(connection, &sql, &[], cell_bytes, out) {
         Ok(Some(io_err)) => Err(io_err),
         Ok(None) => Ok(()),
         Err(JobError::File(error)) => write_control_line(out, &StreamEnd::FileError { error }),
@@ -495,13 +503,14 @@ fn prepare_and_stream(
 ) -> Result<Option<std::io::Error>> {
     prepare_views(connection, tables)?;
     let params = convert_params(params);
-    prepare_and_stream_sql(connection, sql, &params, out)
+    prepare_and_stream_sql(connection, sql, &params, usize::MAX, out)
 }
 
 fn prepare_and_stream_sql(
     connection: &Connection,
     sql: &str,
     params: &[Value],
+    cell_bytes: usize,
     out: &mut dyn Write,
 ) -> Result<Option<std::io::Error>> {
     let mut prepared = prepare_typed_query(connection, sql, params)?;
@@ -527,8 +536,9 @@ fn prepare_and_stream_sql(
     for batch in batches {
         let batch = batch.map_err(|err| refused(sql, err))?;
         for row in 0..batch.num_rows() {
-            match line_writer.write_line_with(out, |buf| write_arrow_row(batch.columns(), row, buf))
-            {
+            match line_writer.write_line_with(out, |buf| {
+                write_arrow_row(batch.columns(), row, cell_bytes, buf)
+            }) {
                 Ok(()) => {}
                 Err(RowWriteError::RowTooLarge) => {
                     if let Err(io_err) = write_control_line(
@@ -663,9 +673,11 @@ fn write_base64_json_str(
     out.push_byte(b'"')
 }
 
+/// `cell_bytes` shortens a text or bytes value of a column, not one inside a list or a struct.
 fn write_arrow_row(
     columns: &[ArrayRef],
     row: usize,
+    cell_bytes: usize,
     out: &mut dyn JsonSink,
 ) -> std::result::Result<(), RowWriteError> {
     out.push_byte(b'[')?;
@@ -673,9 +685,49 @@ fn write_arrow_row(
         if idx > 0 {
             out.push_byte(b',')?;
         }
-        write_arrow_cell(column.as_ref(), row, 0, false, out)?;
+        if !write_short_cell(column.as_ref(), row, cell_bytes, out)? {
+            write_arrow_cell(column.as_ref(), row, 0, false, out)?;
+        }
     }
     out.push_byte(b']')
+}
+
+/// Writes the start of a value that is longer than `limit` bytes, and tells whether it did.
+fn write_short_cell(
+    array: &dyn Array,
+    row: usize,
+    limit: usize,
+    out: &mut dyn JsonSink,
+) -> std::result::Result<bool, RowWriteError> {
+    if array.is_null(row) {
+        return Ok(false);
+    }
+    let text = |value: &str, out: &mut dyn JsonSink| {
+        let long = value.len() > limit;
+        if long {
+            write_json_str(&value[..value.floor_char_boundary(limit)], out)?;
+        }
+        Ok(long)
+    };
+    let bytes = |value: &[u8], out: &mut dyn JsonSink| {
+        let long = value.len() > limit;
+        if long {
+            write_base64_json_str(&value[..limit], out)?;
+        }
+        Ok(long)
+    };
+    match array.data_type() {
+        DataType::Utf8 => text(downcast::<StringArray>(array)?.value(row), out),
+        DataType::LargeUtf8 => text(downcast::<LargeStringArray>(array)?.value(row), out),
+        DataType::Utf8View => text(downcast::<StringViewArray>(array)?.value(row), out),
+        DataType::Binary => bytes(downcast::<BinaryArray>(array)?.value(row), out),
+        DataType::LargeBinary => bytes(downcast::<LargeBinaryArray>(array)?.value(row), out),
+        DataType::FixedSizeBinary(_) => {
+            bytes(downcast::<FixedSizeBinaryArray>(array)?.value(row), out)
+        }
+        DataType::BinaryView => bytes(downcast::<BinaryViewArray>(array)?.value(row), out),
+        _ => Ok(false),
+    }
 }
 
 fn downcast<T: 'static>(array: &dyn Array) -> std::result::Result<&T, RowWriteError> {
@@ -1222,7 +1274,9 @@ fn refused(sql: &str, error: duckdb::Error) -> JobError {
             return FileErrorCode::WorkerOutOfMemory.into();
         }
         if parsed.exception_type == "Not Implemented" {
-            return unsupported_type_error("column type has no exact representation");
+            return unsupported_type_error(
+                "a column type or a function of the query is not supported",
+            );
         }
         if SAFE.contains(&parsed.exception_type.as_str()) {
             let position = parsed

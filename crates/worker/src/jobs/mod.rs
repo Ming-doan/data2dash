@@ -72,6 +72,8 @@ pub fn run_stream(request: &JobRequest, out: &mut dyn io::Write) -> io::Result<(
             offset,
             limit,
             sort,
+            by_index,
+            after,
             timeout_ms,
             ..
         } => {
@@ -83,6 +85,8 @@ pub fn run_stream(request: &JobRequest, out: &mut dyn io::Write) -> io::Result<(
                 *offset,
                 *limit,
                 sort,
+                *by_index,
+                after.as_deref(),
                 request.memory_bytes,
                 timeout,
                 out,
@@ -112,11 +116,14 @@ pub fn run_stream(request: &JobRequest, out: &mut dyn io::Write) -> io::Result<(
             offset,
             limit,
             sort,
+            short,
         } => {
             let inputs = sandbox::inputs(&request.job);
             match engine::open(&request.work, request.memory_bytes, &inputs).map_err(JobError::from)
             {
-                Ok(connection) => rows::stream_page(&connection, table, *offset, *limit, sort, out),
+                Ok(connection) => {
+                    rows::stream_page(&connection, table, *offset, *limit, sort, *short, out)
+                }
                 Err(JobError::File(error)) => {
                     write_control_line(out, &StreamEnd::FileError { error })
                 }
