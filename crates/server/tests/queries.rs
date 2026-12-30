@@ -18,7 +18,8 @@ use axum::{
 use data2dash_protocol::{
     Bytes, Failure, Handlers, Incoming,
     queries::{
-        CancelAnswer, CancelQuery, EndState, ReadRows, RowsPage, RunEnd, RunEvent, RunQuery,
+        CancelAnswer, CancelQuery, EndState, ReadRows, RowsPage, RunEnd, RunError, RunEvent,
+        RunQuery,
     },
     sources::{
         CheckSourceConfig, CheckSourceConfigAnswer, DeleteSourceSecret, DeleteSourceSecretAnswer,
@@ -1621,4 +1622,325 @@ async fn lost_rights_and_deleted_resources_cancel_open_runs_and_block_pages(db: 
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert_cancelled_on_runner(run_del_proj).await;
+}
+
+#[sqlx::test]
+async fn part_c_contract_edge_cases_and_cancel_fallbacks(db: PgPool) {
+    let server = start_on(db.clone(), test_runners(), Router::new()).await;
+    let id = identity();
+    let (owner_id, owner) = ApiCaller::new(&server, "198.51.100.30").await;
+    let (project_id, source_id) =
+        seed_paired_project_and_source(&db, owner_id, id.runner_id, "Part C Contract").await;
+
+    let dropped_on_found_false = Arc::new(AtomicUsize::new(0));
+    let dropped_flag = dropped_on_found_false.clone();
+    let open_cancel = tokio_util::sync::CancellationToken::new();
+    let open_cancel_run = open_cancel.clone();
+    let open_cancel_rpc = open_cancel.clone();
+    let sql_by_run: Arc<Mutex<HashMap<Uuid, String>>> = Arc::new(Mutex::new(HashMap::new()));
+    let sql_map_run = sql_by_run.clone();
+    let sql_map_cancel = sql_by_run.clone();
+    let sql_map_read = sql_by_run.clone();
+
+    let handlers = Handlers::new()
+        .on(move |req: RunQuery, incoming: Incoming<RunQuery>| {
+            let dropped_flag = dropped_flag.clone();
+            let open_cancel = open_cancel_run.clone();
+            let sql_map = sql_map_run.clone();
+            async move {
+                let mut plan_bytes = Vec::new();
+                while let Some(chunk) = incoming.receive().await? {
+                    plan_bytes.extend_from_slice(&chunk);
+                }
+                let plan: Value = serde_json::from_slice(&plan_bytes).unwrap();
+                let sql = plan["sql"].as_str().unwrap().to_owned();
+                sql_map.lock().unwrap().insert(req.run_id, sql.clone());
+                match sql.as_str() {
+                    "SELECT 'queue_full'" => Ok(RunEnd {
+                        state: EndState::Failed,
+                        rows: 0,
+                        bytes: 0,
+                        elapsed_ms: 0,
+                        cut: None,
+                        parameters: Vec::new(),
+                        error: Some(RunError {
+                            code: "queue_full".to_owned(),
+                            message: "queue full".to_owned(),
+                            position: None,
+                        }),
+                    }),
+                    "SELECT 'shutting_down'" => Ok(RunEnd {
+                        state: EndState::Failed,
+                        rows: 0,
+                        bytes: 0,
+                        elapsed_ms: 0,
+                        cut: None,
+                        parameters: Vec::new(),
+                        error: Some(RunError {
+                            code: "shutting_down".to_owned(),
+                            message: "shutting down".to_owned(),
+                            position: None,
+                        }),
+                    }),
+                    "SELECT 'sql_too_large'" => Ok(RunEnd {
+                        state: EndState::Failed,
+                        rows: 0,
+                        bytes: 0,
+                        elapsed_ms: 0,
+                        cut: None,
+                        parameters: Vec::new(),
+                        error: Some(RunError {
+                            code: "sql_too_large".to_owned(),
+                            message: "sql too large".to_owned(),
+                            position: None,
+                        }),
+                    }),
+                    "SELECT 'query_plan_too_large'" => {
+                        Err(Failure::new("query_plan_too_large", "too large"))
+                    }
+                    "SELECT 'found_false_cancel'" => {
+                        incoming.emit(&RunEvent::Running).await?;
+                        incoming.stop().cancelled().await;
+                        dropped_flag.fetch_add(1, Ordering::Relaxed);
+                        Ok(RunEnd {
+                            state: EndState::Cancelled,
+                            rows: 0,
+                            bytes: 0,
+                            elapsed_ms: 1,
+                            cut: None,
+                            parameters: Vec::new(),
+                            error: None,
+                        })
+                    }
+                    "SELECT 'slow_cancel_unconfirmed'" => {
+                        incoming.emit(&RunEvent::Running).await?;
+                        tokio::select! {
+                            () = incoming.stop().cancelled() => {}
+                            () = tokio::time::sleep(Duration::from_secs(10)) => {}
+                        }
+                        Ok(RunEnd {
+                            state: EndState::Cancelled,
+                            rows: 0,
+                            bytes: 0,
+                            elapsed_ms: 1,
+                            cut: None,
+                            parameters: Vec::new(),
+                            error: None,
+                        })
+                    }
+                    "SELECT 'open_before_first_row'" => {
+                        incoming.emit(&RunEvent::Running).await?;
+                        tokio::select! {
+                            () = incoming.stop().cancelled() => {}
+                            () = open_cancel.cancelled() => {}
+                        }
+                        Ok(RunEnd {
+                            state: EndState::Cancelled,
+                            rows: 0,
+                            bytes: 0,
+                            elapsed_ms: 1,
+                            cut: None,
+                            parameters: Vec::new(),
+                            error: None,
+                        })
+                    }
+                    _ => Ok(RunEnd {
+                        state: EndState::Succeeded,
+                        rows: 0,
+                        bytes: 0,
+                        elapsed_ms: 1,
+                        cut: None,
+                        parameters: Vec::new(),
+                        error: None,
+                    }),
+                }
+            }
+        })
+        .on(move |req: CancelQuery, _| {
+            let open_cancel_rpc = open_cancel_rpc.clone();
+            let sql_map = sql_map_cancel.clone();
+            async move {
+                let sql = sql_map.lock().unwrap().get(&req.run_id).cloned();
+                match sql.as_deref() {
+                    Some("SELECT 'found_false_cancel'") => {
+                        Ok::<CancelAnswer, Failure>(CancelAnswer { found: false })
+                    }
+                    Some("SELECT 'slow_cancel_unconfirmed'") => {
+                        tokio::time::sleep(Duration::from_secs(6)).await;
+                        Err(Failure::new(
+                            "cancel_unconfirmed",
+                            "did not stop within grace",
+                        ))
+                    }
+                    Some("SELECT 'open_before_first_row'") => {
+                        open_cancel_rpc.cancel();
+                        Ok(CancelAnswer { found: true })
+                    }
+                    _ => Ok(CancelAnswer { found: true }),
+                }
+            }
+        })
+        .on(move |req: ReadRows, incoming: Incoming<ReadRows>| {
+            let sql_map = sql_map_read.clone();
+            async move {
+                let sql = sql_map.lock().unwrap().get(&req.run_id).cloned();
+                match sql.as_deref() {
+                    Some("SELECT 'open_before_first_row'") => {
+                        incoming
+                            .send(Bytes::from_static(b"{\"columns\":[]}\n"))
+                            .await?;
+                        Ok(RowsPage {
+                            count: 0,
+                            next_offset: Some(0),
+                            ready: 0,
+                            complete: false,
+                        })
+                    }
+                    _ => Err(Failure::new("result_not_found", "gone")),
+                }
+            }
+        });
+
+    let _runner = connect(server.address, id, handlers).await;
+    known(&server.state, id.runner_id).await;
+
+    // 1. RunEnd & Failure code mappings.
+    for (sql, want_code) in [
+        ("SELECT 'queue_full'", "too_many_queries"),
+        ("SELECT 'shutting_down'", "runner_offline"),
+        ("SELECT 'sql_too_large'", "sql_too_large"),
+        ("SELECT 'query_plan_too_large'", "invalid_request"),
+    ] {
+        let (st, created) = owner
+            .req(
+                Method::POST,
+                &format!("/api/v1/projects/{project_id}/query-runs"),
+                Some(json!({ "source_id": source_id, "sql": sql })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{created}");
+        let run_id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+        let done = wait_for_run_state(&owner, project_id, run_id, "failed").await;
+        assert_eq!(done["error"]["code"], want_code, "{sql}: {done}");
+        // Rows of a failed run give 410 result_expired.
+        let (rst, rbody) = owner
+            .req(
+                Method::GET,
+                &format!("/api/v1/projects/{project_id}/query-runs/{run_id}/rows"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            (rst, rbody["code"].as_str()),
+            (StatusCode::GONE, Some("result_expired"))
+        );
+    }
+
+    // 2. Succeeded run whose file is gone (`result_not_found`) gives 410 result_expired.
+    let (st, ok_created) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_id}/query-runs"),
+            Some(json!({ "source_id": source_id, "sql": "SELECT 'gone_after_restart'" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let ok_id: Uuid = ok_created["id"].as_str().unwrap().parse().unwrap();
+    wait_for_run_state(&owner, project_id, ok_id, "succeeded").await;
+    let (rst, rbody) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_id}/query-runs/{ok_id}/rows"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (rst, rbody["code"].as_str()),
+        (StatusCode::GONE, Some("result_expired"))
+    );
+
+    // 3. Page before first row with empty header (`columns: []`, `ready: 0`, `complete: false`).
+    let (st, open_created) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_id}/query-runs"),
+            Some(json!({ "source_id": source_id, "sql": "SELECT 'open_before_first_row'" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let open_id: Uuid = open_created["id"].as_str().unwrap().parse().unwrap();
+    wait_for_run_state(&owner, project_id, open_id, "running").await;
+    let (rst, empty_page) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_id}/query-runs/{open_id}/rows"),
+            None,
+        )
+        .await;
+    assert_eq!(rst, StatusCode::OK, "{empty_page}");
+    assert_eq!(empty_page["columns"].as_array().unwrap().len(), 0);
+    assert_eq!(empty_page["rows_ready"], 0);
+    assert_eq!(empty_page["complete"], false);
+    server.state.query_runs.cancel_run(open_id);
+    wait_for_run_state(&owner, project_id, open_id, "cancelled").await;
+
+    // 4. `queries.cancel` answering `found: false` drops the RunQuery call and marks cancelled.
+    let (st, ff_created) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_id}/query-runs"),
+            Some(json!({ "source_id": source_id, "sql": "SELECT 'found_false_cancel'" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let ff_id: Uuid = ff_created["id"].as_str().unwrap().parse().unwrap();
+    wait_for_run_state(&owner, project_id, ff_id, "running").await;
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_id}/query-runs/{ff_id}/cancel"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    wait_for_run_state(&owner, project_id, ff_id, "cancelled").await;
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while dropped_on_found_false.load(Ordering::Relaxed) == 0 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Rows of cancelled run give 410 result_expired.
+    let (rst, rbody) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_id}/query-runs/{ff_id}/rows"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (rst, rbody["code"].as_str()),
+        (StatusCode::GONE, Some("result_expired"))
+    );
+
+    // 5. `queries.cancel` taking 6 s and failing with `cancel_unconfirmed` marks failed.
+    let (st, slow_created) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_id}/query-runs"),
+            Some(json!({ "source_id": source_id, "sql": "SELECT 'slow_cancel_unconfirmed'" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let slow_id: Uuid = slow_created["id"].as_str().unwrap().parse().unwrap();
+    wait_for_run_state(&owner, project_id, slow_id, "running").await;
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_id}/query-runs/{slow_id}/cancel"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let slow_done = wait_for_run_state(&owner, project_id, slow_id, "failed").await;
+    assert_eq!(slow_done["error"]["code"], "cancel_unconfirmed");
 }

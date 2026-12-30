@@ -23,8 +23,8 @@ use crate::{error::ApiError, features::projects::ProjectPermission, state::AppSt
 pub const MAX_OPEN_RUNS_PER_RUNNER: usize = 40;
 pub const MAX_CONCURRENT_PAGE_READS: usize = 16;
 const RUN_CALL_GRACE: Duration = Duration::from_secs(330);
-const CANCEL_GRACE: Duration = Duration::from_secs(5);
-const CANCEL_RPC_TIMEOUT: Duration = Duration::from_secs(6);
+const CANCEL_GRACE: Duration = Duration::from_secs(7);
+const CANCEL_RPC_TIMEOUT: Duration = Duration::from_secs(7);
 const LIVE_EVENT_INTERVAL: Duration = Duration::from_secs(1);
 
 struct ActiveRun {
@@ -545,10 +545,10 @@ fn map_run_end(end: RunEnd) -> TerminalOutcome {
     let parameters = end.parameters.into_iter().map(Into::into).collect();
     let (error_code, error_message, error_line, error_column) = match end.error {
         Some(err) => {
-            let code = if err.code == "queue_full" {
-                "too_many_queries".to_owned()
-            } else {
-                err.code
+            let code = match err.code.as_str() {
+                "queue_full" => "too_many_queries".to_owned(),
+                "shutting_down" => "runner_offline".to_owned(),
+                _ => err.code,
             };
             let (line, col) = match err.position {
                 Some(pos) => (i32::try_from(pos.line).ok(), i32::try_from(pos.column).ok()),
