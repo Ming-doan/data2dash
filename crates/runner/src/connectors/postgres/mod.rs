@@ -407,6 +407,7 @@ impl Connector for PostgresConnector {
                 field: None,
             }),
             file_input: None,
+            oauth: None,
             read_only_sql: Some(READ_ONLY_ROLE_SQL.to_owned()),
         }
     }

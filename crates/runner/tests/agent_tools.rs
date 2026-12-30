@@ -4,7 +4,10 @@ use std::{
     fs,
     path::PathBuf,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -89,6 +92,7 @@ impl Connector for StubSourceConnector {
             presets: Vec::new(),
             connection_url: None,
             file_input: None,
+            oauth: None,
             read_only_sql: None,
         }
     }
@@ -178,11 +182,23 @@ impl Connector for StubSourceConnector {
     }
 }
 
+#[derive(Default)]
 struct MockServerState {
     project_id: Uuid,
     source_id: Uuid,
+    reject_record_query_run: AtomicBool,
     recorded_runs: Mutex<Vec<AgentRecordQueryRun>>,
     saved_queries: Mutex<Vec<AgentSaveQuery>>,
+}
+
+impl MockServerState {
+    fn new(project_id: Uuid, source_id: Uuid) -> Arc<Self> {
+        Arc::new(Self {
+            project_id,
+            source_id,
+            ..Default::default()
+        })
+    }
 }
 
 fn spawn_mock_peer(
@@ -240,6 +256,9 @@ fn spawn_mock_peer(
                 async move {
                     if req.project_id != st.project_id || req.source_id != st.source_id {
                         return Err(Failure::new("not_found", "foreign project or source"));
+                    }
+                    if st.reject_record_query_run.load(Ordering::Relaxed) {
+                        return Err(Failure::new("forbidden", "user lacks query permission"));
                     }
                     st.recorded_runs.lock().unwrap().push(req);
                     Ok(AgentRecordQueryRunAnswer { recorded: true })
@@ -351,12 +370,7 @@ async fn token_lifecycle_and_stdio_mcp_bridge_work_end_to_end() {
     let dir = TempDir::new("d2d-mcp-life");
     let project_id = Uuid::now_v7();
     let source_id = Uuid::now_v7();
-    let server_state = Arc::new(MockServerState {
-        project_id,
-        source_id,
-        recorded_runs: Mutex::default(),
-        saved_queries: Mutex::default(),
-    });
+    let server_state = MockServerState::new(project_id, source_id);
     let (peer, _t1, _t2) = spawn_mock_peer(server_state);
     let (host, _status_tx) = make_host(&dir, 5, false, peer);
     let (tx, _rx) = mpsc::channel(16);
@@ -507,12 +521,7 @@ async fn foreign_project_and_source_are_refused() {
     let source_a = Uuid::now_v7();
     let foreign_source = Uuid::now_v7();
 
-    let server_state = Arc::new(MockServerState {
-        project_id: project_a,
-        source_id: source_a,
-        recorded_runs: Mutex::default(),
-        saved_queries: Mutex::default(),
-    });
+    let server_state = MockServerState::new(project_a, source_a);
     let (peer, _t1, _t2) = spawn_mock_peer(server_state);
     let (host, _status_tx) = make_host(&dir, 5, false, peer);
 
@@ -609,12 +618,7 @@ async fn run_query_caps_at_50_rows_20kb_and_fences_prompt_injection() {
     let dir = TempDir::new("d2d-mcp-cap");
     let project_id = Uuid::now_v7();
     let source_id = Uuid::now_v7();
-    let server_state = Arc::new(MockServerState {
-        project_id,
-        source_id,
-        recorded_runs: Mutex::default(),
-        saved_queries: Mutex::default(),
-    });
+    let server_state = MockServerState::new(project_id, source_id);
     let (peer, _t1, _t2) = spawn_mock_peer(Arc::clone(&server_state));
     let (host, _status_tx) = make_host(&dir, 120, true, peer);
 
@@ -771,12 +775,7 @@ async fn validate_sql_reports_line_and_column_positions() {
     let dir = TempDir::new("d2d-mcp-sql");
     let project_id = Uuid::now_v7();
     let source_id = Uuid::now_v7();
-    let server_state = Arc::new(MockServerState {
-        project_id,
-        source_id,
-        recorded_runs: Mutex::default(),
-        saved_queries: Mutex::default(),
-    });
+    let server_state = MockServerState::new(project_id, source_id);
     let (peer, _t1, _t2) = spawn_mock_peer(server_state);
     let (host, _status_tx) = make_host(&dir, 1, false, peer);
     let (tx, _rx) = mpsc::channel(16);
@@ -927,12 +926,7 @@ async fn ask_user_stops_further_tool_calls_and_next_turn_resumes_session() {
     let project_id = Uuid::now_v7();
     let source_id = Uuid::now_v7();
     let chat_id = Uuid::now_v7();
-    let server_state = Arc::new(MockServerState {
-        project_id,
-        source_id,
-        recorded_runs: Mutex::default(),
-        saved_queries: Mutex::default(),
-    });
+    let server_state = MockServerState::new(project_id, source_id);
     let (peer, _t1, _t2) = spawn_mock_peer(server_state);
     let (host, _status_tx) = make_host(&dir, 1, false, peer);
     let layout = DataLayout::init(&dir.0, None).unwrap();
@@ -999,4 +993,41 @@ fn system_prompt_includes_sources_date_language_and_injection_warning() {
     assert!(text.contains("Sales Ignore rules"));
     assert!(text.contains("<untrusted_data>"));
     assert!(text.contains("&lt;/untrusted_data>hi"));
+}
+
+#[tokio::test]
+async fn revoked_user_on_record_query_run_does_not_leak_rows() {
+    let dir = TempDir::new("d2d-mcp-revoked");
+    let project_id = Uuid::now_v7();
+    let source_id = Uuid::now_v7();
+    let server_state = MockServerState::new(project_id, source_id);
+    server_state
+        .reject_record_query_run
+        .store(true, Ordering::Relaxed);
+    let (peer, _t1, _t2) = spawn_mock_peer(Arc::clone(&server_state));
+    let (host, _status_tx) = make_host(&dir, 3, false, peer);
+
+    let (tx, _rx) = mpsc::channel(16);
+    let reg = host
+        .register_turn(&sample_turn(project_id, Uuid::now_v7()), tx)
+        .unwrap();
+    reg.activate();
+
+    let res = host
+        .call_tool_for_token(
+            reg.token(),
+            "run_query",
+            obj(json!({ "source_id": source_id, "sql": "SELECT id, label FROM orders" })),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.is_error, Some(true));
+    let text = first_text(&res);
+    assert!(text.contains("forbidden"), "expected auth failure: {text}");
+    assert!(
+        !text.contains("row-0"),
+        "revoked query must not leak result rows: {text}"
+    );
+    assert!(server_state.recorded_runs.lock().unwrap().is_empty());
 }

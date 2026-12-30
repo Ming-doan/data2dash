@@ -18,10 +18,12 @@ workspace = true
 [dependencies]
 argon2.workspace = true
 axum = { workspace = true, features = ["ws"] }
+base64.workspace = true
 data2dash-protocol = { path = "../protocol", features = ["openapi"] }
 futures-util.workspace = true
 getrandom.workspace = true
 governor.workspace = true
+hpke.workspace = true
 icu_normalizer.workspace = true
 idna.workspace = true
 ipnet.workspace = true
@@ -48,14 +50,12 @@ utoipa-axum.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-base64.workspace = true
 bytes.workspace = true
 data2dash-runner = { path = "../runner", features = ["test-support"] }
 # This crate itself, so that only test builds have the feature.
 data2dash-server = { path = ".", features = ["fake-providers"] }
 flate2.workspace = true
 ed25519-dalek.workspace = true
-hpke.workspace = true
 mysql_async.workspace = true
 rcgen.workspace = true
 rusqlite.workspace = true

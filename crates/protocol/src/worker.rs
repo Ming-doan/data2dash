@@ -65,6 +65,18 @@ pub struct Source {
     pub previous: Vec<ImportedTable>,
 }
 
+/// Downloaded spreadsheet values written as JSON by the runner for table detection and Parquet
+/// conversion in the worker.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SheetValuesSource {
+    pub input: PathBuf,
+    pub name: String,
+    #[serde(default)]
+    pub options: ReadOptions,
+    #[serde(default)]
+    pub previous: Vec<ImportedTable>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "job", rename_all = "snake_case")]
 pub enum Job {
@@ -72,6 +84,13 @@ pub enum Job {
     Preview(Source),
     /// Writes one Parquet file for each table into `out`.
     Import { source: Source, out: PathBuf },
+    /// Reads downloaded sheet values and tells which tables they would give.
+    PreviewSheetValues(SheetValuesSource),
+    /// Writes one Parquet file for each detected table of downloaded sheet values into `out`.
+    ImportSheetValues {
+        source: SheetValuesSource,
+        out: PathBuf,
+    },
     /// One page of a converted table.
     Page {
         table: TableFile,

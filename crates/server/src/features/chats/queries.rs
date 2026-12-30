@@ -114,7 +114,8 @@ pub enum RetryTurnOutcome {
 }
 
 pub struct EventUpdate<'a> {
-    pub answer_text: Option<&'a str>,
+    pub append_answer_text: Option<&'a str>,
+    pub replace_answer_text: Option<&'a str>,
     pub ask_prompt: Option<&'a AskPromptDto>,
     pub step_started: Option<StepStarted<'a>>,
     pub step_finished: Option<(&'a str, bool)>,
@@ -316,6 +317,7 @@ pub fn auto_title_from_prompt(prompt: &str) -> String {
 
 pub async fn enqueue_or_start_turn(
     db: &PgPool,
+    turn_id: Uuid,
     project_id: Uuid,
     chat_id: Uuid,
     runner_id: Uuid,
@@ -380,7 +382,6 @@ pub async fn enqueue_or_start_turn(
     .await?;
     let next_pos = max_pos.saturating_add(1);
 
-    let turn_id = Uuid::now_v7();
     if has_running {
         let queued_count = sqlx::query_scalar!(
             r#"SELECT COUNT(*) AS "count!" FROM chat_turns WHERE chat_id = $1 AND status = 'queued'"#,
@@ -543,6 +544,7 @@ pub async fn retry_turn(
     project_id: Uuid,
     chat_id: Uuid,
     turn_id: Uuid,
+    user_id: Uuid,
     runner_id: Uuid,
 ) -> Result<RetryTurnOutcome, sqlx::Error> {
     let mut tx = db.begin().await?;
@@ -623,10 +625,11 @@ pub async fn retry_turn(
             ChatTurnRow,
             "UPDATE chat_turns
              SET status = 'queued',
+                 user_id = $2,
                  answer_text = '',
                  ask_prompt = NULL,
                  error_code = NULL,
-                 position = $2,
+                 position = $3,
                  last_seq = 0,
                  started_at = NULL,
                  finished_at = NULL
@@ -634,6 +637,7 @@ pub async fn retry_turn(
              RETURNING id, chat_id, user_id, status, prompt, answer_text, ask_prompt,
                        error_code, position, last_seq, created_at, started_at, finished_at",
             turn_id,
+            user_id,
             next_pos
         )
         .fetch_one(&mut *tx)
@@ -643,6 +647,7 @@ pub async fn retry_turn(
             ChatTurnRow,
             "UPDATE chat_turns
              SET status = 'running',
+                 user_id = $2,
                  answer_text = '',
                  ask_prompt = NULL,
                  error_code = NULL,
@@ -652,7 +657,8 @@ pub async fn retry_turn(
              WHERE id = $1
              RETURNING id, chat_id, user_id, status, prompt, answer_text, ask_prompt,
                        error_code, position, last_seq, created_at, started_at, finished_at",
-            turn_id
+            turn_id,
+            user_id
         )
         .fetch_one(&mut *tx)
         .await?
@@ -778,16 +784,21 @@ pub async fn record_event(
         sqlx::query!(
             "UPDATE chat_turns
              SET last_seq = $2,
-                 answer_text = COALESCE($3, answer_text),
-                 ask_prompt = COALESCE($4, ask_prompt),
-                 status = $5,
-                 error_code = $6,
-                 started_at = CASE WHEN $7 THEN COALESCE(started_at, now()) ELSE started_at END,
-                 finished_at = CASE WHEN $8 THEN COALESCE(finished_at, now()) ELSE finished_at END
+                 answer_text = CASE
+                     WHEN $3::text IS NOT NULL THEN $3
+                     WHEN $4::text IS NOT NULL THEN answer_text || $4
+                     ELSE answer_text
+                 END,
+                 ask_prompt = COALESCE($5, ask_prompt),
+                 status = $6,
+                 error_code = $7,
+                 started_at = CASE WHEN $8 THEN COALESCE(started_at, now()) ELSE started_at END,
+                 finished_at = CASE WHEN $9 THEN COALESCE(finished_at, now()) ELSE finished_at END
              WHERE id = $1",
             turn_id,
             seq,
-            update.answer_text,
+            update.replace_answer_text,
+            update.append_answer_text,
             ask_prompt_json,
             status.status.as_str(),
             status.error_code,
@@ -800,12 +811,17 @@ pub async fn record_event(
         sqlx::query!(
             "UPDATE chat_turns
              SET last_seq = $2,
-                 answer_text = COALESCE($3, answer_text),
-                 ask_prompt = COALESCE($4, ask_prompt)
+                 answer_text = CASE
+                     WHEN $3::text IS NOT NULL THEN $3
+                     WHEN $4::text IS NOT NULL THEN answer_text || $4
+                     ELSE answer_text
+                 END,
+                 ask_prompt = COALESCE($5, ask_prompt)
              WHERE id = $1",
             turn_id,
             seq,
-            update.answer_text,
+            update.replace_answer_text,
+            update.append_answer_text,
             ask_prompt_json,
         )
         .execute(&mut *tx)

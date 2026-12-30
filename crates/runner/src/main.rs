@@ -14,7 +14,7 @@ use data2dash_runner::{
     },
     client::{Client, Status},
     connect::{Network, ProxySettings, ServerAddress, Trust},
-    connectors::{built_in, source_secrets::SourceSecrets},
+    connectors::{built_in_with_oauth, source_secrets::SourceSecrets},
     credentials::StoredCredentials,
     features::{self, FeatureContext},
     files::{Files, store},
@@ -151,9 +151,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let files = Arc::new(Files::new(layout.clone(), Arc::clone(&projects), worker));
     files.recover();
     clean_up_every_hour(Arc::clone(&files));
-    let connectors = Arc::new(built_in(&files));
 
     let (status_tx, status_rx) = watch::channel(Status::Connecting);
+    let connectors = Arc::new(built_in_with_oauth(
+        &files,
+        Arc::clone(&source_secrets),
+        status_rx.clone(),
+    ));
     let tool_host = ToolHost::bind(
         &layout,
         Arc::clone(&queries),

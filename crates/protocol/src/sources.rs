@@ -211,6 +211,16 @@ pub struct FileInputSpec {
     pub import_field: Option<String>,
 }
 
+/// OAuth authorization and optional file picker flow for cloud/API connectors.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OauthSpec {
+    /// Provider identifier used in `/api/v1/projects/{project_id}/sources/oauth/{provider}`.
+    pub provider: String,
+    /// Whether the form opens a provider file picker after OAuth sign-in.
+    #[serde(default)]
+    pub picker: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorDescriptor {
     pub kind: String,
@@ -229,6 +239,8 @@ pub struct ConnectorDescriptor {
     pub connection_url: Option<ConnectionUrlSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_input: Option<FileInputSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OauthSpec>,
     /// SQL that creates a login which can only read, ready to copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only_sql: Option<String>,

@@ -113,10 +113,19 @@ export function ConnectorForm(
     onUrlText: (text: string) => void
     /** The choice of the file, for a connector that reads one. */
     fileSource?: (() => JSX.Element) | undefined
+    /** OAuth connection and Picker controls, for a cloud OAuth connector. */
+    oauthPanel?: (() => JSX.Element) | undefined
   },
 ) {
   const { t } = useI18n()
-  const fields = () => typedFields(props.connector)
+  const fields = () => {
+    const all = typedFields(props.connector)
+    if (!props.connector.oauth) return all
+    return all.filter(
+      (field) =>
+        !field.secret && !(props.connector.oauth?.picker && field.key === 'spreadsheet_id'),
+    )
+  }
   const inGroup = (group: Field['group']) => fields().filter((field) => field.group === group)
 
   const groupTitle = (group: Field['group']) => {
@@ -188,6 +197,8 @@ export function ConnectorForm(
           />
         )}
       </Show>
+
+      {props.oauthPanel?.()}
 
       {props.fileSource?.()}
 

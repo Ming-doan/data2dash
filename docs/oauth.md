@@ -82,3 +82,32 @@ The provider sends the browser to the callback, and the server redirects into th
 - The tokens of a provider are used to read the ID and the address, then dropped. They are neither stored nor logged.
 - Google: the server reads the ID and the address from the `userinfo` endpoint with the token that it got itself. It does not use the ID token.
 - The provider addresses are fixed in the program. No setting changes them.
+
+## Google Sheets source
+
+Data2Dash uses the same Google Cloud app (or a dedicated one) with the non-sensitive `drive.file` scope and Google Picker, so the runner can read only the spreadsheets the user chooses.
+
+### Set up the Google app
+
+1. In your Google Cloud project, enable **Google Sheets API**, **Google Drive API**, and **Google Picker API**.
+2. Under **Google Auth Platform > Data access**, add the scope `https://www.googleapis.com/auth/drive.file`.
+3. Under **Clients**, edit your **Web application** OAuth client and add the source callback address under **Authorized redirect URIs** (beside the login callback if you also use Login with Google):
+
+| Environment       | Source callback URI                                                  |
+| ----------------- | -------------------------------------------------------------------- |
+| Live              | `https://data2dash.mingdoan.id.vn/api/sources/oauth/google/callback` |
+| Local development | `http://localhost:8080/api/sources/oauth/google/callback`            |
+| On-prem           | `https://data.example.com/api/sources/oauth/google/callback`         |
+
+4. Under **APIs & Services > Credentials**, create an **API key**, restrict it to **Google Picker API**, and restrict website HTTP referrers to your public URL (`https://data.example.com/*`) and `https://docs.google.com/*`.
+5. Set all three environment variables on the server and restart it:
+   - `D2D_GOOGLE_CLIENT_ID`
+   - `D2D_GOOGLE_CLIENT_SECRET`
+   - `D2D_GOOGLE_PICKER_KEY`
+
+Without all three settings, the Google Sheets card is hidden and the rest of the app works normally.
+
+### Token handling
+
+- After Google redirects to `/api/sources/oauth/google/callback`, the server exchanges the authorization code, HPKE-seals the access and renewal tokens for the project's runner, and immediately drops the plaintext tokens without writing them to the database or logs.
+- When an access token expires, the runner sends the renewal token to the server over `/ws/runner`, the server adds `D2D_GOOGLE_CLIENT_SECRET`, returns the new token to the runner, and stores neither.

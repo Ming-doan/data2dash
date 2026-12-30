@@ -1077,21 +1077,21 @@ fn a_folder_with_other_files_keeps_its_owner() {
     let output = Command::new("docker")
         .args(["run", "--rm", "--entrypoint", "/bin/sh", "--tmpfs"])
         .args([
-            "/folder:uid=10001,gid=10001,mode=0755",
+            "/var/lib/data2dash:uid=10001,gid=10001,mode=0755",
             runner_image(),
             "-c",
         ])
         .arg(
             "set -eu
-             mkdir /folder/photos
-             if /usr/local/libexec/data2dash-exec init-layout /folder; then exit 1; fi
-             test \"$(ls -A /folder)\" = photos
-             test \"$(stat -c %a /folder)\" = 755
-             rmdir /folder/photos
-             /usr/local/libexec/data2dash-exec init-layout /folder
-             test -f /folder/.data2dash-runner
-             mkdir /folder/photos
-             /usr/local/libexec/data2dash-exec init-layout /folder",
+             mkdir /var/lib/data2dash/photos
+             if /usr/local/libexec/data2dash-exec init-layout /var/lib/data2dash; then exit 1; fi
+             test \"$(ls -A /var/lib/data2dash)\" = photos
+             test \"$(stat -c %a /var/lib/data2dash)\" = 755
+             rmdir /var/lib/data2dash/photos
+             /usr/local/libexec/data2dash-exec init-layout /var/lib/data2dash
+             test -f /var/lib/data2dash/.data2dash-runner
+             mkdir /var/lib/data2dash/photos
+             /usr/local/libexec/data2dash-exec init-layout /var/lib/data2dash",
         )
         .output()
         .unwrap();
@@ -1101,6 +1101,91 @@ fn a_folder_with_other_files_keeps_its_owner() {
         message.contains("do not belong to a Data2Dash runner"),
         "{message}"
     );
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn init_layout_and_prepare_project_refuse_untrusted_paths_in_docker_image() {
+    let proj_uuid = Uuid::now_v7();
+    let output = Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "-u",
+            "0:0",
+            "--entrypoint",
+            "/bin/sh",
+            "--tmpfs",
+            "/var/lib/data2dash:uid=10001,gid=10001,mode=0711",
+            runner_image(),
+            "-c",
+        ])
+        .arg(format!(
+            "set -eu
+             mkdir -p /opt/empty-root-dir /data /folder /home/bob/owned-by-bob
+             chown 0:0 /opt/empty-root-dir /data /folder
+             chmod 0755 /opt/empty-root-dir /data /folder
+             chown 15000:15000 /home/bob/owned-by-bob
+             chmod 0755 /home/bob/owned-by-bob
+             ln -sfn /opt/empty-root-dir /tmp/d2d-link
+
+             for path in /usr/local/sbin /opt/empty-root-dir /home/bob/owned-by-bob /data /folder; do
+               before=$(stat -c '%u:%g:%a' \"$path\")
+               if su -s /bin/sh d2d -c \"D2D_DATA_DIR='$path' /usr/local/libexec/data2dash-exec init-layout '$path'\"; then exit 1; fi
+               test \"$(stat -c '%u:%g:%a' \"$path\")\" = \"$before\"
+               test -z \"$(ls -A \"$path\")\"
+               if su -s /bin/sh d2d -c \"D2D_DATA_DIR='$path' /usr/local/libexec/data2dash-exec prepare-project '$path' {proj_uuid} 20000\"; then exit 1; fi
+               test \"$(stat -c '%u:%g:%a' \"$path\")\" = \"$before\"
+               test -z \"$(ls -A \"$path\")\"
+             done
+
+             for bad in data2dash /var/lib/../lib/data2dash /var/lib/data2dash/.. /tmp/d2d-link; do
+               if su -s /bin/sh d2d -c \"cd /var/lib && /usr/local/libexec/data2dash-exec init-layout '$bad'\"; then exit 1; fi
+               if su -s /bin/sh d2d -c \"cd /var/lib && /usr/local/libexec/data2dash-exec prepare-project '$bad' {proj_uuid} 20000\"; then exit 1; fi
+             done
+             test \"$(stat -c '%u:%g:%a' /opt/empty-root-dir)\" = 0:0:755
+             test -z \"$(ls -A /opt/empty-root-dir)\"
+
+             su -s /bin/sh d2d -c \"/usr/local/libexec/data2dash-exec init-layout /var/lib/data2dash\"
+             su -s /bin/sh d2d -c \"/usr/local/libexec/data2dash-exec prepare-project /var/lib/data2dash {proj_uuid} 20000\"
+             test -d /var/lib/data2dash/projects/{proj_uuid}/work"
+        ))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "stdout={stdout}\nstderr={stderr}");
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn init_layout_reclaims_locked_agent_dir_in_docker_image() {
+    let output = Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "-u",
+            "0:0",
+            "--entrypoint",
+            "/bin/sh",
+            "--tmpfs",
+            "/var/lib/data2dash:uid=10001,gid=10001,mode=0711",
+            runner_image(),
+            "-c",
+        ])
+        .arg(
+            "set -eu
+             su -s /bin/sh d2d -c '/usr/local/libexec/data2dash-exec init-layout /var/lib/data2dash'
+             chown 15000:15000 /var/lib/data2dash/agent/home
+             chmod 0000 /var/lib/data2dash/agent/home
+             su -s /bin/sh d2d -c '/usr/local/libexec/data2dash-exec init-layout /var/lib/data2dash'
+             test \"$(stat -c '%u:%g:%a' /var/lib/data2dash/agent/home)\" = '10002:10002:700'",
+        )
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "stdout={stdout}\nstderr={stderr}");
 }
 
 fn deno_exec_spec(slot: u8, args: Vec<String>) -> String {

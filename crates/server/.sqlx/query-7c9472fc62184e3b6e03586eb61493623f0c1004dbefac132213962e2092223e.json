@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE chat_turns\n             SET status = 'running',\n                 answer_text = '',\n                 ask_prompt = NULL,\n                 error_code = NULL,\n                 last_seq = 0,\n                 started_at = now(),\n                 finished_at = NULL\n             WHERE id = $1\n             RETURNING id, chat_id, user_id, status, prompt, answer_text, ask_prompt,\n                       error_code, position, last_seq, created_at, started_at, finished_at",
+  "query": "UPDATE chat_turns\n             SET status = 'running',\n                 user_id = $2,\n                 answer_text = '',\n                 ask_prompt = NULL,\n                 error_code = NULL,\n                 last_seq = 0,\n                 started_at = now(),\n                 finished_at = NULL\n             WHERE id = $1\n             RETURNING id, chat_id, user_id, status, prompt, answer_text, ask_prompt,\n                       error_code, position, last_seq, created_at, started_at, finished_at",
   "describe": {
     "columns": [
       {
@@ -149,6 +149,7 @@
     ],
     "parameters": {
       "Left": [
+        "Uuid",
         "Uuid"
       ]
     },
@@ -168,5 +169,5 @@
       true
     ]
   },
-  "hash": "d90eefaf082b568c4a5af67271e9e8fe519856430a4da4edfacf2e9bb98f33a6"
+  "hash": "7c9472fc62184e3b6e03586eb61493623f0c1004dbefac132213962e2092223e"
 }

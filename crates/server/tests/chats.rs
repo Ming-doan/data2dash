@@ -190,7 +190,7 @@ impl ChatEnv {
                 tokio::time::Instant::now() < deadline,
                 "timed out waiting for turn {turn_id} to reach {expected:?}"
             );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 }
@@ -1093,4 +1093,595 @@ async fn waiting_user_can_be_cancelled_and_invalid_requests_rejected(db: PgPool)
         )
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[sqlx::test]
+async fn delete_chat_cannot_cancel_foreign_project_turn(db: PgPool) {
+    let env = ChatEnv::new(db.clone()).await;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let s1 = started.clone();
+    let r1 = release.clone();
+    let handlers = Handlers::new().on(move |_req: RunTurn, incoming: Incoming<RunTurn>| {
+        let s1 = s1.clone();
+        let r1 = r1.clone();
+        async move {
+            incoming.emit(&TurnEvent::Started { model: None }).await?;
+            s1.notify_one();
+            tokio::select! {
+                () = r1.notified() => {
+                    incoming
+                        .emit(&TurnEvent::Text {
+                            block: 0,
+                            text: "Still completed.".to_owned(),
+                        })
+                        .await?;
+                    Ok::<_, Failure>(TurnDone::default())
+                }
+                () = incoming.stop().cancelled() => {
+                    Err(Failure::new(Failure::CANCELLED, "cancelled"))
+                }
+            }
+        }
+    });
+    let _runner = env.connect_runner(handlers).await;
+
+    let chat_a = env.create_chat(Some("Victim chat")).await;
+    let chat_a_id: Uuid = chat_a["id"].as_str().unwrap().parse().unwrap();
+
+    let (_, msg) = env
+        .api(
+            reqwest::Method::POST,
+            &format!("/chats/{chat_a_id}/messages"),
+            Some(json!({ "text": "Run protected turn" })),
+        )
+        .await;
+    let turn_id: Uuid = msg["turn"]["id"].as_str().unwrap().parse().unwrap();
+    tokio::time::timeout(PATIENCE, started.notified())
+        .await
+        .unwrap();
+
+    // Attacker owns a separate project B and calls DELETE /projects/{B}/chats/{chat_a_id}.
+    let attacker_token = Uuid::now_v7().to_string();
+    let attacker_id = support::accounts::sign_in(&db, &attacker_token).await;
+    let attacker_cookie = if env.server.state.config.is_https() {
+        support::accounts::cookie(&attacker_token)
+    } else {
+        format!("d2d_session={attacker_token}")
+    };
+    let project_b = Uuid::now_v7();
+    sqlx::query("INSERT INTO projects (id, owner_id, name, gradient_seed) VALUES ($1, $2, 'Attacker Project', 1)")
+        .bind(project_b)
+        .bind(attacker_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO project_members (id, project_id, user_id, role) VALUES ($1, $2, $3, 'owner')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(project_b)
+    .bind(attacker_id)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let resp = env
+        .http
+        .delete(format!(
+            "http://{}/api/v1/projects/{project_b}/chats/{chat_a_id}",
+            env.server.address
+        ))
+        .header(header::ORIGIN, &env.server.state.config.public_origin)
+        .header(header::COOKIE, &attacker_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 404);
+
+    // Give cancellation a moment to propagate if vulnerable, then release the runner turn.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release.notify_one();
+
+    let final_turn = env
+        .wait_turn_status(chat_a_id, turn_id, &["succeeded", "cancelled", "failed"])
+        .await;
+    assert_eq!(final_turn["status"], "succeeded", "{final_turn}");
+}
+
+#[sqlx::test]
+async fn non_advancing_and_hung_artifact_read_is_bounded_and_cancellable(db: PgPool) {
+    let env = ChatEnv::new(db).await;
+    let run_loop_id = Uuid::now_v7();
+    let run_hang_id = Uuid::now_v7();
+    let hang_started = Arc::new(Notify::new());
+    let hang_notify = hang_started.clone();
+
+    let handlers = Handlers::new()
+        .on(
+            move |req: RunTurn, incoming: Incoming<RunTurn>| async move {
+                if req.text == "loop" {
+                    incoming
+                        .emit(&TurnEvent::Artifact {
+                            kind: ArtifactKind::Table,
+                            run_id: run_loop_id,
+                            saved_query_id: None,
+                            title: "Looping".to_owned(),
+                            spec: Box::new(table_spec("Looping", &["n"])),
+                        })
+                        .await?;
+                    return Ok::<_, Failure>(TurnDone::default());
+                }
+                incoming
+                    .emit(&TurnEvent::Artifact {
+                        kind: ArtifactKind::Table,
+                        run_id: run_hang_id,
+                        saved_query_id: None,
+                        title: "Hanging".to_owned(),
+                        spec: Box::new(table_spec("Hanging", &["n"])),
+                    })
+                    .await?;
+                incoming.stop().cancelled().await;
+                Err(Failure::new(Failure::CANCELLED, "cancelled"))
+            },
+        )
+        .on(move |req: ReadRows, incoming: Incoming<ReadRows>| {
+            let hang_notify = hang_notify.clone();
+            async move {
+                if req.run_id == run_loop_id {
+                    let header = ResultHeader {
+                        columns: vec![QueryColumn {
+                            name: "n".to_owned(),
+                            data_type: "bigint".to_owned(),
+                            canonical_type: CanonicalType::Int64,
+                            precision: None,
+                            scale: None,
+                        }],
+                    };
+                    let mut payload = serde_json::to_vec(&header).unwrap();
+                    payload.push(b'\n');
+                    incoming.send(Bytes::from(payload)).await?;
+                    // Non-advancing offset=0 with empty rows and complete=false.
+                    return Ok::<_, Failure>(RowsPage {
+                        count: 0,
+                        next_offset: Some(0),
+                        ready: 10,
+                        complete: false,
+                    });
+                }
+                hang_notify.notify_one();
+                std::future::pending::<()>().await;
+                #[allow(unreachable_code)]
+                Ok::<_, Failure>(RowsPage {
+                    count: 0,
+                    next_offset: None,
+                    ready: 0,
+                    complete: true,
+                })
+            }
+        });
+    let _runner = env.connect_runner(handlers).await;
+
+    // 1. Non-advancing ReadRows must terminate quickly rather than looping forever.
+    let chat1 = env.create_chat(Some("Non-advancing")).await;
+    let chat1_id: Uuid = chat1["id"].as_str().unwrap().parse().unwrap();
+    let (_, r1) = env
+        .api(
+            reqwest::Method::POST,
+            &format!("/chats/{chat1_id}/messages"),
+            Some(json!({ "text": "loop" })),
+        )
+        .await;
+    let t1: Uuid = r1["turn"]["id"].as_str().unwrap().parse().unwrap();
+    let loop_turn = tokio::time::timeout(
+        Duration::from_secs(3),
+        env.wait_turn_status(chat1_id, t1, &["succeeded", "failed"]),
+    )
+    .await
+    .expect("non-advancing ReadRows must not hang");
+    assert_eq!(loop_turn["status"], "succeeded");
+    assert_eq!(loop_turn["results"][0]["truncated"], true);
+
+    // 2. Hung ReadRows must cancel immediately when DELETE .../turns/{turn_id} is called.
+    let chat2 = env.create_chat(Some("Hung read")).await;
+    let chat2_id: Uuid = chat2["id"].as_str().unwrap().parse().unwrap();
+    let (_, r2) = env
+        .api(
+            reqwest::Method::POST,
+            &format!("/chats/{chat2_id}/messages"),
+            Some(json!({ "text": "hang" })),
+        )
+        .await;
+    let t2: Uuid = r2["turn"]["id"].as_str().unwrap().parse().unwrap();
+    tokio::time::timeout(PATIENCE, hang_started.notified())
+        .await
+        .unwrap();
+
+    let (del_status, _) = env
+        .api(
+            reqwest::Method::DELETE,
+            &format!("/chats/{chat2_id}/turns/{t2}"),
+            None,
+        )
+        .await;
+    assert_eq!(del_status, StatusCode::NO_CONTENT);
+
+    let cancelled = tokio::time::timeout(
+        Duration::from_secs(3),
+        env.wait_turn_status(chat2_id, t2, &["cancelled"]),
+    )
+    .await
+    .expect("cancelling during hung ReadRows must succeed quickly");
+    assert_eq!(cancelled["status"], "cancelled");
+}
+
+#[sqlx::test]
+async fn runaway_runner_events_text_and_oversized_metadata_are_bounded(db: PgPool) {
+    let env = ChatEnv::new(db).await;
+    let run_wide_cols_id = Uuid::now_v7();
+
+    let handlers = Handlers::new()
+        .on(
+            move |req: RunTurn, incoming: Incoming<RunTurn>| async move {
+                if req.text == "runaway_text" {
+                    // Stream > 300 KiB of text in 16 KiB chunks.
+                    let chunk = "a".repeat(16 * 1024);
+                    for _ in 0..20 {
+                        if incoming
+                            .emit(&TurnEvent::Text {
+                                block: 0,
+                                text: chunk.clone(),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    return Ok::<_, Failure>(TurnDone::default());
+                }
+
+                if req.text == "oversized_fields" {
+                    // Huge tool input (> 32 KiB) and huge AskUser question/options must be bounded
+                    // below the 1 MiB /ws/app frame limit.
+                    let huge_input = json!({ "blob": "x".repeat(100_000) });
+                    incoming
+                        .emit(&TurnEvent::ToolStarted {
+                            call_id: "c_big".to_owned(),
+                            tool: "run_query".to_owned(),
+                            input: Some(huge_input),
+                        })
+                        .await?;
+                    incoming
+                        .emit(&TurnEvent::ToolFinished {
+                            call_id: "c_big".to_owned(),
+                            ok: true,
+                        })
+                        .await?;
+                    incoming
+                        .emit(&TurnEvent::Artifact {
+                            kind: ArtifactKind::Table,
+                            run_id: run_wide_cols_id,
+                            saved_query_id: None,
+                            title: "Wide".to_owned(),
+                            spec: Box::new(table_spec("Wide", &["c0"])),
+                        })
+                        .await?;
+                    incoming
+                        .emit(&TurnEvent::AskUser {
+                            question: "q".repeat(10_000),
+                            options: (0..50)
+                                .map(|i| format!("opt_{i}_{}", "z".repeat(500)))
+                                .collect(),
+                        })
+                        .await?;
+                    return Ok::<_, Failure>(TurnDone::default());
+                }
+
+                Ok::<_, Failure>(TurnDone::default())
+            },
+        )
+        .on(
+            move |req: ReadRows, incoming: Incoming<ReadRows>| async move {
+                assert_eq!(req.run_id, run_wide_cols_id);
+                // ~120 KiB of column metadata + 50 rows of ~20 KiB each (~1 MiB total).
+                let columns: Vec<QueryColumn> = (0..500)
+                    .map(|i| QueryColumn {
+                        name: format!("col_{i:03}_{}", "k".repeat(160)),
+                        data_type: "text".to_owned(),
+                        canonical_type: CanonicalType::Text,
+                        precision: None,
+                        scale: None,
+                    })
+                    .collect();
+                let header = ResultHeader { columns };
+                let mut payload = serde_json::to_vec(&header).unwrap();
+                payload.push(b'\n');
+                let cell = "v".repeat(20_000);
+                for _ in 0..50 {
+                    payload.extend_from_slice(format!("[\"{cell}\"]\n").as_bytes());
+                }
+                for chunk in payload.chunks(PIECE_BYTES as usize) {
+                    incoming.send(Bytes::copy_from_slice(chunk)).await?;
+                }
+                Ok::<_, Failure>(RowsPage {
+                    count: 50,
+                    next_offset: None,
+                    ready: 50,
+                    complete: true,
+                })
+            },
+        );
+
+    let _runner = env.connect_runner(handlers).await;
+    let mut ws = env.open_browser().await;
+
+    // 1. Runaway text stops cleanly at or below 256 KiB.
+    let chat1 = env.create_chat(Some("Runaway")).await;
+    let chat1_id: Uuid = chat1["id"].as_str().unwrap().parse().unwrap();
+    let (_, r1) = env
+        .api(
+            reqwest::Method::POST,
+            &format!("/chats/{chat1_id}/messages"),
+            Some(json!({ "text": "runaway_text" })),
+        )
+        .await;
+    let t1: Uuid = r1["turn"]["id"].as_str().unwrap().parse().unwrap();
+    let turn1 = env
+        .wait_turn_status(chat1_id, t1, &["succeeded", "failed"])
+        .await;
+    assert_eq!(turn1["status"], "failed");
+    assert!(turn1["answer_text"].as_str().unwrap().len() <= 256 * 1024);
+
+    // 2. Oversized tool input / AskUser / columns + rows stay bounded and WS stays intact.
+    let chat2 = env.create_chat(Some("Oversized")).await;
+    let chat2_id: Uuid = chat2["id"].as_str().unwrap().parse().unwrap();
+    let (_, r2) = env
+        .api(
+            reqwest::Method::POST,
+            &format!("/chats/{chat2_id}/messages"),
+            Some(json!({ "text": "oversized_fields" })),
+        )
+        .await;
+    let t2: Uuid = r2["turn"]["id"].as_str().unwrap().parse().unwrap();
+    let turn2 = env.wait_turn_status(chat2_id, t2, &["waiting_user"]).await;
+
+    assert!(turn2["steps"][0]["input"].is_null());
+    assert!(
+        turn2["ask_prompt"]["question"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count()
+            <= 2_000
+    );
+    assert!(turn2["ask_prompt"]["options"].as_array().unwrap().len() <= 20);
+
+    let res = &turn2["results"][0];
+    assert_eq!(res["truncated"], true);
+    let combined_bytes = serde_json::to_vec(&res["spec"]).unwrap().len()
+        + serde_json::to_vec(&res["columns"]).unwrap().len()
+        + serde_json::to_vec(&res["rows"]).unwrap().len();
+    assert!(
+        combined_bytes <= 1_048_576,
+        "combined result bytes {combined_bytes} exceeded 1 MiB"
+    );
+
+    // Verify WS delivered every event for t2 under 256 KiB (well below 1 MiB /ws/app limit).
+    loop {
+        let msg = browser::next_event(&mut ws).await;
+        if msg["type"] == "chat_turn_event" && msg["turn_id"] == t2.to_string() {
+            let frame_len = serde_json::to_vec(&msg).unwrap().len();
+            assert!(frame_len < 256 * 1024, "WS frame too large: {frame_len}");
+            if msg["event"]["type"] == "finished" {
+                break;
+            }
+        }
+    }
+}
+
+#[sqlx::test]
+async fn downgraded_or_removed_member_turns_stop_and_owner_retry_succeeds(db: PgPool) {
+    let env = ChatEnv::new(db.clone()).await;
+    let turn1_started = Arc::new(Notify::new());
+    let seen_user_ids = Arc::new(Mutex::new(Vec::<Option<Uuid>>::new()));
+
+    let s1 = turn1_started.clone();
+    let su = seen_user_ids.clone();
+    let handlers = Handlers::new().on(move |req: RunTurn, incoming: Incoming<RunTurn>| {
+        let s1 = s1.clone();
+        let su = su.clone();
+        async move {
+            su.lock().unwrap().push(req.user_id);
+            if req.text == "editor_running" {
+                incoming.emit(&TurnEvent::Started { model: None }).await?;
+                s1.notify_one();
+                incoming.stop().cancelled().await;
+                return Err(Failure::new(Failure::CANCELLED, "cancelled"));
+            }
+            incoming
+                .emit(&TurnEvent::Text {
+                    block: 0,
+                    text: format!("Done: {}", req.text),
+                })
+                .await?;
+            Ok::<_, Failure>(TurnDone::default())
+        }
+    });
+    let _runner = env.connect_runner(handlers).await;
+
+    let editor_token = Uuid::now_v7().to_string();
+    let editor_id = support::accounts::sign_in(&db, &editor_token).await;
+    let editor_cookie = if env.server.state.config.is_https() {
+        support::accounts::cookie(&editor_token)
+    } else {
+        format!("d2d_session={editor_token}")
+    };
+    let member_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO project_members (id, project_id, user_id, role) VALUES ($1, $2, $3, 'editor')",
+    )
+    .bind(member_id)
+    .bind(env.project_id)
+    .bind(editor_id)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let chat = env.create_chat(Some("Member revocation")).await;
+    let chat_id: Uuid = chat["id"].as_str().unwrap().parse().unwrap();
+
+    let send_as_editor = |text: &str| {
+        let url = env.url(&format!("/chats/{chat_id}/messages"));
+        let client = env.http.clone();
+        let origin = env.server.state.config.public_origin.clone();
+        let cookie = editor_cookie.clone();
+        let body = json!({ "text": text }).to_string();
+        async move {
+            let resp = client
+                .post(url)
+                .header(header::ORIGIN, origin)
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap();
+            let text = resp.text().await.unwrap();
+            let val: Value = serde_json::from_str(&text).unwrap();
+            (status, val)
+        }
+    };
+
+    let (s, r1) = send_as_editor("editor_running").await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let t1: Uuid = r1["turn"]["id"].as_str().unwrap().parse().unwrap();
+    tokio::time::timeout(PATIENCE, turn1_started.notified())
+        .await
+        .unwrap();
+
+    let (s, r2) = send_as_editor("editor_queued").await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let t2: Uuid = r2["turn"]["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(r2["turn"]["status"], "queued");
+
+    // Owner downgrades editor to viewer: t1 must cancel, t2 must fail forbidden without calling runner.
+    let (patch_status, _) = env
+        .api(
+            reqwest::Method::PATCH,
+            &format!("/members/{member_id}"),
+            Some(json!({ "role": "viewer" })),
+        )
+        .await;
+    assert_eq!(patch_status, StatusCode::OK);
+
+    let final_t1 = tokio::time::timeout(
+        Duration::from_secs(3),
+        env.wait_turn_status(chat_id, t1, &["cancelled"]),
+    )
+    .await
+    .expect("downgrading member must cancel running turn");
+    assert_eq!(final_t1["status"], "cancelled");
+
+    let final_t2 = env.wait_turn_status(chat_id, t2, &["failed"]).await;
+    assert_eq!(final_t2["error_code"], "forbidden");
+    // Runner must only have seen t1, never t2!
+    assert_eq!(seen_user_ids.lock().unwrap().len(), 1);
+
+    // Owner removes member and retries t2: user_id updates to owner_id and retry succeeds.
+    let (del_status, _) = env
+        .api(
+            reqwest::Method::DELETE,
+            &format!("/members/{member_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(del_status, StatusCode::NO_CONTENT);
+
+    let (retry_status, retried) = env
+        .api(
+            reqwest::Method::POST,
+            &format!("/chats/{chat_id}/turns/{t2}/retry"),
+            None,
+        )
+        .await;
+    assert_eq!(retry_status, StatusCode::ACCEPTED, "{retried}");
+    assert_eq!(retried["user_id"], env.owner_id.to_string());
+
+    let done_t2 = env.wait_turn_status(chat_id, t2, &["succeeded"]).await;
+    assert_eq!(done_t2["answer_text"], "Done: editor_queued");
+    assert_eq!(
+        seen_user_ids.lock().unwrap().last().copied().flatten(),
+        Some(env.owner_id)
+    );
+}
+
+#[sqlx::test]
+async fn cancel_immediately_on_title_updated_cancels_turn(db: PgPool) {
+    let env = ChatEnv::new(db).await;
+    let handlers = Handlers::new().on(|_req: RunTurn, incoming: Incoming<RunTurn>| async move {
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(150)) => {
+                incoming
+                    .emit(&TurnEvent::Text {
+                        block: 0,
+                        text: "Should not have completed".to_owned(),
+                    })
+                    .await?;
+                Ok::<_, Failure>(TurnDone::default())
+            }
+            () = incoming.stop().cancelled() => {
+                Err(Failure::new(Failure::CANCELLED, "cancelled"))
+            }
+        }
+    });
+    let _runner = env.connect_runner(handlers).await;
+    let mut ws = env.open_browser().await;
+
+    for round in 0..5 {
+        let chat = env.create_chat(None).await;
+        let chat_id: Uuid = chat["id"].as_str().unwrap().parse().unwrap();
+
+        let post_path = format!("/chats/{chat_id}/messages");
+        let post_fut = env.api(
+            reqwest::Method::POST,
+            &post_path,
+            Some(json!({ "text": format!("Race test {round}") })),
+        );
+
+        let cancel_fut = async {
+            let turn_id: Uuid = loop {
+                let msg = browser::next_event(&mut ws).await;
+                if msg["type"] == "chat_turn_event"
+                    && msg["chat_id"] == chat_id.to_string()
+                    && msg["event"]["type"] == "title_updated"
+                {
+                    break msg["turn_id"].as_str().unwrap().parse().unwrap();
+                }
+            };
+
+            let (del_status, _) = env
+                .api(
+                    reqwest::Method::DELETE,
+                    &format!("/chats/{chat_id}/turns/{turn_id}"),
+                    None,
+                )
+                .await;
+            assert_eq!(del_status, StatusCode::NO_CONTENT);
+            turn_id
+        };
+
+        let ((post_status, _), turn_id) = tokio::join!(post_fut, cancel_fut);
+        assert_eq!(post_status, StatusCode::ACCEPTED);
+
+        let final_turn = env
+            .wait_turn_status(chat_id, turn_id, &["cancelled", "succeeded", "failed"])
+            .await;
+        assert_eq!(
+            final_turn["status"], "cancelled",
+            "round {round} escaped cancellation: {final_turn}"
+        );
+    }
 }

@@ -102,6 +102,11 @@ impl Files {
         &self.import_dir
     }
 
+    #[must_use]
+    pub fn layout(&self) -> &DataLayout {
+        &self.layout
+    }
+
     /// With workers that run as the user of the test.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]

@@ -138,6 +138,7 @@ impl Connector for MysqlConnector {
                 field: Some("connection_url".to_owned()),
             }),
             file_input: None,
+            oauth: None,
             read_only_sql: Some(READ_ONLY_USER_SQL.to_owned()),
         }
     }

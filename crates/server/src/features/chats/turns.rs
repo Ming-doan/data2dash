@@ -6,7 +6,7 @@ use std::{
 use data2dash_protocol::{
     CallError, Failure, Item,
     agents::{RunTurn, TurnContext, TurnEvent},
-    queries::{MAX_PAGE_ROWS, ReadRows},
+    queries::{MAX_PAGE_ROWS, MAX_QUERY_SQL_BYTES, ReadRows},
 };
 use serde_json::Value;
 use time::{OffsetDateTime, macros::format_description};
@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use super::{
     queries::{self, ChatTurnRow, EventUpdate, NewChatResult, StatusTransition, StepStarted},
+    state::TurnRegistration,
     types::{
         AskPromptDto, ChatTurnLiveEvent, ChatTurnStatus, ChatTurnStreamEvent,
         MAX_CHAT_RESULT_BYTES, MAX_CHAT_RESULT_ROWS, MAX_DASHBOARD_TITLE_CHARS,
@@ -23,7 +24,7 @@ use super::{
 };
 use crate::{
     features::{
-        projects::ProjectPermission,
+        projects::{ProjectPermission, require_project_access},
         queries::{PageStream, QueryColumnDto},
         sources::{project_runner, runner_owned_and_paired},
     },
@@ -32,8 +33,22 @@ use crate::{
 
 const TURN_CALL_TIMEOUT: Duration = Duration::from_secs(660);
 const READ_ROWS_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_RESULT_PULL_DURATION: Duration = Duration::from_secs(30);
+const MAX_RESULT_PAGES: usize = 64;
 const TEXT_COALESCE_WINDOW: Duration = Duration::from_millis(50);
 const TEXT_COALESCE_MAX_BYTES: usize = 16 * 1024;
+const MAX_ANSWER_TEXT_BYTES: usize = 256 * 1024;
+const MAX_TURN_EVENTS: usize = 500;
+const MAX_TURN_STEPS: usize = 100;
+const MAX_TURN_ARTIFACTS: usize = 20;
+const MAX_STEP_INPUT_BYTES: usize = 32 * 1024;
+const MAX_TOOL_NAME_CHARS: usize = 128;
+const MAX_CALL_ID_CHARS: usize = 128;
+const MAX_ASK_QUESTION_CHARS: usize = 2_000;
+const MAX_ASK_OPTIONS: usize = 20;
+const MAX_ASK_OPTION_CHARS: usize = 120;
+const MAX_CHAT_RESULT_SPEC_BYTES: usize = 64 * 1024;
+const MAX_CHAT_RESULT_COLS_BYTES: usize = 128 * 1024;
 const DATE_FMT: &[time::format_description::FormatItem<'static>] =
     format_description!("[year]-[month]-[day]");
 
@@ -78,6 +93,15 @@ pub fn spawn_turn(state: AppState, launch: TurnLaunch) {
         launch.user_id,
         runner_id,
     );
+    spawn_turn_with_reg(state, launch, reg, cancel);
+}
+
+pub fn spawn_turn_with_reg(
+    state: AppState,
+    launch: TurnLaunch,
+    reg: TurnRegistration,
+    cancel: CancellationToken,
+) {
     let task_state = state.clone();
     state.connections.spawn(async move {
         let _guard = reg;
@@ -133,7 +157,8 @@ async fn emit_event(
 
 fn empty_update<'a>() -> EventUpdate<'a> {
     EventUpdate {
-        answer_text: None,
+        append_answer_text: None,
+        replace_answer_text: None,
         ask_prompt: None,
         step_started: None,
         step_finished: None,
@@ -142,22 +167,41 @@ fn empty_update<'a>() -> EventUpdate<'a> {
     }
 }
 
+enum TextDbSync {
+    Append(String),
+    Replace(String),
+}
+
+struct FlushedText {
+    block: u32,
+    text: String,
+    sync: TextDbSync,
+}
+
 struct TurnAccumulator {
     blocks: BTreeMap<u32, String>,
+    total_text_bytes: usize,
     pending_block: Option<u32>,
     pending_text: String,
     flush_deadline: Option<Instant>,
     ask_prompt: Option<AskPromptDto>,
+    event_count: usize,
+    step_count: usize,
+    artifact_count: usize,
 }
 
 impl TurnAccumulator {
     fn new() -> Self {
         Self {
             blocks: BTreeMap::new(),
+            total_text_bytes: 0,
             pending_block: None,
             pending_text: String::new(),
             flush_deadline: None,
             ask_prompt: None,
+            event_count: 0,
+            step_count: 0,
+            artifact_count: 0,
         }
     }
 
@@ -175,7 +219,16 @@ impl TurnAccumulator {
         out
     }
 
-    fn push_text(&mut self, block: u32, text: &str) -> Option<(u32, String)> {
+    fn can_accept_text(&self, extra_bytes: usize) -> bool {
+        let sep_bytes = if self.blocks.is_empty() { 0 } else { 2 };
+        self.total_text_bytes
+            .saturating_add(self.pending_text.len())
+            .saturating_add(extra_bytes)
+            .saturating_add(sep_bytes)
+            <= MAX_ANSWER_TEXT_BYTES
+    }
+
+    fn push_text(&mut self, block: u32, text: &str) -> Option<FlushedText> {
         let flushed = if self.pending_block.is_some_and(|b| b != block) {
             self.take_pending()
         } else {
@@ -193,15 +246,28 @@ impl TurnAccumulator {
         self.pending_text.len() >= TEXT_COALESCE_MAX_BYTES
     }
 
-    fn take_pending(&mut self) -> Option<(u32, String)> {
+    fn take_pending(&mut self) -> Option<FlushedText> {
         self.flush_deadline = None;
         let block = self.pending_block.take()?;
         let text = std::mem::take(&mut self.pending_text);
         if text.is_empty() {
             return None;
         }
+        let has_trailing_blocks = self.blocks.range((block + 1)..).any(|(_, v)| !v.is_empty());
+        let needs_separator = !self.blocks.get(&block).is_some_and(|v| !v.is_empty())
+            && self.blocks.range(..block).any(|(_, v)| !v.is_empty());
         self.blocks.entry(block).or_default().push_str(&text);
-        Some((block, text))
+        self.total_text_bytes = self.total_text_bytes.saturating_add(text.len());
+
+        let sync = if has_trailing_blocks {
+            TextDbSync::Replace(self.answer_text())
+        } else if needs_separator {
+            self.total_text_bytes = self.total_text_bytes.saturating_add(2);
+            TextDbSync::Append(format!("\n\n{text}"))
+        } else {
+            TextDbSync::Append(text.clone())
+        };
+        Some(FlushedText { block, text, sync })
     }
 
     fn remove_block(&mut self, block: u32) -> bool {
@@ -210,24 +276,37 @@ impl TurnAccumulator {
             self.pending_text.clear();
             self.flush_deadline = None;
         }
-        self.blocks.remove(&block).is_some()
+        let removed = self.blocks.remove(&block).is_some();
+        if removed {
+            self.total_text_bytes = self.answer_text().len();
+        }
+        removed
     }
 }
 
+async fn emit_flushed_text(state: &AppState, launch: &TurnLaunch, flushed: FlushedText) {
+    let mut update = empty_update();
+    match &flushed.sync {
+        TextDbSync::Append(delta) => update.append_answer_text = Some(delta),
+        TextDbSync::Replace(full) => update.replace_answer_text = Some(full),
+    }
+    emit_event(
+        state,
+        launch.project_id,
+        launch.chat_id,
+        launch.turn_id,
+        ChatTurnStreamEvent::Text {
+            block: flushed.block,
+            text: flushed.text,
+        },
+        update,
+    )
+    .await;
+}
+
 async fn flush_pending_text(state: &AppState, launch: &TurnLaunch, acc: &mut TurnAccumulator) {
-    if let Some((block, text)) = acc.take_pending() {
-        let answer_text = acc.answer_text();
-        let mut update = empty_update();
-        update.answer_text = Some(&answer_text);
-        emit_event(
-            state,
-            launch.project_id,
-            launch.chat_id,
-            launch.turn_id,
-            ChatTurnStreamEvent::Text { block, text },
-            update,
-        )
-        .await;
+    if let Some(flushed) = acc.take_pending() {
+        emit_flushed_text(state, launch, flushed).await;
     }
 }
 
@@ -254,6 +333,27 @@ async fn resolve_active_runner(
 }
 
 async fn execute_turn(state: AppState, launch: TurnLaunch, cancel: CancellationToken) {
+    if require_project_access(
+        &state.db,
+        launch.user_id,
+        launch.project_id,
+        ProjectPermission::RunQueries,
+    )
+    .await
+    .is_err()
+    {
+        finish_turn_with_status(
+            &state,
+            &launch,
+            ChatTurnStatus::Failed,
+            Some("forbidden"),
+            None,
+        )
+        .await;
+        promote_next(&state, launch.project_id, launch.owner_id, launch.chat_id).await;
+        return;
+    }
+
     if launch.emit_running_event {
         let mut update = empty_update();
         update.status = Some(StatusTransition {
@@ -329,7 +429,7 @@ async fn execute_turn(state: AppState, launch: TurnLaunch, cancel: CancellationT
                     if acc.remove_block(block) {
                         let answer_text = acc.answer_text();
                         let mut update = empty_update();
-                        update.answer_text = Some(&answer_text);
+                        update.replace_answer_text = Some(&answer_text);
                         emit_event(
                             &state,
                             launch.project_id,
@@ -341,6 +441,9 @@ async fn execute_turn(state: AppState, launch: TurnLaunch, cancel: CancellationT
                         .await;
                     }
                 }
+                acc.event_count = 0;
+                acc.step_count = 0;
+                acc.artifact_count = 0;
                 prior_summary =
                     queries::load_prior_summary(&state.db, launch.chat_id, launch.turn_id)
                         .await
@@ -361,13 +464,12 @@ async fn execute_turn(state: AppState, launch: TurnLaunch, cancel: CancellationT
         }
     };
 
-    let answer_text = acc.answer_text();
     finish_turn_with_status(
         &state,
         &launch,
         final_status,
         final_error_code.as_deref(),
-        Some(&answer_text),
+        None,
     )
     .await;
 
@@ -422,8 +524,19 @@ async fn run_single_attempt(
 
         match next_event {
             Ok(Some(Item::Event(event))) => {
-                if let Err(outcome) = handle_turn_event(state, runner_id, launch, acc, event).await
-                {
+                let handled = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        drop(call);
+                        return AttemptOutcome::Cancelled;
+                    }
+                    () = state.shutdown.cancelled() => {
+                        drop(call);
+                        return AttemptOutcome::Failed("server_restarted".to_owned());
+                    }
+                    res = handle_turn_event(state, runner_id, launch, acc, event) => res,
+                };
+                if let Err(outcome) = handled {
                     drop(call);
                     return outcome;
                 }
@@ -459,6 +572,12 @@ async fn handle_turn_event(
     acc: &mut TurnAccumulator,
     event: TurnEvent,
 ) -> Result<(), AttemptOutcome> {
+    if !matches!(event, TurnEvent::Other) {
+        acc.event_count = acc.event_count.saturating_add(1);
+        if acc.event_count > MAX_TURN_EVENTS {
+            return Err(AttemptOutcome::Failed("runner_error".to_owned()));
+        }
+    }
     match event {
         TurnEvent::Waiting => {
             flush_pending_text(state, launch, acc).await;
@@ -474,6 +593,7 @@ async fn handle_turn_event(
         }
         TurnEvent::Started { model } => {
             flush_pending_text(state, launch, acc).await;
+            let model = model.map(|m| m.chars().take(MAX_TOOL_NAME_CHARS).collect());
             emit_event(
                 state,
                 launch.project_id,
@@ -485,22 +605,12 @@ async fn handle_turn_event(
             .await;
         }
         TurnEvent::Text { block, text } => {
-            if let Some((prev_block, prev_text)) = acc.push_text(block, &text) {
-                let answer_text = acc.answer_text();
-                let mut update = empty_update();
-                update.answer_text = Some(&answer_text);
-                emit_event(
-                    state,
-                    launch.project_id,
-                    launch.chat_id,
-                    launch.turn_id,
-                    ChatTurnStreamEvent::Text {
-                        block: prev_block,
-                        text: prev_text,
-                    },
-                    update,
-                )
-                .await;
+            if !acc.can_accept_text(text.len()) {
+                flush_pending_text(state, launch, acc).await;
+                return Err(AttemptOutcome::Failed("payload_too_large".to_owned()));
+            }
+            if let Some(flushed) = acc.push_text(block, &text) {
+                emit_flushed_text(state, launch, flushed).await;
             }
             if acc.should_flush_immediately() {
                 flush_pending_text(state, launch, acc).await;
@@ -511,7 +621,7 @@ async fn handle_turn_event(
             if acc.remove_block(block) {
                 let answer_text = acc.answer_text();
                 let mut update = empty_update();
-                update.answer_text = Some(&answer_text);
+                update.replace_answer_text = Some(&answer_text);
                 emit_event(
                     state,
                     launch.project_id,
@@ -529,11 +639,18 @@ async fn handle_turn_event(
             input,
         } => {
             flush_pending_text(state, launch, acc).await;
+            acc.step_count = acc.step_count.saturating_add(1);
+            if acc.step_count > MAX_TURN_STEPS {
+                return Err(AttemptOutcome::Failed("agent_tool_limit".to_owned()));
+            }
+            let call_id: String = call_id.chars().take(MAX_CALL_ID_CHARS).collect();
+            let tool: String = tool.chars().take(MAX_TOOL_NAME_CHARS).collect();
             let sql = input
                 .as_ref()
                 .and_then(|v| v.as_object())
                 .and_then(|m| m.get("sql"))
                 .and_then(|v| v.as_str())
+                .filter(|s| s.len() <= MAX_QUERY_SQL_BYTES)
                 .map(str::to_owned);
             let run_id = input
                 .as_ref()
@@ -541,6 +658,11 @@ async fn handle_turn_event(
                 .and_then(|m| m.get("run_id"))
                 .and_then(|v| v.as_str())
                 .and_then(|s| Uuid::parse_str(s).ok());
+            let input = input.filter(|val| {
+                serde_json::to_vec(val)
+                    .map(|bytes| bytes.len() <= MAX_STEP_INPUT_BYTES)
+                    .unwrap_or(false)
+            });
             let step_id = Uuid::now_v7();
             let mut update = empty_update();
             update.step_started = Some(StepStarted {
@@ -569,6 +691,7 @@ async fn handle_turn_event(
         }
         TurnEvent::ToolFinished { call_id, ok } => {
             flush_pending_text(state, launch, acc).await;
+            let call_id: String = call_id.chars().take(MAX_CALL_ID_CHARS).collect();
             let mut update = empty_update();
             update.step_finished = Some((&call_id, ok));
             let event = ChatTurnStreamEvent::ToolFinished {
@@ -605,7 +728,25 @@ async fn handle_turn_event(
             spec,
         } => {
             flush_pending_text(state, launch, acc).await;
-            let pulled = match pull_chat_result(state, runner_id, launch.project_id, run_id).await {
+            acc.artifact_count = acc.artifact_count.saturating_add(1);
+            if acc.artifact_count > MAX_TURN_ARTIFACTS {
+                return Err(AttemptOutcome::Failed("runner_error".to_owned()));
+            }
+            let spec_bytes = serde_json::to_vec(&spec)
+                .map(|bytes| bytes.len())
+                .unwrap_or(usize::MAX);
+            if spec_bytes > MAX_CHAT_RESULT_SPEC_BYTES {
+                return Err(AttemptOutcome::Failed("runner_error".to_owned()));
+            }
+            let pulled = match pull_chat_result(
+                state,
+                runner_id,
+                launch.project_id,
+                run_id,
+                spec_bytes,
+            )
+            .await
+            {
                 Ok(pulled) => pulled,
                 Err(CallError::Disconnected) => {
                     return Err(AttemptOutcome::Failed("runner_offline".to_owned()));
@@ -664,6 +805,22 @@ async fn handle_turn_event(
         }
         TurnEvent::AskUser { question, options } => {
             flush_pending_text(state, launch, acc).await;
+            let question: String = question
+                .trim()
+                .chars()
+                .take(MAX_ASK_QUESTION_CHARS)
+                .collect();
+            let options: Vec<String> = options
+                .into_iter()
+                .map(|opt| {
+                    opt.trim()
+                        .chars()
+                        .take(MAX_ASK_OPTION_CHARS)
+                        .collect::<String>()
+                })
+                .filter(|opt| !opt.is_empty())
+                .take(MAX_ASK_OPTIONS)
+                .collect();
             let ask = AskPromptDto {
                 question: question.clone(),
                 options: options.clone(),
@@ -697,14 +854,30 @@ async fn pull_chat_result(
     runner_id: Uuid,
     project_id: Uuid,
     run_id: Uuid,
+    spec_bytes: usize,
+) -> Result<PulledResult, CallError> {
+    tokio::time::timeout(
+        MAX_RESULT_PULL_DURATION,
+        pull_chat_result_inner(state, runner_id, project_id, run_id, spec_bytes),
+    )
+    .await
+    .map_err(|_| CallError::DeadlineExceeded)?
+}
+
+async fn pull_chat_result_inner(
+    state: &AppState,
+    runner_id: Uuid,
+    project_id: Uuid,
+    run_id: Uuid,
+    spec_bytes: usize,
 ) -> Result<PulledResult, CallError> {
     let mut columns: Option<Vec<QueryColumnDto>> = None;
     let mut rows: Vec<Value> = Vec::new();
-    let mut total_bytes: usize = 2; // `[]`
+    let mut total_bytes: usize = spec_bytes.saturating_add(2); // `[]` for rows
     let mut truncated = false;
     let mut offset: u64 = 0;
 
-    loop {
+    for _ in 0..MAX_RESULT_PAGES {
         let call = state
             .runners
             .call(
@@ -735,7 +908,20 @@ async fn pull_chat_result(
         let page = call.answer().await?;
         let (page_cols, page_rows) = stream.finish().map_err(|_| CallError::InvalidAnswer)?;
         if columns.is_none() {
+            let cols_bytes = serde_json::to_vec(&page_cols)
+                .map(|bytes| bytes.len())
+                .unwrap_or(usize::MAX);
+            if cols_bytes > MAX_CHAT_RESULT_COLS_BYTES
+                || total_bytes.saturating_add(cols_bytes) > MAX_CHAT_RESULT_BYTES
+            {
+                return Err(CallError::InvalidAnswer);
+            }
+            total_bytes = total_bytes.saturating_add(cols_bytes);
             columns = Some(page_cols);
+        }
+
+        if page_rows.is_empty() && !page.complete {
+            return Err(CallError::InvalidAnswer);
         }
 
         for raw in page_rows {
@@ -761,11 +947,18 @@ async fn pull_chat_result(
         let Some(next) = page.next_offset else {
             break;
         };
+        if next <= offset {
+            return Err(CallError::InvalidAnswer);
+        }
         if rows.len() >= MAX_CHAT_RESULT_ROWS {
             truncated = true;
             break;
         }
         offset = next;
+    }
+
+    if !truncated && rows.len() >= MAX_CHAT_RESULT_ROWS {
+        truncated = true;
     }
 
     if !truncated
@@ -834,14 +1027,14 @@ async fn finish_turn_with_status(
     launch: &TurnLaunch,
     status: ChatTurnStatus,
     error_code: Option<&str>,
-    answer_text: Option<&str>,
+    replace_answer_text: Option<&str>,
 ) {
     let event = ChatTurnStreamEvent::Finished {
         status,
         error_code: error_code.map(str::to_owned),
     };
     let mut update = empty_update();
-    update.answer_text = answer_text;
+    update.replace_answer_text = replace_answer_text;
     update.status = Some(StatusTransition {
         status,
         error_code,

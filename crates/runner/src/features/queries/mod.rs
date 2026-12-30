@@ -317,6 +317,7 @@ mod tests {
                     connection_url: None,
                     file_input: None,
                     read_only_sql: None,
+                    oauth: None,
                 },
             }
         }
@@ -663,6 +664,7 @@ mod tests {
                     connection_url: None,
                     file_input: None,
                     read_only_sql: None,
+                    oauth: None,
                 }
             }
 

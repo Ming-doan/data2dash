@@ -381,6 +381,7 @@ impl Connector for FileConnector {
                 tables: true,
                 import_field: None,
             }),
+            oauth: None,
             read_only_sql: None,
         }
     }

@@ -5,8 +5,8 @@ use data2dash_protocol::sources::{
     CatalogHierarchy, ConnectionUrlSpec, ConnectorCategory, ConnectorDescriptor,
     ConnectorErrorCode, ConnectorErrorDetail, ConnectorPreset, ErrorPosition, FieldGroup,
     FieldKind, FieldSpec, FieldValidation, FileInputSpec, ImportFileEntry, InvalidSealedSecret,
-    ListImportFilesAnswer, SealedSecret, SelectOption, SourceWarning, SqlDialect, TestSourceAnswer,
-    WarningCode, WarningSeverity,
+    ListImportFilesAnswer, OauthSpec, SealedSecret, SelectOption, SourceWarning, SqlDialect,
+    TestSourceAnswer, WarningCode, WarningSeverity,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -303,6 +303,21 @@ impl From<FileInputSpec> for FileInputSpecDto {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct OauthSpecDto {
+    pub provider: String,
+    pub picker: bool,
+}
+
+impl From<OauthSpec> for OauthSpecDto {
+    fn from(value: OauthSpec) -> Self {
+        Self {
+            provider: value.provider,
+            picker: value.picker,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct ConnectorDescriptorDto {
     pub kind: String,
     pub display_name_key: String,
@@ -319,6 +334,8 @@ pub struct ConnectorDescriptorDto {
     pub connection_url: Option<ConnectionUrlSpecDto>,
     #[schema(required)]
     pub file_input: Option<FileInputSpecDto>,
+    #[schema(required)]
+    pub oauth: Option<OauthSpecDto>,
     #[schema(required)]
     pub read_only_sql: Option<String>,
 }
@@ -338,6 +355,7 @@ impl From<ConnectorDescriptor> for ConnectorDescriptorDto {
             presets: value.presets.into_iter().map(Into::into).collect(),
             connection_url: value.connection_url.map(Into::into),
             file_input: value.file_input.map(Into::into),
+            oauth: value.oauth.map(Into::into),
             read_only_sql: value.read_only_sql,
         }
     }
