@@ -229,7 +229,9 @@ export function buildEChartsOption(
   const chartType = spec.kind === 'bar' ? 'bar' : 'line'
   const seriesColIdx = spec.series && idx.has(spec.series) ? idx.get(spec.series)! : null
 
-  const xLabels = Array.from(new Set(rows.map((r) => formatCellValue(r[xIdx]))))
+  const allLabels = rows.map((r) => formatCellValue(r[xIdx]))
+  // Without a series column each value stays at its own row, so its label must too.
+  const xLabels = seriesColIdx === null ? allLabels : Array.from(new Set(allLabels))
   let series: Record<string, unknown>[] = []
 
   if (seriesColIdx !== null) {
