@@ -9,7 +9,7 @@ pub enum RouteAccess {
 
 use ProjectPermission::{
     BrowseSources, DeleteProject, EditDescriptions, LeaveProject, ManageMembers, ManageProject,
-    ManageSources, ViewProject,
+    ManageSources, RunQueries, ViewProject,
 };
 use RouteAccess::{LoggedIn, Project, Public};
 
@@ -213,6 +213,26 @@ pub const ROUTES: &[(&str, &str, RouteAccess)] = &[
         "POST",
         "/api/v1/projects/{project_id}/files/{file_id}/import",
         Project(ManageSources),
+    ),
+    (
+        "POST",
+        "/api/v1/projects/{project_id}/query-runs",
+        Project(RunQueries),
+    ),
+    (
+        "GET",
+        "/api/v1/projects/{project_id}/query-runs",
+        Project(RunQueries),
+    ),
+    (
+        "GET",
+        "/api/v1/projects/{project_id}/query-runs/{run_id}",
+        Project(RunQueries),
+    ),
+    (
+        "POST",
+        "/api/v1/projects/{project_id}/query-runs/{run_id}/cancel",
+        Project(RunQueries),
     ),
     ("GET", "/ws/app", LoggedIn),
     ("GET", "/ws/runner", Public),

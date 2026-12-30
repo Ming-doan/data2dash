@@ -1,10 +1,40 @@
+mod runner_support;
 mod support;
 
-use data2dash_server::features::queries::{
-    FinishQueryRun, NewQueryRun, ParameterInfoDto, QueryRun, QueryRunState, fail_interrupted_runs,
-    find_run, finish_run, insert_run, list_runs, mark_run_running, trim_project_runs,
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
+
+use axum::{
+    Router,
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+};
+use data2dash_protocol::{
+    Failure, Handlers, Incoming,
+    queries::{CancelAnswer, CancelQuery, EndState, RunEnd, RunEvent, RunQuery},
+};
+use data2dash_server::{
+    app,
+    features::queries::{
+        FinishQueryRun, NewQueryRun, ParameterInfoDto, QueryRun, QueryRunState,
+        fail_interrupted_runs, find_run, finish_run, insert_run, list_runs, mark_run_running,
+        trim_project_runs,
+    },
+};
+use futures_util::StreamExt;
+use runner_support::{
+    PATIENCE, TestServer,
+    browser::{self, next_event},
+    connect, identity, known, start_on, test_runners,
+};
+use serde_json::{Value, json};
 use sqlx::PgPool;
+use tokio::{sync::Notify, time::timeout};
 use uuid::Uuid;
 
 async fn seed_project_and_source(db: &PgPool) -> (Uuid, Uuid, Uuid, Uuid) {
@@ -336,4 +366,604 @@ async fn query_run_log_trims_by_count_and_age_and_keeps_runs_after_user_deleted(
     assert_eq!(listed[0].id, long_id);
     assert_eq!(listed[0].sql.chars().count(), 500);
     assert_eq!(listed[1].id, member_run_id);
+}
+
+struct ApiCaller {
+    token: String,
+    app: Router,
+    origin: String,
+    peer: String,
+}
+
+impl ApiCaller {
+    async fn new(server: &TestServer, peer: &str) -> (Uuid, Self) {
+        let token = Uuid::now_v7().to_string();
+        let user_id = support::accounts::sign_in(&server.state.db, &token).await;
+        (
+            user_id,
+            Self {
+                token,
+                app: app::router(server.state.clone()),
+                origin: server.state.config.public_origin.clone(),
+                peer: peer.to_owned(),
+            },
+        )
+    }
+
+    async fn req(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::ORIGIN, &self.origin)
+            .header(header::COOKIE, support::accounts::cookie(&self.token));
+        let body = match body {
+            Some(v) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let res = support::send(&self.app, &self.peer, builder.body(body).unwrap()).await;
+        let status = res.status();
+        let text = support::text(res).await;
+        let json = if text.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text).unwrap_or(Value::String(text))
+        };
+        (status, json)
+    }
+}
+
+async fn seed_paired_project_and_source(
+    db: &PgPool,
+    owner_id: Uuid,
+    runner_id: Uuid,
+    name: &str,
+) -> (Uuid, Uuid) {
+    sqlx::query(
+        "INSERT INTO runners (
+             id, account_id, name, pairing_code_hash, pairing_expires_at, paired_at,
+             signing_key, sealing_key, sealing_key_signature
+         )
+         VALUES ($1, $2, 'Runner', $3, now() + interval '1 hour', now(), $4, $5, $6)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(runner_id)
+    .bind(owner_id)
+    .bind(Uuid::now_v7().as_bytes().repeat(2))
+    .bind(vec![1_u8; 32])
+    .bind(vec![2_u8; 32])
+    .bind(vec![3_u8; 64])
+    .execute(db)
+    .await
+    .unwrap();
+
+    let project_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO projects (id, owner_id, name, gradient_seed, runner_id)
+         VALUES ($1, $2, $3, '0123456789abcdef0123456789abcdef', $4)",
+    )
+    .bind(project_id)
+    .bind(owner_id)
+    .bind(name)
+    .bind(runner_id)
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO project_members (id, project_id, user_id, role)
+         VALUES ($1, $2, $3, 'owner')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(project_id)
+    .bind(owner_id)
+    .execute(db)
+    .await
+    .unwrap();
+
+    let source_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO sources (id, project_id, runner_id, name, kind)
+         VALUES ($1, $2, $3, 'Main DB', 'postgres')",
+    )
+    .bind(source_id)
+    .bind(project_id)
+    .bind(runner_id)
+    .execute(db)
+    .await
+    .unwrap();
+
+    (project_id, source_id)
+}
+
+async fn add_member(db: &PgPool, project_id: Uuid, user_id: Uuid, role: &str) {
+    sqlx::query(
+        "INSERT INTO project_members (id, project_id, user_id, role)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(project_id)
+    .bind(user_id)
+    .bind(role)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+async fn wait_for_run_state(
+    caller: &ApiCaller,
+    project_id: Uuid,
+    run_id: Uuid,
+    want: &str,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let (status, body) = caller
+            .req(
+                Method::GET,
+                &format!("/api/v1/projects/{project_id}/query-runs/{run_id}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if body["state"] == want {
+            return body;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for state {want}, last={body}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[sqlx::test]
+async fn routes_enforce_rights_cancel_ownership_and_cross_project_isolation(db: PgPool) {
+    let server = start_on(db.clone(), test_runners(), Router::new()).await;
+    let id = identity();
+    let (owner_id, owner) = ApiCaller::new(&server, "198.51.100.1").await;
+    let (editor_id, editor) = ApiCaller::new(&server, "198.51.100.2").await;
+    let (viewer_id, viewer) = ApiCaller::new(&server, "198.51.100.3").await;
+    let (_stranger_id, stranger) = ApiCaller::new(&server, "198.51.100.4").await;
+
+    let (project_a, source_a) =
+        seed_paired_project_and_source(&db, owner_id, id.runner_id, "Project A").await;
+    add_member(&db, project_a, editor_id, "editor").await;
+    add_member(&db, project_a, viewer_id, "viewer").await;
+
+    let (project_b, source_b) =
+        seed_paired_project_and_source(&db, owner_id, id.runner_id, "Project B").await;
+
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let run_cancel = tokio_util::sync::CancellationToken::new();
+    let run_cancel_exec = run_cancel.clone();
+    let run_cancel_rpc = run_cancel.clone();
+    let handlers = Handlers::new()
+        .on(move |_req: RunQuery, incoming: Incoming<RunQuery>| {
+            let mut gate = gate_rx.clone();
+            let run_cancel = run_cancel_exec.clone();
+            async move {
+                while let Some(_chunk) = incoming.receive().await? {}
+                incoming.emit(&RunEvent::Running).await?;
+                tokio::select! {
+                    () = incoming.stop().cancelled() => {
+                        Ok(RunEnd {
+                            state: EndState::Cancelled,
+                            rows: 0,
+                            bytes: 0,
+                            elapsed_ms: 5,
+                            cut: None,
+                            parameters: Vec::new(),
+                            error: None,
+                        })
+                    }
+                    () = run_cancel.cancelled() => {
+                        Ok(RunEnd {
+                            state: EndState::Cancelled,
+                            rows: 0,
+                            bytes: 0,
+                            elapsed_ms: 5,
+                            cut: None,
+                            parameters: Vec::new(),
+                            error: None,
+                        })
+                    }
+                    _ = gate.wait_for(|&v| v) => {
+                        Ok(RunEnd {
+                            state: EndState::Succeeded,
+                            rows: 1,
+                            bytes: 4,
+                            elapsed_ms: 10,
+                            cut: None,
+                            parameters: Vec::new(),
+                            error: None,
+                        })
+                    }
+                }
+            }
+        })
+        .on(move |_req: CancelQuery, _| {
+            let run_cancel = run_cancel_rpc.clone();
+            async move {
+                run_cancel.cancel();
+                Ok::<CancelAnswer, Failure>(CancelAnswer { found: true })
+            }
+        });
+    let _runner = connect(server.address, id, handlers).await;
+    known(&server.state, id.runner_id).await;
+
+    // Source of another project gives 404 without creating a log row.
+    let (status, body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_a}/query-runs"),
+            Some(json!({ "source_id": source_b, "sql": "SELECT 1" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Open browser sockets for owner, editor, viewer, stranger.
+    let mut owner_ws = browser::open_as(&server, &owner.token).await;
+    let mut editor_ws = browser::open_as(&server, &editor.token).await;
+    let mut viewer_ws = browser::open_as(&server, &viewer.token).await;
+    let mut stranger_ws = browser::open_as(&server, &stranger.token).await;
+
+    // Owner starts a run that completes once notified.
+    let (status, owner_run) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_a}/query-runs"),
+            Some(json!({ "source_id": source_a, "sql": "SELECT 'secret-sql-marker'" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{owner_run}");
+    let owner_run_id: Uuid = owner_run["id"].as_str().unwrap().parse().unwrap();
+
+    // Viewer gets 403 and Stranger gets 404 on start, list, get, cancel.
+    for (caller, want_status) in [
+        (&viewer, StatusCode::FORBIDDEN),
+        (&stranger, StatusCode::NOT_FOUND),
+    ] {
+        let (st, _) = caller
+            .req(
+                Method::POST,
+                &format!("/api/v1/projects/{project_a}/query-runs"),
+                Some(json!({ "source_id": source_a, "sql": "SELECT 1" })),
+            )
+            .await;
+        assert_eq!(st, want_status);
+        let (st, _) = caller
+            .req(
+                Method::GET,
+                &format!("/api/v1/projects/{project_a}/query-runs"),
+                None,
+            )
+            .await;
+        assert_eq!(st, want_status);
+        let (st, _) = caller
+            .req(
+                Method::GET,
+                &format!("/api/v1/projects/{project_a}/query-runs/{owner_run_id}"),
+                None,
+            )
+            .await;
+        assert_eq!(st, want_status);
+        let (st, _) = caller
+            .req(
+                Method::POST,
+                &format!("/api/v1/projects/{project_a}/query-runs/{owner_run_id}/cancel"),
+                None,
+            )
+            .await;
+        assert_eq!(st, want_status);
+    }
+
+    // Cross-project access to owner_run_id via project_b gives 404.
+    let (st, _) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_b}/query-runs/{owner_run_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_b}/query-runs/{owner_run_id}/cancel"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Editor can view owner's run, but cancelling owner's run gives 403.
+    let (st, _) = editor
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_a}/query-runs/{owner_run_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, body) = editor
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_a}/query-runs/{owner_run_id}/cancel"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (st, body["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("forbidden"))
+    );
+
+    // Let owner's run succeed.
+    wait_for_run_state(&owner, project_a, owner_run_id, "running").await;
+    let _ = gate_tx.send(true);
+    let done = wait_for_run_state(&owner, project_a, owner_run_id, "succeeded").await;
+    assert_eq!(done["row_count"], 1);
+    let _ = gate_tx.send(false);
+
+    // Live events reached owner & editor without SQL, never viewer or stranger.
+    let ev_owner = next_event(&mut owner_ws).await;
+    assert_eq!(ev_owner["type"], "query_run_changed");
+    assert!(!ev_owner.to_string().contains("secret-sql-marker"));
+    let ev_editor = next_event(&mut editor_ws).await;
+    assert_eq!(ev_editor["type"], "query_run_changed");
+    assert!(
+        timeout(Duration::from_millis(100), viewer_ws.next())
+            .await
+            .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(100), stranger_ws.next())
+            .await
+            .is_err()
+    );
+
+    // Cancelling a finished run returns 200 with that run.
+    let (st, finished_cancel) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_a}/query-runs/{owner_run_id}/cancel"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(finished_cancel["state"], "succeeded");
+
+    // Editor starts a run, and owner can cancel it (returns 202, ends cancelled).
+    let (st, ed_run) = editor
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_a}/query-runs"),
+            Some(json!({ "source_id": source_a, "sql": "SELECT 2" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let ed_run_id: Uuid = ed_run["id"].as_str().unwrap().parse().unwrap();
+    wait_for_run_state(&editor, project_a, ed_run_id, "running").await;
+
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_a}/query-runs/{ed_run_id}/cancel"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    wait_for_run_state(&editor, project_a, ed_run_id, "cancelled").await;
+
+    // `mine=true` filters to caller's runs.
+    let (st, mine_list) = editor
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_a}/query-runs?mine=true"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mine_list["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(mine_list["runs"][0]["id"], ed_run_id.to_string());
+}
+
+#[sqlx::test]
+async fn runner_offline_outdated_broken_connection_41st_run_and_rate_limit(db: PgPool) {
+    let server = start_on(db.clone(), test_runners(), Router::new()).await;
+    let id = identity();
+    let (owner_id, owner) = ApiCaller::new(&server, "198.51.100.10").await;
+    let (project_id, source_id) =
+        seed_paired_project_and_source(&db, owner_id, id.runner_id, "Limits Project").await;
+
+    // 1. Offline runner -> 503 runner_offline, no row created.
+    let (st, body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_id}/query-runs"),
+            Some(json!({ "source_id": source_id, "sql": "SELECT 1" })),
+        )
+        .await;
+    assert_eq!(
+        (st, body["code"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("runner_offline"))
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM query_runs WHERE project_id = $1")
+        .bind(project_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+
+    // 2. Outdated runner (no queries.run handler -> unknown_kind) -> failed with runner_outdated.
+    let runner_outdated = connect(server.address, id, Handlers::new()).await;
+    known(&server.state, id.runner_id).await;
+
+    let (st, body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_id}/query-runs"),
+            Some(json!({ "source_id": source_id, "sql": "SELECT 1" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let outdated_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    let outdated_run = wait_for_run_state(&owner, project_id, outdated_id, "failed").await;
+    assert_eq!(outdated_run["error"]["code"], "runner_outdated");
+    drop(runner_outdated);
+
+    // Wait for server to notice runner disconnect.
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while server.state.runners.get(id.runner_id).is_some() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 3. Broken connection during run -> failed with runner_offline.
+    let stopped_on_runner = Arc::new(AtomicUsize::new(0));
+    let stopped_clone = stopped_on_runner.clone();
+    let handlers = Handlers::new().on(move |_req: RunQuery, incoming: Incoming<RunQuery>| {
+        let stopped = stopped_clone.clone();
+        async move {
+            while let Some(_chunk) = incoming.receive().await? {}
+            incoming.emit(&RunEvent::Running).await?;
+            incoming.stop().cancelled().await;
+            stopped.fetch_add(1, Ordering::Relaxed);
+            Ok(RunEnd {
+                state: EndState::Cancelled,
+                rows: 0,
+                bytes: 0,
+                elapsed_ms: 1,
+                cut: None,
+                parameters: Vec::new(),
+                error: None,
+            })
+        }
+    });
+    let runner = connect(server.address, id, handlers).await;
+    known(&server.state, id.runner_id).await;
+
+    let (st, body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_id}/query-runs"),
+            Some(json!({ "source_id": source_id, "sql": "SELECT 1" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let broken_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    wait_for_run_state(&owner, project_id, broken_id, "running").await;
+
+    drop(runner);
+    let broken_run = wait_for_run_state(&owner, project_id, broken_id, "failed").await;
+    assert_eq!(broken_run["error"]["code"], "runner_offline");
+
+    // 4. 41st open run on one runner -> 429 too_many_queries without a DB row.
+    // Use different client peers so the 30/min per-IP rate limit is not hit before 40.
+    let gate = Arc::new(Notify::new());
+    let gate_run = gate.clone();
+    let hold_handlers = Handlers::new().on(move |_req: RunQuery, incoming: Incoming<RunQuery>| {
+        let gate = gate_run.clone();
+        async move {
+            while let Some(_chunk) = incoming.receive().await? {}
+            incoming.emit(&RunEvent::Running).await?;
+            tokio::select! {
+                () = incoming.stop().cancelled() => {}
+                () = gate.notified() => {}
+            }
+            Ok(RunEnd {
+                state: EndState::Succeeded,
+                rows: 0,
+                bytes: 0,
+                elapsed_ms: 1,
+                cut: None,
+                parameters: Vec::new(),
+                error: None,
+            })
+        }
+    });
+    let _runner2 = connect(server.address, id, hold_handlers).await;
+    known(&server.state, id.runner_id).await;
+
+    for i in 0..40 {
+        let mut caller = ApiCaller {
+            token: owner.token.clone(),
+            app: owner.app.clone(),
+            origin: owner.origin.clone(),
+            peer: format!("198.51.100.{}", 50 + i),
+        };
+        let (st, res) = caller
+            .req(
+                Method::POST,
+                &format!("/api/v1/projects/{project_id}/query-runs"),
+                Some(json!({ "source_id": source_id, "sql": "SELECT 1" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "run {i}: {res}");
+        let _ = &mut caller;
+    }
+
+    let caller41 = ApiCaller {
+        token: owner.token.clone(),
+        app: owner.app.clone(),
+        origin: owner.origin.clone(),
+        peer: "198.51.100.99".to_owned(),
+    };
+    let (st, body) = caller41
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_id}/query-runs"),
+            Some(json!({ "source_id": source_id, "sql": "SELECT 1" })),
+        )
+        .await;
+    assert_eq!(
+        (st, body["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("too_many_queries"))
+    );
+
+    gate.notify_waiters();
+    server.state.query_runs.cancel_runner(id.runner_id);
+
+    // 5. Rate limit on POST /query-runs: 30/min per client IP (31st gets 429 rate_limited).
+    let (_, rate_caller) = ApiCaller::new(&server, "198.51.100.200").await;
+    add_member(
+        &db,
+        project_id,
+        sqlx::query_scalar("SELECT id FROM users ORDER BY id DESC LIMIT 1")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        "editor",
+    )
+    .await;
+    for _ in 0..30 {
+        let (st, _) = rate_caller
+            .req(
+                Method::POST,
+                &format!("/api/v1/projects/{project_id}/query-runs"),
+                Some(json!({ "source_id": source_id, "sql": "SELECT 1", "timeout_secs": 999 })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+    let (st, limited) = rate_caller
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_id}/query-runs"),
+            Some(json!({ "source_id": source_id, "sql": "SELECT 1" })),
+        )
+        .await;
+    assert_eq!(
+        (st, limited["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("rate_limited"))
+    );
+    // GET on the same path is not throttled by the POST rate limit.
+    let (st, _) = rate_caller
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_id}/query-runs"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
 }

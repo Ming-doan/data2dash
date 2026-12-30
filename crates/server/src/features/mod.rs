@@ -52,6 +52,7 @@ fn private_routes() -> OpenApiRouter<AppState> {
         .merge(live::routes())
         .merge(members::routes())
         .merge(projects::routes())
+        .merge(queries::routes())
         .merge(runners::routes())
         .merge(sources::routes())
 }

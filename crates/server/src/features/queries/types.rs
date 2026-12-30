@@ -1,8 +1,10 @@
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
-use data2dash_protocol::queries::{CutReason, EndState, ParameterInfo, RunError};
+use data2dash_protocol::queries::{
+    CutReason, DateRange, EndState, ParamValue, ParameterInfo, RunError,
+};
 use serde::{Deserialize, Serialize};
-use time::{Duration, OffsetDateTime};
+use time::{Date, Duration, OffsetDateTime, macros::format_description};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -12,6 +14,8 @@ use crate::features::sources::ErrorPositionDto;
 /// Must match `DEFAULT_RESULT_TTL` in the runner (`crates/runner/src/queries/store.rs`).
 const RESULT_TTL: Duration = Duration::seconds(3600);
 pub(super) const MAX_ERROR_MESSAGE_CHARS: usize = 2000;
+const DATE_FMT: &[time::format_description::FormatItem<'static>] =
+    format_description!("[year]-[month]-[day]");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -256,4 +260,120 @@ pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
         Some((idx, _)) => text[..idx].to_owned(),
         None => text.to_owned(),
     }
+}
+
+#[derive(Clone, Deserialize, ToSchema)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum ParamValueInput {
+    Null,
+    Text(String),
+    Integer(String),
+    Decimal(String),
+    Boolean(bool),
+    Date(String),
+    Timestamp(String),
+}
+
+impl fmt::Debug for ParamValueInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ParamValueInput([REDACTED])")
+    }
+}
+
+impl ParamValueInput {
+    pub(super) fn value_bytes(&self) -> usize {
+        match self {
+            Self::Null => 0,
+            Self::Boolean(_) => 1,
+            Self::Text(s)
+            | Self::Integer(s)
+            | Self::Decimal(s)
+            | Self::Date(s)
+            | Self::Timestamp(s) => s.len(),
+        }
+    }
+
+    pub(super) fn into_protocol(self) -> ParamValue {
+        match self {
+            Self::Null => ParamValue::Null,
+            Self::Text(v) => ParamValue::Text(v),
+            Self::Integer(v) => ParamValue::Integer(v),
+            Self::Decimal(v) => ParamValue::Decimal(v),
+            Self::Boolean(v) => ParamValue::Boolean(v),
+            Self::Date(v) => ParamValue::Date(v),
+            Self::Timestamp(v) => ParamValue::Timestamp(v),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, ToSchema)]
+pub struct DateRangeInput {
+    /// Inclusive start date (`YYYY-MM-DD`).
+    pub from: String,
+    /// Inclusive end date (`YYYY-MM-DD`).
+    pub to: String,
+}
+
+impl fmt::Debug for DateRangeInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DateRangeInput([REDACTED])")
+    }
+}
+
+impl DateRangeInput {
+    pub(super) fn into_protocol(self) -> Result<DateRange, ()> {
+        let from = Date::parse(&self.from, DATE_FMT).map_err(|_| ())?;
+        let to = Date::parse(&self.to, DATE_FMT).map_err(|_| ())?;
+        if from > to || to.next_day().is_none() {
+            return Err(());
+        }
+        Ok(DateRange { from, to })
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct StartQueryRun {
+    pub source_id: Uuid,
+    pub sql: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, ParamValueInput>,
+    pub date_range: Option<DateRangeInput>,
+    pub timeout_secs: Option<u32>,
+}
+
+impl fmt::Debug for StartQueryRun {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StartQueryRun")
+            .field("source_id", &self.source_id)
+            .field("sql", &"[REDACTED]")
+            .field("param_count", &self.params.len())
+            .field("has_date_range", &self.date_range.is_some())
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
+#[derive(Default, Deserialize)]
+pub struct ListQueryRunsQuery {
+    pub limit: Option<i64>,
+    pub before: Option<Uuid>,
+    pub source_id: Option<Uuid>,
+    pub mine: Option<bool>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct QueryRunsPage {
+    pub runs: Vec<QueryRun>,
+    #[schema(required)]
+    pub next_before: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "query_run_changed")]
+pub struct QueryRunChangedEvent {
+    pub project_id: Uuid,
+    pub run_id: Uuid,
+    pub state: QueryRunState,
+    pub position: Option<u32>,
+    pub rows_ready: u64,
 }

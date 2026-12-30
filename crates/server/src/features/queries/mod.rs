@@ -2,12 +2,40 @@
 
 #[allow(clippy::module_inception)]
 mod queries;
+mod routes;
+mod runs;
 mod types;
+
+use std::time::Duration;
+
+use axum::{http::Method, middleware::from_fn};
+use utoipa_axum::{router::OpenApiRouter, routes};
 
 pub use self::{
     queries::{
         FinishQueryRun, NewQueryRun, fail_interrupted_runs, find_run, finish_run, insert_run,
         list_runs, mark_cancel_requested, mark_run_running, trim_project_runs,
     },
+    runs::QueryRuns,
     types::{CutReasonDto, ParameterInfoDto, QueryRun, QueryRunError, QueryRunState, RunStarter},
 };
+use crate::{http::rate_limit::MethodClientLimiter, state::AppState};
+
+/// 30 query starts per minute per visitor address.
+const START_BURST: u32 = 30;
+const START_REPLENISH: Duration = Duration::from_secs(2);
+
+pub fn routes() -> OpenApiRouter<AppState> {
+    let start_limiter = MethodClientLimiter::new(Method::POST, START_REPLENISH, START_BURST);
+    let list_and_start = OpenApiRouter::new()
+        .routes(routes!(routes::list_query_runs, routes::start_query_run))
+        .layer(from_fn(move |req, next| {
+            let limiter = start_limiter.clone();
+            async move { limiter.check(req, next).await }
+        }));
+
+    OpenApiRouter::new()
+        .merge(list_and_start)
+        .routes(routes!(routes::get_query_run))
+        .routes(routes!(routes::cancel_query_run))
+}

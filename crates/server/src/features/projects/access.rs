@@ -25,6 +25,8 @@ pub enum ProjectPermission {
     BrowseSources,
     /// Edit user descriptions on catalog tables and columns.
     EditDescriptions,
+    /// Run read-only SQL queries, view query history/rows, and receive query events.
+    RunQueries,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +46,7 @@ impl ProjectPermission {
         Self::ManageSources,
         Self::BrowseSources,
         Self::EditDescriptions,
+        Self::RunQueries,
     ];
 
     /// The single rights table used by every HTTP endpoint and WebSocket message.
@@ -58,6 +61,7 @@ impl ProjectPermission {
             Self::ManageSources    => RoleRights { owner: true,  editor: false, viewer: false },
             Self::BrowseSources    => RoleRights { owner: true,  editor: true,  viewer: false },
             Self::EditDescriptions => RoleRights { owner: true,  editor: true,  viewer: false },
+            Self::RunQueries       => RoleRights { owner: true,  editor: true,  viewer: false },
         }
     }
 }
@@ -177,6 +181,7 @@ mod tests {
         assert!(ProjectRole::Editor.allows(ProjectPermission::ViewProject));
         assert!(ProjectRole::Editor.allows(ProjectPermission::BrowseSources));
         assert!(ProjectRole::Editor.allows(ProjectPermission::EditDescriptions));
+        assert!(ProjectRole::Editor.allows(ProjectPermission::RunQueries));
         assert!(ProjectRole::Editor.allows(ProjectPermission::LeaveProject));
         assert!(!ProjectRole::Editor.allows(ProjectPermission::ManageSources));
         assert!(!ProjectRole::Editor.allows(ProjectPermission::ManageMembers));
@@ -187,6 +192,7 @@ mod tests {
         assert!(ProjectRole::Viewer.allows(ProjectPermission::LeaveProject));
         assert!(!ProjectRole::Viewer.allows(ProjectPermission::BrowseSources));
         assert!(!ProjectRole::Viewer.allows(ProjectPermission::EditDescriptions));
+        assert!(!ProjectRole::Viewer.allows(ProjectPermission::RunQueries));
         assert!(!ProjectRole::Viewer.allows(ProjectPermission::ManageSources));
         assert!(!ProjectRole::Viewer.allows(ProjectPermission::ManageMembers));
         assert!(!ProjectRole::Viewer.allows(ProjectPermission::ManageProject));

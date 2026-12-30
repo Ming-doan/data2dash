@@ -15,7 +15,11 @@ pub use self::{
     discovery::Sources,
     queries::{fail_interrupted_discoveries, held_secrets, lock_runners},
 };
-pub(crate) use self::{routes::require_project_runner, types::ErrorPositionDto};
+pub(crate) use self::{
+    queries::{find_source, runner_owned_and_paired},
+    routes::require_project_runner,
+    types::ErrorPositionDto,
+};
 use crate::state::AppState;
 
 /// Source and catalog routes, all behind the login gate and `require_project_access`.
