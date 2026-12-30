@@ -3,6 +3,7 @@
 #[cfg(any(test, feature = "test-support"))]
 pub mod conformance;
 pub mod file;
+pub mod google_sheets;
 #[cfg(any(test, feature = "test-support"))]
 pub mod memory;
 pub mod mysql;
@@ -37,7 +38,12 @@ pub use self::result::{
     CollectSink, CutReason, Flow, JsonRowWriter, OverLimit, QueryColumn, ResultLimits, ResultSink,
     RowBudget, RowBudgetExceeded, map_guard_error, validate_json_row_line, write_row,
 };
-use crate::{files::Files, projects::ProjectDir};
+use crate::{
+    client::Status, connectors::google_sheets::api::PeerOAuthRefresher, files::Files,
+    projects::ProjectDir,
+};
+use source_secrets::SourceSecrets;
+use tokio::sync::watch;
 
 pub const MAX_PREVIEW_PAGE_SIZE: u32 = 100;
 pub const MAX_PREVIEW_OFFSET: u64 = 10_000;
@@ -53,6 +59,31 @@ pub fn built_in(files: &Arc<Files>) -> ConnectorRegistry {
     connectors.register(Arc::new(mysql::MysqlConnector::new()));
     connectors.register(Arc::new(postgres::PostgresConnector::new()));
     connectors.register(Arc::new(sqlite::SqliteConnector::new(Arc::clone(files))));
+    connectors.register(Arc::new(
+        google_sheets::GoogleSheetsConnector::without_refresh(Arc::clone(files)),
+    ));
+    for connector in file::connectors(files) {
+        connectors.register(connector);
+    }
+    connectors
+}
+
+/// The connectors that the runner offers with live OAuth token refresh over the server peer.
+#[must_use]
+pub fn built_in_with_oauth(
+    files: &Arc<Files>,
+    source_secrets: Arc<SourceSecrets>,
+    status: watch::Receiver<Status>,
+) -> ConnectorRegistry {
+    let mut connectors = ConnectorRegistry::new();
+    connectors.register(Arc::new(mysql::MysqlConnector::new()));
+    connectors.register(Arc::new(postgres::PostgresConnector::new()));
+    connectors.register(Arc::new(sqlite::SqliteConnector::new(Arc::clone(files))));
+    connectors.register(Arc::new(google_sheets::GoogleSheetsConnector::new(
+        Arc::clone(files),
+        Some(source_secrets),
+        Arc::new(PeerOAuthRefresher::new(status)),
+    )));
     for connector in file::connectors(files) {
         connectors.register(connector);
     }

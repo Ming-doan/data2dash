@@ -21,6 +21,9 @@ export type SheetHead = Schemas['SheetHead']
 export type TableChoice = Schemas['TableChoice']
 export type ColumnType = Schemas['ColumnType']
 export type Envelope = Schemas['SealedSecretInput']
+export type SourceOAuthConfig = Schemas['SourceOAuthConfig']
+export type SourceOAuthAuthorize = Schemas['SourceOAuthAuthorize']
+export type SourceOAuthProvider = Schemas['SourceOAuthProvider']
 
 export type Config = Record<string, unknown>
 
@@ -188,5 +191,29 @@ export async function deleteFile(projectId: string, fileId: string): Promise<voi
       '/api/v1/projects/{project_id}/files/{file_id}',
       file(projectId, fileId),
     ),
+  )
+}
+
+export async function getSourceOAuthConfig(
+  projectId: string,
+  provider: string,
+): Promise<SourceOAuthConfig> {
+  return take(
+    await apiClient.GET('/api/v1/projects/{project_id}/sources/oauth/{provider}', {
+      params: { path: { project_id: projectId, provider: provider as SourceOAuthProvider } },
+    }),
+  )
+}
+
+export async function startSourceOAuth(
+  projectId: string,
+  provider: string,
+  body: Schemas['StartSourceOAuth'],
+): Promise<SourceOAuthAuthorize> {
+  return take(
+    await apiClient.POST('/api/v1/projects/{project_id}/sources/oauth/{provider}/start', {
+      params: { path: { project_id: projectId, provider: provider as SourceOAuthProvider } },
+      body,
+    }),
   )
 }

@@ -209,7 +209,16 @@ pub(super) async fn list_connectors(
         .await
         .map_err(map_call_error)?;
     let descriptors = call.answer().await.map_err(map_call_error)?;
-    Ok(Json(descriptors.into_iter().map(Into::into).collect()))
+    let visible = descriptors.into_iter().filter(|descriptor| {
+        !matches!(
+            descriptor
+                .oauth
+                .as_ref()
+                .map(|oauth| oauth.provider.as_str()),
+            Some("google")
+        ) || state.config.google_sheets_ready()
+    });
+    Ok(Json(visible.map(Into::into).collect()))
 }
 
 /// Lists SQLite database files inside the runner's `/data/import` directory.
@@ -263,6 +272,12 @@ pub(super) async fn test_transient_source(
     )
     .await?;
     let kind = validate_kind(&body.kind)?;
+    if kind == "google_sheets" && !state.config.google_sheets_ready() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "oauth_not_configured",
+        ));
+    }
     validate_config(&body.config)?;
     let sealed_secret = body
         .sealed_secret
@@ -335,6 +350,12 @@ pub(super) async fn create_source(
     .await?;
     let name = validate_name(&body.name)?;
     let kind = validate_kind(&body.kind)?;
+    if kind == "google_sheets" && !state.config.google_sheets_ready() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "oauth_not_configured",
+        ));
+    }
     validate_config(&body.config)?;
     let sealed_secret = body
         .sealed_secret

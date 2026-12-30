@@ -32,6 +32,7 @@ export function connector(kind: string, changes: Partial<Connector> = {}): Conne
     presets: [],
     connection_url: null,
     file_input: null,
+    oauth: null,
     read_only_sql: null,
     ...changes,
   }

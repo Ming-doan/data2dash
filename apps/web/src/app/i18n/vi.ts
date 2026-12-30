@@ -109,6 +109,11 @@ export const shellVi: MatchDictionary<typeof shellEn> = {
     oauth_identity_taken: 'Cách đăng nhập này đã thuộc về một tài khoản khác.',
     oauth_provider_linked:
       'Tài khoản của bạn đã liên kết với dịch vụ này. Hãy gỡ liên kết đó trước.',
+    oauth_not_configured: 'Google Sheets chưa được cấu hình trên máy chủ này.',
+    source_auth_failed:
+      'Quyền truy cập Google đã hết hạn hoặc bị thu hồi. Hãy kết nối lại để đọc nguồn này.',
+    source_permission_denied:
+      'Data2Dash không đọc được trang tính Google này. Hãy chọn lại bằng Google Picker.',
     signup_closed: 'Địa chỉ email này chưa được phép tạo tài khoản mới.',
     reauthentication_required: 'Hãy xác nhận đó là bạn: nhập mật khẩu, hoặc đăng nhập lại.',
     last_login_method: 'Đây là cách đăng nhập duy nhất của bạn. Hãy thêm cách khác trước.',

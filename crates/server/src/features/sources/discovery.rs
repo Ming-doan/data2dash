@@ -263,6 +263,8 @@ fn call_error_code(error: &CallError) -> String {
             | "source_secret_required"
             | "invalid_catalog"
             | "catalog_too_large" => return failure.code.clone(),
+            "authentication_failed" => return "source_auth_failed".to_owned(),
+            "permission_denied" => return "source_permission_denied".to_owned(),
             _ => {}
         }
     }

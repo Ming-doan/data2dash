@@ -348,6 +348,7 @@ impl Connector for SqliteConnector {
                 tables: false,
                 import_field: Some("path".to_owned()),
             }),
+            oauth: None,
             read_only_sql: None,
         }
     }

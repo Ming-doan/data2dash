@@ -48,6 +48,8 @@ pub struct Config {
     pub signup: Signup,
     /// The apps at Google and GitHub for login.
     pub oauth: OauthClients,
+    /// Google Picker API key (`D2D_GOOGLE_PICKER_KEY`) for the Google Sheets connector.
+    pub google_picker_key: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -94,11 +96,26 @@ impl Config {
             mail: MailConfig::read(optional)?,
             signup: Signup::read(optional)?,
             oauth: OauthClients::read(optional)?,
+            google_picker_key: optional("D2D_GOOGLE_PICKER_KEY").map(|s| s.trim().to_owned()),
         })
     }
 
     pub fn is_https(&self) -> bool {
         self.public_origin.starts_with("https://")
+    }
+
+    /// True when Google OAuth and the Google Picker key are both configured so Google Sheets can
+    /// authorize and pick files.
+    pub fn google_sheets_ready(&self) -> bool {
+        self.oauth.google().is_some() && self.google_picker_key.is_some()
+    }
+
+    /// Numeric Google Cloud project number prefix of `D2D_GOOGLE_CLIENT_ID`, passed to Google
+    /// Picker's `setAppId`.
+    pub fn google_picker_app_id(&self) -> Option<&str> {
+        let id = &self.oauth.google()?.id;
+        let prefix = id.split('-').next()?;
+        (!prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit())).then_some(prefix)
     }
 }
 

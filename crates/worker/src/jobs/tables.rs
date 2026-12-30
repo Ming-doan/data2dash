@@ -5,10 +5,10 @@ use std::path::Path;
 use data2dash_protocol::{
     files::{
         CellRange, ColumnChoice, ColumnIssue, ColumnPreview, ColumnType, FileErrorCode, Preview,
-        SheetHead, TableChoice, TablePreview,
+        ReadOptions, SheetHead, TableChoice, TablePreview,
     },
     sources::CanonicalType,
-    worker::{ColumnInfo, ImportedTable, Source},
+    worker::{ColumnInfo, ImportedTable, SheetValuesSource, Source},
 };
 use duckdb::Connection;
 
@@ -69,7 +69,37 @@ fn trimmed(column: &str) -> String {
 
 pub fn preview(connection: &Connection, source: &Source, work: &Path) -> Result<Preview> {
     let book = read::open(connection, source, work)?;
-    let tables = plan(connection, source, &book)?;
+    preview_book(
+        connection,
+        &book,
+        &source.name,
+        &source.options,
+        &source.previous,
+    )
+}
+
+pub fn preview_sheet_values(
+    connection: &Connection,
+    source: &SheetValuesSource,
+) -> Result<Preview> {
+    let book = read::open_sheet_values(&source.input)?;
+    preview_book(
+        connection,
+        &book,
+        &source.name,
+        &source.options,
+        &source.previous,
+    )
+}
+
+fn preview_book(
+    connection: &Connection,
+    book: &Workbook,
+    name: &str,
+    options: &ReadOptions,
+    previous: &[ImportedTable],
+) -> Result<Preview> {
+    let tables = plan(connection, name, options, previous, book)?;
     let tables = tables
         .iter()
         .map(|table| table_preview(connection, table))
@@ -86,7 +116,7 @@ pub fn preview(connection: &Connection, source: &Source, work: &Path) -> Result<
         .collect();
     Ok(Preview {
         encoding: book.encoding,
-        delimiter: book.delimiter,
+        delimiter: book.delimiter.clone(),
         sheets,
         tables,
     })
@@ -99,7 +129,41 @@ pub fn import(
     out: &Path,
 ) -> Result<Vec<ImportedTable>> {
     let book = read::open(connection, source, work)?;
-    let tables = plan(connection, source, &book)?;
+    import_book(
+        connection,
+        &book,
+        &source.name,
+        &source.options,
+        &source.previous,
+        out,
+    )
+}
+
+pub fn import_sheet_values(
+    connection: &Connection,
+    source: &SheetValuesSource,
+    out: &Path,
+) -> Result<Vec<ImportedTable>> {
+    let book = read::open_sheet_values(&source.input)?;
+    import_book(
+        connection,
+        &book,
+        &source.name,
+        &source.options,
+        &source.previous,
+        out,
+    )
+}
+
+fn import_book(
+    connection: &Connection,
+    book: &Workbook,
+    name: &str,
+    options: &ReadOptions,
+    previous: &[ImportedTable],
+    out: &Path,
+) -> Result<Vec<ImportedTable>> {
+    let tables = plan(connection, name, options, previous, book)?;
     // Before the first file is written: a value that does not fit would become empty.
     if let Some(column) = tables
         .iter()
@@ -172,12 +236,18 @@ fn write(connection: &Connection, table: &Table, path: &Path) -> Result<()> {
 }
 
 /// The tables that the user chose, or the detected ones.
-fn plan(connection: &Connection, source: &Source, book: &Workbook) -> Result<Vec<Table>> {
-    let chosen = !source.options.tables.is_empty();
+fn plan(
+    connection: &Connection,
+    source_name: &str,
+    options: &ReadOptions,
+    previous: &[ImportedTable],
+    book: &Workbook,
+) -> Result<Vec<Table>> {
+    let chosen = !options.tables.is_empty();
     let mut choices = if chosen {
-        source.options.tables.clone()
+        options.tables.clone()
     } else {
-        detected(connection, source, book)?
+        detected(connection, source_name, previous, book)?
     };
     if choices.len() > MAX_TABLES {
         return Err(FileErrorCode::TooManyTables.into());
@@ -198,12 +268,16 @@ fn plan(connection: &Connection, source: &Source, book: &Workbook) -> Result<Vec
 
 /// The detected tables. A replacement takes the names and the chosen types of the tables that had
 /// the same place in the old file.
-fn detected(connection: &Connection, source: &Source, book: &Workbook) -> Result<Vec<TableChoice>> {
+fn detected(
+    connection: &Connection,
+    source_name: &str,
+    previous_tables: &[ImportedTable],
+    book: &Workbook,
+) -> Result<Vec<TableChoice>> {
     let mut choices = Vec::new();
     let mut number = 0;
     for sheet in &book.sheets {
-        let mut previous = source
-            .previous
+        let mut previous = previous_tables
             .iter()
             .filter(|table| table.choice.sheet == sheet.name);
         for (place, range) in sheet.blocks.iter().enumerate() {
@@ -218,7 +292,7 @@ fn detected(connection: &Connection, source: &Source, book: &Workbook) -> Result
             )?;
             let header_row = header::find(&head, *range);
             let name = match (&sheet.name, sheet.blocks.len()) {
-                (None, _) => source.name.clone(),
+                (None, _) => source_name.to_owned(),
                 (Some(sheet), 1) => sheet.clone(),
                 (Some(sheet), _) if place == 0 => sheet.clone(),
                 (Some(sheet), _) => format!("{sheet} ({})", place + 1),

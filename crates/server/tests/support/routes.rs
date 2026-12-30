@@ -34,6 +34,7 @@ pub const ROUTES: &[(&str, &str, RouteAccess)] = &[
     ("GET", "/api/v1/auth/providers", Public),
     ("POST", "/api/v1/auth/oauth/{provider}/start", Public),
     ("GET", "/api/auth/{provider}/callback", Public),
+    ("GET", "/api/sources/oauth/{provider}/callback", Public),
     ("GET", "/api/v1/auth/identities", LoggedIn),
     ("POST", "/api/v1/auth/identities/{provider}/link", LoggedIn),
     (
@@ -99,6 +100,16 @@ pub const ROUTES: &[(&str, &str, RouteAccess)] = &[
         Project(ManageMembers),
     ),
     ("POST", "/api/v1/invitations/accept", LoggedIn),
+    (
+        "GET",
+        "/api/v1/projects/{project_id}/sources/oauth/{provider}",
+        Project(ManageSources),
+    ),
+    (
+        "POST",
+        "/api/v1/projects/{project_id}/sources/oauth/{provider}/start",
+        Project(ManageSources),
+    ),
     (
         "GET",
         "/api/v1/projects/{project_id}/connectors",

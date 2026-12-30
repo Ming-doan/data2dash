@@ -15,6 +15,9 @@ pub fn lock(request: &JobRequest) -> io::Result<()> {
 pub(crate) fn inputs(job: &Job) -> Vec<&Path> {
     match job {
         Job::Preview(source) | Job::Import { source, .. } => vec![&source.input],
+        Job::PreviewSheetValues(source) | Job::ImportSheetValues { source, .. } => {
+            vec![&source.input]
+        }
         Job::Page { table, .. } => vec![&table.path],
         Job::Query { tables, .. } => tables.iter().map(|table| table.path.as_path()).collect(),
         Job::SqliteTest { path, sidecars, .. }

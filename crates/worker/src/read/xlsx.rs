@@ -18,10 +18,10 @@ use crate::{
     },
 };
 
-pub struct Cell {
-    row: u32,
-    column: u32,
-    value: String,
+pub(crate) struct Cell {
+    pub(crate) row: u32,
+    pub(crate) column: u32,
+    pub(crate) value: String,
 }
 
 pub fn open(path: &Path) -> Result<Workbook> {
@@ -158,7 +158,7 @@ fn date_time(value: &ExcelDateTime) -> String {
     format!("{year:04}-{month:02}-{day:02}{time}")
 }
 
-fn sheet(name: String, cells: Vec<Cell>) -> Sheet {
+pub(crate) fn sheet(name: String, cells: Vec<Cell>) -> Sheet {
     let rows = cells.iter().map(|cell| cell.row).max().unwrap_or(0);
     let columns = cells.iter().map(|cell| cell.column).max().unwrap_or(0);
     let mut head =

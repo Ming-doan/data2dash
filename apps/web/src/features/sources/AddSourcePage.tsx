@@ -19,7 +19,7 @@ import { SourcesTabs } from './SourcesTabs'
 
 function AddSource(props: { project: Project }) {
   const { t } = useI18n()
-  const [query] = useSearchParams<{ kind?: string }>()
+  const [query] = useSearchParams<{ kind?: string; source?: string }>()
   const projectId = untrack(() => props.project.id)
   const runners = createRunnerList()
   const runner = () => runners.runners()?.find((item) => item.id === props.project.runner_id)
@@ -48,7 +48,12 @@ function AddSource(props: { project: Project }) {
       <h1 class="m-0 text-lg font-bold tracking-tight text-text">{heading}</h1>
       <div class="flex flex-wrap items-center gap-2">
         <Show when={query.kind}>
-          <Button variant="secondary" size="sm" href={`/projects/${projectId}/sources/new`}>
+          <Button
+            variant="secondary"
+            size="sm"
+            href={`/projects/${projectId}/sources/new`}
+            rel={chosen()?.oauth?.picker ? 'external' : undefined}
+          >
             {t('sources.picker.other')}
           </Button>
         </Show>
@@ -116,6 +121,7 @@ function AddSource(props: { project: Project }) {
                     connector={connector}
                     runner={runner()}
                     takenNames={takenNames()}
+                    reconnectSourceId={query.source}
                   />
                 }
               >
