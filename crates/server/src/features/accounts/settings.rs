@@ -239,6 +239,10 @@ pub(super) async fn delete_account(
             let mut tx = task_state.db.begin().await?;
             let ended = queries::delete_sessions(&mut *tx, user_id, None).await?;
             let member_projects = members::member_project_ids(&mut *tx, user_id).await?;
+            let owned_projects =
+                sqlx::query_scalar!("SELECT id FROM projects WHERE owner_id = $1", user_id)
+                    .fetch_all(&mut *tx)
+                    .await?;
             let cascade_targets = members::owned_project_members(&mut *tx, user_id).await?;
             // Read before the rows go by cascade.
             sources::lock_runners(&mut tx, user_id).await?;
@@ -249,6 +253,11 @@ pub(super) async fn delete_account(
                 return Ok::<_, sqlx::Error>(false);
             }
             tx.commit().await?;
+
+            task_state.query_runs.cancel_user(user_id);
+            for project_id in owned_projects {
+                task_state.query_runs.cancel_project(project_id);
+            }
 
             for target in cascade_targets {
                 task_state.live.publish(

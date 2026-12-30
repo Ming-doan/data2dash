@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE query_runs\n         SET state = 'failed',\n             error_code = 'server_restarted',\n             error_message = 'The server restarted while the query was open.',\n             finished_at = now()\n         WHERE state IN ('waiting', 'running')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "0d2b52accd6afc284713725382d8ca85fc83466da8fd603fcb2a30c43727efb3"
+}

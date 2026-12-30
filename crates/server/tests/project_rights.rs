@@ -226,6 +226,9 @@ fn payload_for(method: &str, path: &str, project_name: &str) -> Option<Value> {
         ("PATCH", "/api/v1/projects/{project_id}/sources/{source_id}/columns/{column_id}") => {
             Some(json!({ "description": "Order ID" }))
         }
+        ("POST", "/api/v1/projects/{project_id}/query-runs") => {
+            Some(json!({ "source_id": Uuid::nil(), "sql": "SELECT 1" }))
+        }
         _ => None,
     }
 }
@@ -274,6 +277,21 @@ async fn every_project_endpoint_matches_the_rights_table(db: PgPool) {
 
     let (source_id, table_id, column_id) =
         seed_source_and_catalog(&db, project_id, actors.owner_id).await;
+
+    let run_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO query_runs (
+             id, project_id, source_id, started_by, sql, state, timeout_secs, finished_at
+         )
+         VALUES ($1, $2, $3, $4, 'SELECT 1', 'succeeded', 30, now())",
+    )
+    .bind(run_id)
+    .bind(project_id)
+    .bind(source_id)
+    .bind(actors.editor_id)
+    .execute(&db)
+    .await
+    .unwrap();
 
     for &(method, template, access) in ROUTES {
         let RouteAccess::Project(permission) = access else {
@@ -346,6 +364,7 @@ async fn every_project_endpoint_matches_the_rights_table(db: PgPool) {
             .replace("{table_id}", &table_id.to_string())
             .replace("{column_id}", &column_id.to_string())
             .replace("{file_id}", &Uuid::now_v7().to_string())
+            .replace("{run_id}", &run_id.to_string())
             .replace("{index}", "0");
         // A search without its text is a bad request, which says nothing about the rights.
         let path = if template == "/api/v1/projects/{project_id}/catalog-search" {
@@ -353,7 +372,10 @@ async fn every_project_endpoint_matches_the_rights_table(db: PgPool) {
         } else {
             path
         };
-        let body = payload_for(method, template, "Rights Matrix Project");
+        let mut body = payload_for(method, template, "Rights Matrix Project");
+        if template == "/api/v1/projects/{project_id}/query-runs" && method == "POST" {
+            body = Some(json!({ "source_id": source_id, "sql": "SELECT 1" }));
+        }
 
         // 1. Stranger always receives 404 not_found.
         let stranger_peer = next_peer();
@@ -584,7 +606,39 @@ async fn every_websocket_message_matches_the_rights_table(db: PgPool) {
     );
     assert!(next_ws_json(&mut stranger_ws).await.is_none());
 
-    // 4. Account-scoped `runner_status` reaches only the owner.
+    // 4. `query_run_changed` (RunQueries -> Owner + Editor only, NOT Viewer or Stranger).
+    let query_event = json!({
+        "type": "query_run_changed",
+        "project_id": project_id,
+        "run_id": Uuid::now_v7(),
+        "state": "running",
+        "position": null,
+        "rows_ready": 0
+    });
+    server
+        .state
+        .live
+        .publish_project(&db, project_id, ProjectPermission::RunQueries, &query_event)
+        .await;
+
+    assert_eq!(
+        timeout(PATIENCE, next_ws_json(&mut owner_ws))
+            .await
+            .unwrap()
+            .unwrap()["type"],
+        "query_run_changed"
+    );
+    assert_eq!(
+        timeout(PATIENCE, next_ws_json(&mut editor_ws))
+            .await
+            .unwrap()
+            .unwrap()["type"],
+        "query_run_changed"
+    );
+    assert!(next_ws_json(&mut viewer_ws).await.is_none());
+    assert!(next_ws_json(&mut stranger_ws).await.is_none());
+
+    // 5. Account-scoped `runner_status` reaches only the owner.
     server.state.live.publish(
         actors.owner_id,
         &json!({ "type": "runner_status", "runner_id": Uuid::now_v7(), "status": "online" }),

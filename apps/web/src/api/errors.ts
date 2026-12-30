@@ -244,6 +244,42 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.preview_failed')
     case 'sort_not_allowed':
       return t('errors.sort_not_allowed')
+    case 'overloaded':
+      return t('errors.overloaded')
+    case 'too_many_queries':
+      return t('errors.too_many_queries')
+    case 'queue_timeout':
+      return t('errors.queue_timeout')
+    case 'query_timeout':
+      return t('errors.query_timeout')
+    case 'server_restarted':
+      return t('errors.server_restarted')
+    case 'cancel_unconfirmed':
+      return t('errors.cancel_unconfirmed')
+    case 'result_expired':
+      return t('errors.result_expired')
+    case 'row_too_large':
+      return t('errors.row_too_large')
+    case 'result_too_large':
+      return t('errors.result_too_large')
+    case 'too_many_columns':
+      return t('errors.too_many_columns')
+    case 'value_error':
+      return t('errors.value_error')
+    case 'missing_parameter':
+      return t('errors.missing_parameter')
+    case 'invalid_parameter':
+      return t('errors.invalid_parameter')
+    case 'reserved_parameter':
+      return t('errors.reserved_parameter')
+    case 'positional_parameter':
+      return t('errors.positional_parameter')
+    case 'ambiguous_parameter':
+      return t('errors.ambiguous_parameter')
+    case 'too_many_parameters':
+      return t('errors.too_many_parameters')
+    case 'sql_too_large':
+      return t('errors.sql_too_large')
     case 'network_error':
       return t('errors.network_error')
     default:
