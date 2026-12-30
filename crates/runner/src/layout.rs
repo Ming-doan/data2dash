@@ -135,6 +135,11 @@ impl DataLayout {
     }
 
     #[must_use]
+    pub fn results_dir(&self) -> PathBuf {
+        self.state_dir().join("results")
+    }
+
+    #[must_use]
     pub fn projects_dir(&self) -> PathBuf {
         self.root.join("projects")
     }
