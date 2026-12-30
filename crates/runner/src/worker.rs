@@ -18,7 +18,7 @@ use data2dash_protocol::{
     sources::ErrorPosition,
     worker::{
         ColumnInfo, Job, JobRequest, MAX_STREAM_CONTROL_LINE_BYTES, MAX_STREAM_LINE_BYTES,
-        QueryErrorKind, Reply, SqliteError, StreamEnd, StreamHeader,
+        QueryErrorKind, Reply, SqliteError, StreamEnd, StreamHeader, StreamMarker,
     },
 };
 use futures_util::future::BoxFuture;
@@ -393,6 +393,9 @@ pub trait StreamHandler: Send {
     ) -> BoxFuture<'a, Result<(), ConnectorError>>;
 
     fn on_row_estimate(&mut self, _estimate: Option<u64>) {}
+
+    /// The marker of the row that comes next, when its page can go on by key.
+    fn on_marker(&mut self, _marker: String) {}
 
     fn row_byte_cap(&self) -> usize {
         MAX_STREAM_LINE_BYTES
@@ -771,6 +774,15 @@ async fn drive_stream(
             else {
                 break;
             };
+            if line_buf.starts_with(b"{\"marker\":") {
+                let line: StreamMarker = serde_json::from_slice(&line_buf).map_err(|_| {
+                    StreamFailure::Worker(WorkerError::Failed(
+                        "invalid worker stream marker".to_owned(),
+                    ))
+                })?;
+                handler.on_marker(line.marker);
+                continue;
+            }
             let end: StreamEnd = serde_json::from_slice(&line_buf).map_err(|_| {
                 StreamFailure::Worker(WorkerError::Failed(
                     "invalid worker stream end marker".to_owned(),

@@ -11,7 +11,9 @@ use tokio_postgres::{
 };
 
 use super::{
-    PostgresConfig, require_password,
+    PostgresConfig,
+    paging::{self, Keyset},
+    require_password,
     tls::{
         self, DEFAULT_CONNECT_TIMEOUT, SqlWrapperShift, map_driver_error,
         map_execute_error_with_guard, map_execute_error_with_guard_shifted, map_prepare_error,
@@ -25,7 +27,7 @@ use super::{
 use crate::connectors::{
     ConnectorContext, ConnectorError, DEFAULT_QUERY_MAX_BYTES, Flow, MAX_PREVIEW_OFFSET, OverLimit,
     PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryRequest, ResultColumn, ResultLimits,
-    ResultSink, RowBudget, SortDirection, map_guard_error,
+    ResultSink, RowBudget, SortDirection, map_guard_error, sort_not_allowed,
 };
 
 const PORTAL_BATCH_SIZE: usize = 64;
@@ -108,12 +110,13 @@ fn row_digest(columns: &[String]) -> String {
 pub async fn preview_page(
     ctx: &ConnectorContext<'_>,
     req: &PreviewRequest,
+    browse: bool,
 ) -> Result<PreviewPage, ConnectorError> {
     let cfg = PostgresConfig::parse(ctx.config)?;
     let password = require_password(ctx)?;
 
     let offset = match &req.cursor {
-        None => 0u64,
+        None | Some(PageCursor::Keyset(_)) => 0u64,
         Some(PageCursor::Offset(o)) => {
             if *o > MAX_PREVIEW_OFFSET {
                 return Err(ConnectorError::invalid_config(
@@ -121,11 +124,6 @@ pub async fn preview_page(
                 ));
             }
             *o
-        }
-        Some(PageCursor::Keyset(_)) => {
-            return Err(ConnectorError::invalid_config(
-                "keyset cursor is not supported by PostgreSQL preview",
-            ));
         }
     };
     let page_size = req.clamped_page_size();
@@ -149,10 +147,14 @@ pub async fn preview_page(
         }
         let tx = tls::begin_read_only_tx(&mut conn.client, remaining).await?;
         // Each page is a scan of its own. Scans of a large table start where another one is, so
-        // pages would repeat and skip rows.
-        tx.batch_execute("SET LOCAL synchronize_seqscans = off")
-            .await
-            .map_err(|err| map_driver_error(&err))?;
+        // pages would repeat and skip rows. The keys of a page marker are read and written as text,
+        // which has to keep every digit.
+        tx.batch_execute(
+            "SET LOCAL synchronize_seqscans = off; SET LOCAL extra_float_digits = 1; \
+             SET LOCAL DateStyle = 'ISO'",
+        )
+        .await
+        .map_err(|err| map_driver_error(&err))?;
 
         let meta_row = tx
             .query_opt(
@@ -200,7 +202,14 @@ pub async fn preview_page(
         // of columns.
         let col_rows = tx
             .query(
-                "SELECT a.attname, format_type(a.atttypid, a.atttypmod)
+                "SELECT a.attname, format_type(a.atttypid, a.atttypmod),
+                        a.attnotnull AND NOT EXISTS (
+                            SELECT FROM pg_constraint n
+                            WHERE n.conrelid = $1
+                              AND n.contype = 'n'
+                              AND n.conkey = ARRAY[a.attnum]
+                              AND NOT n.convalidated
+                        )
                  FROM pg_attribute a
                  WHERE a.attrelid = $1
                    AND a.attnum > 0
@@ -231,10 +240,30 @@ pub async fn preview_page(
             }
         }
 
+        if browse && !req.sort.is_empty() {
+            let [sort] = req.sort.as_slice() else {
+                return Err(sort_not_allowed());
+            };
+            if !paging::sortable(&tx, table_oid, &sort.column).await? {
+                return Err(sort_not_allowed());
+            }
+        }
+
         let key_cols = find_row_key(&tx, table_oid).await?;
+        let columns: Vec<paging::Column> = col_rows
+            .iter()
+            .map(|r| paging::Column {
+                name: r.get(0),
+                data_type: r.get(1),
+                not_null: r.get(2),
+            })
+            .collect();
+        let keyset = Keyset::new(&req.sort, &key_cols, &columns);
         // `t.` sorts by the table column. A bare name would mean the output column, which can be the
         // `::text` form of it.
-        let order_clause = if !req.sort.is_empty() {
+        let order_clause = if let Some(keyset) = &keyset {
+            keyset.order_clause(quote_ident)
+        } else if !req.sort.is_empty() {
             let mut parts: Vec<String> = req
                 .sort
                 .iter()
@@ -247,21 +276,8 @@ pub async fn preview_page(
                 })
                 .collect();
             // Rows with equal sort values have no fixed order, so pages would repeat and skip rows.
-            // The key decides between them, or else a digest of the whole row.
-            if key_cols.is_empty() {
-                parts.push(row_digest(&col_names));
-            }
-            for key_col in &key_cols {
-                if !req.sort.iter().any(|s| &s.column == key_col) {
-                    parts.push(format!("t.{} ASC", quote_ident(key_col)));
-                }
-            }
-            format!(" ORDER BY {}", parts.join(", "))
-        } else if !key_cols.is_empty() {
-            let parts: Vec<String> = key_cols
-                .iter()
-                .map(|c| format!("t.{} ASC", quote_ident(c)))
-                .collect();
+            // Without a key, a digest of the whole row decides between them.
+            parts.push(row_digest(&col_names));
             format!(" ORDER BY {}", parts.join(", "))
         } else {
             // Parallel workers return rows in the order they finish. With an order it does not
@@ -270,6 +286,18 @@ pub async fn preview_page(
                 .await
                 .map_err(|err| map_driver_error(&err))?;
             String::new()
+        };
+        // Limit and offset are the first two parameters. A page after a marker is read range by
+        // range.
+        let ranges = match (&req.cursor, &keyset) {
+            (Some(PageCursor::Keyset(token)), Some(keyset)) => {
+                keyset.after(token, 3, quote_ident)?
+            }
+            // A table with a key is paged by its marker alone.
+            (Some(PageCursor::Keyset(_)), None) | (Some(PageCursor::Offset(_)), Some(_)) => {
+                return Err(paging::invalid_cursor());
+            }
+            _ => vec![(String::new(), Vec::new())],
         };
 
         let probe_cols: Vec<String> = col_names.iter().map(|c| quote_ident(c)).collect();
@@ -300,31 +328,24 @@ pub async fn preview_page(
             })
             .collect();
 
-        let select_exprs: Vec<String> = probe_stmt
+        let width = original_cols.len();
+        let mut select_exprs: Vec<String> = probe_stmt
             .columns()
             .iter()
-            .map(|c| projection_expr(c.type_(), &quote_ident(c.name())))
+            .map(|c| {
+                let column = format!("t.{}", quote_ident(c.name()));
+                paging::short_expr(c.type_(), &column)
+                    .filter(|_| browse)
+                    .unwrap_or_else(|| projection_expr(c.type_(), &column))
+            })
             .collect();
+        if let Some(keyset) = &keyset {
+            select_exprs.extend(keyset.key_exprs(quote_ident));
+        }
 
         let fetch_limit = i64::from(page_size) + 1;
         let offset_i64 = i64::try_from(offset)
             .map_err(|_| ConnectorError::invalid_config("preview offset is out of range"))?;
-
-        let page_sql = format!(
-            "SELECT {} FROM {}.{} AS t{order_clause} LIMIT $1 OFFSET $2",
-            select_exprs.join(", "),
-            quote_ident(&req.table.schema_name),
-            quote_ident(&req.table.name)
-        );
-
-        let page_stmt = tx
-            .prepare(&page_sql)
-            .await
-            .map_err(|err| map_prepare_error(&err, &page_sql))?;
-        let portal = tx
-            .bind(&page_stmt, &[&fetch_limit, &offset_i64])
-            .await
-            .map_err(|err| map_execute_error_with_guard(&err, &page_sql, &rejected))?;
 
         let mut budget = RowBudget::new(ResultLimits {
             max_rows: u64::from(page_size),
@@ -333,57 +354,98 @@ pub async fn preview_page(
         });
         let mut rows = Vec::with_capacity(page_size as usize);
         let mut row_line_buf = Vec::new();
+        let mut last_key = Vec::new();
         // Start with 1 row to probe width, then batch up to 16 for normal narrow rows so 100-row
         // giant previews never pull 100 x 4 MB rows into memory before stopping on bytes.
         let mut batch_size: i32 = 1;
+        // Rows that are still wanted: one more than the page tells whether there is a next one.
+        let mut wanted = fetch_limit;
 
-        'preview: loop {
-            let current_batch = batch_size;
-            let stream = tx
-                .query_portal_raw(&portal, current_batch)
-                .await
-                .map_err(|err| map_execute_error_with_guard(&err, &page_sql, &rejected))?;
-            tokio::pin!(stream);
-
-            let mut fetched = 0usize;
-            while let Some(row) = stream
-                .try_next()
-                .await
-                .map_err(|err| map_execute_error_with_guard(&err, &page_sql, &rejected))?
-            {
-                fetched += 1;
-                let cap = budget.row_byte_cap();
-                if cap == 0 {
-                    let _ = budget.on_row_exceeded_cap()?;
-                    break 'preview;
-                }
-                match decode_row_to_json(&row, &mut row_line_buf, cap)? {
-                    Err(_) => {
-                        if budget.on_row_exceeded_cap()? == Flow::Stop {
-                            break 'preview;
-                        }
-                    }
-                    Ok(()) => {
-                        if budget.admit(row_line_buf.len() as u64)? == Flow::Stop {
-                            break 'preview;
-                        }
-                        rows.push(row_line_buf.clone());
-                        if batch_size == 1 && row_line_buf.len() < 64 * 1024 {
-                            batch_size = 16;
-                        }
-                    }
-                }
-            }
-
-            if fetched < current_batch as usize {
+        'preview: for (where_clause, key_params) in &ranges {
+            if wanted <= 0 {
                 break;
             }
-        }
-        drop(portal);
+            let page_sql = format!(
+                "SELECT {} FROM {}.{} AS t{where_clause}{order_clause} LIMIT $1 OFFSET $2",
+                select_exprs.join(", "),
+                quote_ident(&req.table.schema_name),
+                quote_ident(&req.table.name)
+            );
+            let page_stmt = tx
+                .prepare(&page_sql)
+                .await
+                .map_err(|err| map_prepare_error(&err, &page_sql))?;
+            let mut params: Vec<&(dyn ToSql + Sync)> = vec![&wanted, &offset_i64];
+            params.extend(key_params.iter().map(|p| p as &(dyn ToSql + Sync)));
+            let execute_error = |err: tokio_postgres::Error| {
+                // A value of a marker that does not fit its column is an error of the marker.
+                if !key_params.is_empty()
+                    && err.code().is_some_and(|code| code.code().starts_with("22"))
+                {
+                    paging::invalid_cursor()
+                } else {
+                    map_execute_error_with_guard(&err, &page_sql, &rejected)
+                }
+            };
+            let portal = tx.bind(&page_stmt, &params).await.map_err(execute_error)?;
+            let mut found = 0i64;
 
-        let next_offset = offset + rows.len() as u64;
-        let next_cursor = (budget.cut().is_some() && next_offset <= MAX_PREVIEW_OFFSET)
-            .then_some(PageCursor::Offset(next_offset));
+            loop {
+                let current_batch = batch_size;
+                let stream = tx
+                    .query_portal_raw(&portal, current_batch)
+                    .await
+                    .map_err(execute_error)?;
+                tokio::pin!(stream);
+
+                let mut fetched = 0usize;
+                while let Some(row) = stream.try_next().await.map_err(execute_error)? {
+                    fetched += 1;
+                    found += 1;
+                    let cap = budget.row_byte_cap();
+                    if cap == 0 {
+                        let _ = budget.on_row_exceeded_cap()?;
+                        break 'preview;
+                    }
+                    match decode_row_to_json(&row, width, &mut row_line_buf, cap)? {
+                        Err(_) => {
+                            if budget.on_row_exceeded_cap()? == Flow::Stop {
+                                break 'preview;
+                            }
+                        }
+                        Ok(()) => {
+                            if budget.admit(row_line_buf.len() as u64)? == Flow::Stop {
+                                break 'preview;
+                            }
+                            rows.push(row_line_buf.clone());
+                            if let Some(keyset) = &keyset {
+                                last_key = (width..width + keyset.len())
+                                    .map(|index| row.try_get::<_, Option<String>>(index))
+                                    .collect::<Result<_, _>>()
+                                    .map_err(|err| map_driver_error(&err))?;
+                            }
+                            if batch_size == 1 && row_line_buf.len() < 64 * 1024 {
+                                batch_size = 16;
+                            }
+                        }
+                    }
+                }
+
+                if fetched < current_batch as usize {
+                    break;
+                }
+            }
+            wanted -= found;
+        }
+
+        let next_cursor = match &keyset {
+            Some(keyset) => budget.cut().map(|_| keyset.marker(last_key)),
+            None => {
+                let next_offset = offset + rows.len() as u64;
+                (budget.cut().is_some() && next_offset <= MAX_PREVIEW_OFFSET)
+                    .then_some(PageCursor::Offset(next_offset))
+            }
+        };
 
         tx.rollback().await.map_err(|err| map_driver_error(&err))?;
 
@@ -494,7 +556,7 @@ pub async fn run_query(
                 let flow = if cap == 0 {
                     sink.row_exceeded_cap().await?
                 } else {
-                    match decode_row_to_json(&row, &mut row_buf, cap)? {
+                    match decode_row_to_json(&row, row.len(), &mut row_buf, cap)? {
                         Ok(()) => sink.row_json(&row_buf).await?,
                         Err(_) => sink.row_exceeded_cap().await?,
                     }

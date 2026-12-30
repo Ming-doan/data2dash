@@ -457,6 +457,8 @@ pub struct DiscoveredColumn {
     pub is_primary_key: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_key_position: Option<i16>,
+    /// An index gives the rows in the order of this column, so a preview can sort by it. A column
+    /// that is only somewhere in an index is not marked.
     pub is_indexed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,

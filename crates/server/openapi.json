@@ -879,6 +879,51 @@
         }
       }
     },
+    "/api/v1/projects/{project_id}/catalog-search": {
+      "get": {
+        "summary": "Finds tables and columns whose name holds the text, without loading the tree.",
+        "operationId": "search_catalog",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogSearch"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/{project_id}/connectors": {
       "get": {
         "summary": "Lists connector descriptors exposed by the project's attached runner.",
@@ -2245,6 +2290,59 @@
       }
     },
     "/api/v1/projects/{project_id}/sources/{source_id}/tables/{table_id}": {
+      "get": {
+        "summary": "Returns one discovered table.",
+        "operationId": "get_table",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "table_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogTable"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
       "patch": {
         "summary": "Sets or clears the user-authored description on a discovered table.",
         "operationId": "update_table_description",
@@ -2351,6 +2449,71 @@
                   "items": {
                     "$ref": "#/components/schemas/CatalogColumn"
                   }
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/sources/{source_id}/tables/{table_id}/rows": {
+      "post": {
+        "summary": "Reads one page of rows. A POST, because the page marker holds values of a row, and those must\nnot be in an address.",
+        "operationId": "preview_rows",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "table_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RowsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RowsPage"
                 }
               }
             }
@@ -2927,6 +3090,60 @@
           "table_only"
         ]
       },
+      "CatalogMatch": {
+        "type": "object",
+        "required": [
+          "source_id",
+          "schema_id",
+          "database_name",
+          "schema_name",
+          "table_id",
+          "table_name",
+          "table_kind",
+          "column_id",
+          "column_name"
+        ],
+        "properties": {
+          "column_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The column that matched. Without it the name of the table matched."
+          },
+          "column_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "database_name": {
+            "type": "string"
+          },
+          "schema_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "source_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "table_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "table_kind": {
+            "type": "string"
+          },
+          "table_name": {
+            "type": "string"
+          }
+        }
+      },
       "CatalogSchema": {
         "type": "object",
         "required": [
@@ -2949,6 +3166,26 @@
           "source_id": {
             "type": "string",
             "format": "uuid"
+          }
+        }
+      },
+      "CatalogSearch": {
+        "type": "object",
+        "required": [
+          "matches",
+          "more"
+        ],
+        "properties": {
+          "matches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CatalogMatch"
+            },
+            "description": "Tables first, then columns."
+          },
+          "more": {
+            "type": "boolean",
+            "description": "There are more matches than these."
           }
         }
       },
@@ -3528,6 +3765,26 @@
           },
           "password": {
             "type": "string"
+          }
+        }
+      },
+      "CutCell": {
+        "type": "object",
+        "description": "A cell that does not hold its whole value.",
+        "required": [
+          "row",
+          "column"
+        ],
+        "properties": {
+          "column": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "row": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
           }
         }
       },
@@ -4291,6 +4548,25 @@
           }
         }
       },
+      "PageColumn": {
+        "type": "object",
+        "required": [
+          "name",
+          "data_type",
+          "canonical_type"
+        ],
+        "properties": {
+          "canonical_type": {
+            "type": "string"
+          },
+          "data_type": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
       "PasswordChange": {
         "type": "object",
         "required": [
@@ -4562,6 +4838,106 @@
             "description": "Empty means the detected tables."
           }
         }
+      },
+      "RowsPage": {
+        "type": "object",
+        "required": [
+          "columns",
+          "rows",
+          "cut",
+          "next",
+          "offset_limit_reached",
+          "total_rows_estimate"
+        ],
+        "properties": {
+          "columns": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PageColumn"
+            }
+          },
+          "cut": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CutCell"
+            }
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The marker of the next page, when there is one that can be read."
+          },
+          "offset_limit_reached": {
+            "type": "boolean",
+            "description": "There are more rows, but pages by offset end here."
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "description": "64-bit integers and decimals are text. Bytes are base64."
+          },
+          "total_rows_estimate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "RowsRequest": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`next` of the page before. Without it the answer is the first page."
+          },
+          "sort": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RowsSort"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "RowsSort": {
+        "type": "object",
+        "required": [
+          "column_id",
+          "direction"
+        ],
+        "properties": {
+          "column_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "A column of the table with an index."
+          },
+          "direction": {
+            "$ref": "#/components/schemas/RowsSortDirection"
+          }
+        }
+      },
+      "RowsSortDirection": {
+        "type": "string",
+        "enum": [
+          "asc",
+          "desc"
+        ]
       },
       "Runner": {
         "type": "object",

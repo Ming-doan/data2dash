@@ -7,9 +7,9 @@ use std::{fs, net::TcpListener, path::Path};
 
 use data2dash_protocol::{
     files::FileFormat,
-    worker::{Job, Param, Reply, Rows, TableFile},
+    worker::{Job, Param, TableFile},
 };
-use support::{Folder, source};
+use support::{Folder, Reply, Rows, source};
 
 fn query(folder: &Folder, tables: &[TableFile], sql: &str) -> Reply {
     folder.run(Job::Query {

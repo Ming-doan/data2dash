@@ -27,7 +27,8 @@ use data2dash_runner::{
         DEFAULT_QUERY_TIMEOUT, DiscoverSink, PreviewRequest, QueryParam, QueryRequest,
         ResultLimits, SecretMap, SortDirection, SortSpec, TableRef,
         conformance::{
-            ConformanceFixture, assert_query_error_never_leaks_row_value, run_conformance_suite,
+            ConformanceFixture, assert_query_error_never_leaks_row_value, json_rows,
+            run_conformance_suite,
         },
         sqlite::{SqliteConnector, import_dir::list_import_files},
     },
@@ -491,7 +492,7 @@ async fn handles_loose_types_64bit_ints_dates_blobs_vietnamese_emoji_and_quoting
         .unwrap();
 
     assert_eq!(page.rows.len(), 3);
-    let rows = page.all_json_rows();
+    let rows = json_rows(&page.rows);
     // Mixed types in one column
     assert_eq!(rows[0][1], json!("42"));
     assert_eq!(rows[1][1], json!("text in int/any col"));
@@ -576,7 +577,11 @@ async fn discovers_views_composite_and_missing_fks_without_rowid_strict_vtab_and
     assert_eq!(parents.columns[0].primary_key_position, Some(1));
     assert!(parents.columns[1].is_primary_key);
     assert_eq!(parents.columns[1].primary_key_position, Some(2));
-    assert!(parents.columns[2].is_indexed);
+    // Only the key holds an order: the two indexes of `email` are of an expression and of a part
+    // of the rows.
+    assert!(parents.columns[0].is_indexed);
+    assert!(!parents.columns[1].is_indexed);
+    assert!(!parents.columns[2].is_indexed);
     assert_eq!(parents.columns[0].canonical_type, CanonicalType::Int64);
 
     let children = sink.tables.iter().find(|t| t.name == "children").unwrap();
@@ -660,7 +665,7 @@ async fn sorted_preview_on_view_and_without_rowid_uses_unique_tiebreaker() {
                 )
                 .await
                 .unwrap();
-            for wire in page.all_json_rows() {
+            for wire in json_rows(&page.rows) {
                 assert!(!seen.contains(&wire), "duplicate row in {tbl}: {wire:?}");
                 seen.push(wire);
             }
@@ -1014,7 +1019,7 @@ async fn previews_empty_col_view_wide_1200_col_view_and_nocase_mixed_ties() {
         )
         .await
         .unwrap();
-    assert_eq!(p1.all_json_rows(), vec![vec![json!("1")]]);
+    assert_eq!(json_rows(&p1.rows), vec![vec![json!("1")]]);
 
     let p2 = h
         .connector
@@ -1054,7 +1059,7 @@ async fn previews_empty_col_view_wide_1200_col_view_and_nocase_mixed_ties() {
             )
             .await
             .unwrap();
-        seen.extend(page.all_json_rows());
+        seen.extend(json_rows(&page.rows));
         cursor = page.next_cursor;
     }
     assert_eq!(cursor, None);

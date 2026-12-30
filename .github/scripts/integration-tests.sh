@@ -8,6 +8,8 @@ INTEGRATION_GROUPS=(
   "native-systemd:native_systemd_isolation"
   "databases:postgres_connector"
   "databases:mysql_connector"
+  "databases:postgres_paging"
+  "databases:mysql_paging"
   "databases:readonly_db"
   "databases:params_db"
   "server-runner:runner_container"

@@ -3,20 +3,28 @@
 use std::{collections::HashSet, io::Write, path::Path, time::Duration};
 
 use base64::{display::Base64Display, prelude::BASE64_STANDARD};
-use data2dash_protocol::worker::{
-    ColumnInfo, MAX_STREAM_LINE_BYTES, Param, SqliteError, SqliteErrorKind, StreamEnd, StreamHeader,
+use data2dash_protocol::{
+    keyset::{OrderTerm, decode_marker, encode_marker},
+    preview::SOURCE_VALUE_BYTES,
+    worker::{
+        ColumnInfo, MAX_STREAM_LINE_BYTES, Param, SqliteError, SqliteErrorKind, StreamEnd,
+        StreamHeader, StreamMarker,
+    },
 };
-use rusqlite::{Connection, Statement, params_from_iter, types::ValueRef};
+use rusqlite::{
+    Connection, Statement, params_from_iter,
+    types::{Value, ValueRef},
+};
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 
 use super::{
     discover::{list_tables, load_row_estimates},
     open::{OpenMode, with_opened},
+    paging::{key_value, marker_holds, ranges_after, sortable_columns},
     sqlite_error,
     types::{
-        ErrorStage, PREVIEW_MAX_CELL_BYTES, PREVIEW_TEXT_TRUNCATE_BYTES, canonical_type,
-        format_declared_type, map_sqlite_error, map_sqlite_query_error, param_to_sqlite,
-        quote_ident,
+        ErrorStage, canonical_type, format_declared_type, map_sqlite_error, map_sqlite_query_error,
+        param_to_sqlite, quote_ident,
     },
 };
 use crate::stream::{BoundedLineWriter, RowWriteError, write_control_line};
@@ -29,6 +37,8 @@ pub fn stream_page(
     offset: u64,
     limit: u32,
     sort: &[(String, bool)],
+    by_index: bool,
+    after: Option<&str>,
     memory_bytes: u64,
     timeout: Duration,
     out: &mut dyn Write,
@@ -39,7 +49,18 @@ pub fn stream_page(
         memory_bytes,
         timeout,
         OpenMode::Discover,
-        |opened| stream_page_inner(&opened.conn, table_name, offset, limit, sort, out),
+        |opened| {
+            stream_page_inner(
+                &opened.conn,
+                table_name,
+                offset,
+                limit,
+                sort,
+                by_index,
+                after,
+                out,
+            )
+        },
     );
     match outcome {
         Ok(Ok(())) => write_control_line(out, &StreamEnd::Ok {}),
@@ -48,12 +69,15 @@ pub fn stream_page(
     }
 }
 
-fn stream_page_inner(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stream_page_inner(
     conn: &Connection,
     table_name: &str,
     offset: u64,
     limit: u32,
     sort: &[(String, bool)],
+    by_index: bool,
+    after: Option<&str>,
     out: &mut dyn Write,
 ) -> Result<std::io::Result<()>, SqliteError> {
     let mut table_warnings = Vec::new();
@@ -92,23 +116,113 @@ fn stream_page_inner(
         sort_sql_cols.push((found.sql_name.clone(), *desc));
     }
 
-    let tiebreakers = find_tiebreakers(
+    if by_index && !sort_sql_cols.is_empty() {
+        let sortable = sortable_columns(conn, &entry.name, &entry.table_type, entry.without_rowid)?;
+        if sort_sql_cols.len() > 1 || !sortable.contains(&sort_sql_cols[0].0) {
+            return Err(sqlite_error(
+                SqliteErrorKind::SortNotAllowed,
+                "no index gives this order",
+            ));
+        }
+    }
+
+    let tiebreak = find_tiebreakers(
         conn,
         &entry.name,
         &entry.table_type,
         entry.without_rowid,
         &col_info,
-        &sort_sql_cols,
     )?;
 
-    let mut order_parts: Vec<String> = sort_sql_cols
+    let rowid_alias = (entry.table_type == "table" && !entry.without_rowid)
+        .then(|| rowid_column(&col_info))
+        .flatten();
+    let expression = |sql_name: &str| format!("_t.{}", quote_ident(sql_name));
+    let mut order: Vec<OrderTerm> = sort_sql_cols
         .iter()
-        .map(|(sql_col, desc)| {
-            let dir = if *desc { "DESC" } else { "ASC" };
-            format!("_t.{} {dir}", quote_ident(sql_col))
+        .map(|(sql_col, desc)| OrderTerm {
+            column: sql_col.clone(),
+            descending: *desc,
+            nullable: rowid_alias != Some(sql_col.as_str())
+                && !col_info.iter().any(|c| c.sql_name == *sql_col && c.notnull),
         })
         .collect();
-    order_parts.extend(tiebreakers);
+    let mut expressions: Vec<String> = order.iter().map(|t| expression(&t.column)).collect();
+    // Ties go the way of the sort, as the end of an index does.
+    let descending = order.first().is_some_and(|term| term.descending);
+    let mut order_parts: Vec<String> = order
+        .iter()
+        .zip(&expressions)
+        .map(|(term, expr)| format!("{expr} {}", direction(term.descending)))
+        .collect();
+
+    let keyed = match tiebreak {
+        Tiebreak::Rowid(alias) => {
+            // A sort by the rowid itself tells all rows apart.
+            let by_rowid =
+                rowid_alias.is_some_and(|name| order.first().is_some_and(|t| t.column == name));
+            if !by_rowid {
+                order.push(OrderTerm {
+                    column: alias.to_owned(),
+                    descending,
+                    nullable: false,
+                });
+                expressions.push(format!("_t.{alias}"));
+                order_parts.push(format!("_t.{alias} {}", direction(descending)));
+            }
+            true
+        }
+        Tiebreak::Key(columns) => {
+            for column in columns {
+                if order.iter().any(|term| term.column == column) {
+                    continue;
+                }
+                let expr = expression(&column);
+                order_parts.push(format!("{expr} {}", direction(descending)));
+                expressions.push(expr);
+                order.push(OrderTerm {
+                    column,
+                    descending,
+                    nullable: false,
+                });
+            }
+            true
+        }
+        Tiebreak::Digest(parts) => {
+            order_parts.extend(parts);
+            false
+        }
+    };
+
+    let offset_i64 = i64::try_from(offset).map_err(|_| {
+        sqlite_error(
+            SqliteErrorKind::InvalidConfig,
+            "preview offset out of range",
+        )
+    })?;
+    // A table with a key is paged by its marker alone.
+    if keyed && offset > 0 {
+        return Err(sqlite_error(
+            SqliteErrorKind::InvalidConfig,
+            "invalid page cursor",
+        ));
+    }
+
+    // A page after a marker is read range by range.
+    let ranges = match after {
+        None => vec![(String::new(), Vec::new())],
+        Some(token) => keyed
+            .then(|| decode_marker(token, &order))
+            .flatten()
+            .and_then(|values| {
+                let fits = order
+                    .iter()
+                    .zip(&values)
+                    .all(|(term, value)| marker_holds(&col_info, rowid_alias, &term.column, value));
+                fits.then(|| ranges_after(&expressions, &order, &values))?
+            })
+            .ok_or_else(|| sqlite_error(SqliteErrorKind::InvalidConfig, "invalid page cursor"))?,
+    };
 
     let order_clause = if order_parts.is_empty() {
         String::new()
@@ -116,39 +230,26 @@ fn stream_page_inner(
         format!(" ORDER BY {}", order_parts.join(", "))
     };
 
-    let select_exprs: Vec<String> = col_info
+    // A long value is read only far enough to see that its cell has to be cut.
+    let mut select_exprs: Vec<String> = col_info
         .iter()
         .map(|col| {
             let q = quote_ident(&col.sql_name);
             format!(
                 "CASE \
-                 WHEN typeof(_t.{q}) = 'blob' AND length(_t.{q}) > {PREVIEW_MAX_CELL_BYTES} \
-                 THEN '[blob, ' || length(_t.{q}) || ' bytes]' \
-                 WHEN typeof(_t.{q}) = 'text' AND octet_length(_t.{q}) > {PREVIEW_MAX_CELL_BYTES} \
-                 THEN substr(_t.{q}, 1, {PREVIEW_TEXT_TRUNCATE_BYTES}) || '… [' || octet_length(_t.{q}) || ' bytes]' \
+                 WHEN typeof(_t.{q}) = 'blob' AND length(_t.{q}) > {SOURCE_VALUE_BYTES} \
+                 THEN substr(_t.{q}, 1, {SOURCE_VALUE_BYTES}) \
+                 WHEN typeof(_t.{q}) = 'text' AND octet_length(_t.{q}) > {SOURCE_VALUE_BYTES} \
+                 THEN CAST(substr(CAST(_t.{q} AS BLOB), 1, {SOURCE_VALUE_BYTES}) AS TEXT) \
                  ELSE _t.{q} \
                  END"
             )
         })
         .collect();
-
-    let limit_i64 = i64::from(limit);
-    let offset_i64 = i64::try_from(offset).map_err(|_| {
-        sqlite_error(
-            SqliteErrorKind::InvalidConfig,
-            "preview offset out of range",
-        )
-    })?;
-
-    let sql = format!(
-        "SELECT {} FROM {} AS _t{order_clause} LIMIT ?1 OFFSET ?2",
-        select_exprs.join(", "),
-        quote_ident(&entry.name)
-    );
-
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|err| map_sqlite_error(&err, ErrorStage::Prepare))?;
+    let width = col_info.len();
+    if keyed {
+        select_exprs.extend(expressions.iter().cloned());
+    }
 
     let columns: Vec<ColumnInfo> = col_info
         .iter()
@@ -158,7 +259,6 @@ fn stream_page_inner(
             canonical_type: c.canonical_type,
         })
         .collect();
-    let width = columns.len();
     if let Err(io_err) = write_control_line(
         out,
         &StreamHeader {
@@ -169,10 +269,40 @@ fn stream_page_inner(
         return Ok(Err(io_err));
     }
 
-    let rows_cursor = stmt
-        .query([limit_i64, offset_i64])
-        .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
-    stream_cursor_rows(rows_cursor, width, out)
+    let marker_order = keyed.then_some(order.as_slice());
+    let mut left = u64::from(limit);
+    for (where_clause, key_params) in ranges {
+        if left == 0 {
+            break;
+        }
+        let sql = format!(
+            "SELECT {} FROM {} AS _t{where_clause}{order_clause} LIMIT ?1 OFFSET ?2",
+            select_exprs.join(", "),
+            quote_ident(&entry.name)
+        );
+        let mut params = vec![
+            Value::Integer(i64::try_from(left).unwrap_or(i64::MAX)),
+            Value::Integer(offset_i64),
+        ];
+        params.extend(key_params);
+
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|err| map_sqlite_error(&err, ErrorStage::Prepare))?;
+        let rows_cursor = stmt
+            .query(params_from_iter(params))
+            .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
+        match stream_cursor_rows(rows_cursor, width, marker_order, out)? {
+            Ok(written) => left = left.saturating_sub(written),
+            Err(io_err) => return Ok(Err(io_err)),
+        }
+    }
+
+    Ok(Ok(()))
+}
+
+fn direction(descending: bool) -> &'static str {
+    if descending { "DESC" } else { "ASC" }
 }
 
 pub fn stream_query(
@@ -236,15 +366,19 @@ fn stream_rows_inner(
     let rows_cursor = stmt
         .query(params_from_iter(sqlite_params))
         .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
-    stream_cursor_rows(rows_cursor, width, out)
+    Ok(stream_cursor_rows(rows_cursor, width, None, out)?.map(|_| ()))
 }
 
+/// Writes the rows and returns how many. With `order`, the columns after the first `width` hold the
+/// key of each row, and a line with its marker goes before the row.
 fn stream_cursor_rows(
     mut rows_cursor: rusqlite::Rows<'_>,
     width: usize,
+    order: Option<&[OrderTerm]>,
     out: &mut dyn Write,
-) -> Result<std::io::Result<()>, SqliteError> {
+) -> Result<std::io::Result<u64>, SqliteError> {
     let mut line_writer = BoundedLineWriter::new();
+    let mut written = 0;
     while let Some(row) = rows_cursor
         .next()
         .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?
@@ -270,6 +404,19 @@ fn stream_cursor_rows(
             }
         }
 
+        if let Some(order) = order {
+            let values = (width..width + order.len())
+                .map(|index| row.get_ref(index).map(key_value))
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
+            let line = StreamMarker {
+                marker: encode_marker(order, values),
+            };
+            if let Err(io_err) = write_control_line(out, &line) {
+                return Ok(Err(io_err));
+            }
+        }
+
         let serializer = SqliteRowLine { row, width };
         match line_writer.write_row(out, &serializer) {
             Ok(()) => {}
@@ -284,9 +431,10 @@ fn stream_cursor_rows(
             }
             Err(RowWriteError::Io(io_err)) => return Ok(Err(io_err)),
         }
+        written += 1;
     }
 
-    Ok(Ok(()))
+    Ok(Ok(written))
 }
 
 struct SqliteRowLine<'a> {
@@ -361,16 +509,16 @@ fn columns_from_stmt(stmt: &Statement<'_>) -> Vec<ColumnInfo> {
         .collect()
 }
 
-struct PreviewCol {
-    sql_name: String,
+pub(super) struct PreviewCol {
+    pub(super) sql_name: String,
     name: String,
-    data_type: String,
+    pub(super) data_type: String,
     canonical_type: data2dash_protocol::sources::CanonicalType,
     notnull: bool,
-    pk_pos: i64,
+    pub(super) pk_pos: i64,
 }
 
-fn load_preview_columns(
+pub(super) fn load_preview_columns(
     conn: &Connection,
     table_name: &str,
 ) -> Result<Vec<PreviewCol>, SqliteError> {
@@ -427,14 +575,30 @@ fn load_preview_columns(
     Ok(cols)
 }
 
-fn find_tiebreakers(
+/// What orders the rows that the chosen sort leaves equal.
+pub(super) enum Tiebreak {
+    /// Columns that tell all rows apart, so that a page can go on after the row before it.
+    Rowid(&'static str),
+    Key(Vec<String>),
+    /// Nothing tells rows apart. Pages go by offset.
+    Digest(Vec<String>),
+}
+
+/// The column that is the rowid under another name: the only key column, of type `INTEGER`.
+fn rowid_column(columns: &[PreviewCol]) -> Option<&str> {
+    let mut keys = columns.iter().filter(|c| c.pk_pos > 0);
+    let key = keys.next()?;
+    (keys.next().is_none() && key.data_type.eq_ignore_ascii_case("INTEGER"))
+        .then_some(key.sql_name.as_str())
+}
+
+pub(super) fn find_tiebreakers(
     conn: &Connection,
     table_name: &str,
     table_type: &str,
     without_rowid: bool,
     columns: &[PreviewCol],
-    sort: &[(String, bool)],
-) -> Result<Vec<String>, SqliteError> {
+) -> Result<Tiebreak, SqliteError> {
     // 1. Standard rowid table: an unshadowed rowid alias is guaranteed unique and non-null.
     if table_type == "table" && !without_rowid {
         let col_lower: HashSet<String> = columns
@@ -443,7 +607,7 @@ fn find_tiebreakers(
             .collect();
         for alias in ["_rowid_", "rowid", "oid"] {
             if !col_lower.contains(alias) {
-                return Ok(vec![format!("_t.{alias} ASC")]);
+                return Ok(Tiebreak::Rowid(alias));
             }
         }
     }
@@ -457,19 +621,16 @@ fn find_tiebreakers(
             .collect();
         pk_cols.sort_by_key(|(pos, _)| *pos);
         if !pk_cols.is_empty() && (without_rowid || pk_cols.iter().all(|(_, c)| c.notnull)) {
-            return Ok(pk_cols
-                .into_iter()
-                .filter(|(_, c)| !sort.iter().any(|(s, _)| s == &c.sql_name))
-                .map(|(_, c)| format!("_t.{} ASC", quote_ident(&c.sql_name)))
-                .collect());
+            return Ok(Tiebreak::Key(
+                pk_cols
+                    .into_iter()
+                    .map(|(_, c)| c.sql_name.clone())
+                    .collect(),
+            ));
         }
 
         if let Some(unique_cols) = find_unique_non_null_index(conn, table_name, columns)? {
-            return Ok(unique_cols
-                .into_iter()
-                .filter(|sql_name| !sort.iter().any(|(s, _)| s == sql_name))
-                .map(|sql_name| format!("_t.{} ASC", quote_ident(&sql_name)))
-                .collect());
+            return Ok(Tiebreak::Key(unique_cols));
         }
     }
 
@@ -477,7 +638,7 @@ fn find_tiebreakers(
     // Use one deterministic expression digest across all columns (including the sorted column so
     // collation ties like NOCASE or mixed int/real values are broken) without hitting the
     // ORDER BY term limit on wide tables/views.
-    Ok(single_row_digest_tiebreaker(columns))
+    Ok(Tiebreak::Digest(single_row_digest_tiebreaker(columns)))
 }
 
 fn single_row_digest_tiebreaker(columns: &[PreviewCol]) -> Vec<String> {

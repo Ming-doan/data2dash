@@ -27,6 +27,15 @@ use super::{
 };
 use crate::projects::ProjectDir;
 
+/// The rows of a page as JSON values, for tests.
+#[must_use]
+pub fn json_rows(lines: &[Vec<u8>]) -> Vec<Vec<Value>> {
+    lines
+        .iter()
+        .map(|line| serde_json::from_slice(line).expect("a row is a JSON array"))
+        .collect()
+}
+
 /// Secrets that the source refuses.
 pub struct BadCredentials {
     pub secrets: SecretMap,
@@ -312,7 +321,7 @@ async fn preview_page_paginates_without_duplicates_and_respects_page_size(
             "page exceeded requested page_size=2: {}",
             page.rows.len()
         );
-        for wire in page.all_json_rows() {
+        for wire in json_rows(&page.rows) {
             assert!(
                 !seen_rows.contains(&wire),
                 "duplicate preview row: {wire:?}"

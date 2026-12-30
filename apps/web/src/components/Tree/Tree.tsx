@@ -13,6 +13,8 @@ import { TreeNodeIcon } from './TreeNodeIcon'
 /** Every row has this height, so a virtualiser can work out positions. */
 export const TREE_ROW_HEIGHT_PX = 32
 const INDENT_PX = 16
+/** A pause longer than this starts a new word of type-ahead. */
+const TYPE_AHEAD_MS = 500
 
 export interface TreeProps {
   nodes: readonly TreeNode[]
@@ -39,6 +41,8 @@ export function Tree(props: TreeProps) {
   const { t } = useI18n()
   let treeRef: HTMLDivElement | undefined
   let pendingFocus: string | undefined
+  let typed = ''
+  let typedAt = 0
   const [internalExpanded, setInternalExpanded] = createSignal<ReadonlySet<string>>(
     new Set(untrack(() => props.defaultExpandedIds)),
   )
@@ -96,6 +100,23 @@ export function Tree(props: TreeProps) {
     if (!node.disabled) props.onSelect?.(node)
   }
 
+  /** Moves to the next item whose label starts with what was typed. */
+  const typeAhead = (key: string, index: number) => {
+    const now = Date.now()
+    typed = (now - typedAt > TYPE_AHEAD_MS ? '' : typed) + key.toLocaleLowerCase()
+    typedAt = now
+    const all = items()
+    // A first letter leaves the current item, more letters may stay on it.
+    const first = typed.length === 1 ? index + 1 : index
+    for (let step = 0; step < all.length; step++) {
+      const at = (first + step) % all.length
+      if (all[at]?.node.label.toLocaleLowerCase().startsWith(typed)) {
+        moveTo(at)
+        return
+      }
+    }
+  }
+
   const handleKeyDown = (event: KeyboardEvent, item: FlatTreeItem, index: number) => {
     const actions: Record<string, () => void> = {
       ArrowDown: () => moveTo(index + 1),
@@ -117,6 +138,9 @@ export function Tree(props: TreeProps) {
     if (action) {
       event.preventDefault()
       action()
+    } else if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault()
+      typeAhead(event.key, index)
     }
   }
 

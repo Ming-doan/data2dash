@@ -2,6 +2,7 @@
 
 mod discover;
 mod open;
+mod paging;
 mod query;
 mod types;
 
