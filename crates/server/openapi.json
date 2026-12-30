@@ -5624,6 +5624,9 @@
               "null"
             ]
           },
+          "picker": {
+            "type": "boolean"
+          },
           "source_id": {
             "type": [
               "string",

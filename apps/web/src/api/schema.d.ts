@@ -1798,6 +1798,7 @@ export interface components {
         StartSourceOAuth: {
             kind: string;
             next?: string | null;
+            picker?: boolean;
             /** Format: uuid */
             source_id?: string | null;
         };

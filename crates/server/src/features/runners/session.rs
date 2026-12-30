@@ -21,7 +21,10 @@ use super::{
 use crate::{
     features::{
         live::Hub,
-        sources::{RefreshFailure, SourceOAuthProvider},
+        sources::{
+            RefreshFailure, SourceOAuthProvider, compute_refresh_binding, refresh_source_owner,
+            verify_refresh_binding,
+        },
     },
     http::client_ip::ClientIp,
     state::AppState,
@@ -203,13 +206,50 @@ fn runner_handlers(state: AppState, identity: RunnerIdentity) -> Arc<Handlers> {
             .on(move |req: RefreshOAuthToken, _: Incoming<RefreshOAuthToken>| {
                 let state = refresh_state.clone();
                 async move {
+                    if !state.oauth_refresh_limits.take(identity.runner_id) {
+                        return Err(Failure::new(
+                            "rate_limited",
+                            "too many token refresh requests",
+                        ));
+                    }
                     let provider = SourceOAuthProvider::named(&req.provider)
                         .ok_or_else(|| Failure::new("oauth_not_configured", "unknown provider"))?;
                     let client = match provider {
-                        SourceOAuthProvider::Google => state.config.oauth.google(),
+                        SourceOAuthProvider::Google => {
+                            if state.config.google_sheets_ready() {
+                                state.config.oauth.google()
+                            } else {
+                                None
+                            }
+                        }
                     }
-                    .ok_or_else(|| Failure::new("oauth_not_configured", "provider is not configured"))?;
-                    state
+                    .ok_or_else(|| {
+                        Failure::new("oauth_not_configured", "provider is not configured")
+                    })?;
+
+                    let owned = refresh_source_owner(&state.db, req.source_id, identity.runner_id)
+                        .await
+                        .map_err(|error| {
+                            tracing::error!(%error, source_id = %req.source_id, "source lookup failed");
+                            Failure::new(Failure::INTERNAL, "database error")
+                        })?
+                        .filter(|owned| provider.supports_kind(&owned.kind))
+                        .ok_or_else(|| {
+                            Failure::new("forbidden", "source is not owned by this runner")
+                        })?;
+
+                    if !verify_refresh_binding(
+                        &client.secret,
+                        identity.runner_id,
+                        owned.project_id,
+                        &owned.kind,
+                        &req.refresh_token,
+                        &req.binding,
+                    ) {
+                        return Err(Failure::new("forbidden", "invalid token binding"));
+                    }
+
+                    let mut answer = state
                         .source_oauth
                         .refresh(provider, client, &req.refresh_token)
                         .await
@@ -220,7 +260,17 @@ fn runner_handlers(state: AppState, identity: RunnerIdentity) -> Arc<Handlers> {
                             RefreshFailure::Failed => {
                                 Failure::new("oauth_failed", "could not renew Google access token")
                             }
-                        })
+                        })?;
+                    if let Some(new_refresh) = answer.refresh_token.as_deref() {
+                        answer.binding = Some(compute_refresh_binding(
+                            &client.secret,
+                            identity.runner_id,
+                            owned.project_id,
+                            &owned.kind,
+                            new_refresh,
+                        ));
+                    }
+                    Ok(answer)
                 }
             }),
     )

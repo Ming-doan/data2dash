@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::client::Status;
 
@@ -31,6 +32,8 @@ pub struct OAuthToken {
     #[serde(default)]
     pub refresh_token: Option<String>,
     #[serde(default)]
+    pub refresh_binding: Option<String>,
+    #[serde(default)]
     pub expires_at: Option<i64>,
 }
 
@@ -41,6 +44,10 @@ impl fmt::Debug for OAuthToken {
             .field(
                 "refresh_token",
                 &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "refresh_binding",
+                &self.refresh_binding.as_ref().map(|_| "[REDACTED]"),
             )
             .field("expires_at", &self.expires_at)
             .finish()
@@ -57,8 +64,10 @@ pub enum RefreshError {
 pub trait OAuthRefresher: Send + Sync {
     fn refresh<'a>(
         &'a self,
+        source_id: Uuid,
         provider: &'a str,
         refresh_token: &'a str,
+        binding: &'a str,
     ) -> BoxFuture<'a, Result<RefreshOAuthTokenAnswer, RefreshError>>;
 }
 
@@ -77,8 +86,10 @@ impl PeerOAuthRefresher {
 impl OAuthRefresher for PeerOAuthRefresher {
     fn refresh<'a>(
         &'a self,
+        source_id: Uuid,
         provider: &'a str,
         refresh_token: &'a str,
+        binding: &'a str,
     ) -> BoxFuture<'a, Result<RefreshOAuthTokenAnswer, RefreshError>> {
         Box::pin(async move {
             let peer = match &*self.status.borrow() {
@@ -86,8 +97,10 @@ impl OAuthRefresher for PeerOAuthRefresher {
                 _ => return Err(RefreshError::Unavailable),
             };
             let request = RefreshOAuthToken {
+                source_id,
                 provider: provider.to_owned(),
                 refresh_token: refresh_token.to_owned(),
+                binding: binding.to_owned(),
             };
             let call = peer
                 .call(request, Duration::from_secs(15))
@@ -112,8 +125,10 @@ pub struct NoopOAuthRefresher;
 impl OAuthRefresher for NoopOAuthRefresher {
     fn refresh<'a>(
         &'a self,
+        _source_id: Uuid,
         _provider: &'a str,
         _refresh_token: &'a str,
+        _binding: &'a str,
     ) -> BoxFuture<'a, Result<RefreshOAuthTokenAnswer, RefreshError>> {
         Box::pin(async { Err(RefreshError::Unavailable) })
     }
@@ -302,11 +317,30 @@ impl GoogleApiClient {
         spreadsheet_id: &str,
         cancel: &CancellationToken,
     ) -> Result<DownloadedWorkbook, GoogleApiError> {
+        self.download_workbook_with_limits(
+            access_token,
+            spreadsheet_id,
+            MAX_VALUES_BYTES,
+            MAX_CELLS,
+            cancel,
+        )
+        .await
+    }
+
+    pub(crate) async fn download_workbook_with_limits(
+        &self,
+        access_token: &str,
+        spreadsheet_id: &str,
+        max_values_bytes: usize,
+        max_cells: usize,
+        cancel: &CancellationToken,
+    ) -> Result<DownloadedWorkbook, GoogleApiError> {
         let titles = self
             .list_grid_sheets(access_token, spreadsheet_id, cancel)
             .await?;
         let mut sheets = Vec::with_capacity(titles.len());
         let mut total_cells = 0usize;
+        let mut remaining_bytes = max_values_bytes;
 
         for chunk in titles.chunks(BATCH_RANGES) {
             let mut query: Vec<(&str, String)> = vec![
@@ -324,8 +358,9 @@ impl GoogleApiClient {
             let query_refs: Vec<(&str, &str)> =
                 query.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let bytes = self
-                .get_json_bytes(&url, &query_refs, access_token, MAX_VALUES_BYTES, cancel)
+                .get_json_bytes(&url, &query_refs, access_token, remaining_bytes, cancel)
                 .await?;
+            remaining_bytes = remaining_bytes.saturating_sub(bytes.len());
 
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -356,14 +391,11 @@ impl GoogleApiClient {
                     }
                     let mut row = Vec::with_capacity(raw_row.len());
                     for cell in raw_row {
-                        let text = cell_to_text(cell);
-                        if text.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                            total_cells += 1;
-                            if total_cells > MAX_CELLS {
-                                return Err(GoogleApiError::TooManyRows);
-                            }
+                        total_cells += 1;
+                        if total_cells > max_cells {
+                            return Err(GoogleApiError::TooManyRows);
                         }
-                        row.push(text);
+                        row.push(cell_to_text(cell));
                     }
                     rows.push(row);
                 }

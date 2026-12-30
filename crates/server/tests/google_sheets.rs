@@ -22,7 +22,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use data2dash_protocol::identity::PublicKeys;
+use data2dash_protocol::{CallError, Peer, identity::PublicKeys, oauth::RefreshOAuthToken};
 use data2dash_runner::{
     agents::{Agents, Chats, TurnLimits},
     client::{Client, Status},
@@ -43,7 +43,7 @@ use data2dash_runner::{
     projects::ProjectRegistry,
     secrets::SecretStore,
 };
-use data2dash_server::{app, state::AppState};
+use data2dash_server::{app, features::sources::compute_refresh_binding, state::AppState};
 use oauth2::{PkceCodeChallenge, PkceCodeVerifier};
 use runner_support::{
     FAST, PATIENCE, TestServer,
@@ -214,7 +214,10 @@ async fn fake_token(
             if st.revoked || sent != st.valid_refresh_token {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "invalid_grant" })),
+                    Json(json!({
+                        "error": "invalid_grant",
+                        "error_description": "Token has been expired or revoked.",
+                    })),
                 )
                     .into_response();
             }
@@ -384,6 +387,7 @@ impl UserClient {
 
 struct RunningRunner {
     _keys: PublicKeys,
+    peer: Peer,
     _stop: DropGuard,
 }
 
@@ -449,12 +453,17 @@ async fn start_google_runner(
     };
     let stop = CancellationToken::new();
     tokio::spawn(client.run(tx, stop.clone()));
-    timeout(PATIENCE, rx.wait_for(|s| matches!(s, Status::Online(_))))
+    let peer = timeout(PATIENCE, rx.wait_for(|s| matches!(s, Status::Online(_))))
         .await
         .expect("runner connects")
-        .unwrap();
+        .unwrap()
+        .clone();
+    let Status::Online(peer) = peer else {
+        unreachable!("wait_for matched Status::Online");
+    };
     RunningRunner {
         _keys: keys,
+        peer,
         _stop: stop.drop_guard(),
     }
 }
@@ -464,6 +473,7 @@ async fn run_oauth_and_extract_fragment(
     _fake: &FakeGoogle,
     project_id: Uuid,
     source_id: Option<Uuid>,
+    picker: bool,
 ) -> HashMap<String, String> {
     let start_req = Request::post(format!(
         "/api/v1/projects/{project_id}/sources/oauth/google/start"
@@ -472,7 +482,7 @@ async fn run_oauth_and_extract_fragment(
     .header(header::COOKIE, format!("d2d_session={}", user.token))
     .header(header::CONTENT_TYPE, "application/json")
     .body(Body::from(
-        json!({ "kind": "google_sheets", "source_id": source_id }).to_string(),
+        json!({ "kind": "google_sheets", "source_id": source_id, "picker": picker }).to_string(),
     ))
     .unwrap();
     let start_res = user.raw_send(start_req).await;
@@ -515,6 +525,7 @@ async fn run_oauth_and_extract_fragment(
     .unwrap();
     let cb_res = user.raw_send(cb_req).await;
     assert_eq!(cb_res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(cb_res.headers()[header::CACHE_CONTROL], "no-store");
     let redirect: Url = cb_res.headers()["location"]
         .to_str()
         .unwrap()
@@ -725,7 +736,7 @@ async fn google_sheets_full_flow_refuses_unpicked_refreshes_and_leaves_no_token_
     assert_eq!(oauth_cfg["app_id"], "123456789012");
 
     // 3. Complete OAuth flow -> callback seals token for runner & deletes flow row.
-    let fragment = run_oauth_and_extract_fragment(&user, &fake, project_id, None).await;
+    let fragment = run_oauth_and_extract_fragment(&user, &fake, project_id, None, true).await;
     let sealed: Value = serde_json::from_str(&fragment["sealed_secret"]).unwrap();
     assert!(fragment.contains_key("picker_token"));
 
@@ -874,9 +885,14 @@ async fn google_sheets_full_flow_refuses_unpicked_refreshes_and_leaves_no_token_
         }
     }
 
-    // Reconnect via OAuth -> PATCH sealed_secret -> refresh succeeds!
+    // In-place Reconnect via OAuth omits `picker_token`, while re-pick (`picker: true`) keeps it.
+    let repick_frag =
+        run_oauth_and_extract_fragment(&user, &fake, project_id, Some(source_id), true).await;
+    assert!(repick_frag.contains_key("picker_token"));
+
     let reconnect_frag =
-        run_oauth_and_extract_fragment(&user, &fake, project_id, Some(source_id)).await;
+        run_oauth_and_extract_fragment(&user, &fake, project_id, Some(source_id), false).await;
+    assert!(!reconnect_frag.contains_key("picker_token"));
     let new_sealed: Value = serde_json::from_str(&reconnect_frag["sealed_secret"]).unwrap();
     let (status, _) = user
         .req(
@@ -929,4 +945,486 @@ async fn google_sheets_full_flow_refuses_unpicked_refreshes_and_leaves_no_token_
         }
     }
     let _ = Duration::from_secs(0);
+}
+
+#[sqlx::test]
+async fn oauth_refresh_is_bound_to_owning_runner_source_config_and_rate_limit(db: PgPool) {
+    let fake = FakeGoogle::start().await;
+
+    // 1. Even when Google login OAuth is configured, `oauth.refresh` must be refused when
+    //    `D2D_GOOGLE_PICKER_KEY` is missing (`google_sheets_ready() == false`).
+    let listener_off = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url_off = format!("http://{}", listener_off.local_addr().unwrap());
+    let mut state_off = AppState::new(
+        db.clone(),
+        support::config(&[
+            ("D2D_PUBLIC_URL", &url_off),
+            ("D2D_GOOGLE_CLIENT_ID", CLIENT_ID),
+            ("D2D_GOOGLE_CLIENT_SECRET", CLIENT_SECRET),
+        ]),
+    );
+    state_off.use_source_oauth_at(&fake.base_url);
+    let server_off = serve(state_off, Router::new(), listener_off).await;
+    let user_off = UserClient::new(&server_off).await;
+    let proj_off = user_off.create_project("LoginOnly").await;
+    let (_, pair_off) = user_off
+        .req(
+            Method::POST,
+            "/api/v1/runners",
+            Some(json!({ "name": "ROff" })),
+        )
+        .await;
+    let runner_off_id: Uuid = pair_off["runner"]["id"].as_str().unwrap().parse().unwrap();
+    let folder_off = TestFolder::new();
+    let runner_off = start_google_runner(
+        &server_off,
+        &folder_off,
+        pair_off["pairing"]["code"].as_str().unwrap(),
+        &fake.base_url,
+        Arc::new(AtomicU64::new(1_700_000_000)),
+    )
+    .await;
+    runner_support::known(&server_off.state, runner_off_id).await;
+    let source_off_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO sources (id, project_id, runner_id, name, kind) VALUES ($1, $2, $3, 'S', 'google_sheets')",
+    )
+    .bind(source_off_id)
+    .bind(proj_off)
+    .bind(runner_off_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let call_off = runner_off
+        .peer
+        .call(
+            RefreshOAuthToken {
+                source_id: source_off_id,
+                provider: "google".to_owned(),
+                refresh_token: "some-refresh".to_owned(),
+                binding: compute_refresh_binding(
+                    CLIENT_SECRET,
+                    runner_off_id,
+                    proj_off,
+                    "google_sheets",
+                    "some-refresh",
+                ),
+            },
+            PATIENCE,
+        )
+        .await
+        .unwrap();
+    let Err(CallError::Failed(failure)) = call_off.answer().await else {
+        panic!("expected oauth_not_configured failure when D2D_GOOGLE_PICKER_KEY is unset");
+    };
+    assert_eq!(failure.code, "oauth_not_configured");
+    drop(runner_off);
+
+    // 2. Full Google Sheets configuration: verify runner ownership, kind match, token binding, and rate limit.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let public_url = format!("http://{}", listener.local_addr().unwrap());
+    let mut state = AppState::new(
+        db.clone(),
+        support::config(&[
+            ("D2D_PUBLIC_URL", &public_url),
+            ("D2D_GOOGLE_CLIENT_ID", CLIENT_ID),
+            ("D2D_GOOGLE_CLIENT_SECRET", CLIENT_SECRET),
+            ("D2D_GOOGLE_PICKER_KEY", PICKER_KEY),
+        ]),
+    );
+    state.use_source_oauth_at(&fake.base_url);
+    let server = serve(state, Router::new(), listener).await;
+
+    let user_a = UserClient::new(&server).await;
+    let proj_a = user_a.create_project("ProjA").await;
+    let (_, pair_a) = user_a
+        .req(
+            Method::POST,
+            "/api/v1/runners",
+            Some(json!({ "name": "RA" })),
+        )
+        .await;
+    let runner_a_id: Uuid = pair_a["runner"]["id"].as_str().unwrap().parse().unwrap();
+    let folder_a = TestFolder::new();
+    let runner_a = start_google_runner(
+        &server,
+        &folder_a,
+        pair_a["pairing"]["code"].as_str().unwrap(),
+        &fake.base_url,
+        Arc::new(AtomicU64::new(1_700_000_000)),
+    )
+    .await;
+    runner_support::known(&server.state, runner_a_id).await;
+    user_a
+        .req(
+            Method::PATCH,
+            &format!("/api/v1/projects/{proj_a}"),
+            Some(json!({ "runner_id": runner_a_id })),
+        )
+        .await;
+
+    let frag_a = run_oauth_and_extract_fragment(&user_a, &fake, proj_a, None, true).await;
+    let sealed_a: Value = serde_json::from_str(&frag_a["sealed_secret"]).unwrap();
+    let (_, created_a) = user_a
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{proj_a}/sources"),
+            Some(json!({
+                "name": "Sheet A",
+                "kind": "google_sheets",
+                "config": { "spreadsheet_id": "picked_sheet_abc", "refresh_interval_minutes": 5 },
+                "sealed_secret": sealed_a,
+            })),
+        )
+        .await;
+    let source_a_id: Uuid = created_a["id"].as_str().unwrap().parse().unwrap();
+    let refresh_a = fake.shared.lock().await.valid_refresh_token.clone();
+    let binding_a = compute_refresh_binding(
+        CLIENT_SECRET,
+        runner_a_id,
+        proj_a,
+        "google_sheets",
+        &refresh_a,
+    );
+
+    // Runner B belongs to another user and owns both a Postgres source and its own Google Sheets source.
+    let user_b = UserClient::new(&server).await;
+    let proj_b = user_b.create_project("ProjB").await;
+    let (_, pair_b) = user_b
+        .req(
+            Method::POST,
+            "/api/v1/runners",
+            Some(json!({ "name": "RB" })),
+        )
+        .await;
+    let runner_b_id: Uuid = pair_b["runner"]["id"].as_str().unwrap().parse().unwrap();
+    let folder_b = TestFolder::new();
+    let runner_b = start_google_runner(
+        &server,
+        &folder_b,
+        pair_b["pairing"]["code"].as_str().unwrap(),
+        &fake.base_url,
+        Arc::new(AtomicU64::new(1_700_000_000)),
+    )
+    .await;
+    runner_support::known(&server.state, runner_b_id).await;
+    let pg_b_id = Uuid::now_v7();
+    let gsheet_b_id = Uuid::now_v7();
+    for (id, name, kind) in [
+        (pg_b_id, "PgB", "postgres"),
+        (gsheet_b_id, "GsheetB", "google_sheets"),
+    ] {
+        sqlx::query(
+            "INSERT INTO sources (id, project_id, runner_id, name, kind) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(id)
+        .bind(proj_b)
+        .bind(runner_b_id)
+        .bind(name)
+        .bind(kind)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    // (a) Runner B cannot refresh Source A's token using Source A's ID.
+    let err = runner_b
+        .peer
+        .call(
+            RefreshOAuthToken {
+                source_id: source_a_id,
+                provider: "google".to_owned(),
+                refresh_token: refresh_a.clone(),
+                binding: binding_a.clone(),
+            },
+            PATIENCE,
+        )
+        .await
+        .unwrap()
+        .answer()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CallError::Failed(ref f) if f.code == "forbidden"),
+        "{err:?}"
+    );
+
+    // (b) Runner B cannot refresh against its own non-Google source.
+    let err = runner_b
+        .peer
+        .call(
+            RefreshOAuthToken {
+                source_id: pg_b_id,
+                provider: "google".to_owned(),
+                refresh_token: refresh_a.clone(),
+                binding: binding_a.clone(),
+            },
+            PATIENCE,
+        )
+        .await
+        .unwrap()
+        .answer()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CallError::Failed(ref f) if f.code == "forbidden"),
+        "{err:?}"
+    );
+
+    // (c) Runner B cannot smuggle Runner A's refresh token under Runner B's own Google Sheets source.
+    let err = runner_b
+        .peer
+        .call(
+            RefreshOAuthToken {
+                source_id: gsheet_b_id,
+                provider: "google".to_owned(),
+                refresh_token: refresh_a.clone(),
+                binding: binding_a.clone(),
+            },
+            PATIENCE,
+        )
+        .await
+        .unwrap()
+        .answer()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CallError::Failed(ref f) if f.code == "forbidden"),
+        "{err:?}"
+    );
+
+    // (d) Runner A's genuine source + binding refreshes cleanly, rotates binding, and hits per-runner rate limit.
+    let mut cur_refresh = refresh_a;
+    let mut cur_binding = binding_a;
+    let mut rate_limited = false;
+    for _ in 0..12 {
+        let res = runner_a
+            .peer
+            .call(
+                RefreshOAuthToken {
+                    source_id: source_a_id,
+                    provider: "google".to_owned(),
+                    refresh_token: cur_refresh.clone(),
+                    binding: cur_binding.clone(),
+                },
+                PATIENCE,
+            )
+            .await
+            .unwrap()
+            .answer()
+            .await;
+        match res {
+            Ok(ans) => {
+                cur_refresh = ans.refresh_token.expect("rotated refresh token");
+                cur_binding = ans.binding.expect("rotated binding");
+            }
+            Err(CallError::Failed(ref f)) if f.code == "rate_limited" => {
+                rate_limited = true;
+                break;
+            }
+            Err(other) => panic!("unexpected refresh error: {other:?}"),
+        }
+    }
+    assert!(rate_limited, "expected per-runner rate limit after burst");
+}
+
+#[sqlx::test]
+async fn oauth_callback_and_start_reject_bad_csrf_replay_wrong_user_bad_next_and_foreign_source(
+    db: PgPool,
+) {
+    let fake = FakeGoogle::start().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let public_url = format!("http://{}", listener.local_addr().unwrap());
+    let mut state = AppState::new(
+        db.clone(),
+        support::config(&[
+            ("D2D_PUBLIC_URL", &public_url),
+            ("D2D_GOOGLE_CLIENT_ID", CLIENT_ID),
+            ("D2D_GOOGLE_CLIENT_SECRET", CLIENT_SECRET),
+            ("D2D_GOOGLE_PICKER_KEY", PICKER_KEY),
+        ]),
+    );
+    state.use_source_oauth_at(&fake.base_url);
+    let server = serve(state, Router::new(), listener).await;
+
+    let user_a = UserClient::new(&server).await;
+    let proj_a = user_a.create_project("ProjA").await;
+    let (_, pair_a) = user_a
+        .req(
+            Method::POST,
+            "/api/v1/runners",
+            Some(json!({ "name": "RA" })),
+        )
+        .await;
+    let runner_a_id: Uuid = pair_a["runner"]["id"].as_str().unwrap().parse().unwrap();
+    let folder_a = TestFolder::new();
+    let _runner_a = start_google_runner(
+        &server,
+        &folder_a,
+        pair_a["pairing"]["code"].as_str().unwrap(),
+        &fake.base_url,
+        Arc::new(AtomicU64::new(1_700_000_000)),
+    )
+    .await;
+    runner_support::known(&server.state, runner_a_id).await;
+    user_a
+        .req(
+            Method::PATCH,
+            &format!("/api/v1/projects/{proj_a}"),
+            Some(json!({ "runner_id": runner_a_id })),
+        )
+        .await;
+
+    // 1. Reject unsafe `next` paths (protocol-relative `//` and backslashes `\`).
+    for bad_next in ["//evil.example/steal", "/\\evil.example/steal"] {
+        let (status, _) = user_a
+            .req(
+                Method::POST,
+                &format!("/api/v1/projects/{proj_a}/sources/oauth/google/start"),
+                Some(json!({ "kind": "google_sheets", "next": bad_next })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bad next={bad_next}");
+    }
+
+    // 2. Reject a `source_id` belonging to another project.
+    let user_b = UserClient::new(&server).await;
+    let proj_b = user_b.create_project("ProjB").await;
+    let foreign_source = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO sources (id, project_id, runner_id, name, kind) VALUES ($1, $2, $3, 'Foreign', 'google_sheets')",
+    )
+    .bind(foreign_source)
+    .bind(proj_b)
+    .bind(runner_a_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let (status, _) = user_a
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{proj_a}/sources/oauth/google/start"),
+            Some(json!({ "kind": "google_sheets", "source_id": foreign_source })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 3. Start valid flow and obtain callback query + flow cookie.
+    let start_req = Request::post(format!(
+        "/api/v1/projects/{proj_a}/sources/oauth/google/start"
+    ))
+    .header(header::ORIGIN, &user_a.origin)
+    .header(header::COOKIE, format!("d2d_session={}", user_a.token))
+    .header(header::CONTENT_TYPE, "application/json")
+    .body(Body::from(
+        json!({ "kind": "google_sheets", "picker": true }).to_string(),
+    ))
+    .unwrap();
+    let start_res = user_a.raw_send(start_req).await;
+    assert_eq!(start_res.status(), StatusCode::OK);
+    let flow_cookie = start_res
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap().to_owned())
+        .find(|s| s.starts_with("d2d_source_oauth=") || s.starts_with("__Host-d2d_source_oauth="))
+        .unwrap();
+    let start_json = support::json(start_res).await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let google_res = http
+        .get(start_json["url"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    let cb_url: Url = google_res.headers()["location"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cb_uri = format!("{}?{}", cb_url.path(), cb_url.query().unwrap());
+
+    // 4. Missing `d2d_source_oauth` cookie -> `oauth_state_invalid` + `Cache-Control: no-store`.
+    let no_cookie_res = user_a
+        .raw_send(
+            Request::get(&cb_uri)
+                .header(header::COOKIE, format!("d2d_session={}", user_a.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(no_cookie_res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(no_cookie_res.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(
+        no_cookie_res.headers()["location"]
+            .to_str()
+            .unwrap()
+            .contains("error=oauth_state_invalid")
+    );
+
+    // 5. Mismatched `state` -> `oauth_state_invalid` + `Cache-Control: no-store`.
+    let bad_state_res = user_a
+        .raw_send(
+            Request::get(format!("{}?state=wrong&code=abc", cb_url.path()))
+                .header(
+                    header::COOKIE,
+                    format!("d2d_session={}; {flow_cookie}", user_a.token),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(bad_state_res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(bad_state_res.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(
+        bad_state_res.headers()["location"]
+            .to_str()
+            .unwrap()
+            .contains("error=oauth_state_invalid")
+    );
+
+    // 6. Wrong `d2d_session` user consumes one-time flow and gets `not_logged_in`,
+    //    and replaying the same state/cookie afterwards gets `oauth_state_invalid`.
+    let wrong_user_res = user_a
+        .raw_send(
+            Request::get(&cb_uri)
+                .header(
+                    header::COOKIE,
+                    format!("d2d_session={}; {flow_cookie}", user_b.token),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(wrong_user_res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(wrong_user_res.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(
+        wrong_user_res.headers()["location"]
+            .to_str()
+            .unwrap()
+            .contains("error=not_logged_in")
+    );
+
+    let replay_res = user_a
+        .raw_send(
+            Request::get(&cb_uri)
+                .header(
+                    header::COOKIE,
+                    format!("d2d_session={}; {flow_cookie}", user_a.token),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(replay_res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(replay_res.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(
+        replay_res.headers()["location"]
+            .to_str()
+            .unwrap()
+            .contains("error=oauth_state_invalid")
+    );
 }

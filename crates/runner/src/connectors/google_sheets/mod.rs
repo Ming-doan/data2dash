@@ -154,11 +154,22 @@ impl GoogleSheetsConnector {
         ctx: &ConnectorContext<'_>,
         token: &mut OAuthToken,
     ) -> Result<(), ConnectorError> {
+        let Some(source_id) = ctx.source_id else {
+            return Err(ConnectorError::authentication_failed(
+                "Google sign-in expired before saving the source",
+            )
+            .with_hint("connectors.google_sheets.errors.reconnect_required"));
+        };
         let refresh = token.refresh_token.as_deref().ok_or_else(|| {
             ConnectorError::authentication_failed("Google sign-in expired and has no renewal token")
                 .with_hint("connectors.google_sheets.errors.reconnect_required")
         })?;
-        let answer = match self.refresher.refresh("google", refresh).await {
+        let binding = token.refresh_binding.as_deref().unwrap_or_default();
+        let answer = match self
+            .refresher
+            .refresh(source_id, "google", refresh, binding)
+            .await
+        {
             Ok(answer) => answer,
             Err(RefreshError::Revoked) => {
                 return Err(ConnectorError::authentication_failed(
@@ -176,6 +187,9 @@ impl GoogleSheetsConnector {
         token.access_token = answer.access_token;
         if let Some(new_refresh) = answer.refresh_token {
             token.refresh_token = Some(new_refresh);
+        }
+        if let Some(new_binding) = answer.binding {
+            token.refresh_binding = Some(new_binding);
         }
         token.expires_at = answer
             .expires_in

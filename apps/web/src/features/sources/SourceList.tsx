@@ -90,6 +90,7 @@ export function SourceList(props: { projectId: string; canManage: boolean }) {
       const { url } = await startSourceOAuth(props.projectId, 'google', {
         kind: source.kind,
         source_id: source.id,
+        picker: false,
         next: `${window.location.pathname}${window.location.search}`,
       })
       cancelOAuth?.()

@@ -73,6 +73,7 @@ export function OAuthConnectionPanel(props: {
       const { url } = await startSourceOAuth(projectId, provider, {
         kind,
         source_id: props.reconnectSourceId ?? null,
+        picker: props.needsPicker,
         next,
       })
       cancelOAuth?.()

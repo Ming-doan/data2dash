@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::{
     GoogleSheetsConnector,
-    api::{GoogleApiClient, OAuthRefresher, RefreshError},
+    api::{GoogleApiClient, GoogleApiError, OAuthRefresher, RefreshError},
 };
 use crate::{
     connectors::{
@@ -255,6 +255,7 @@ impl MockRefresher {
             result: Mutex::new(Ok(RefreshOAuthTokenAnswer {
                 access_token: access_token.to_owned(),
                 refresh_token: refresh_token.map(str::to_owned),
+                binding: None,
                 expires_in,
             })),
             calls: AtomicUsize::new(0),
@@ -272,8 +273,10 @@ impl MockRefresher {
 impl OAuthRefresher for MockRefresher {
     fn refresh<'a>(
         &'a self,
+        _source_id: Uuid,
         _provider: &'a str,
         _refresh_token: &'a str,
+        _binding: &'a str,
     ) -> BoxFuture<'a, Result<RefreshOAuthTokenAnswer, RefreshError>> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::Relaxed);
@@ -665,4 +668,81 @@ async fn expired_token_refreshes_and_persists_while_revoked_requests_reconnect()
         err.hint_key.as_deref(),
         Some("connectors.google_sheets.errors.reconnect_required")
     );
+}
+
+#[tokio::test]
+async fn download_workbook_enforces_cumulative_byte_budget_and_empty_cell_slots() {
+    let payload = "x".repeat(60);
+    let ten_sheets: Vec<(String, Vec<Vec<Value>>)> = (0..10)
+        .map(|i| {
+            (
+                format!("Sheet{i}"),
+                vec![
+                    vec![json!("col"), json!("val")],
+                    vec![json!(i), json!(payload)],
+                ],
+            )
+        })
+        .collect();
+    let single_batch_server = FakeGoogleServer::start({
+        let mut mock = default_mock_state();
+        mock.sheets = ten_sheets.clone();
+        mock
+    })
+    .await;
+    let single_batch_api = GoogleApiClient::for_test(
+        format!("{}/drive/v3", single_batch_server.base_url),
+        format!("{}/sheets/v4", single_batch_server.base_url),
+    );
+    let cancel = CancellationToken::new();
+
+    // 10 sheets fit in batch 1 (< 1,500 bytes), while 12 sheets span batch 1 + batch 2
+    // and must fail with TooLarge once their cumulative total exceeds 1,500 bytes.
+    single_batch_api
+        .download_workbook_with_limits("access-valid", "sheet_picked_123", 1_500, 100_000, &cancel)
+        .await
+        .expect("single batch within cumulative budget");
+
+    let mut twelve_sheets = ten_sheets;
+    for i in 10..12 {
+        twelve_sheets.push((
+            format!("Sheet{i}"),
+            vec![
+                vec![json!("col"), json!("val")],
+                vec![json!(i), json!(payload)],
+            ],
+        ));
+    }
+    let multi_batch_server = FakeGoogleServer::start({
+        let mut mock = default_mock_state();
+        mock.sheets = twelve_sheets;
+        mock
+    })
+    .await;
+    let multi_batch_api = GoogleApiClient::for_test(
+        format!("{}/drive/v3", multi_batch_server.base_url),
+        format!("{}/sheets/v4", multi_batch_server.base_url),
+    );
+    let err = multi_batch_api
+        .download_workbook_with_limits("access-valid", "sheet_picked_123", 1_500, 100_000, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(err, GoogleApiError::TooLarge);
+
+    // Sparse rows full of empty strings still count against the cell-slot budget.
+    let mut sparse_mock = default_mock_state();
+    sparse_mock.sheets = vec![(
+        "Sparse".to_owned(),
+        vec![vec![Value::String(String::new()); 50]; 10],
+    )];
+    let sparse_server = FakeGoogleServer::start(sparse_mock).await;
+    let sparse_api = GoogleApiClient::for_test(
+        format!("{}/drive/v3", sparse_server.base_url),
+        format!("{}/sheets/v4", sparse_server.base_url),
+    );
+    let err = sparse_api
+        .download_workbook_with_limits("access-valid", "sheet_picked_123", 1_000_000, 100, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(err, GoogleApiError::TooManyRows);
 }

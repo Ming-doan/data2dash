@@ -3,7 +3,10 @@ use std::time::Duration;
 use axum::{
     Json,
     extract::{Path, Query, State, rejection::QueryRejection},
-    http::{HeaderMap, StatusCode, header::SET_COOKIE},
+    http::{
+        HeaderMap, HeaderValue, StatusCode,
+        header::{CACHE_CONTROL, SET_COOKIE},
+    },
     response::{AppendHeaders, IntoResponse, Redirect, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -16,7 +19,7 @@ use super::{
     SourceOAuthProvider,
     gateway::oauth_failed,
     queries::{self, SourceFlow},
-    seal::seal_oauth_token,
+    seal::{compute_refresh_binding, seal_oauth_token},
 };
 use crate::{
     error::{ApiError, ErrorBody},
@@ -51,6 +54,8 @@ pub struct StartSourceOAuth {
     pub kind: String,
     pub source_id: Option<Uuid>,
     pub next: Option<String>,
+    #[serde(default)]
+    pub picker: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -80,6 +85,8 @@ fn provider_client(state: &AppState, provider: SourceOAuthProvider) -> Option<&O
 fn next_path(next: Option<String>, fallback: String) -> Result<String, ApiError> {
     let next = next.unwrap_or(fallback);
     let is_path = next.starts_with('/')
+        && !next.starts_with("//")
+        && !next.contains('\\')
         && next.len() <= MAX_PATH_BYTES
         && next.bytes().all(|byte| byte.is_ascii_graphic());
     is_path
@@ -194,6 +201,7 @@ pub async fn start_source_oauth(
         source_id: body.source_id,
         kind: body.kind,
         next_path: next,
+        picker: body.picker,
     };
     queries::add_flow(
         &state.db,
@@ -236,22 +244,21 @@ pub async fn source_oauth_callback(
     let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "oauth_state_invalid");
 
     let Some(secret) = read_cookie(&headers, &state.config, COOKIE) else {
-        return error_redirect(&state, LOGIN_PAGE, &invalid()).into_response();
+        return no_store(error_redirect(&state, LOGIN_PAGE, &invalid()));
     };
     let state_hash = hash_token(secret);
     if returned.state.as_deref() != Some(hex_token(&state_hash).as_str()) {
-        return error_redirect(&state, LOGIN_PAGE, &invalid()).into_response();
+        return no_store(error_redirect(&state, LOGIN_PAGE, &invalid()));
     }
     let flow = match queries::take_flow(&state.db, &state_hash, provider.name()).await {
         Ok(Some(flow)) => flow,
-        Ok(None) => return error_redirect(&state, LOGIN_PAGE, &invalid()).into_response(),
+        Ok(None) => return no_store(error_redirect(&state, LOGIN_PAGE, &invalid())),
         Err(_) => {
-            return error_redirect(
+            return no_store(error_redirect(
                 &state,
                 LOGIN_PAGE,
                 &ApiError::from_status(StatusCode::INTERNAL_SERVER_ERROR),
-            )
-            .into_response();
+            ));
         }
     };
 
@@ -259,9 +266,16 @@ pub async fn source_oauth_callback(
     let clear = AppendHeaders([(SET_COOKIE, build_cookie(&state.config, COOKIE, "", 0))]);
 
     match finish(&state, provider, &headers, returned, flow).await {
-        Ok(redirect) => (clear, redirect).into_response(),
-        Err(error) => (clear, error_redirect(&state, &next, &error)).into_response(),
+        Ok(redirect) => no_store((clear, redirect)),
+        Err(error) => no_store((clear, error_redirect(&state, &next, &error))),
     }
+}
+
+fn no_store(response: impl IntoResponse) -> Response {
+    let mut res = response.into_response();
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
 }
 
 async fn finish(
@@ -313,9 +327,19 @@ async fn finish(
             .unix_timestamp()
             .saturating_add(i64::try_from(secs).unwrap_or(i64::MAX))
     });
+    let refresh_binding = tokens.refresh_token.as_deref().map(|refresh_token| {
+        compute_refresh_binding(
+            &client.secret,
+            runner_id,
+            flow.project_id,
+            &flow.kind,
+            refresh_token,
+        )
+    });
     let payload = serde_json::json!({
         "access_token": tokens.access_token,
         "refresh_token": tokens.refresh_token,
+        "refresh_binding": refresh_binding,
         "expires_at": expires_at,
     })
     .to_string();
@@ -338,7 +362,7 @@ async fn finish(
         fragment.append_pair("source_id", &source_id.to_string());
     }
     fragment.append_pair("sealed_secret", &sealed_json);
-    if flow.source_id.is_none() {
+    if flow.picker {
         fragment.append_pair("picker_token", &tokens.access_token);
     }
 

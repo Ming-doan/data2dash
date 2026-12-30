@@ -1,7 +1,12 @@
 import { useNavigate } from '@solidjs/router'
 import { onSettled } from 'solid-js'
 import { useI18n } from '../../../i18n/context'
-import { parseOAuthHash, storeOAuthResult } from './sourceOAuth'
+import {
+  completeCallbackNavigation,
+  parseOAuthHash,
+  safeNextPath,
+  storeOAuthResult,
+} from './sourceOAuth'
 
 /**
  * Receives OAuth tokens in the URL fragment (`#...`), wipes the fragment from browser history,
@@ -26,7 +31,8 @@ export default function SourceOAuthCallbackPage() {
       return
     }
     storeOAuthResult(parsed)
-    navigate(parsed.next ?? `/projects/${parsed.projectId}/sources`, { replace: true })
+    const target = safeNextPath(parsed.next) ?? `/projects/${parsed.projectId}/sources`
+    completeCallbackNavigation(target, navigate)
   })
 
   return (

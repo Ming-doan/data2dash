@@ -13,6 +13,43 @@ export interface SourceOAuthResult {
 }
 
 const STORAGE_KEY = 'd2d_source_oauth_result'
+const MAX_PATH_BYTES = 200
+
+export function safeNextPath(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined
+  if (
+    !raw.startsWith('/') ||
+    raw.startsWith('//') ||
+    raw.includes('\\') ||
+    raw.length > MAX_PATH_BYTES
+  ) {
+    return undefined
+  }
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    if (code < 0x21 || code > 0x7e) return undefined
+  }
+  return raw
+}
+
+export function isPickerPath(path: string): boolean {
+  return /^\/projects\/[^/?#]+\/sources\/new(?:\?|$)/.test(path)
+}
+
+export const documentNav = {
+  replace: (url: string) => window.location.replace(url),
+}
+
+export function completeCallbackNavigation(
+  target: string,
+  spaNavigate: (path: string, options?: { replace?: boolean }) => void,
+): void {
+  if (isPickerPath(target)) {
+    documentNav.replace(target)
+    return
+  }
+  spaNavigate(target, { replace: true })
+}
 
 export function parseOAuthHash(hash: string): SourceOAuthResult | undefined {
   const raw = hash.startsWith('#') ? hash.slice(1) : hash
@@ -39,7 +76,7 @@ export function parseOAuthHash(hash: string): SourceOAuthResult | undefined {
     projectId,
     kind,
     sourceId: params.get('source_id') || undefined,
-    next: params.get('next') || undefined,
+    next: safeNextPath(params.get('next')),
     sealedSecret,
     pickerToken: params.get('picker_token') || undefined,
     error: params.get('error') || undefined,

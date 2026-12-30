@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "DELETE FROM source_oauth_flows\n         WHERE state_hash = $1 AND provider = $2 AND expires_at > now()\n         RETURNING pkce_verifier, session_id, project_id, source_id, kind, next_path",
+  "query": "DELETE FROM source_oauth_flows\n         WHERE state_hash = $1 AND provider = $2 AND expires_at > now()\n         RETURNING pkce_verifier, session_id, project_id, source_id, kind, next_path, picker",
   "describe": {
     "columns": [
       {
@@ -68,6 +68,17 @@
             "name": "next_path"
           }
         }
+      },
+      {
+        "ordinal": 6,
+        "name": "picker",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "source_oauth_flows",
+            "name": "picker"
+          }
+        }
       }
     ],
     "parameters": {
@@ -82,8 +93,9 @@
       false,
       true,
       false,
+      false,
       false
     ]
   },
-  "hash": "f29f05006035320f394956259ec5a36d0eea30006d88cc86af9a11c5362dc22a"
+  "hash": "23877e44f1100919adfe96841a87a81d6ef1ae9d7c3c21941403e77154d970d6"
 }

@@ -19,7 +19,10 @@ pub(crate) use self::routes::require_project_runner;
 pub use self::{
     deletions::{delete_secrets_of_account, flush_one_deletion, flush_pending_deletions},
     discovery::Sources,
-    oauth::{RefreshFailure, SourceOAuthGateway, SourceOAuthProvider},
+    oauth::{
+        OAuthRefreshLimits, RefreshFailure, SourceOAuthGateway, SourceOAuthProvider,
+        compute_refresh_binding, refresh_source_owner, verify_refresh_binding,
+    },
     queries::{fail_interrupted_discoveries, held_secrets, lock_runners},
 };
 use crate::{http::rate_limit, state::AppState};

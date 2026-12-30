@@ -9,6 +9,7 @@ CREATE TABLE source_oauth_flows (
     source_id uuid REFERENCES sources (id) ON DELETE CASCADE,
     kind text NOT NULL,
     next_path text NOT NULL,
+    picker boolean NOT NULL DEFAULT false,
     expires_at timestamptz NOT NULL
 );
 

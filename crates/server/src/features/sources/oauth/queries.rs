@@ -8,6 +8,7 @@ pub struct SourceFlow {
     pub source_id: Option<Uuid>,
     pub kind: String,
     pub next_path: String,
+    pub picker: bool,
 }
 
 pub async fn add_flow(
@@ -21,9 +22,9 @@ pub async fn add_flow(
         "WITH expired AS (DELETE FROM source_oauth_flows WHERE expires_at <= now())
          INSERT INTO source_oauth_flows (
              state_hash, provider, pkce_verifier, session_id,
-             project_id, source_id, kind, next_path, expires_at
+             project_id, source_id, kind, next_path, picker, expires_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + make_interval(secs => $9))",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(secs => $10))",
         state_hash,
         provider,
         flow.pkce_verifier,
@@ -32,6 +33,7 @@ pub async fn add_flow(
         flow.source_id,
         flow.kind,
         flow.next_path,
+        flow.picker,
         lifetime_seconds
     )
     .execute(db)
@@ -48,7 +50,7 @@ pub async fn take_flow(
         SourceFlow,
         "DELETE FROM source_oauth_flows
          WHERE state_hash = $1 AND provider = $2 AND expires_at > now()
-         RETURNING pkce_verifier, session_id, project_id, source_id, kind, next_path",
+         RETURNING pkce_verifier, session_id, project_id, source_id, kind, next_path, picker",
         state_hash,
         provider
     )
@@ -76,6 +78,32 @@ pub async fn runner_keys(db: &PgPool, runner_id: Uuid) -> Result<Option<RunnerKe
             sealing_key: r.sealing_key?,
         })
     }))
+}
+
+pub struct OwnedOAuthSource {
+    pub project_id: Uuid,
+    pub kind: String,
+}
+
+pub async fn refresh_source_owner(
+    db: &PgPool,
+    source_id: Uuid,
+    runner_id: Uuid,
+) -> Result<Option<OwnedOAuthSource>, sqlx::Error> {
+    sqlx::query_as!(
+        OwnedOAuthSource,
+        "SELECT s.project_id, s.kind
+         FROM sources s
+         JOIN runners r ON r.id = s.runner_id
+         WHERE s.id = $1
+           AND s.runner_id = $2
+           AND r.paired_at IS NOT NULL
+           AND r.revoked_at IS NULL",
+        source_id,
+        runner_id
+    )
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn session_user(

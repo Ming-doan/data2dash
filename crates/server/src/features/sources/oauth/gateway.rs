@@ -207,6 +207,7 @@ impl SourceOAuthGateway {
             refresh_token: response
                 .refresh_token()
                 .map(|token| token.secret().to_owned()),
+            binding: None,
             expires_in: response.expires_in().map(|duration| duration.as_secs()),
         })
     }
@@ -218,11 +219,14 @@ impl Default for SourceOAuthGateway {
     }
 }
 
-fn token_error_cause<E: oauth2::ErrorResponse>(
-    error: &RequestTokenError<crate::features::accounts::oauth_answer::AnswerError, E>,
+fn token_error_cause(
+    error: &RequestTokenError<
+        crate::features::accounts::oauth_answer::AnswerError,
+        oauth2::basic::BasicErrorResponse,
+    >,
 ) -> String {
     match error {
-        RequestTokenError::ServerResponse(refusal) => code_of(Some(&refusal.to_string())),
+        RequestTokenError::ServerResponse(refusal) => code_of(Some(refusal.error().as_ref())),
         RequestTokenError::Parse(_, body) => code_in(body),
         RequestTokenError::Request(err) => err.to_string(),
         RequestTokenError::Other(_) => "not usable".into(),
@@ -244,4 +248,44 @@ fn code_of(reason: Option<&str>) -> String {
 fn code_in(body: &[u8]) -> String {
     let answer = serde_json::from_slice::<Value>(body).ok();
     code_of(answer.as_ref().and_then(|answer| answer["error"].as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn refresh_maps_invalid_grant_with_error_description_to_revoked() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#;
+            let reply = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        });
+
+        let mut gateway = SourceOAuthGateway::new();
+        gateway.use_base(&format!("http://{addr}"));
+        let client = OauthClient {
+            id: "client-id".into(),
+            secret: "client-secret".into(),
+        };
+        let err = gateway
+            .refresh(SourceOAuthProvider::Google, &client, "stale-refresh")
+            .await
+            .unwrap_err();
+        assert_eq!(err, RefreshFailure::Revoked);
+    }
 }
