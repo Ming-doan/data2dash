@@ -119,7 +119,7 @@ pub fn remap_ownership_dir(
                 )?;
             }
             (FileType::RegularFile, _) => {
-                check_regular_file(st.st_nlink, &dir.join(&name))?;
+                check_regular_file(&st, &dir.join(&name))?;
                 set_file_owner_mode(
                     &root_fd,
                     &name,
@@ -164,7 +164,7 @@ fn remap_projects_db(
     if FileType::from_raw_mode(db_st.st_mode) != FileType::RegularFile {
         return Err("state/projects.db is not a regular file".to_owned());
     }
-    check_regular_file(db_st.st_nlink, &root.join("state/projects.db"))?;
+    check_regular_file(&db_st, &root.join("state/projects.db"))?;
 
     let db_path = root.join("state/projects.db");
     let mut conn =
@@ -283,7 +283,7 @@ fn remap_agent_tree(
                 )?;
             }
             (FileType::RegularFile, _) => {
-                check_regular_file(st.st_nlink, &agent_dir.join(&name))?;
+                check_regular_file(&st, &agent_dir.join(&name))?;
                 set_file_owner_mode(
                     agent_fd,
                     &name,
@@ -393,7 +393,7 @@ fn remap_single_project(
                 )?;
             }
             (FileType::RegularFile, _) => {
-                check_regular_file(st.st_nlink, &proj_dir.join(&name))?;
+                check_regular_file(&st, &proj_dir.join(&name))?;
                 set_file_owner_mode(
                     proj_fd,
                     &name,
@@ -451,7 +451,7 @@ fn walk_project_subtree(
                 )?;
             }
             FileType::RegularFile => {
-                check_regular_file(st.st_nlink, &dir.join(&name))?;
+                check_regular_file(&st, &dir.join(&name))?;
                 let file_uid = if preserve_sandbox_uid
                     && (st.st_uid == SANDBOX_UID || st.st_uid == ids.sandbox_uid)
                 {
@@ -504,7 +504,7 @@ fn walk_uniform(
                 )?;
             }
             FileType::RegularFile => {
-                check_regular_file(st.st_nlink, &dir.join(&name))?;
+                check_regular_file(&st, &dir.join(&name))?;
                 set_file_owner_mode(dir_fd, &name, st.st_mode & 0o777, uid, gid, apply_chown)?;
             }
             _ => {
@@ -539,7 +539,8 @@ fn read_dir_names(dir: &Path) -> Result<Vec<std::ffi::OsString>, String> {
     Ok(names)
 }
 
-fn check_regular_file(nlink: u64, path: &Path) -> Result<(), String> {
+fn check_regular_file(st: &rustix::fs::Stat, path: &Path) -> Result<(), String> {
+    let nlink = st.st_nlink;
     if nlink > 1 {
         return Err(format!(
             "refusing hard-linked file {} (nlink={nlink})",
