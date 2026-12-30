@@ -53,6 +53,8 @@ export interface TableProps<T> {
   empty?: JSX.Element | undefined
   copyable?: boolean | undefined
   onCopyCell?: ((value: string, row: T, column: TableColumn<T>) => void) | undefined
+  /** What to say after a copy of this cell, when "Copied" says too little. */
+  copiedText?: ((row: T, column: TableColumn<T>) => string | undefined) | undefined
   /** Virtual scrolling: only these rows and columns are in the page. */
   rowRange?: IndexRange | undefined
   columnRange?: IndexRange | undefined
@@ -81,7 +83,7 @@ export function Table<T>(props: TableProps<T>) {
   const [active, setActive] = createSignal<CellPosition>({ row: 0, column: 0 })
   const [hovered, setHovered] = createSignal<string>()
   const [focused, setFocused] = createSignal<string>()
-  const [copied, setCopied] = createSignal<string>()
+  const [copied, setCopied] = createSignal<{ cell: string; text: string }>()
 
   const rowWindow = createMemo(() => clampRange(props.rows.length, props.rowRange))
   const columnWindow = createMemo(() => clampRange(props.columns.length, props.columnRange))
@@ -133,10 +135,11 @@ export function Table<T>(props: TableProps<T>) {
     const column = props.columns[cell.column]
     if (row === undefined || !column) return
     const value = cellText(row, column)
+    const text = props.copiedText?.(row, column) ?? t('ui.copiedCell')
     // There is no clipboard on a plain HTTP address other than localhost.
     navigator.clipboard?.writeText(value).then(
       () => {
-        setCopied(cellKey(cell))
+        setCopied({ cell: cellKey(cell), text })
         setTimeout(() => setCopied(undefined), 1200)
       },
       () => {},
@@ -257,14 +260,14 @@ export function Table<T>(props: TableProps<T>) {
           </span>
           <Show when={props.copyable && (hovered() ?? focused()) === key()}>
             <IconButton
-              label={copied() === key() ? t('ui.copiedCell') : t('ui.copyCell')}
+              label={copied()?.cell === key() ? (copied()?.text ?? '') : t('ui.copyCell')}
               size="sm"
               tabindex={-1}
               class={column().align === 'right' ? 'absolute left-0' : 'absolute right-0'}
               onClick={() => copy(cell())}
               icon={
                 <Show
-                  when={copied() === key()}
+                  when={copied()?.cell === key()}
                   fallback={<IconCopy class="size-3.5" aria-hidden="true" />}
                 >
                   <IconCheck class="size-3.5 text-status-ok" aria-hidden="true" />
@@ -410,7 +413,7 @@ export function Table<T>(props: TableProps<T>) {
         </Show>
       </Show>
       <span class="sr-only" role="status">
-        {copied() ? t('ui.copiedCell') : ''}
+        {copied()?.text ?? ''}
       </span>
     </div>
   )

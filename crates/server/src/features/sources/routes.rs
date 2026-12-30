@@ -798,6 +798,38 @@ pub(super) async fn list_tables(
     Ok(Json(rows.into_iter().map(CatalogTable::from).collect()))
 }
 
+/// Returns one discovered table.
+#[utoipa::path(
+    get,
+    path = "/api/v1/projects/{project_id}/sources/{source_id}/tables/{table_id}",
+    params(
+        ("project_id" = Uuid, Path),
+        ("source_id" = Uuid, Path),
+        ("table_id" = Uuid, Path),
+    ),
+    responses((status = OK, body = CatalogTable), (status = "4XX", body = ErrorBody)),
+)]
+pub(super) async fn get_table(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((project_id, source_id, table_id)): Path<(Uuid, Uuid, Uuid)>,
+) -> Result<Json<CatalogTable>, ApiError> {
+    let access = require_project_access(
+        &state.db,
+        user.id,
+        project_id,
+        ProjectPermission::BrowseSources,
+    )
+    .await?;
+    let _source = queries::find_source(&state.db, access.project_id, source_id)
+        .await?
+        .ok_or_else(not_found)?;
+    let row = queries::find_table(&state.db, source_id, table_id)
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(CatalogTable::from(row)))
+}
+
 /// Lists discovered columns for a table.
 #[utoipa::path(
     get,

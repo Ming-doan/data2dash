@@ -15,6 +15,7 @@ import { FileFlow } from './files/FileFlow'
 import { LoadError, PageLoading } from './LoadState'
 import { ProjectFrame } from './ProjectFrame'
 import { RunnerNotice } from './RunnerNotice'
+import { SourcesTabs } from './SourcesTabs'
 
 function AddSource(props: { project: Project }) {
   const { t } = useI18n()
@@ -146,6 +147,7 @@ export default function AddSourcePage() {
             </div>
           }
         >
+          <SourcesTabs projectId={project().id} current="new" canAdd />
           <Show
             when={project().runner_id !== null}
             fallback={

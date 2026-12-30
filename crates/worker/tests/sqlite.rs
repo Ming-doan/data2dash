@@ -4,9 +4,9 @@ mod support;
 
 use std::{fs, net::TcpListener, os::unix::fs::symlink, path::Path};
 
-use data2dash_protocol::worker::{Job, Param, Reply, SqliteCell, SqliteErrorKind};
+use data2dash_protocol::worker::{Job, Param, SqliteErrorKind};
 use rusqlite::Connection;
-use support::Folder;
+use support::{Folder, Reply, SqliteCell};
 
 fn seed_db(path: &Path, sql: &str) {
     let conn = Connection::open(path).unwrap();
@@ -422,7 +422,9 @@ fn worker_allows_app_defaults_and_json_arrows() {
         table: "orders".to_owned(),
         offset: 0,
         limit: 10,
+        by_index: false,
         sort: Vec::new(),
+        after: None,
         timeout_ms: 5_000,
     });
     let Reply::SqliteRows(page) = page else {
@@ -541,7 +543,7 @@ fn worker_interrupts_slow_view_prepare_and_limits_blobs_and_wide_results() {
         "expected a timeout, got {reply:?}"
     );
 
-    // 2. Preview of 17 MiB blob and large text shortens cleanly instead of failing with TooLarge
+    // 2. Preview of 17 MiB blob and large text is cut cleanly instead of failing with TooLarge
     let big_db = folder.path().join("data/blobs.sqlite");
     {
         let conn = Connection::open(&big_db).unwrap();
@@ -562,20 +564,18 @@ fn worker_interrupts_slow_view_prepare_and_limits_blobs_and_wide_results() {
         table: "blobs".to_owned(),
         offset: 0,
         limit: 10,
+        by_index: false,
         sort: Vec::new(),
+        after: None,
         timeout_ms: 5_000,
     });
     let Reply::SqliteRows(page) = page else {
         panic!("17 MiB blob preview failed: {page:?}");
     };
     assert_eq!(page.rows.len(), 1);
-    assert_eq!(
-        page.rows[0][1],
-        SqliteCell::Text(format!("[blob, {} bytes]", 17 * 1024 * 1024))
-    );
-    assert!(
-        matches!(&page.rows[0][2], SqliteCell::Text(t) if t.len() < 2000 && t.contains("[32768 bytes]"))
-    );
+    // Only as much is read as shows that the cell has to be cut.
+    assert!(matches!(&page.rows[0][1], SqliteCell::Bytes(b) if b.len() == 8_194));
+    assert!(matches!(&page.rows[0][2], SqliteCell::Text(t) if t.len() == 8_194));
 
     // 3. Query with 2,000 empty columns streams cleanly; a single row > 32 MiB fails with RowTooLarge.
     let wide_cols = (0..2000)
@@ -699,7 +699,9 @@ fn page_job(path: &Path, table: &str) -> Job {
         table: table.to_owned(),
         offset: 0,
         limit: 10,
+        by_index: false,
         sort: Vec::new(),
+        after: None,
         timeout_ms: 5_000,
     }
 }
@@ -881,4 +883,138 @@ fn worker_warns_about_tables_that_need_the_application_and_still_checks_the_othe
         matches!(&reply, Reply::SqliteError(e) if e.kind == SqliteErrorKind::Damaged),
         "{reply:?}"
     );
+}
+
+/// Reads the table page after page by the marker and returns the values of the first two columns.
+fn walk(folder: &Folder, path: &Path, table: &str, sort: &[(String, bool)]) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut after = None;
+    loop {
+        let (reply, next) = folder.sqlite_page(Job::SqlitePage {
+            path: path.to_owned(),
+            sidecars: Vec::new(),
+            expected_id: None,
+            table: table.to_owned(),
+            offset: 0,
+            limit: 3,
+            by_index: false,
+            sort: sort.to_vec(),
+            after: after.take(),
+            timeout_ms: 5_000,
+        });
+        let Reply::SqliteRows(page) = reply else {
+            panic!("page failed: {reply:?}");
+        };
+        seen.extend(
+            page.rows
+                .iter()
+                .map(|row| format!("{:?} {:?}", row[0], row[1])),
+        );
+        assert!(seen.len() <= 100, "the pages do not end");
+        assert_eq!(page.has_more, next.is_some(), "no marker to go on");
+        let Some(marker) = next else {
+            return seen;
+        };
+        after = Some(marker);
+    }
+}
+
+fn all_at_once(path: &Path, sql: &str) -> Vec<String> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn.prepare(sql).unwrap();
+    let cell = |value: rusqlite::types::Value| match value {
+        rusqlite::types::Value::Null => SqliteCell::Null,
+        rusqlite::types::Value::Integer(n) => SqliteCell::Int64(n),
+        rusqlite::types::Value::Real(f) => SqliteCell::Float64(f),
+        rusqlite::types::Value::Text(t) => SqliteCell::Text(t),
+        rusqlite::types::Value::Blob(b) => SqliteCell::Bytes(b),
+    };
+    statement
+        .query_map([], |row| {
+            Ok(format!("{:?} {:?}", cell(row.get(0)?), cell(row.get(1)?)))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn worker_pages_by_key_without_a_gap_or_a_repeat() {
+    let folder = Folder::new();
+    let db = folder.path().join("data/keys.sqlite");
+    seed_db(
+        &db,
+        "CREATE TABLE pairs (a TEXT NOT NULL, b INTEGER NOT NULL, note TEXT,
+             PRIMARY KEY (a, b)) WITHOUT ROWID;
+         WITH RECURSIVE r(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM r WHERE n < 22)
+         INSERT INTO pairs SELECT 'k' || (n % 4), n,
+             CASE WHEN n % 3 = 0 THEN NULL ELSE 'v' || (n % 5) END FROM r;
+         CREATE INDEX pairs_note ON pairs (note);
+         CREATE TABLE plain (id INTEGER PRIMARY KEY, score REAL);
+         INSERT INTO plain SELECT b, b / 7.0 FROM pairs;
+         CREATE INDEX plain_score ON plain (score);",
+    );
+
+    let none: [(String, bool); 0] = [];
+    assert_eq!(
+        walk(&folder, &db, "pairs", &none),
+        all_at_once(&db, "SELECT a, b FROM pairs ORDER BY a, b")
+    );
+    for descending in [false, true] {
+        let direction = if descending { "DESC" } else { "ASC" };
+        assert_eq!(
+            walk(&folder, &db, "pairs", &[("note".to_owned(), descending)]),
+            all_at_once(
+                &db,
+                &format!(
+                    "SELECT a, b FROM pairs ORDER BY note {direction}, a {direction}, b {direction}"
+                )
+            )
+        );
+        assert_eq!(
+            walk(&folder, &db, "plain", &[("score".to_owned(), descending)]),
+            all_at_once(
+                &db,
+                &format!("SELECT id, score FROM plain ORDER BY score {direction}, id {direction}")
+            )
+        );
+    }
+
+    // A marker of another order, and text that is no marker, are refused.
+    for marker in [
+        "{\"order\":[[\"id\",false]],\"values\":[{\"i\":1}]}",
+        "1 OR 1=1",
+    ] {
+        let Job::SqlitePage {
+            path,
+            sidecars,
+            expected_id,
+            table,
+            offset,
+            limit,
+            by_index: false,
+            sort,
+            timeout_ms,
+            ..
+        } = page_job(&db, "pairs")
+        else {
+            unreachable!()
+        };
+        let reply = folder.run(Job::SqlitePage {
+            path,
+            sidecars,
+            expected_id,
+            table,
+            offset,
+            limit,
+            by_index: false,
+            sort,
+            timeout_ms,
+            after: Some(marker.to_owned()),
+        });
+        assert!(
+            matches!(&reply, Reply::SqliteError(e) if e.kind == SqliteErrorKind::InvalidConfig),
+            "{reply:?}"
+        );
+    }
 }

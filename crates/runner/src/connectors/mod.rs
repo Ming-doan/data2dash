@@ -18,6 +18,7 @@ use base64::{Engine as _, prelude::BASE64_STANDARD};
 use data2dash_protocol::{
     Failure,
     catalog::CatalogError,
+    preview::SORT_NOT_ALLOWED,
     sources::{
         CanonicalType, ConnectorDescriptor, ConnectorErrorCode, ConnectorErrorDetail,
         DiscoverSummary, DiscoveredTable, ErrorPosition, SourceWarning, TestSourceAnswer,
@@ -224,25 +225,6 @@ pub struct PreviewPage {
     pub total_rows_estimate: Option<u64>,
 }
 
-impl PreviewPage {
-    /// Parses a single stored JSON row line into JSON values (for test assertions).
-    #[must_use]
-    pub fn row_json_values(&self, index: usize) -> Vec<Value> {
-        let trimmed = self.rows[index]
-            .strip_suffix(b"\n")
-            .unwrap_or(&self.rows[index]);
-        serde_json::from_slice(trimmed).expect("stored preview row line must be valid JSON array")
-    }
-
-    /// Parses all stored JSON row lines into JSON values (for test assertions).
-    #[must_use]
-    pub fn all_json_rows(&self) -> Vec<Vec<Value>> {
-        (0..self.rows.len())
-            .map(|i| self.row_json_values(i))
-            .collect()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueryParam {
     Null,
@@ -396,6 +378,12 @@ pub trait DiscoverSink: Send {
     ) -> BoxFuture<'a, Result<(), ConnectorError>>;
 }
 
+/// The refusal of a sort that no index gives.
+#[must_use]
+pub fn sort_not_allowed() -> ConnectorError {
+    ConnectorError::invalid_config("no index gives this order").with_hint(SORT_NOT_ALLOWED)
+}
+
 /// One kind of source. `docs/connectors.md` has the rules, and `conformance` checks them.
 pub trait Connector: Send + Sync + 'static {
     /// The form, and which fields decide where a password goes.
@@ -438,6 +426,20 @@ pub trait Connector: Send + Sync + 'static {
         ctx: &'a ConnectorContext<'a>,
         req: &'a PreviewRequest,
     ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>>;
+
+    /// A page for the browser. It is sorted only by one column, and only when an index of the
+    /// source gives that order now. The catalog can be older than the source. A connector that
+    /// reads indexes overrides this.
+    fn browse_page<'a>(
+        &'a self,
+        ctx: &'a ConnectorContext<'a>,
+        req: &'a PreviewRequest,
+    ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
+        if req.sort.is_empty() {
+            return self.preview_page(ctx, req);
+        }
+        Box::pin(async { Err(sort_not_allowed()) })
+    }
 
     fn query<'a>(
         &'a self,
