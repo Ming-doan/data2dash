@@ -71,8 +71,8 @@ impl ChatTurns {
         }
     }
 
-    pub fn cancel_chat(&self, chat_id: Uuid) {
-        self.cancel_matching(|t| t.chat_id == chat_id);
+    pub fn cancel_chat(&self, project_id: Uuid, chat_id: Uuid) {
+        self.cancel_matching(|t| t.project_id == project_id && t.chat_id == chat_id);
     }
 
     pub fn cancel_project(&self, project_id: Uuid) {

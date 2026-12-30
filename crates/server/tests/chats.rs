@@ -1094,3 +1094,96 @@ async fn waiting_user_can_be_cancelled_and_invalid_requests_rejected(db: PgPool)
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
+
+#[sqlx::test]
+async fn delete_chat_cannot_cancel_foreign_project_turn(db: PgPool) {
+    let env = ChatEnv::new(db.clone()).await;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let s1 = started.clone();
+    let r1 = release.clone();
+    let handlers = Handlers::new().on(move |_req: RunTurn, incoming: Incoming<RunTurn>| {
+        let s1 = s1.clone();
+        let r1 = r1.clone();
+        async move {
+            incoming.emit(&TurnEvent::Started { model: None }).await?;
+            s1.notify_one();
+            tokio::select! {
+                () = r1.notified() => {
+                    incoming
+                        .emit(&TurnEvent::Text {
+                            block: 0,
+                            text: "Still completed.".to_owned(),
+                        })
+                        .await?;
+                    Ok::<_, Failure>(TurnDone::default())
+                }
+                () = incoming.stop().cancelled() => {
+                    Err(Failure::new(Failure::CANCELLED, "cancelled"))
+                }
+            }
+        }
+    });
+    let _runner = env.connect_runner(handlers).await;
+
+    let chat_a = env.create_chat(Some("Victim chat")).await;
+    let chat_a_id: Uuid = chat_a["id"].as_str().unwrap().parse().unwrap();
+
+    let (_, msg) = env
+        .api(
+            reqwest::Method::POST,
+            &format!("/chats/{chat_a_id}/messages"),
+            Some(json!({ "text": "Run protected turn" })),
+        )
+        .await;
+    let turn_id: Uuid = msg["turn"]["id"].as_str().unwrap().parse().unwrap();
+    tokio::time::timeout(PATIENCE, started.notified())
+        .await
+        .unwrap();
+
+    // Attacker owns a separate project B and calls DELETE /projects/{B}/chats/{chat_a_id}.
+    let attacker_token = Uuid::now_v7().to_string();
+    let attacker_id = support::accounts::sign_in(&db, &attacker_token).await;
+    let attacker_cookie = if env.server.state.config.is_https() {
+        support::accounts::cookie(&attacker_token)
+    } else {
+        format!("d2d_session={attacker_token}")
+    };
+    let project_b = Uuid::now_v7();
+    sqlx::query("INSERT INTO projects (id, owner_id, name, gradient_seed) VALUES ($1, $2, 'Attacker Project', 1)")
+        .bind(project_b)
+        .bind(attacker_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO project_members (id, project_id, user_id, role) VALUES ($1, $2, $3, 'owner')")
+        .bind(Uuid::now_v7())
+        .bind(project_b)
+        .bind(attacker_id)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let resp = env
+        .http
+        .delete(format!(
+            "http://{}/api/v1/projects/{project_b}/chats/{chat_a_id}",
+            env.server.address
+        ))
+        .header(header::ORIGIN, &env.server.state.config.public_origin)
+        .header(header::COOKIE, &attacker_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 404);
+
+    // Give cancellation a moment to propagate if vulnerable, then release the runner turn.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release.notify_one();
+
+    let final_turn = env
+        .wait_turn_status(chat_a_id, turn_id, &["succeeded", "cancelled", "failed"])
+        .await;
+    assert_eq!(final_turn["status"], "succeeded", "{final_turn}");
+}

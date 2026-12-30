@@ -204,12 +204,12 @@ pub(super) async fn delete_chat(
     )
     .await?;
 
-    state.chat_turns.cancel_chat(chat_id);
     let Some((deletion_id, runner_id)) =
         queries::delete_chat(&state.db, access.project_id, chat_id).await?
     else {
         return Err(not_found());
     };
+    state.chat_turns.cancel_chat(access.project_id, chat_id);
 
     if let Some(runner_id) = runner_id {
         let bg_state = state.clone();
