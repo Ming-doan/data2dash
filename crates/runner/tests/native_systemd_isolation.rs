@@ -307,6 +307,18 @@ impl SystemdContainer {
         } else {
             self.exec_ok("dpkg -i /pkgs/data2dash-runner_*-1_*.deb");
         }
+        if let Ok(cli_path) = std::env::var("D2D_TEST_CLI_PATH") {
+            let status = Command::new("docker")
+                .args([
+                    "cp",
+                    &cli_path,
+                    &format!("{}:/usr/bin/data2dash", self.name),
+                ])
+                .status()
+                .expect("docker cp D2D_TEST_CLI_PATH");
+            assert!(status.success(), "docker cp D2D_TEST_CLI_PATH failed");
+            self.exec_ok("chown root:root /usr/bin/data2dash && chmod 0755 /usr/bin/data2dash");
+        }
     }
 
     fn run_as_d2d(&self, cmd: &str) -> Output {
@@ -1645,4 +1657,208 @@ DOCKER
     assert!(!second.status.success());
 
     conn.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon with systemd containers"]
+async fn hostile_wizard_plan_and_untrusted_inputs_rejected_across_debian_and_fedora() {
+    let _serial = container_lock().lock().await;
+    for distro in [Distro::DebianTrixie, Distro::Fedora42] {
+        let img = SystemdImageGuard::build(distro);
+        let c = SystemdContainer::start(&img.tag, distro, false);
+        c.install_package(distro);
+
+        // On Fedora, /bin/sh must actually be bash so arithmetic injection would execute if unguarded.
+        if matches!(distro, Distro::Fedora42) {
+            c.exec_ok("test \"$(readlink -f /bin/sh)\" = /usr/bin/bash || test \"$(readlink -f /bin/sh)\" = /bin/bash");
+        }
+
+        // Prepare mock runner binary + target system folder owned by root:root.
+        c.exec_ok(
+            "set -eu
+             mkdir -m 0755 -p /opt/victim-sysdir
+             printf 'keep-root' >/opt/victim-sysdir/inside
+             chown -R 0:0 /opt/victim-sysdir
+             chmod 0644 /opt/victim-sysdir/inside
+             printf 'secret-api-key\n' >/tmp/api-key
+             chmod 0600 /tmp/api-key
+             cp -p /usr/libexec/data2dash/data2dash-runner /usr/libexec/data2dash/data2dash-runner.real
+             cat >/usr/libexec/data2dash/data2dash-runner <<'MOCK'
+#!/bin/sh
+set -eu
+cmd=${1:-}
+shift || true
+mode=$(cat /tmp/mock-mode 2>/dev/null || echo plan)
+if [ \"$cmd\" = config ] && [ \"${1:-}\" = --json ]; then
+  if [ \"$mode\" = bad-config-json ]; then
+    printf '{\"agent\":\"--evil\",\"auth_method\":\"anthropic-api-key\"}\n'
+  else
+    printf 'null\n'
+  fi
+  exit 0
+fi
+if [ \"$cmd\" = wizard ]; then
+  plan_path=
+  while [ \"$#\" -gt 0 ]; do
+    if [ \"$1\" = --plan ]; then
+      plan_path=$2
+      shift 2
+    else
+      shift
+    fi
+  done
+  case \"$mode\" in
+    plan)
+      cat /tmp/mock-plan >\"$plan_path\"
+      ;;
+    symlink)
+      ln -s /opt/victim-sysdir/inside \"$plan_path\"
+      ;;
+    fifo)
+      mkfifo \"$plan_path\"
+      ;;
+    oversize)
+      python3 -c 'import sys; sys.stdout.write(\"CPUS=2\\nMEMORY_GB=4\\nAGENT=claude\\nAUTH_METHOD=anthropic-api-key\\n\" + \"X=\" + \"A\"*20000 + \"\\n\")' >\"$plan_path\"
+      ;;
+  esac
+  exit 0
+fi
+exit 0
+MOCK
+             chown root:data2dash /usr/libexec/data2dash/data2dash-runner
+             chmod 0750 /usr/libexec/data2dash/data2dash-runner",
+        );
+
+        let setup_cmd = "timeout 10 /usr/bin/data2dash setup --non-interactive --server-url http://127.0.0.1:9 --pairing-code 7Q2M-0XKD-93TB --api-key-file /tmp/api-key";
+
+        // 1. Hostile DATA_SOURCE=/opt/victim-sysdir in plan: system dir must keep 0:0:755.
+        c.exec_ok(
+            "set -eu
+             printf 'plan' >/tmp/mock-mode
+             cat >/tmp/mock-plan <<'PLAN'
+CPUS=2
+MEMORY_GB=4
+DATA_SOURCE=/opt/victim-sysdir
+AGENT=claude
+AUTH_METHOD=anthropic-api-key
+PLAN
+             chmod 0644 /tmp/mock-plan",
+        );
+        let _ = c.exec(setup_cmd);
+        c.exec_ok("test \"$(stat -c '%u:%g:%a' /opt/victim-sysdir)\" = '0:0:755'");
+        c.exec_ok(
+            "rm -rf /etc/data2dash/runner.env /etc/systemd/system/data2dash-runner.service.d",
+        );
+
+        // Symlink at /var/lib/data2dash -> /opt/victim-sysdir must be refused before chown/chmod.
+        c.exec_ok("rm -rf /var/lib/data2dash && ln -s /opt/victim-sysdir /var/lib/data2dash");
+        let sym_dir = c.exec(setup_cmd);
+        assert!(
+            !sym_dir.status.success(),
+            "symlink data_dir succeeded on {}",
+            distro.name()
+        );
+        c.exec_ok("test \"$(stat -c '%u:%g:%a' /opt/victim-sysdir)\" = '0:0:755'");
+        c.exec_ok("rm -f /var/lib/data2dash && mkdir -m 0711 /var/lib/data2dash && chown data2dash:data2dash /var/lib/data2dash");
+
+        // 2. Hostile CPUS and MEMORY_GB bash arithmetic injection in plan.
+        for (tag, body) in [
+            (
+                "cpus",
+                "CPUS=x[$(touch /tmp/pwn-plan-cpus)]\nMEMORY_GB=4\nAGENT=claude\nAUTH_METHOD=anthropic-api-key\n",
+            ),
+            (
+                "mem",
+                "CPUS=2\nMEMORY_GB=x[$(touch /tmp/pwn-plan-mem)]\nAGENT=claude\nAUTH_METHOD=anthropic-api-key\n",
+            ),
+        ] {
+            c.exec_ok(&format!(
+                "printf 'plan' >/tmp/mock-mode && cat >/tmp/mock-plan <<'PLAN'\n{body}PLAN\nchmod 0644 /tmp/mock-plan"
+            ));
+            let res = c.exec(setup_cmd);
+            assert!(
+                !res.status.success(),
+                "hostile {tag} plan succeeded on {}",
+                distro.name()
+            );
+            c.exec_ok(&format!("! test -e /tmp/pwn-plan-{tag}"));
+        }
+
+        // 3. Hostile CPUQuota in resources.conf + D2D_DATA_DIR override in runner.env.
+        c.exec_ok(
+            "set -eu
+             mkdir -p /etc/data2dash /etc/systemd/system/data2dash-runner.service.d
+             printf 'D2D_SERVER_URL=http://127.0.0.1:9\nD2D_DATA_DIR=/opt/victim-sysdir\n' >/etc/data2dash/runner.env
+             printf '[Service]\nMemoryMax=4G\nCPUQuota=x[$(touch /tmp/pwn-res)]%%\n' >/etc/systemd/system/data2dash-runner.service.d/resources.conf",
+        );
+        let res_conf = c.exec("/usr/bin/data2dash status");
+        assert!(!res_conf.status.success());
+        c.exec_ok("! test -e /tmp/pwn-res");
+        c.exec_ok(
+            "rm -rf /etc/data2dash/runner.env /etc/systemd/system/data2dash-runner.service.d",
+        );
+
+        // 4. Hostile CPUS/MEMORY_GB in migrate-from-docker (Docker runner.env and CLI flags).
+        c.exec_ok(
+            "set -eu
+             cat >/usr/local/bin/docker <<'DOCK'
+#!/bin/sh
+exit 0
+DOCK
+             chmod 0755 /usr/local/bin/docker
+             mkdir -p /tmp/mig-cfg
+             printf 'CPUS=x[$(touch /tmp/pwn-mig-env)]\nMEMORY_GB=4\nSERVER_URL=http://127.0.0.1:9\nIMAGE=fake:1\n' >/tmp/mig-cfg/runner.env",
+        );
+        let mig_env = c.exec("PATH=/usr/local/bin:/usr/bin:/bin /usr/bin/data2dash migrate-from-docker --config-dir /tmp/mig-cfg");
+        assert!(!mig_env.status.success());
+        c.exec_ok("! test -e /tmp/pwn-mig-env");
+        let mig_cli = c.exec("PATH=/usr/local/bin:/usr/bin:/bin /usr/bin/data2dash migrate-from-docker --server-url http://127.0.0.1:9 --cpus 'x[$(touch /tmp/pwn-mig-cli)]' --memory 'x[$(touch /tmp/pwn-mig-mem)]'");
+        assert!(!mig_cli.status.success());
+        c.exec_ok("! test -e /tmp/pwn-mig-cli && ! test -e /tmp/pwn-mig-mem");
+
+        // 5. Symlink, FIFO, oversize, duplicate key, bad AGENT/AUTH_METHOD/PROVIDER_URL/MODEL/PAIRING_CODE, and bad config --json.
+        for bad_mode in ["symlink", "fifo", "oversize"] {
+            c.exec_ok(&format!("printf '{bad_mode}' >/tmp/mock-mode"));
+            let out = c.exec(setup_cmd);
+            assert!(
+                !out.status.success(),
+                "{bad_mode} plan did not fail on {}",
+                distro.name()
+            );
+        }
+
+        c.exec_ok("printf 'plan' >/tmp/mock-mode");
+        for bad_plan in [
+            "CPUS=2\nCPUS=4\nMEMORY_GB=4\nAGENT=claude\nAUTH_METHOD=anthropic-api-key\n",
+            "CPUS=2\nMEMORY_GB=4\nAGENT=--evil\nAUTH_METHOD=anthropic-api-key\n",
+            "CPUS=2\nMEMORY_GB=4\nAGENT=claude\nAUTH_METHOD=--evil\n",
+            "CPUS=2\nMEMORY_GB=4\nAGENT=codex\nAUTH_METHOD=custom-provider\nPROVIDER_URL=ftp://bad.example\nMODEL=gpt-4o\n",
+            "CPUS=2\nMEMORY_GB=4\nAGENT=codex\nAUTH_METHOD=custom-provider\nPROVIDER_URL=https://api.example.com/v1\nMODEL=-evil-opt\n",
+            "CPUS=2\nMEMORY_GB=4\nAGENT=claude\nAUTH_METHOD=anthropic-api-key\nPAIRING_CODE=--evil\n",
+        ] {
+            c.exec_ok(&format!(
+                "cat >/tmp/mock-plan <<'PLAN'\n{bad_plan}PLAN\nchmod 0644 /tmp/mock-plan"
+            ));
+            let res = c.exec(setup_cmd);
+            assert!(
+                !res.status.success(),
+                "bad plan accepted on {}: {bad_plan}",
+                distro.name()
+            );
+        }
+
+        c.exec_ok(
+            "set -eu
+             mkdir -p /etc/data2dash
+             printf 'D2D_SERVER_URL=http://127.0.0.1:9\nD2D_DATA_DIR=/var/lib/data2dash\n' >/etc/data2dash/runner.env
+             printf 'bad-config-json' >/tmp/mock-mode
+             printf 'CPUS=2\nMEMORY_GB=4\nAGENT=claude\nAUTH_METHOD=anthropic-api-key\n' >/tmp/mock-plan",
+        );
+        let bad_cfg = c.exec(setup_cmd);
+        assert!(
+            !bad_cfg.status.success(),
+            "bad config --json accepted on {}",
+            distro.name()
+        );
+    }
 }

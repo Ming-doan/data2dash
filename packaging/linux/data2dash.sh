@@ -47,6 +47,79 @@ require_configured() {
         die "The runner is not configured yet ($ENV_FILE is missing). Run: sudo data2dash setup --server-url <URL>"
 }
 
+# Accepts only plain ASCII whole numbers without leading zeros (avoiding octal or bash
+# arithmetic evaluation) inside [min, max].
+check_whole_range() {
+    val=$1
+    min=$2
+    max=$3
+    label=$4
+    case "$val" in
+        '' | 0* | *[!0-9]*)
+            die "$label must be a plain whole number ($min-$max)."
+            ;;
+    esac
+    [ "${#val}" -le 6 ] || die "$label must be between $min and $max."
+    if [ "$val" -lt "$min" ] || [ "$val" -gt "$max" ]; then
+        die "$label must be between $min and $max."
+    fi
+}
+
+check_single_line() {
+    [ "${#1}" -le 4096 ] || die "$2 is too long."
+    cleaned=$(printf '%s' "$1" | tr -d '\000-\037\177')
+    [ "$cleaned" = "$1" ] || die "$2 must not contain line breaks or control characters."
+}
+
+check_agent() {
+    case "$1" in
+        claude | codex) return 0 ;;
+        *) die "Invalid agent value." ;;
+    esac
+}
+
+check_auth_method() {
+    case "$1" in
+        current | claude-plan | anthropic-console | anthropic-api-key | \
+        openai-api-key | chatgpt-device | custom-provider | azure-openai)
+            return 0
+            ;;
+        *)
+            die "Invalid auth method."
+            ;;
+    esac
+}
+
+check_provider_url() {
+    case "$1" in
+        https://* | http://*) ;;
+        *) die "$2 must start with https:// or http://." ;;
+    esac
+    [ "${#1}" -le 1024 ] || die "$2 is too long."
+    cleaned=$(printf '%s' "$1" | tr -d '\000-\040\177')
+    [ "$cleaned" = "$1" ] || die "$2 must not contain spaces or control characters."
+}
+
+check_model_name() {
+    case "$1" in
+        '' | -* | *[!A-Za-z0-9._:/@-]*)
+            die "Invalid model name."
+            ;;
+    esac
+    [ "${#1}" -le 256 ] || die "Model name is too long."
+}
+
+check_pairing_code() {
+    case "$1" in
+        '' | -* | *[!A-Za-z0-9\ -]*)
+            die "Invalid pairing code format."
+            ;;
+    esac
+    [ "${#1}" -le 64 ] || die "Pairing code is too long."
+    stripped=$(printf '%s' "$1" | tr -cd 'A-Za-z0-9')
+    [ "${#stripped}" -eq 12 ] || die "Invalid pairing code length."
+}
+
 # Reads key=value without executing shell syntax.
 env_setting() {
     [ -f "$1" ] || return 0
@@ -56,17 +129,31 @@ env_setting() {
 load_env_file() {
     require_configured
     server=$(env_setting "$ENV_FILE" D2D_SERVER_URL)
-    data_dir=$(env_setting "$ENV_FILE" D2D_DATA_DIR)
-    [ -n "$data_dir" ] || data_dir=$DATA_DIR
+    check_provider_url "$server" "D2D_SERVER_URL in $ENV_FILE"
+    env_data_dir=$(env_setting "$ENV_FILE" D2D_DATA_DIR)
+    [ -z "$env_data_dir" ] || [ "$env_data_dir" = "$DATA_DIR" ] ||
+        die "$ENV_FILE has unsupported D2D_DATA_DIR ($env_data_dir); expected $DATA_DIR."
+    data_dir=$DATA_DIR
     proxy=$(env_setting "$ENV_FILE" HTTPS_PROXY)
+    [ -z "$proxy" ] || check_single_line "$proxy" "HTTPS_PROXY in $ENV_FILE"
     no_proxy_for=$(env_setting "$ENV_FILE" NO_PROXY)
+    [ -z "$no_proxy_for" ] || check_single_line "$no_proxy_for" "NO_PROXY in $ENV_FILE"
     ca_file=$(env_setting "$ENV_FILE" SSL_CERT_FILE)
-    cpus=$(env_setting "$DROPIN_DIR/resources.conf" CPUQuota)
-    cpus=${cpus%\%}
-    [ -n "$cpus" ] && cpus=$((cpus / 100)) || cpus=
+    [ -z "$ca_file" ] || check_single_line "$ca_file" "SSL_CERT_FILE in $ENV_FILE"
+
+    cpus=
+    cpus_pct=$(env_setting "$DROPIN_DIR/resources.conf" CPUQuota)
+    cpus_pct=${cpus_pct%\%}
+    if [ -n "$cpus_pct" ]; then
+        check_whole_range "$cpus_pct" 100 102400 "CPUQuota in $RESOURCES_DROPIN"
+        cpus=$((cpus_pct / 100))
+        check_whole_range "$cpus" 1 1024 "CPUS in $RESOURCES_DROPIN"
+    fi
     memory=$(env_setting "$DROPIN_DIR/resources.conf" MemoryMax)
     memory=${memory%G}
-    [ -n "$server" ] || die "$ENV_FILE is missing D2D_SERVER_URL."
+    if [ -n "$memory" ]; then
+        check_whole_range "$memory" 1 16384 "MemoryMax in $RESOURCES_DROPIN"
+    fi
 }
 
 # Runs data2dash-runner as the `data2dash` user. Passes proxy/env variables via exported shell
@@ -151,6 +238,8 @@ write_runner_env() {
 }
 
 write_resources_dropin() {
+    check_whole_range "$cpus" 1 1024 "CPUS"
+    check_whole_range "$memory" 1 16384 "MEMORY_GB"
     mkdir -p "$DROPIN_DIR"
     chmod 0755 "$DROPIN_DIR"
     tmp_drop=$(mktemp "$DROPIN_DIR/.resources.conf.XXXXXX")
@@ -166,7 +255,8 @@ write_resources_dropin() {
 install_ca_file_if_needed() {
     src_ca=${1:-}
     [ -n "$src_ca" ] || return 0
-    [ -r "$src_ca" ] || die "CA certificate file $src_ca cannot be read."
+    check_single_line "$src_ca" "CA certificate path"
+    [ -f "$src_ca" ] && [ -r "$src_ca" ] || die "CA certificate file $src_ca cannot be read."
     if [ "$src_ca" = "$CA_STORE_FILE" ]; then
         ca_file=$CA_STORE_FILE
         return 0
@@ -175,7 +265,15 @@ install_ca_file_if_needed() {
     chown root:data2dash "$ENV_DIR"
     chmod 0750 "$ENV_DIR"
     tmp_ca=$(mktemp "$ENV_DIR/.ca.pem.XXXXXX")
-    cat "$src_ca" >"$tmp_ca"
+    if ! dd if="$src_ca" of="$tmp_ca" iflag=nonblock bs=1048577 count=1 2>/dev/null; then
+        rm -f "$tmp_ca"
+        die "Cannot read CA certificate file $src_ca."
+    fi
+    ca_size=$(wc -c <"$tmp_ca" | tr -d '[:space:]')
+    if [ "$ca_size" -eq 0 ] || [ "$ca_size" -gt 1048576 ]; then
+        rm -f "$tmp_ca"
+        die "CA certificate file $src_ca must be between 1 byte and 1 MiB."
+    fi
     chown root:data2dash "$tmp_ca"
     chmod 0640 "$tmp_ca"
     mv "$tmp_ca" "$CA_STORE_FILE"
@@ -186,6 +284,7 @@ first_line() {
     [ -r "$1" ] || die "$1 cannot be read."
     line=
     IFS= read -r line <"$1" || [ -n "$line" ] || die "$1 is empty."
+    check_single_line "$line" "$1"
     printf '%s\n' "$line"
 }
 
@@ -198,11 +297,17 @@ host_capacity() {
 }
 
 ensure_data_dir() {
-    if [ ! -d "$data_dir" ]; then
-        mkdir -p "$data_dir"
+    [ ! -L "$DATA_DIR" ] || die "$DATA_DIR must not be a symbolic link."
+    if [ -e "$DATA_DIR" ]; then
+        [ -d "$DATA_DIR" ] || die "$DATA_DIR exists and is not a directory."
+    else
+        mkdir -p "$DATA_DIR"
     fi
-    chown data2dash:data2dash "$data_dir"
-    chmod 0711 "$data_dir"
+    if [ -L "$DATA_DIR" ] || [ ! -d "$DATA_DIR" ]; then
+        die "$DATA_DIR must be a real directory."
+    fi
+    chown -h data2dash:data2dash "$DATA_DIR"
+    chmod 0711 "$DATA_DIR"
 }
 
 cmd_setup() {
@@ -237,7 +342,18 @@ cmd_setup() {
             --pairing-code-file=*) code=$(first_line "${arg#*=}") ;;
             --api-key-file=*) key=$(first_line "${arg#*=}") ;;
             --server-url=*) server_arg=${arg#*=} ;;
-            --pairing-code | --pairing-code-file | --api-key-file | --server-url)
+            --cpus=*)
+                check_whole_range "${arg#*=}" 1 1024 "--cpus"
+                set -- "$@" "$arg"
+                ;;
+            --memory=*)
+                mem_val=${arg#*=}
+                mem_val=${mem_val%g}
+                mem_val=${mem_val%G}
+                check_whole_range "$mem_val" 4 16384 "--memory"
+                set -- "$@" --memory "$mem_val"
+                ;;
+            --pairing-code | --pairing-code-file | --api-key-file | --server-url | --cpus | --memory)
                 [ "$count" -gt 0 ] || die "$arg needs a value."
                 val=$1
                 shift
@@ -247,11 +363,23 @@ cmd_setup() {
                     --pairing-code-file) code=$(first_line "$val") ;;
                     --api-key-file) key=$(first_line "$val") ;;
                     --server-url) server_arg=$val ;;
+                    --cpus)
+                        check_whole_range "$val" 1 1024 "--cpus"
+                        set -- "$@" --cpus "$val"
+                        ;;
+                    --memory)
+                        mem_val=${val%g}
+                        mem_val=${mem_val%G}
+                        check_whole_range "$mem_val" 4 16384 "--memory"
+                        set -- "$@" --memory "$mem_val"
+                        ;;
                 esac
                 ;;
             *) set -- "$@" "$arg" ;;
         esac
     done
+
+    [ -z "$code" ] || check_pairing_code "$code"
 
     if [ "$interactive" = 1 ] && [ ! -t 0 ] && ! (: </dev/tty) 2>/dev/null; then
         die "No terminal is available for interactive setup. Use --non-interactive and flags."
@@ -273,13 +401,22 @@ cmd_setup() {
         load_env_file
         [ -z "$proxy_arg" ] || proxy=$proxy_arg
         [ -z "$no_proxy_arg" ] || no_proxy_for=$no_proxy_arg
-        json=$(run_as_d2d 0 config --json </dev/null 2>/dev/null || true)
-        old_agent=$(printf '%s\n' "$json" | sed -n 's/^ *"agent": "\(.*\)".*/\1/p')
-        old_auth=$(printf '%s\n' "$json" | sed -n 's/^ *"auth_method": "\(.*\)".*/\1/p')
+        json=$(run_as_d2d 0 config --json </dev/null 2>/dev/null | head -c 16384 || true)
+        old_agent_cnt=$(printf '%s\n' "$json" | grep -c '^ *"agent": "' || true)
+        old_auth_cnt=$(printf '%s\n' "$json" | grep -c '^ *"auth_method": "' || true)
+        if [ "$old_agent_cnt" -gt 1 ] || [ "$old_auth_cnt" -gt 1 ]; then
+            die "Invalid config --json output from runner."
+        fi
+        old_agent=$(printf '%s\n' "$json" | sed -n 's/^ *"agent": "\([^"]*\)".*/\1/p' | head -n 1)
+        old_auth=$(printf '%s\n' "$json" | sed -n 's/^ *"auth_method": "\([^"]*\)".*/\1/p' | head -n 1)
+        [ -z "$old_agent" ] || check_agent "$old_agent"
+        [ -z "$old_auth" ] || check_auth_method "$old_auth"
     fi
 
     [ -z "$server_arg" ] || server=$server_arg
-    [ -n "$server" ] || die "--server-url URL is required."
+    check_provider_url "$server" "server URL"
+    [ -z "$proxy" ] || check_single_line "$proxy" "HTTPS_PROXY"
+    [ -z "$no_proxy_for" ] || check_single_line "$no_proxy_for" "NO_PROXY"
     install_ca_file_if_needed "$ca_arg"
 
     host_capacity
@@ -289,7 +426,9 @@ cmd_setup() {
     chown data2dash:data2dash "$plan_dir"
     chmod 0700 "$plan_dir"
     plan_file=$plan_dir/plan.env
-    trap 'rm -rf "$plan_dir"' EXIT HUP INT TERM
+    safe_plan=$(mktemp /tmp/d2d-plan.XXXXXX)
+    chmod 0600 "$safe_plan"
+    trap 'rm -rf "$plan_dir" "$safe_plan"' EXIT HUP INT TERM
 
     set -- wizard --native --plan "$plan_file" --server-url "$server" \
         --host-cpus "$host_cpus" --host-mem-mb "$host_mem_mb" "$@"
@@ -305,7 +444,7 @@ cmd_setup() {
     fi
     if [ "$repair" = 1 ]; then
         set -- "$@" --existing-name "$DEFAULT_RUNNER_NAME" --existing-data-kind bind \
-            --existing-data-source "$data_dir"
+            --existing-data-source "$DATA_DIR"
         [ -z "$cpus" ] || set -- "$@" --existing-cpus "$cpus"
         [ -z "$memory" ] || set -- "$@" --existing-memory "$memory"
         [ -z "$old_agent" ] || set -- "$@" --existing-agent "$old_agent"
@@ -318,24 +457,53 @@ cmd_setup() {
         run_as_d2d 0 "$@" </dev/null
     fi
 
-    plan=$(cat "$plan_file")
+    # Lock plan_dir to root, then read without following symlinks or blocking on a FIFO,
+    # capped at 16 KiB with no control characters other than newlines.
+    chown root:root "$plan_dir" 2>/dev/null || true
+    chmod 0700 "$plan_dir" 2>/dev/null || true
+    [ ! -L "$plan_file" ] || die "Refusing symbolic link at setup plan."
+    [ -f "$plan_file" ] || die "Setup did not write a regular plan file."
+    dd if="$plan_file" of="$safe_plan" iflag=nofollow,nonblock bs=16385 count=1 2>/dev/null ||
+        die "Cannot read setup plan safely."
     rm -rf "$plan_dir"
+    plan_size=$(wc -c <"$safe_plan" | tr -d '[:space:]')
+    check_whole_range "$plan_size" 1 16384 "Setup plan size"
+    clean_size=$(LC_ALL=C tr -d '\000-\011\013-\037\177' <"$safe_plan" | wc -c | tr -d '[:space:]')
+    [ "$clean_size" = "$plan_size" ] ||
+        die "Setup plan contains invalid control characters."
+
+    plan_setting() {
+        key_name=$1
+        key_count=$(grep -c "^${key_name}=" "$safe_plan" || true)
+        [ "$key_count" -le 1 ] || die "Duplicate $key_name in setup plan."
+        sed -n "s/^${key_name}=//p" "$safe_plan"
+    }
+
+    cpus=$(plan_setting CPUS)
+    memory=$(plan_setting MEMORY_GB)
+    agent=$(plan_setting AGENT)
+    auth=$(plan_setting AUTH_METHOD)
+    provider_url=$(plan_setting PROVIDER_URL)
+    model=$(plan_setting MODEL)
+    plan_code=$(plan_setting PAIRING_CODE)
+    rm -f "$safe_plan"
     trap - EXIT HUP INT TERM
 
-    cpus=$(printf '%s\n' "$plan" | sed -n 's/^CPUS=//p')
-    memory=$(printf '%s\n' "$plan" | sed -n 's/^MEMORY_GB=//p')
-    planned_dir=$(printf '%s\n' "$plan" | sed -n 's/^DATA_SOURCE=//p')
-    agent=$(printf '%s\n' "$plan" | sed -n 's/^AGENT=//p')
-    auth=$(printf '%s\n' "$plan" | sed -n 's/^AUTH_METHOD=//p')
-    provider_url=$(printf '%s\n' "$plan" | sed -n 's/^PROVIDER_URL=//p')
-    model=$(printf '%s\n' "$plan" | sed -n 's/^MODEL=//p')
-    [ -n "$code" ] || code=$(printf '%s\n' "$plan" | sed -n 's/^PAIRING_CODE=//p')
-    plan=
-
-    if [ -z "$cpus" ] || [ -z "$memory" ] || [ -z "$auth" ]; then
-        die "Setup produced an incomplete plan."
+    check_whole_range "$cpus" 1 1024 "CPUS"
+    check_whole_range "$memory" 4 16384 "MEMORY_GB"
+    check_agent "$agent"
+    check_auth_method "$auth"
+    [ -z "$provider_url" ] || check_provider_url "$provider_url" "PROVIDER_URL"
+    [ -z "$model" ] || check_model_name "$model"
+    if [ -n "$plan_code" ]; then
+        check_pairing_code "$plan_code"
+        if [ -z "$code" ]; then
+            code=$plan_code
+        fi
     fi
-    [ -z "$planned_dir" ] || data_dir=$planned_dir
+
+    # Native mode always keeps data in DATA_DIR (/var/lib/data2dash), never DATA_SOURCE from plan.
+    data_dir=$DATA_DIR
     ensure_data_dir
 
     say ""
@@ -642,12 +810,22 @@ cmd_migrate_from_docker() {
             --server-url=*) server_arg=${arg#*=} ;;
             --cpus)
                 [ "$#" -gt 0 ] || die "--cpus needs a number."
-                cpus_arg=$1; shift ;;
-            --cpus=*) cpus_arg=${arg#*=} ;;
+                cpus_arg=$1
+                check_whole_range "$cpus_arg" 1 1024 "--cpus"
+                shift ;;
+            --cpus=*)
+                cpus_arg=${arg#*=}
+                check_whole_range "$cpus_arg" 1 1024 "--cpus"
+                ;;
             --memory)
                 [ "$#" -gt 0 ] || die "--memory needs a number."
-                memory_arg=${1%g}; memory_arg=${memory_arg%G}; shift ;;
-            --memory=*) memory_arg=${arg#*=}; memory_arg=${memory_arg%g}; memory_arg=${memory_arg%G} ;;
+                memory_arg=${1%g}; memory_arg=${memory_arg%G}
+                check_whole_range "$memory_arg" 4 16384 "--memory"
+                shift ;;
+            --memory=*)
+                memory_arg=${arg#*=}; memory_arg=${memory_arg%g}; memory_arg=${memory_arg%G}
+                check_whole_range "$memory_arg" 4 16384 "--memory"
+                ;;
             *) die "migrate-from-docker does not know $arg." ;;
         esac
     done
@@ -689,10 +867,19 @@ cmd_migrate_from_docker() {
         image=$(env_setting "$cfg_file" IMAGE)
         server=$(env_setting "$cfg_file" SERVER_URL)
         cpus=$(env_setting "$cfg_file" CPUS)
+        if [ -n "$cpus" ]; then
+            check_whole_range "$cpus" 1 1024 "CPUS in $cfg_file"
+        fi
         memory=$(env_setting "$cfg_file" MEMORY_GB)
+        if [ -n "$memory" ]; then
+            check_whole_range "$memory" 4 16384 "MEMORY_GB in $cfg_file"
+        fi
         proxy=$(env_setting "$cfg_file" HTTPS_PROXY)
+        [ -z "$proxy" ] || check_single_line "$proxy" "HTTPS_PROXY in $cfg_file"
         no_proxy_for=$(env_setting "$cfg_file" NO_PROXY)
+        [ -z "$no_proxy_for" ] || check_single_line "$no_proxy_for" "NO_PROXY in $cfg_file"
         ca_src=$(env_setting "$cfg_file" CA_FILE)
+        [ -z "$ca_src" ] || check_single_line "$ca_src" "CA_FILE in $cfg_file"
     fi
 
     if [ -n "$src_volume" ]; then
@@ -705,7 +892,15 @@ cmd_migrate_from_docker() {
         data_kind=volume
         data_source=data2dash-data
     fi
+    check_single_line "$data_source" "DATA_SOURCE"
+    case "$data_source" in
+        '' | -* | *,*) die "DATA_SOURCE contains invalid characters." ;;
+    esac
     [ -n "$src_container" ] || src_container=$DEFAULT_RUNNER_NAME
+    check_single_line "$src_container" "container name"
+    case "$src_container" in
+        -* | *[!A-Za-z0-9._/-]*) die "Invalid container name." ;;
+    esac
 
     if [ "$data_kind" = volume ]; then
         docker volume inspect "$data_source" >/dev/null 2>&1 ||
@@ -746,10 +941,18 @@ cmd_migrate_from_docker() {
     [ -n "$server" ] || [ -z "$src_container" ] || server=$(docker_env_val "$src_container" D2D_SERVER_URL)
     [ -z "$server_arg" ] || server=$server_arg
     [ -n "$server" ] || die "Cannot determine D2D_SERVER_URL from Docker config; pass --server-url URL."
+    check_provider_url "$server" "server URL"
+    [ -z "$proxy" ] || check_single_line "$proxy" "HTTPS_PROXY"
+    [ -z "$no_proxy_for" ] || check_single_line "$no_proxy_for" "NO_PROXY"
     [ -z "$cpus_arg" ] || cpus=$cpus_arg
     [ -z "$memory_arg" ] || memory=$memory_arg
     [ -n "$cpus" ] || cpus=2
     [ -n "$memory" ] || memory=4
+    check_whole_range "$cpus" 1 1024 "CPUS"
+    check_whole_range "$memory" 4 16384 "MEMORY_GB"
+    if [ -n "$image" ]; then
+        check_single_line "$image" "Docker image"
+    fi
 
     if [ -z "$image" ] || ! docker image inspect "$image" >/dev/null 2>&1; then
         die "Cannot find the Docker runner image locally to read the volume safely."
@@ -771,6 +974,9 @@ cmd_migrate_from_docker() {
     trap cleanup_staging EXIT HUP INT TERM
 
     say "Copying runner data from $data_kind $data_source (read-only)..."
+    # Safe to extract as root: GNU tar strips leading '/' and rejects '..' by default without
+    # -P and does not set suid/sgid without -p, and `remap-ownership` next walks $staging with
+    # O_NOFOLLOW, refusing symlinks/special files/hardlinks and resetting all ownership/modes.
     docker run --rm --user 0:0 --network none --entrypoint /bin/sh \
         --mount "type=$data_kind,src=$data_source,dst=/src,readonly" \
         "$image" -c 'tar -C /src -cf - .' | tar -C "$staging" -xf -
