@@ -250,9 +250,15 @@ pub(super) async fn send_message(
 
     let prompt = validate_prompt(&body.text)?;
     let runner_id = require_online_runner(&state, access.project_id, access.owner_id).await?;
+    let turn_id = Uuid::now_v7();
+    let (reg, cancel) =
+        state
+            .chat_turns
+            .register(turn_id, access.project_id, chat_id, user.id, runner_id);
 
     match queries::enqueue_or_start_turn(
         &state.db,
+        turn_id,
         access.project_id,
         chat_id,
         runner_id,
@@ -362,7 +368,7 @@ pub(super) async fn send_message(
                 }
             }
             let turn_dto = ChatTurnDto::from_row(*turn, Vec::new(), Vec::new());
-            turns::spawn_turn(
+            turns::spawn_turn_with_reg(
                 state,
                 TurnLaunch {
                     project_id: access.project_id,
@@ -374,6 +380,8 @@ pub(super) async fn send_message(
                     prompt,
                     emit_running_event: false,
                 },
+                reg,
+                cancel,
             );
             Ok((
                 StatusCode::ACCEPTED,
@@ -465,6 +473,10 @@ pub(super) async fn retry_turn(
     .await?;
 
     let runner_id = require_online_runner(&state, access.project_id, access.owner_id).await?;
+    let (reg, cancel) =
+        state
+            .chat_turns
+            .register(turn_id, access.project_id, chat_id, user.id, runner_id);
 
     match queries::retry_turn(
         &state.db,
@@ -500,7 +512,7 @@ pub(super) async fn retry_turn(
                 emit_running_event: false,
             };
             let turn_dto = ChatTurnDto::from_row(*row, Vec::new(), Vec::new());
-            turns::spawn_turn(state, launch);
+            turns::spawn_turn_with_reg(state, launch, reg, cancel);
             Ok((StatusCode::ACCEPTED, Json(turn_dto)))
         }
     }

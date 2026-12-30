@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use super::{
     queries::{self, ChatTurnRow, EventUpdate, NewChatResult, StatusTransition, StepStarted},
+    state::TurnRegistration,
     types::{
         AskPromptDto, ChatTurnLiveEvent, ChatTurnStatus, ChatTurnStreamEvent,
         MAX_CHAT_RESULT_BYTES, MAX_CHAT_RESULT_ROWS, MAX_DASHBOARD_TITLE_CHARS,
@@ -92,6 +93,15 @@ pub fn spawn_turn(state: AppState, launch: TurnLaunch) {
         launch.user_id,
         runner_id,
     );
+    spawn_turn_with_reg(state, launch, reg, cancel);
+}
+
+pub fn spawn_turn_with_reg(
+    state: AppState,
+    launch: TurnLaunch,
+    reg: TurnRegistration,
+    cancel: CancellationToken,
+) {
     let task_state = state.clone();
     state.connections.spawn(async move {
         let _guard = reg;
@@ -802,7 +812,12 @@ async fn handle_turn_event(
                 .collect();
             let options: Vec<String> = options
                 .into_iter()
-                .map(|opt| opt.trim().chars().take(MAX_ASK_OPTION_CHARS).collect::<String>())
+                .map(|opt| {
+                    opt.trim()
+                        .chars()
+                        .take(MAX_ASK_OPTION_CHARS)
+                        .collect::<String>()
+                })
                 .filter(|opt| !opt.is_empty())
                 .take(MAX_ASK_OPTIONS)
                 .collect();

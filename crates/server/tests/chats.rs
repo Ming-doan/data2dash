@@ -1157,13 +1157,15 @@ async fn delete_chat_cannot_cancel_foreign_project_turn(db: PgPool) {
         .execute(&db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO project_members (id, project_id, user_id, role) VALUES ($1, $2, $3, 'owner')")
-        .bind(Uuid::now_v7())
-        .bind(project_b)
-        .bind(attacker_id)
-        .execute(&db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO project_members (id, project_id, user_id, role) VALUES ($1, $2, $3, 'owner')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(project_b)
+    .bind(attacker_id)
+    .execute(&db)
+    .await
+    .unwrap();
 
     let resp = env
         .http
@@ -1197,31 +1199,33 @@ async fn non_advancing_and_hung_artifact_read_is_bounded_and_cancellable(db: PgP
     let hang_notify = hang_started.clone();
 
     let handlers = Handlers::new()
-        .on(move |req: RunTurn, incoming: Incoming<RunTurn>| async move {
-            if req.text == "loop" {
+        .on(
+            move |req: RunTurn, incoming: Incoming<RunTurn>| async move {
+                if req.text == "loop" {
+                    incoming
+                        .emit(&TurnEvent::Artifact {
+                            kind: ArtifactKind::Table,
+                            run_id: run_loop_id,
+                            saved_query_id: None,
+                            title: "Looping".to_owned(),
+                            spec: Box::new(table_spec("Looping", &["n"])),
+                        })
+                        .await?;
+                    return Ok::<_, Failure>(TurnDone::default());
+                }
                 incoming
                     .emit(&TurnEvent::Artifact {
                         kind: ArtifactKind::Table,
-                        run_id: run_loop_id,
+                        run_id: run_hang_id,
                         saved_query_id: None,
-                        title: "Looping".to_owned(),
-                        spec: Box::new(table_spec("Looping", &["n"])),
+                        title: "Hanging".to_owned(),
+                        spec: Box::new(table_spec("Hanging", &["n"])),
                     })
                     .await?;
-                return Ok::<_, Failure>(TurnDone::default());
-            }
-            incoming
-                .emit(&TurnEvent::Artifact {
-                    kind: ArtifactKind::Table,
-                    run_id: run_hang_id,
-                    saved_query_id: None,
-                    title: "Hanging".to_owned(),
-                    spec: Box::new(table_spec("Hanging", &["n"])),
-                })
-                .await?;
-            incoming.stop().cancelled().await;
-            Err(Failure::new(Failure::CANCELLED, "cancelled"))
-        })
+                incoming.stop().cancelled().await;
+                Err(Failure::new(Failure::CANCELLED, "cancelled"))
+            },
+        )
         .on(move |req: ReadRows, incoming: Incoming<ReadRows>| {
             let hang_notify = hang_notify.clone();
             async move {
@@ -1318,91 +1322,97 @@ async fn runaway_runner_events_text_and_oversized_metadata_are_bounded(db: PgPoo
     let run_wide_cols_id = Uuid::now_v7();
 
     let handlers = Handlers::new()
-        .on(move |req: RunTurn, incoming: Incoming<RunTurn>| async move {
-            if req.text == "runaway_text" {
-                // Stream > 300 KiB of text in 16 KiB chunks.
-                let chunk = "a".repeat(16 * 1024);
-                for _ in 0..20 {
-                    if incoming
-                        .emit(&TurnEvent::Text {
-                            block: 0,
-                            text: chunk.clone(),
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
+        .on(
+            move |req: RunTurn, incoming: Incoming<RunTurn>| async move {
+                if req.text == "runaway_text" {
+                    // Stream > 300 KiB of text in 16 KiB chunks.
+                    let chunk = "a".repeat(16 * 1024);
+                    for _ in 0..20 {
+                        if incoming
+                            .emit(&TurnEvent::Text {
+                                block: 0,
+                                text: chunk.clone(),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
+                    return Ok::<_, Failure>(TurnDone::default());
                 }
-                return Ok::<_, Failure>(TurnDone::default());
-            }
 
-            if req.text == "oversized_fields" {
-                // Huge tool input (> 32 KiB) and huge AskUser question/options must be bounded
-                // below the 1 MiB /ws/app frame limit.
-                let huge_input = json!({ "blob": "x".repeat(100_000) });
-                incoming
-                    .emit(&TurnEvent::ToolStarted {
-                        call_id: "c_big".to_owned(),
-                        tool: "run_query".to_owned(),
-                        input: Some(huge_input),
-                    })
-                    .await?;
-                incoming
-                    .emit(&TurnEvent::ToolFinished {
-                        call_id: "c_big".to_owned(),
-                        ok: true,
-                    })
-                    .await?;
-                incoming
-                    .emit(&TurnEvent::Artifact {
-                        kind: ArtifactKind::Table,
-                        run_id: run_wide_cols_id,
-                        saved_query_id: None,
-                        title: "Wide".to_owned(),
-                        spec: Box::new(table_spec("Wide", &["c0"])),
-                    })
-                    .await?;
-                incoming
-                    .emit(&TurnEvent::AskUser {
-                        question: "q".repeat(10_000),
-                        options: (0..50).map(|i| format!("opt_{i}_{}", "z".repeat(500))).collect(),
-                    })
-                    .await?;
-                return Ok::<_, Failure>(TurnDone::default());
-            }
+                if req.text == "oversized_fields" {
+                    // Huge tool input (> 32 KiB) and huge AskUser question/options must be bounded
+                    // below the 1 MiB /ws/app frame limit.
+                    let huge_input = json!({ "blob": "x".repeat(100_000) });
+                    incoming
+                        .emit(&TurnEvent::ToolStarted {
+                            call_id: "c_big".to_owned(),
+                            tool: "run_query".to_owned(),
+                            input: Some(huge_input),
+                        })
+                        .await?;
+                    incoming
+                        .emit(&TurnEvent::ToolFinished {
+                            call_id: "c_big".to_owned(),
+                            ok: true,
+                        })
+                        .await?;
+                    incoming
+                        .emit(&TurnEvent::Artifact {
+                            kind: ArtifactKind::Table,
+                            run_id: run_wide_cols_id,
+                            saved_query_id: None,
+                            title: "Wide".to_owned(),
+                            spec: Box::new(table_spec("Wide", &["c0"])),
+                        })
+                        .await?;
+                    incoming
+                        .emit(&TurnEvent::AskUser {
+                            question: "q".repeat(10_000),
+                            options: (0..50)
+                                .map(|i| format!("opt_{i}_{}", "z".repeat(500)))
+                                .collect(),
+                        })
+                        .await?;
+                    return Ok::<_, Failure>(TurnDone::default());
+                }
 
-            Ok::<_, Failure>(TurnDone::default())
-        })
-        .on(move |req: ReadRows, incoming: Incoming<ReadRows>| async move {
-            assert_eq!(req.run_id, run_wide_cols_id);
-            // ~120 KiB of column metadata + 50 rows of ~20 KiB each (~1 MiB total).
-            let columns: Vec<QueryColumn> = (0..500)
-                .map(|i| QueryColumn {
-                    name: format!("col_{i:03}_{}", "k".repeat(160)),
-                    data_type: "text".to_owned(),
-                    canonical_type: CanonicalType::Text,
-                    precision: None,
-                    scale: None,
+                Ok::<_, Failure>(TurnDone::default())
+            },
+        )
+        .on(
+            move |req: ReadRows, incoming: Incoming<ReadRows>| async move {
+                assert_eq!(req.run_id, run_wide_cols_id);
+                // ~120 KiB of column metadata + 50 rows of ~20 KiB each (~1 MiB total).
+                let columns: Vec<QueryColumn> = (0..500)
+                    .map(|i| QueryColumn {
+                        name: format!("col_{i:03}_{}", "k".repeat(160)),
+                        data_type: "text".to_owned(),
+                        canonical_type: CanonicalType::Text,
+                        precision: None,
+                        scale: None,
+                    })
+                    .collect();
+                let header = ResultHeader { columns };
+                let mut payload = serde_json::to_vec(&header).unwrap();
+                payload.push(b'\n');
+                let cell = "v".repeat(20_000);
+                for _ in 0..50 {
+                    payload.extend_from_slice(format!("[\"{cell}\"]\n").as_bytes());
+                }
+                for chunk in payload.chunks(PIECE_BYTES as usize) {
+                    incoming.send(Bytes::copy_from_slice(chunk)).await?;
+                }
+                Ok::<_, Failure>(RowsPage {
+                    count: 50,
+                    next_offset: None,
+                    ready: 50,
+                    complete: true,
                 })
-                .collect();
-            let header = ResultHeader { columns };
-            let mut payload = serde_json::to_vec(&header).unwrap();
-            payload.push(b'\n');
-            let cell = "v".repeat(20_000);
-            for _ in 0..50 {
-                payload.extend_from_slice(format!("[\"{cell}\"]\n").as_bytes());
-            }
-            for chunk in payload.chunks(PIECE_BYTES as usize) {
-                incoming.send(Bytes::copy_from_slice(chunk)).await?;
-            }
-            Ok::<_, Failure>(RowsPage {
-                count: 50,
-                next_offset: None,
-                ready: 50,
-                complete: true,
-            })
-        });
+            },
+        );
 
     let _runner = env.connect_runner(handlers).await;
     let mut ws = env.open_browser().await;
@@ -1438,7 +1448,14 @@ async fn runaway_runner_events_text_and_oversized_metadata_are_bounded(db: PgPoo
     let turn2 = env.wait_turn_status(chat2_id, t2, &["waiting_user"]).await;
 
     assert!(turn2["steps"][0]["input"].is_null());
-    assert!(turn2["ask_prompt"]["question"].as_str().unwrap().chars().count() <= 2_000);
+    assert!(
+        turn2["ask_prompt"]["question"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count()
+            <= 2_000
+    );
     assert!(turn2["ask_prompt"]["options"].as_array().unwrap().len() <= 20);
 
     let res = &turn2["results"][0];
@@ -1502,13 +1519,15 @@ async fn downgraded_or_removed_member_turns_stop_and_owner_retry_succeeds(db: Pg
         format!("d2d_session={editor_token}")
     };
     let member_id = Uuid::now_v7();
-    sqlx::query("INSERT INTO project_members (id, project_id, user_id, role) VALUES ($1, $2, $3, 'editor')")
-        .bind(member_id)
-        .bind(env.project_id)
-        .bind(editor_id)
-        .execute(&db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO project_members (id, project_id, user_id, role) VALUES ($1, $2, $3, 'editor')",
+    )
+    .bind(member_id)
+    .bind(env.project_id)
+    .bind(editor_id)
+    .execute(&db)
+    .await
+    .unwrap();
 
     let chat = env.create_chat(Some("Member revocation")).await;
     let chat_id: Uuid = chat["id"].as_str().unwrap().parse().unwrap();
@@ -1597,4 +1616,72 @@ async fn downgraded_or_removed_member_turns_stop_and_owner_retry_succeeds(db: Pg
         seen_user_ids.lock().unwrap().last().copied().flatten(),
         Some(env.owner_id)
     );
+}
+
+#[sqlx::test]
+async fn cancel_immediately_on_title_updated_cancels_turn(db: PgPool) {
+    let env = ChatEnv::new(db).await;
+    let handlers = Handlers::new().on(|_req: RunTurn, incoming: Incoming<RunTurn>| async move {
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(150)) => {
+                incoming
+                    .emit(&TurnEvent::Text {
+                        block: 0,
+                        text: "Should not have completed".to_owned(),
+                    })
+                    .await?;
+                Ok::<_, Failure>(TurnDone::default())
+            }
+            () = incoming.stop().cancelled() => {
+                Err(Failure::new(Failure::CANCELLED, "cancelled"))
+            }
+        }
+    });
+    let _runner = env.connect_runner(handlers).await;
+    let mut ws = env.open_browser().await;
+
+    for round in 0..5 {
+        let chat = env.create_chat(None).await;
+        let chat_id: Uuid = chat["id"].as_str().unwrap().parse().unwrap();
+
+        let post_path = format!("/chats/{chat_id}/messages");
+        let post_fut = env.api(
+            reqwest::Method::POST,
+            &post_path,
+            Some(json!({ "text": format!("Race test {round}") })),
+        );
+
+        let cancel_fut = async {
+            let turn_id: Uuid = loop {
+                let msg = browser::next_event(&mut ws).await;
+                if msg["type"] == "chat_turn_event"
+                    && msg["chat_id"] == chat_id.to_string()
+                    && msg["event"]["type"] == "title_updated"
+                {
+                    break msg["turn_id"].as_str().unwrap().parse().unwrap();
+                }
+            };
+
+            let (del_status, _) = env
+                .api(
+                    reqwest::Method::DELETE,
+                    &format!("/chats/{chat_id}/turns/{turn_id}"),
+                    None,
+                )
+                .await;
+            assert_eq!(del_status, StatusCode::NO_CONTENT);
+            turn_id
+        };
+
+        let ((post_status, _), turn_id) = tokio::join!(post_fut, cancel_fut);
+        assert_eq!(post_status, StatusCode::ACCEPTED);
+
+        let final_turn = env
+            .wait_turn_status(chat_id, turn_id, &["cancelled", "succeeded", "failed"])
+            .await;
+        assert_eq!(
+            final_turn["status"], "cancelled",
+            "round {round} escaped cancellation: {final_turn}"
+        );
+    }
 }

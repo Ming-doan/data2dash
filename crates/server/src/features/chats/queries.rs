@@ -317,6 +317,7 @@ pub fn auto_title_from_prompt(prompt: &str) -> String {
 
 pub async fn enqueue_or_start_turn(
     db: &PgPool,
+    turn_id: Uuid,
     project_id: Uuid,
     chat_id: Uuid,
     runner_id: Uuid,
@@ -381,7 +382,6 @@ pub async fn enqueue_or_start_turn(
     .await?;
     let next_pos = max_pos.saturating_add(1);
 
-    let turn_id = Uuid::now_v7();
     if has_running {
         let queued_count = sqlx::query_scalar!(
             r#"SELECT COUNT(*) AS "count!" FROM chat_turns WHERE chat_id = $1 AND status = 'queued'"#,
