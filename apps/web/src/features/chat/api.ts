@@ -114,8 +114,10 @@ export async function listTurnEvents(
   const { data, error, response } = await apiClient.GET(
     '/api/v1/projects/{project_id}/chats/{chat_id}/turns/{turn_id}/events',
     {
-      params: { path: { project_id: projectId, chat_id: chatId, turn_id: turnId } },
-      query: { after_seq: afterSeq },
+      params: {
+        path: { project_id: projectId, chat_id: chatId, turn_id: turnId },
+        query: { after_seq: afterSeq },
+      },
     },
   )
   if (data) return data

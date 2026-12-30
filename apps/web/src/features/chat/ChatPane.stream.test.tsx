@@ -1,0 +1,54 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { chatDetail, json, makeTurn, mockFetch, renderPane, settle } from './testSupport'
+
+describe('ChatPane streaming', () => {
+  afterEach(() => {
+    document.body.innerHTML = ''
+    vi.restoreAllMocks()
+  })
+
+  it('separates text blocks with an empty line, also after a reload', async () => {
+    const events = [
+      { seq: 1, event: { type: 'text', block: 0, text: 'I look at it.' } },
+      { seq: 2, event: { type: 'text', block: 1, text: '## Result' } },
+    ]
+    mockFetch((request) =>
+      request.url.includes('/events')
+        ? json({ status: 'running', last_seq: 2, events: request.url.endsWith('=0') ? events : [] })
+        : json(chatDetail([makeTurn({ last_seq: 2, answer_text: 'I look at it.\n\n## Result' })])),
+    )
+    const pane = renderPane()
+    await settle()
+
+    pane.emit(3, { type: 'text', block: 2, text: 'Done.' })
+    expect(document.querySelector('h2')?.textContent).toBe('Result')
+    expect(document.body.textContent).not.toContain('it.## Result')
+
+    pane.emit(4, { type: 'text_removed', block: 1 })
+    expect(document.querySelector('h2')).toBeNull()
+    expect(document.body.textContent).toContain('I look at it.')
+    expect(document.body.textContent).toContain('Done.')
+    pane.dispose()
+  })
+
+  it('finishes a turn whose last events were sent while the socket was down', async () => {
+    let finished = false
+    mockFetch((request) => {
+      if (request.url.includes('/events')) {
+        return json({ status: 'running', last_seq: 0, events: [] })
+      }
+      return json(chatDetail([makeTurn({ status: finished ? 'succeeded' : 'running' })]))
+    })
+    const pane = renderPane()
+    await settle()
+
+    finished = true
+    pane.drop()
+    await settle()
+
+    expect(document.querySelector('[data-testid="chat-turn"]')?.getAttribute('data-turn-status')).toBe(
+      'succeeded',
+    )
+    pane.dispose()
+  })
+})

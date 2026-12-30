@@ -7,6 +7,7 @@ import {
   type ChatStepDto,
   type ChatTurnDto,
   type ChatTurnStreamEvent,
+  type TurnEventsPage,
   getChat,
   getChatResult,
   listTurnEvents,
@@ -56,14 +57,9 @@ export function applyTurnEvent(
     case 'retrying':
       next.status = 'running'
       break
-    case 'text': {
-      const prev = blocks.get(event.block) ?? ''
-      blocks.set(event.block, prev + event.text)
-      next.answer_text = rebuildAnswerText(blocks)
-      break
-    }
+    case 'text':
     case 'text_removed': {
-      blocks.delete(event.block)
+      applyText(blocks, event)
       next.answer_text = rebuildAnswerText(blocks)
       break
     }
@@ -139,11 +135,21 @@ export function applyTurnEvent(
   }
 }
 
+function applyText(blocks: Map<number, string>, event: ChatTurnStreamEvent) {
+  if (event.type === 'text') {
+    blocks.set(event.block, (blocks.get(event.block) ?? '') + event.text)
+  } else if (event.type === 'text_removed') {
+    blocks.delete(event.block)
+  }
+}
+
+// Joined like the server does (`TurnAccumulator::answer_text`).
 function rebuildAnswerText(blocks: Map<number, string>): string {
   return [...blocks.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([, text]) => text)
-    .join('')
+    .filter((text) => text !== '')
+    .join('\n\n')
 }
 
 export function createChatStream(
@@ -223,18 +229,34 @@ export function createChatStream(
     }
   }
 
-  const catchUpTurn = async (pId: string, cId: string, turnId: string, afterSeq: number) => {
+  // The stored answer does not say where its blocks start, so an open turn is replayed from the
+  // first event: the blocks are rebuilt, and events the turn has not seen yet are applied.
+  const catchUpTurn = async (pId: string, cId: string, turnId: string) => {
     if (catchingUp.has(turnId)) return
     catchingUp.add(turnId)
     try {
-      let cursor = afterSeq
+      const events: TurnEventsPage['events'] = []
+      let cursor = 0
       while (true) {
         const page = await listTurnEvents(pId, cId, turnId, cursor)
-        for (const item of page.events) {
-          applyEventToState(pId, cId, turnId, item.seq, item.event)
-          cursor = Math.max(cursor, item.seq)
-        }
+        events.push(...page.events)
+        cursor = events.at(-1)?.seq ?? cursor
         if (page.events.length === 0 || cursor >= page.last_seq) break
+      }
+      if (events.length === 0) return
+      setDetail((prev) => {
+        const turn = prev?.turns.find((t) => t.id === turnId)
+        if (turn) {
+          const blocks = new Map<number, string>()
+          for (const item of events) {
+            if (item.seq <= turn.last_seq) applyText(blocks, item.event)
+          }
+          turnBlocks.set(turnId, blocks)
+        }
+        return prev
+      })
+      for (const item of events) {
+        applyEventToState(pId, cId, turnId, item.seq, item.event)
       }
     } catch {
       // Ignore catch-up failure; next reload or event will recover.
@@ -243,31 +265,45 @@ export function createChatStream(
     }
   }
 
-  const load = async () => {
+  // A quiet load keeps the chat on screen and shows no error: it only catches up.
+  const load = async (quiet = false) => {
     const pId = projectId()
     const cId = chatId()
     loadController?.abort()
     loadController = new AbortController()
-    setLoading(true)
-    setError(null)
-    turnBlocks.clear()
+    if (!quiet) {
+      setLoading(true)
+      setError(null)
+    }
     try {
       const data = await getChat(pId, cId, loadController.signal)
+      turnBlocks.clear()
       setDetail(data)
+      if (quiet) onTitleUpdated?.(cId, data.chat.title)
       for (const turn of data.turns) {
         getBlocks(turn.id, turn.answer_text)
         if (turn.status === 'running' || turn.status === 'waiting_user') {
-          void catchUpTurn(pId, cId, turn.id, turn.last_seq)
+          void catchUpTurn(pId, cId, turn.id)
         }
       }
     } catch (err) {
-      if ((err as Error).name !== 'AbortError') {
+      if (!quiet && (err as Error).name !== 'AbortError') {
         setError(err)
       }
     } finally {
       setLoading(false)
     }
   }
+
+  // Events sent while the socket was down never arrive, so read the chat again.
+  createEffect(
+    () => live.state(),
+    (state) => {
+      if (state === 'connected' && !loading() && detail()?.chat.id === chatId()) {
+        void load(true)
+      }
+    },
+  )
 
   createEffect(
     () => [projectId(), chatId()] as const,
@@ -287,7 +323,7 @@ export function createChatStream(
         return
       }
       if (msg.seq > turn.last_seq + 1) {
-        void catchUpTurn(msg.project_id, msg.chat_id, msg.turn_id, turn.last_seq)
+        void catchUpTurn(msg.project_id, msg.chat_id, msg.turn_id)
         return
       }
       applyEventToState(msg.project_id, msg.chat_id, msg.turn_id, msg.seq, msg.event)
@@ -371,7 +407,7 @@ export function createChatStream(
     error,
     sending,
     retryingTurn,
-    reload: load,
+    reload: () => load(),
     send,
     cancel,
     retry,
