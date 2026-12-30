@@ -11,6 +11,7 @@ INTEGRATION_GROUPS=(
   "databases:mysql_paging"
   "databases:readonly_db"
   "databases:params_db"
+  "databases:queries_chain"
   "server-runner:runner_container"
   "server-runner:runner_install_docker"
   "server-runner:runner_network"

@@ -56,9 +56,11 @@ data2dash-server = { path = ".", features = ["fake-providers"] }
 flate2.workspace = true
 ed25519-dalek.workspace = true
 hpke.workspace = true
+mysql_async.workspace = true
 rcgen.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "test-util"] }
+tokio-postgres.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
