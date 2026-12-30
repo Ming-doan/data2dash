@@ -521,7 +521,7 @@ fn mark_fd(root_fd: &OwnedFd, d2d_uid: Uid, d2d_gid: Gid) -> Result<(), String> 
         root_fd,
         MARKER,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
+        Mode::from_raw_mode(0o644),
     ) {
         Ok(fd) => {
             let mut written = 0usize;
@@ -536,24 +536,15 @@ fn mark_fd(root_fd: &OwnedFd, d2d_uid: Uid, d2d_gid: Gid) -> Result<(), String> 
             }
             fchown(&fd, Some(d2d_uid), Some(d2d_gid))
                 .map_err(|e| format!("fchown {MARKER}: {e}"))?;
-            fchmod(&fd, Mode::from_raw_mode(0o600)).map_err(|e| format!("fchmod {MARKER}: {e}"))?;
+            fchmod(&fd, Mode::from_raw_mode(0o644)).map_err(|e| format!("fchmod {MARKER}: {e}"))?;
             Ok(())
         }
         Err(rustix::io::Errno::EXIST) => {
-            let fd = openat(
-                root_fd,
-                MARKER,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|e| format!("open {MARKER}: {e}"))?;
-            let st = fstat(&fd).map_err(|e| format!("fstat {MARKER}: {e}"))?;
+            let st = statat(root_fd, MARKER, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| format!("statat {MARKER}: {e}"))?;
             if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
                 return Err(format!("{MARKER} is not a regular file"));
             }
-            fchown(&fd, Some(d2d_uid), Some(d2d_gid))
-                .map_err(|e| format!("fchown {MARKER}: {e}"))?;
-            fchmod(&fd, Mode::from_raw_mode(0o600)).map_err(|e| format!("fchmod {MARKER}: {e}"))?;
             Ok(())
         }
         Err(e) => Err(format!("create {MARKER}: {e}")),
@@ -827,6 +818,14 @@ mod tests {
         let gid = Gid::from_raw(rustix::process::getgid().as_raw());
         mark_fd(&fd, uid, gid).unwrap();
         assert!(check_owned_fd(&fd, &tmp).is_ok());
+
+        // Existing marker metadata and mode are preserved (e.g. Docker host bind-mount metadata).
+        fs::write(tmp.join(MARKER), b"installation=test-id\n").unwrap();
+        mark_fd(&fd, uid, gid).unwrap();
+        assert_eq!(
+            fs::read_to_string(tmp.join(MARKER)).unwrap(),
+            "installation=test-id\n"
+        );
 
         fs::remove_file(tmp.join(MARKER)).unwrap();
         symlink("/etc/passwd", tmp.join(MARKER)).unwrap();
