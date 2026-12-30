@@ -32,7 +32,10 @@ use crate::{
 };
 
 #[derive(OpenApi)]
-#[openapi(info(title = "Data2Dash API"), components(schemas(ErrorBody)))]
+#[openapi(
+    info(title = "Data2Dash API"),
+    components(schemas(ErrorBody, sources::SourceOAuthProvider))
+)]
 struct ApiDoc;
 
 /// The websockets that need no login. The OpenAPI document cannot list them.
@@ -44,6 +47,7 @@ fn public_routes() -> OpenApiRouter<AppState> {
         .merge(about::routes())
         .merge(accounts::public_routes())
         .merge(runners::public_routes())
+        .merge(sources::public_routes())
 }
 
 /// The routes behind the login. One line per feature.

@@ -232,6 +232,21 @@ export const sourcesVi: MatchDictionary<typeof sourcesEn> = {
       interrupted: 'Runner đã dừng khi đang đọc tệp. Hãy thử lại.',
       other: 'Không đọc được tệp. Hãy thử lại.',
     },
+    oauth: {
+      completing: 'Đang hoàn tất kết nối Google...',
+      notConfigured: 'Google Sheets chưa được cấu hình trên máy chủ này.',
+      accountTitle: 'Tài khoản Google',
+      googleScopeNote: 'Data2Dash chỉ đọc được các bảng tính bạn chọn trong Google Picker.',
+      connected: 'Đã kết nối',
+      connectGoogle: 'Kết nối Google',
+      reconnect: 'Kết nối lại',
+      sheetTitle: 'Google Sheet',
+      sheetPlaceholder: 'Chọn một bảng tính bằng Google Picker.',
+      chooseSheet: 'Chọn Google Sheet',
+      changeSheet: 'Đổi bảng tính',
+      pickerFailed: 'Không mở được Google Picker. Hãy cho phép script từ Google rồi thử lại.',
+      connectRequired: 'Hãy kết nối tài khoản Google và chọn một bảng tính trước.',
+    },
   },
   connectors: {
     fields: {
@@ -333,6 +348,24 @@ export const sourcesVi: MatchDictionary<typeof sourcesEn> = {
     parquet: {
       name: 'Parquet',
       description: 'Tệp .parquet.',
+    },
+    google_sheets: {
+      name: 'Google Sheets',
+      description: 'Các bảng tính bạn chọn từ Google Drive.',
+      fields: {
+        spreadsheet_id: 'ID bảng tính',
+        spreadsheet_id_help: 'Được chọn bằng Google Picker.',
+        refresh_interval_minutes: 'Chu kỳ làm mới (phút)',
+        refresh_interval_minutes_help:
+          'Kiểm tra thay đổi trên Google Drive khi dữ liệu lưu tạm cũ hơn thời gian này.',
+        oauth_token: 'Quyền truy cập Google',
+      },
+      errors: {
+        reconnect_required: 'Quyền truy cập Google đã hết hạn hoặc bị thu hồi. Hãy kết nối lại.',
+        not_a_spreadsheet: 'Tệp đã chọn không phải Google Sheet.',
+        no_file_access:
+          'Data2Dash không thể đọc Google Sheet này. Hãy chọn lại bằng Google Picker.',
+      },
     },
   },
   warnings: {

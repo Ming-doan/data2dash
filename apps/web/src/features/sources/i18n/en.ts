@@ -233,6 +233,21 @@ export const sourcesEn = {
       interrupted: 'The runner stopped while it read the file. Try again.',
       other: 'The file could not be read. Try again.',
     },
+    oauth: {
+      completing: 'Finishing Google connection...',
+      notConfigured: 'Google Sheets is not configured on this server yet.',
+      accountTitle: 'Google account',
+      googleScopeNote: 'Data2Dash can read only the spreadsheets you choose in Google Picker.',
+      connected: 'Connected',
+      connectGoogle: 'Connect Google',
+      reconnect: 'Reconnect',
+      sheetTitle: 'Google Sheet',
+      sheetPlaceholder: 'Choose a spreadsheet with Google Picker.',
+      chooseSheet: 'Choose a Google Sheet',
+      changeSheet: 'Change sheet',
+      pickerFailed: 'Could not open Google Picker. Allow scripts from Google and try again.',
+      connectRequired: 'Connect your Google account and choose a sheet first.',
+    },
   },
   connectors: {
     fields: {
@@ -335,6 +350,24 @@ export const sourcesEn = {
     parquet: {
       name: 'Parquet',
       description: 'A .parquet file.',
+    },
+    google_sheets: {
+      name: 'Google Sheets',
+      description: 'Spreadsheets you pick from Google Drive.',
+      fields: {
+        spreadsheet_id: 'Spreadsheet ID',
+        spreadsheet_id_help: 'Chosen with Google Picker.',
+        refresh_interval_minutes: 'Refresh interval (minutes)',
+        refresh_interval_minutes_help:
+          'Check Google Drive for changes when the cached data is older than this.',
+        oauth_token: 'Google access',
+      },
+      errors: {
+        reconnect_required: 'Google access expired or was revoked. Reconnect your Google account.',
+        not_a_spreadsheet: 'The selected file is not a Google Sheet.',
+        no_file_access:
+          'Data2Dash cannot access this Google Sheet. Pick it again with Google Picker.',
+      },
     },
   },
   warnings: {

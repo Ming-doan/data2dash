@@ -106,6 +106,11 @@ export const shellEn = {
       'This email already has an account. Log in to it, then add this login in your settings.',
     oauth_identity_taken: 'This login already belongs to another account.',
     oauth_provider_linked: 'Your account already has a login of this service. Remove it first.',
+    oauth_not_configured: 'Google Sheets is not configured on this server yet.',
+    source_auth_failed:
+      'Google access expired or was removed. Reconnect to read this source again.',
+    source_permission_denied:
+      'Data2Dash cannot read this Google Sheet. Pick it again with Google Picker.',
     signup_closed: 'New accounts are not open for this email address.',
     reauthentication_required: 'Confirm that it is you: enter your password, or log in again.',
     last_login_method: 'This is your only way to log in. Add another one first.',

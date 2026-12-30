@@ -224,6 +224,22 @@ export function TableViewer(props: {
                 {t('explore.rows.first')}
               </Button>
             </Show>
+            <Show
+              when={
+                errorCode() === 'preview_login_failed' ||
+                errorCode() === 'preview_no_right' ||
+                errorCode() === 'source_secret_required'
+              }
+            >
+              <Button
+                variant="secondary"
+                size="sm"
+                href={`/projects/${props.projectId}/sources`}
+                data-testid="rows-reconnect"
+              >
+                {t('sources.oauth.reconnect')}
+              </Button>
+            </Show>
           </div>
         </div>
       </Show>

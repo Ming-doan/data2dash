@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT signing_key, sealing_key\n         FROM runners\n         WHERE id = $1 AND paired_at IS NOT NULL AND revoked_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "signing_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "runners",
+            "name": "signing_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "sealing_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "runners",
+            "name": "sealing_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "d6260d50723a11eab18716546a30b02666cd91333ccdd83e3b4de99d541ecb7a"
+}

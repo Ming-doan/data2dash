@@ -39,6 +39,8 @@ Open `.env` and fill it in:
 - `D2D_SMTP_HOST`, `D2D_SMTP_FROM` and the login of your mail server.
 - `D2D_SIGNUP_ALLOWED_EMAILS`: your own address, so that you can create the first account.
 
+Optional OAuth login and Google Sheets settings (`D2D_GOOGLE_CLIENT_ID`, `D2D_GOOGLE_CLIENT_SECRET`, `D2D_GOOGLE_PICKER_KEY`) are described in [docs/oauth.md](oauth.md).
+
 The server README lists [all server settings](../crates/server/README.md).
 
 Then start a version. A version is a release, such as `0.1.0`, or `edge`, the newest build of the `main` branch.

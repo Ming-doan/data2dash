@@ -2,7 +2,7 @@
 //! says how the accounts and the logins at a provider belong together.
 
 mod account;
-mod answer;
+pub(crate) mod answer;
 pub mod callback;
 mod config;
 mod flow;
@@ -21,7 +21,7 @@ use utoipa::ToSchema;
 
 use crate::error::ApiError;
 
-pub use config::OauthClients;
+pub use config::{Client, OauthClients};
 pub use gateway::Gateway;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, ToSchema)]

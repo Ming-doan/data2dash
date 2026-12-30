@@ -218,6 +218,9 @@ fn payload_for(method: &str, path: &str, project_name: &str) -> Option<Value> {
         }
         ("POST", "/api/v1/projects/{project_id}/files/{file_id}/preview")
         | ("POST", "/api/v1/projects/{project_id}/files/{file_id}/import") => Some(json!({})),
+        ("POST", "/api/v1/projects/{project_id}/sources/oauth/{provider}/start") => {
+            Some(json!({ "kind": "google_sheets" }))
+        }
         ("POST", "/api/v1/projects/{project_id}/sources/{source_id}/test") => Some(json!({})),
         ("PUT", "/api/v1/projects/{project_id}/sources/{source_id}/selection") => Some(json!({})),
         ("PATCH", "/api/v1/projects/{project_id}/sources/{source_id}/tables/{table_id}") => {
@@ -383,6 +386,7 @@ async fn every_project_endpoint_matches_the_rights_table(db: PgPool) {
             .replace("{table_id}", &table_id.to_string())
             .replace("{column_id}", &column_id.to_string())
             .replace("{file_id}", &Uuid::now_v7().to_string())
+            .replace("{provider}", "google")
             .replace("{run_id}", &run_id.to_string())
             .replace("{query_id}", &saved_query_id.to_string())
             .replace("{index}", "0");

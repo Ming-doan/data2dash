@@ -3,6 +3,7 @@
 mod catalog_stream;
 mod deletions;
 mod discovery;
+mod oauth;
 mod queries;
 mod routes;
 mod rows;
@@ -17,6 +18,10 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 pub use self::{
     deletions::{delete_secrets_of_account, flush_one_deletion, flush_pending_deletions},
     discovery::Sources,
+    oauth::{
+        OAuthRefreshLimits, RefreshFailure, SourceOAuthGateway, SourceOAuthProvider,
+        compute_refresh_binding, refresh_source_owner, verify_refresh_binding,
+    },
     queries::{fail_interrupted_discoveries, held_secrets, lock_runners},
 };
 pub(crate) use self::{
@@ -30,6 +35,10 @@ use crate::{http::rate_limit, state::AppState};
 const ROWS_BURST: u32 = 30;
 const ROWS_REPLENISH: Duration = Duration::from_secs(1);
 
+pub fn public_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new().routes(routes!(oauth::routes::source_oauth_callback))
+}
+
 /// Source and catalog routes, all behind the login gate and `require_project_access`.
 pub fn routes() -> OpenApiRouter<AppState> {
     // Each page is a query on the database of the user.
@@ -39,6 +48,8 @@ pub fn routes() -> OpenApiRouter<AppState> {
 
     OpenApiRouter::new()
         .merge(rows)
+        .routes(routes!(oauth::routes::get_oauth_config))
+        .routes(routes!(oauth::routes::start_source_oauth))
         .routes(routes!(search::search_catalog))
         .routes(routes!(routes::list_connectors))
         .routes(routes!(routes::list_import_files))

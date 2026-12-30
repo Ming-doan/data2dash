@@ -12,7 +12,7 @@ use crate::{
         members::MemberLimits,
         queries::QueryRuns,
         runners::{PairedRunners, Runners},
-        sources::Sources,
+        sources::{OAuthRefreshLimits, SourceOAuthGateway, Sources},
     },
     http::connection_limit::{ConnectionLimits, Limit},
     mail::Mailer,
@@ -36,6 +36,8 @@ pub struct AppState {
     /// The connected runners.
     pub runners: Runners,
     pub sources: Sources,
+    pub source_oauth: SourceOAuthGateway,
+    pub oauth_refresh_limits: OAuthRefreshLimits,
     pub query_runs: QueryRuns,
     pub accounts: Accounts,
     pub member_limits: MemberLimits,
@@ -58,6 +60,8 @@ impl AppState {
             live: Hub::default(),
             runners: Runners::new(paired),
             sources: Sources::default(),
+            source_oauth: SourceOAuthGateway::new(),
+            oauth_refresh_limits: OAuthRefreshLimits::new(),
             query_runs: QueryRuns::default(),
             app_sockets_per_account: Limit::new(config.app_sockets_max_per_account),
             accounts: Accounts::new(config.password_hashes_max),
@@ -67,5 +71,11 @@ impl AppState {
             shutdown: CancellationToken::new(),
             connections: TaskTracker::new(),
         }
+    }
+
+    /// Sends source OAuth requests to a fake provider at `base` instead of Google.
+    #[cfg(feature = "fake-providers")]
+    pub fn use_source_oauth_at(&mut self, base: &str) {
+        self.source_oauth.use_base(base);
     }
 }
