@@ -4,10 +4,10 @@ mod support;
 
 use std::path::Path;
 
-use data2dash_protocol::worker::{Job, Reply, SqliteErrorKind};
+use data2dash_protocol::worker::{Job, SqliteErrorKind};
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use support::Folder;
+use support::{Folder, Reply};
 
 fn seed(path: &Path, sql: &str) {
     Connection::open(path).unwrap().execute_batch(sql).unwrap();

@@ -4,9 +4,9 @@ mod support;
 
 use std::{fs, net::TcpListener, os::unix::fs::symlink, path::Path};
 
-use data2dash_protocol::worker::{Job, Param, Reply, SqliteCell, SqliteErrorKind};
+use data2dash_protocol::worker::{Job, Param, SqliteErrorKind};
 use rusqlite::Connection;
-use support::Folder;
+use support::{Folder, Reply, SqliteCell};
 
 fn seed_db(path: &Path, sql: &str) {
     let conn = Connection::open(path).unwrap();

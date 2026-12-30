@@ -10,14 +10,68 @@ use std::{
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use data2dash_protocol::{
-    files::{FileFormat, Preview, ReadOptions},
+    files::{FileError, FileFormat, Preview, ReadOptions},
     worker::{
-        ImportedTable, Job, JobRequest, Reply, Rows, Source, SqliteCell, SqliteRows, StreamEnd,
-        StreamHeader, StreamMarker, TableFile,
+        self, ColumnInfo, ImportedTable, Job, JobRequest, Source, SqliteDiscovery, SqliteError,
+        SqliteTestInfo, StreamEnd, StreamHeader, StreamMarker, TableFile,
     },
 };
 use serde_json::Value;
 use uuid::Uuid;
+
+/// The reply of a job, with the rows of a stream read back from its lines.
+#[derive(Debug)]
+pub enum Reply {
+    Preview(Preview),
+    Imported(Vec<ImportedTable>),
+    Rows(Rows),
+    File(FileError),
+    Query(String),
+    Unsupported(String),
+    SqliteTest(SqliteTestInfo),
+    SqliteDiscovered(SqliteDiscovery),
+    SqliteRows(SqliteRows),
+    SqliteError(SqliteError),
+}
+
+impl From<worker::Reply> for Reply {
+    fn from(reply: worker::Reply) -> Self {
+        match reply {
+            worker::Reply::Preview(preview) => Self::Preview(preview),
+            worker::Reply::Imported(tables) => Self::Imported(tables),
+            worker::Reply::File(error) => Self::File(error),
+            worker::Reply::Query(message) => Self::Query(message),
+            worker::Reply::Unsupported(message) => Self::Unsupported(message),
+            worker::Reply::SqliteTest(info) => Self::SqliteTest(info),
+            worker::Reply::SqliteDiscovered(found) => Self::SqliteDiscovered(found),
+            worker::Reply::SqliteError(error) => Self::SqliteError(error),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Rows {
+    pub columns: Vec<ColumnInfo>,
+    /// Each value as text, so that no number loses precision.
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum SqliteCell {
+    Null,
+    Int64(i64),
+    Float64(f64),
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+#[derive(Debug)]
+pub struct SqliteRows {
+    pub columns: Vec<ColumnInfo>,
+    pub rows: Vec<Vec<SqliteCell>>,
+    pub has_more: bool,
+    pub row_estimate: Option<u64>,
+}
 
 pub struct Folder(PathBuf);
 
@@ -45,7 +99,9 @@ impl Folder {
         if job.is_streaming() {
             return collect_stream_reply(&self.output(job), is_sqlite);
         }
-        serde_json::from_slice(&self.output(job)).unwrap()
+        serde_json::from_slice::<worker::Reply>(&self.output(job))
+            .unwrap()
+            .into()
     }
 
     /// One page of SQLite as the runner reads it: the job asks for one row more than the page, and
@@ -228,16 +284,12 @@ fn collect_stream_reply(bytes: &[u8], is_sqlite: bool) -> Reply {
                 StreamEnd::Ok {} if is_sqlite => Reply::SqliteRows(SqliteRows {
                     columns: header.columns,
                     rows: sqlite_rows,
-                    bytes: bytes.len() as u64,
-                    cut: None,
                     has_more: false,
                     row_estimate: header.row_estimate,
                 }),
                 StreamEnd::Ok {} => Reply::Rows(Rows {
                     columns: header.columns,
                     rows: duck_rows,
-                    bytes: bytes.len() as u64,
-                    cut: None,
                 }),
                 StreamEnd::QueryError { message, .. } => Reply::Query(message),
                 StreamEnd::FileError { error } => Reply::File(error),

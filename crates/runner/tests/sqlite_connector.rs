@@ -27,7 +27,8 @@ use data2dash_runner::{
         DEFAULT_QUERY_TIMEOUT, DiscoverSink, PreviewRequest, QueryParam, QueryRequest,
         ResultLimits, SecretMap, SortDirection, SortSpec, TableRef,
         conformance::{
-            ConformanceFixture, assert_query_error_never_leaks_row_value, run_conformance_suite,
+            ConformanceFixture, assert_query_error_never_leaks_row_value, json_rows,
+            run_conformance_suite,
         },
         sqlite::{SqliteConnector, import_dir::list_import_files},
     },
@@ -491,7 +492,7 @@ async fn handles_loose_types_64bit_ints_dates_blobs_vietnamese_emoji_and_quoting
         .unwrap();
 
     assert_eq!(page.rows.len(), 3);
-    let rows = page.all_json_rows();
+    let rows = json_rows(&page.rows);
     // Mixed types in one column
     assert_eq!(rows[0][1], json!("42"));
     assert_eq!(rows[1][1], json!("text in int/any col"));
@@ -664,7 +665,7 @@ async fn sorted_preview_on_view_and_without_rowid_uses_unique_tiebreaker() {
                 )
                 .await
                 .unwrap();
-            for wire in page.all_json_rows() {
+            for wire in json_rows(&page.rows) {
                 assert!(!seen.contains(&wire), "duplicate row in {tbl}: {wire:?}");
                 seen.push(wire);
             }
@@ -1018,7 +1019,7 @@ async fn previews_empty_col_view_wide_1200_col_view_and_nocase_mixed_ties() {
         )
         .await
         .unwrap();
-    assert_eq!(p1.all_json_rows(), vec![vec![json!("1")]]);
+    assert_eq!(json_rows(&p1.rows), vec![vec![json!("1")]]);
 
     let p2 = h
         .connector
@@ -1058,7 +1059,7 @@ async fn previews_empty_col_view_wide_1200_col_view_and_nocase_mixed_ties() {
             )
             .await
             .unwrap();
-        seen.extend(page.all_json_rows());
+        seen.extend(json_rows(&page.rows));
         cursor = page.next_cursor;
     }
     assert_eq!(cursor, None);

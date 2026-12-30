@@ -17,7 +17,7 @@ use data2dash_runner::connectors::{
     PageCursor, PreviewRequest, QueryParam, QueryRequest, ResultLimits, SecretMap, SortDirection,
     SortSpec, TableRef, check_fields,
     conformance::{
-        BadCredentials, ConformanceFixture, assert_query_error_never_leaks_row_value,
+        BadCredentials, ConformanceFixture, assert_query_error_never_leaks_row_value, json_rows,
         run_conformance_suite,
     },
     postgres::{
@@ -842,7 +842,7 @@ async fn run_full_suite_for_image(image: &str, expected_major_prefix: &str) {
         .unwrap();
     assert_eq!(preview.columns.len(), 2);
     assert_eq!(preview.rows.len(), 1);
-    assert_eq!(preview.row_json_values(0)[1], json!("visible"));
+    assert_eq!(json_rows(&preview.rows)[0][1], json!("visible"));
 }
 
 #[tokio::test]
@@ -1078,7 +1078,7 @@ async fn verify_types_on_image(image: &str) {
         .await
         .unwrap();
     assert_eq!(preview.rows.len(), 1);
-    let preview_row = preview.row_json_values(0);
+    let preview_row = json_rows(&preview.rows).remove(0);
     let flt4_idx = preview
         .columns
         .iter()
@@ -1750,8 +1750,7 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
             )
             .await
             .unwrap();
-            let ids: Vec<_> = page
-                .all_json_rows()
+            let ids: Vec<_> = json_rows(&page.rows)
                 .into_iter()
                 .map(|r| r[0].clone())
                 .collect();
@@ -1766,8 +1765,7 @@ async fn verify_errors_and_sorting_on_image(image: &str) {
     verify_preview_pages_have_no_repeats(&connector, &ctx).await;
 
     let page = preview("span_key", Vec::new()).await.unwrap();
-    let spans: Vec<_> = page
-        .all_json_rows()
+    let spans: Vec<_> = json_rows(&page.rows)
         .into_iter()
         .map(|r| r[0].clone())
         .collect();
@@ -2107,6 +2105,20 @@ async fn oversized_and_large_rows_stay_under_100_mib_and_tls_cancel_stops_query(
     assert!(
         gone,
         "TLS cancel did not stop query in pg_stat_activity within 2s"
+    );
+    // The query ends also without the request, when the server sees that the client is gone. Only
+    // the log says which of the two happened.
+    let logs = Command::new("docker")
+        .args(["logs", &pg.name])
+        .output()
+        .expect("docker logs");
+    let logs = String::from_utf8_lossy(&logs.stderr);
+    let lines: Vec<&str> = logs.lines().collect();
+    assert!(
+        lines.windows(2).any(|pair| {
+            pair[0].contains("canceling statement due to user request") && pair[1].contains(marker)
+        }),
+        "the server got no request to cancel the query"
     );
 }
 
@@ -2521,7 +2533,7 @@ async fn keys_of_all_pages(
     loop {
         let page = connector.preview_page(ctx, &request).await.unwrap();
         keys.extend(
-            page.all_json_rows()
+            json_rows(&page.rows)
                 .iter()
                 .map(|row| row[0].as_str().unwrap().to_owned()),
         );
@@ -2628,7 +2640,7 @@ async fn verify_keyset_pages_on_image(image: &str) {
         sort: Vec::new(),
     };
     let page = connector.browse_page(&ctx, &request).await.unwrap();
-    for cell in &page.row_json_values(0)[5..] {
+    for cell in &json_rows(&page.rows)[0][5..] {
         let sent = cell.to_string().len();
         assert!((4_096..50_000).contains(&sent), "{sent}");
     }

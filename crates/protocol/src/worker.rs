@@ -163,56 +163,6 @@ pub struct ImportedTable {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Rows {
-    pub columns: Vec<ColumnInfo>,
-    /// Each value as text, so that no number loses precision.
-    pub rows: Vec<Vec<Option<String>>>,
-    pub bytes: u64,
-    pub cut: Option<Cut>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Cut {
-    Rows,
-    Bytes,
-}
-
-/// A dynamically-typed cell returned by SQLite.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum SqliteCell {
-    Null,
-    Int64(i64),
-    Float64(f64),
-    Text(String),
-    Bytes(#[serde(with = "base64_vec")] Vec<u8>),
-}
-
-mod base64_vec {
-    use base64::{Engine as _, prelude::BASE64_STANDARD};
-    use serde::{Deserialize, Deserializer, Serializer, de};
-
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&BASE64_STANDARD.encode(bytes))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        let encoded = String::deserialize(deserializer)?;
-        BASE64_STANDARD.decode(encoded).map_err(de::Error::custom)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SqliteRows {
-    pub columns: Vec<ColumnInfo>,
-    pub rows: Vec<Vec<SqliteCell>>,
-    pub bytes: u64,
-    pub cut: Option<Cut>,
-    pub has_more: bool,
-    pub row_estimate: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqliteTestInfo {
     pub sqlite_version: String,
     pub wal_without_sidecars: bool,
@@ -260,8 +210,9 @@ pub enum QueryErrorKind {
 
 /// Maximum size in bytes of a single NDJSON line emitted by a streaming query worker.
 pub const MAX_STREAM_LINE_BYTES: usize = 32 * 1024 * 1024;
-/// Maximum size in bytes of a worker stream header or end control line.
-pub const MAX_STREAM_CONTROL_LINE_BYTES: usize = 512 * 1024;
+/// Maximum size in bytes of a worker stream header or end control line. The header of a preview
+/// holds the names of all columns of a file, which may be many and long.
+pub const MAX_STREAM_CONTROL_LINE_BYTES: usize = 2 * 1024 * 1024;
 
 /// First line emitted by a streaming query or preview job when result columns are determined.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -462,7 +413,6 @@ pub struct SqliteError {
 pub enum Reply {
     Preview(Preview),
     Imported(Vec<ImportedTable>),
-    Rows(Rows),
     /// The file cannot be read as asked.
     File(FileError),
     /// DuckDB refused a query. The message holds no value of a row.
@@ -471,6 +421,5 @@ pub enum Reply {
     Unsupported(String),
     SqliteTest(SqliteTestInfo),
     SqliteDiscovered(SqliteDiscovery),
-    SqliteRows(SqliteRows),
     SqliteError(SqliteError),
 }

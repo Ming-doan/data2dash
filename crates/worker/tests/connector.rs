@@ -18,7 +18,8 @@ use data2dash_runner::{
         CollectSink, Connector, ConnectorContext, DEFAULT_QUERY_TIMEOUT, PageCursor,
         PreviewRequest, QueryParam, QueryRequest, ResultLimits, SecretMap, TableRef,
         conformance::{
-            ConformanceFixture, assert_query_error_never_leaks_row_value, run_conformance_suite,
+            ConformanceFixture, assert_query_error_never_leaks_row_value, json_rows,
+            run_conformance_suite,
         },
         file,
     },
@@ -228,7 +229,7 @@ async fn first_column(runner: &Runner, project_id: Uuid, file: Uuid) -> Vec<Valu
         .preview_page(&context(&config, &secrets, &project), &request)
         .await
         .unwrap();
-    page.all_json_rows()
+    json_rows(&page.rows)
         .into_iter()
         .map(|row| row[0].clone())
         .collect()
@@ -563,7 +564,7 @@ async fn parquet_preview_and_query_use_one_exact_type_path() {
         .await
         .unwrap();
     assert_eq!(page.rows.len(), 1);
-    let preview_json = page.row_json_values(0);
+    let preview_json = json_rows(&page.rows).remove(0);
 
     let expected = vec![
         json!("infinity"),
@@ -860,6 +861,53 @@ async fn duckdb_large_lists_structs_maps_nulls_and_empty_texts_stay_bounded() {
             "DuckDB subprocess {mode} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_preview_of_many_columns_with_long_names_is_read() {
+    let runner = Runner::new();
+    let project_id = Uuid::now_v7();
+    // The names together are longer than 512 KiB. An import keeps 200 characters of a name.
+    let names: Vec<String> = (0..1_000)
+        .map(|n| format!("{}{n:04}", "ệ".repeat(196)))
+        .collect();
+    let folder = Folder::new();
+    let path = folder.path().join("wide.parquet");
+    let columns: Vec<String> = names
+        .iter()
+        .map(|name| format!("7 AS \"{name}\""))
+        .collect();
+    duckdb::Connection::open_in_memory()
+        .unwrap()
+        .execute_batch(&format!(
+            "COPY (SELECT {}) TO '{}' (FORMAT parquet)",
+            columns.join(", "),
+            path.display()
+        ))
+        .unwrap();
+    let file = runner
+        .imported(project_id, "wide.parquet", &std::fs::read(path).unwrap())
+        .await;
+    let project = runner.dir(project_id);
+    let (config, secrets) = (json!({ "file_id": file }), SecretMap::empty());
+
+    let page = runner
+        .connector("parquet")
+        .preview_page(
+            &context(&config, &secrets, &project),
+            &PreviewRequest {
+                table: table("wide"),
+                page_size: 10,
+                cursor: None,
+                sort: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(page.columns.len(), 1_000);
+    assert_eq!(page.columns[999].name, names[999]);
+    assert_eq!(json_rows(&page.rows), [vec![json!("7"); 1_000]]);
 }
 
 #[tokio::test]

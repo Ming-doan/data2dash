@@ -1210,7 +1210,9 @@ fn refused(sql: &str, error: duckdb::Error) -> JobError {
             return FileErrorCode::WorkerOutOfMemory.into();
         }
         if parsed.exception_type == "Not Implemented" {
-            return unsupported_type_error("column type has no exact representation");
+            return unsupported_type_error(
+                "a column type or a function of the query is not supported",
+            );
         }
         if SAFE.contains(&parsed.exception_type.as_str()) {
             let position = parsed

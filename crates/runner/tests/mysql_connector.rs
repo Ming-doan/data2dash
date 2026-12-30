@@ -28,7 +28,7 @@ use data2dash_runner::{
         ResultLimits, SecretMap, SortDirection, SortSpec, TableRef,
         conformance::{
             BadCredentials, ConformanceFixture, assert_query_error_never_leaks_row_value,
-            run_conformance_suite,
+            json_rows, run_conformance_suite,
         },
         mysql::{
             MysqlConnector,
@@ -707,7 +707,7 @@ async fn verify_image(image: &str) {
         .await
         .unwrap();
     assert_eq!(preview.rows.len(), 1);
-    let preview_row = preview.row_json_values(0);
+    let preview_row = json_rows(&preview.rows).remove(0);
     assert_eq!(preview_row[1], json!("18446744073709551615"));
     assert_eq!(preview_row[4], json!("0000-00-00T00:00:00"));
     assert_eq!(preview_row[5], json!("2026-01-31T06:05:00.5Z"));
@@ -1075,7 +1075,7 @@ async fn verify_keyset_pages(
         let mut ids = Vec::new();
         loop {
             let page = connector.browse_page(ctx, &request).await.unwrap();
-            for row in page.all_json_rows() {
+            for row in json_rows(&page.rows) {
                 ids.push(row[0].as_str().unwrap().to_owned());
                 let sent = row[7].to_string().len();
                 assert!((4_096..50_000).contains(&sent), "{sent}");
