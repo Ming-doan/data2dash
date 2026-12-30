@@ -1,0 +1,189 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT src.id AS source_id,\n                  src.name AS source_name,\n                  s.database_name,\n                  s.schema_name,\n                  t.id AS table_id,\n                  t.name AS table_name,\n                  t.kind AS table_kind,\n                  t.row_estimate,\n                  COALESCE(t.user_description, t.source_comment) AS table_description,\n                  c.name AS column_name,\n                  c.data_type,\n                  c.canonical_type,\n                  c.nullable,\n                  c.is_primary_key,\n                  COALESCE(c.user_description, c.source_comment) AS column_description\n           FROM sources src\n           JOIN catalog_tables t ON t.source_id = src.id\n           JOIN catalog_schemas s ON s.id = t.schema_id\n           JOIN catalog_columns c ON c.table_id = t.id\n           WHERE src.project_id = $1\n             AND ($2::uuid IS NULL OR src.id = $2)\n             AND NOT EXISTS (\n                 SELECT 1\n                 FROM unnest($3::text[]) AS kw(pat)\n                 WHERE NOT (\n                     t.name ILIKE kw.pat ESCAPE '\\'\n                     OR COALESCE(t.source_comment, '') ILIKE kw.pat ESCAPE '\\'\n                     OR COALESCE(t.user_description, '') ILIKE kw.pat ESCAPE '\\'\n                     OR c.name ILIKE kw.pat ESCAPE '\\'\n                     OR COALESCE(c.source_comment, '') ILIKE kw.pat ESCAPE '\\'\n                     OR COALESCE(c.user_description, '') ILIKE kw.pat ESCAPE '\\'\n                     OR s.schema_name ILIKE kw.pat ESCAPE '\\'\n                 )\n             )\n           ORDER BY src.name, s.database_name, s.schema_name, t.name, c.ordinal_position, c.id\n           LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "source_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "sources",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "source_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sources",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "database_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_schemas",
+            "name": "database_name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "schema_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_schemas",
+            "name": "schema_name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "table_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "catalog_tables",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "table_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_tables",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "table_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_tables",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "row_estimate",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "catalog_tables",
+            "name": "row_estimate"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "table_description",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "column_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "data_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "data_type"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "canonical_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "canonical_type"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "nullable",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "nullable"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "is_primary_key",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "catalog_columns",
+            "name": "is_primary_key"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "column_description",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "f2fc9ba4cd8138d47b84bf4f49dc1482375c1ed9e0d44e5fec0e187617b0b78d"
+}

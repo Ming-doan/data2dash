@@ -129,6 +129,7 @@ impl DataLayout {
         ensure_dir(&layout.agent_bin_dir(), 0o700)?;
         ensure_dir(&layout.agent_home_dir(), 0o700)?;
         ensure_dir(&layout.agent_tmp_dir(), 0o700)?;
+        ensure_dir(&layout.agent_mcp_dir(), 0o750)?;
         ensure_dir(&layout.agent_empty_dir(), 0o550)?;
         Ok(layout)
     }
@@ -183,6 +184,11 @@ impl DataLayout {
     #[must_use]
     pub fn agent_tmp_dir(&self) -> PathBuf {
         self.agent_dir().join("tmp")
+    }
+
+    #[must_use]
+    pub fn agent_mcp_dir(&self) -> PathBuf {
+        self.agent_dir().join("mcp")
     }
 
     #[must_use]
@@ -291,6 +297,7 @@ mod tests {
         assert_eq!(mode(&layout.agent_bin_dir()), 0o700);
         assert_eq!(mode(&layout.agent_home_dir()), 0o700);
         assert_eq!(mode(&layout.agent_tmp_dir()), 0o700);
+        assert_eq!(mode(&layout.agent_mcp_dir()), 0o750);
         assert_eq!(mode(&layout.agent_empty_dir()), 0o550);
 
         fs::set_permissions(layout.root(), Permissions::from_mode(0o755)).unwrap();

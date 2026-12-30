@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n             SELECT FROM projects p\n             JOIN runners r ON r.id = p.runner_id\n             WHERE p.id = $1\n               AND p.runner_id = $2\n               AND r.account_id = $3\n               AND r.revoked_at IS NULL\n           ) AS \"exists!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a3d61a10f7f8d2a52180c7a11a26e31304664ab99b9e211237ecf18bbff13200"
+}

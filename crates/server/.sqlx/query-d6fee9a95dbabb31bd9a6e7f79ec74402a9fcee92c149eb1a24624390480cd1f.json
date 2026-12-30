@@ -1,0 +1,132 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.id AS table_id,\n                src.id AS source_id,\n                src.name AS source_name,\n                src.kind AS source_kind,\n                s.database_name,\n                s.schema_name,\n                t.name AS table_name,\n                t.kind AS table_kind,\n                t.row_estimate,\n                COALESCE(t.user_description, t.source_comment) AS description\n         FROM sources src\n         JOIN catalog_tables t ON t.source_id = src.id\n         JOIN catalog_schemas s ON s.id = t.schema_id\n         WHERE src.project_id = $1\n           AND ($2::uuid IS NULL OR src.id = $2)\n         ORDER BY src.name, s.database_name, s.schema_name, t.name, t.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "table_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "catalog_tables",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "source_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "sources",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "source_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sources",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "source_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sources",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "database_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_schemas",
+            "name": "database_name"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "schema_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_schemas",
+            "name": "schema_name"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "table_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_tables",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "table_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_tables",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "row_estimate",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "catalog_tables",
+            "name": "row_estimate"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "description",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "d6fee9a95dbabb31bd9a6e7f79ec74402a9fcee92c149eb1a24624390480cd1f"
+}

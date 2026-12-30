@@ -1,0 +1,100 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT from_table_id, constraint_name, from_columns, to_database, to_schema, to_table,\n                to_columns\n         FROM catalog_foreign_keys\n         WHERE from_table_id = ANY($1::uuid[])\n         ORDER BY from_table_id, constraint_name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "from_table_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "catalog_foreign_keys",
+            "name": "from_table_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "constraint_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_foreign_keys",
+            "name": "constraint_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "from_columns",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "catalog_foreign_keys",
+            "name": "from_columns"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "to_database",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_foreign_keys",
+            "name": "to_database"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "to_schema",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_foreign_keys",
+            "name": "to_schema"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "to_table",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "catalog_foreign_keys",
+            "name": "to_table"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "to_columns",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "catalog_foreign_keys",
+            "name": "to_columns"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "29db0d1c41cdd643f458182a2d041e5cf52c63a56aa027f33b3df5b8818fed76"
+}

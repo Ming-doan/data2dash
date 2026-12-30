@@ -176,6 +176,7 @@ fn stopping() -> CloseReason {
 }
 
 fn runner_handlers(state: AppState, identity: RunnerIdentity) -> Arc<Handlers> {
+    let agent_handlers = crate::features::agent_tools::handlers(state.clone(), identity);
     let revoke_state = state.clone();
     let refresh_state = state;
     Arc::new(
@@ -272,7 +273,8 @@ fn runner_handlers(state: AppState, identity: RunnerIdentity) -> Arc<Handlers> {
                     }
                     Ok(answer)
                 }
-            }),
+            })
+            .merge(agent_handlers),
     )
 }
 

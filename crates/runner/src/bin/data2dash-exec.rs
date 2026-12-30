@@ -307,6 +307,16 @@ fn cmd_init_layout(data_dir: &Path) -> Result<(), String> {
         )?;
         drop(child);
     }
+    let mcp_fd = ensure_subdir(
+        &agent_fd, "mcp", 0o750, d2d_uid, agent_gid, d2d_uid, d2d_gid,
+    )?;
+    set_thread_res_gid(None, Some(agent_gid), None)
+        .map_err(|e| format!("set egid {AGENT_GID}: {e}"))?;
+    let mcp_chmod = fchmod(&mcp_fd, Mode::from_raw_mode(0o2750));
+    let mcp_restore = set_thread_res_gid(None, Some(d2d_gid), None);
+    mcp_chmod.map_err(|e| format!("set group bit on agent/mcp: {e}"))?;
+    mcp_restore.map_err(|e| format!("restore egid: {e}"))?;
+    drop(mcp_fd);
     let empty_fd = ensure_subdir(
         &agent_fd, "empty", 0o550, d2d_uid, agent_gid, d2d_uid, d2d_gid,
     )?;

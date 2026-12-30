@@ -281,6 +281,9 @@ async fn a_dropped_turn_stops_the_ai_program(db: PgPool) {
         chat_id: Uuid::now_v7(),
         project_id: Uuid::now_v7(),
         text: "hi".to_owned(),
+        user_id: None,
+        context: None,
+        tool_groups: Vec::new(),
     };
 
     let call = peer.call(turn, Duration::from_secs(60)).await.unwrap();
@@ -324,6 +327,9 @@ async fn a_chat_that_is_used_again_can_be_deleted_again(db: PgPool) {
             chat_id,
             project_id,
             text: "hi".to_owned(),
+            user_id: None,
+            context: None,
+            tool_groups: Vec::new(),
         };
         let call = peer.call(turn, Duration::from_secs(60)).await.unwrap();
         timeout(PATIENCE, call.answer())

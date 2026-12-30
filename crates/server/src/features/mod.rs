@@ -2,6 +2,7 @@
 
 mod about;
 pub mod accounts;
+pub(crate) mod agent_tools;
 mod files;
 pub mod health;
 pub mod live;

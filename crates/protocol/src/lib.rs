@@ -1,6 +1,7 @@
 //! What the server and the runner say to each other over `/ws/runner`, and the engine that both
 //! use for it. `docs/protocol.md` describes the contract.
 
+pub mod agent_tools;
 pub mod agents;
 pub mod catalog;
 pub mod files;
