@@ -112,6 +112,37 @@ describe('websocket client', () => {
     expect(parseServerMessage('{"type":"unknown"}')).toBeNull()
     expect(parseServerMessage('not-json')).toBeNull()
     expect(parseServerMessage(123)).toBeNull()
+    expect(
+      parseServerMessage(
+        JSON.stringify({
+          type: 'chat_turn_event',
+          project_id: 'p1',
+          chat_id: 'c1',
+          turn_id: 't1',
+          seq: 3,
+          event: { type: 'text', block: 0, text: 'Hello' },
+        }),
+      ),
+    ).toEqual({
+      type: 'chat_turn_event',
+      project_id: 'p1',
+      chat_id: 'c1',
+      turn_id: 't1',
+      seq: 3,
+      event: { type: 'text', block: 0, text: 'Hello' },
+    })
+    expect(
+      parseServerMessage(
+        JSON.stringify({
+          type: 'chat_turn_event',
+          project_id: 'p1',
+          chat_id: 'c1',
+          turn_id: 't1',
+          seq: 'bad',
+          event: { type: 'running' },
+        }),
+      ),
+    ).toBeNull()
   })
 
   it('reconnects with backoff after server close and resets attempt on open', () => {

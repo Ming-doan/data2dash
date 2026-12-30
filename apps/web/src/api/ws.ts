@@ -1,4 +1,7 @@
 import { type Accessor, createSignal } from 'solid-js'
+import type { components } from './schema.d'
+
+export type ChatTurnStreamEvent = components['schemas']['ChatTurnStreamEvent']
 
 export type ServerWsMessage =
   | {
@@ -25,6 +28,14 @@ export type ServerWsMessage =
       type: 'runner_status'
       runner_id: string
       status: 'online' | 'offline' | 'update_needed' | 'revoked'
+    }
+  | {
+      type: 'chat_turn_event'
+      project_id: string
+      chat_id: string
+      turn_id: string
+      seq: number
+      event: ChatTurnStreamEvent
     }
 
 export type ClientWsMessage = {
@@ -161,6 +172,26 @@ export function parseServerMessage(raw: unknown): ServerWsMessage | null {
       return {
         type: 'project_members_changed',
         project_id: candidate.project_id,
+      }
+    }
+    if (
+      candidate.type === 'chat_turn_event' &&
+      typeof candidate.project_id === 'string' &&
+      typeof candidate.chat_id === 'string' &&
+      typeof candidate.turn_id === 'string' &&
+      typeof candidate.seq === 'number' &&
+      Number.isFinite(candidate.seq) &&
+      typeof candidate.event === 'object' &&
+      candidate.event !== null &&
+      typeof (candidate.event as Record<string, unknown>).type === 'string'
+    ) {
+      return {
+        type: 'chat_turn_event',
+        project_id: candidate.project_id,
+        chat_id: candidate.chat_id,
+        turn_id: candidate.turn_id,
+        seq: candidate.seq,
+        event: candidate.event as ChatTurnStreamEvent,
       }
     }
     return null
