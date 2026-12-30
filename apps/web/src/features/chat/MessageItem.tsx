@@ -29,7 +29,7 @@ export function MessageItem(props: MessageItemProps) {
 
   return (
     <article
-      class="flex flex-col gap-3 border-b border-border py-4 last:border-b-0"
+      class="flex flex-col gap-3 border-b border-border py-4"
       data-testid="chat-turn"
       data-turn-id={props.turn.id}
       data-turn-status={props.turn.status}

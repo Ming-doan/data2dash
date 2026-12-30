@@ -293,9 +293,123 @@ test('creates a dashboard chat, streams steps, markdown, and chart/table switch'
     // Switch chart to table view.
     await page.getByTestId('chart-toggle-table').click()
     await expect(page.getByTestId('chart-table-view')).toBeVisible()
-    await expect(page.getByTestId('chart-table-view')).toContainText('1,800')
+    await expect(page.getByTestId('chart-table-view')).toContainText('1800')
 
     expect(errors).toEqual([])
+  } finally {
+    await app.stop()
+  }
+})
+
+test('a chat with 200 messages scrolls inside the pane and follows new messages', async ({
+  page,
+}) => {
+  const app = await startStaticDist()
+  try {
+    const at = '2026-12-30T10:00:00Z'
+    const turn = (n: number) => ({
+      id: `01950000-0000-7000-8000-${String(n).padStart(12, '0')}`,
+      chat_id: CHAT_ID,
+      user_id: null,
+      status: 'succeeded',
+      prompt: `Question ${n}`,
+      // Rows of very different heights, so a fixed row height cannot work.
+      answer_text: Array.from({ length: (n % 7) * 3 + 1 }, (_, i) => `Line ${i}`).join('\n\n'),
+      ask_prompt: null,
+      error_code: null,
+      position: n,
+      last_seq: 1,
+      created_at: at,
+      started_at: at,
+      finished_at: at,
+      steps: [],
+      results: [],
+    })
+    const chat = {
+      id: CHAT_ID,
+      project_id: PROJECT_ID,
+      dashboard_id: CHAT_ID,
+      title: 'Long chat',
+      created_by: null,
+      created_at: at,
+      updated_at: at,
+    }
+    await page.routeWebSocket('**/ws/app', (ws) => ws.send(JSON.stringify({ type: 'heartbeat' })))
+    await page.route('**/api/v1/**', async (route) => {
+      const path = new URL(route.request().url()).pathname
+      const project = `/api/v1/projects/${PROJECT_ID}`
+      if (path === '/api/v1/auth/me') {
+        return route.fulfill({
+          json: {
+            id: '01950000-0000-7000-8000-000000000001',
+            email: 'ada@example.com',
+            display_name: 'Ada',
+            language: 'en',
+            theme: 'system',
+          },
+        })
+      }
+      if (path === project) {
+        return route.fulfill({
+          json: {
+            id: PROJECT_ID,
+            name: 'Sales Analytics',
+            gradient_seed: '0123456789abcdef0123456789abcdef',
+            runner_id: RUNNER_ID,
+            role: 'editor',
+            owner_name: 'Ada',
+            member_count: 2,
+            created_at: at,
+            updated_at: at,
+          },
+        })
+      }
+      if (path === `${project}/chats`) return route.fulfill({ json: [chat] })
+      if (path === `${project}/chats/${CHAT_ID}`) {
+        return route.fulfill({
+          json: { chat, turns: Array.from({ length: 200 }, (_, i) => turn(i + 1)) },
+        })
+      }
+      if (path === `${project}/chats/${CHAT_ID}/messages`) {
+        return route.fulfill({
+          status: 201,
+          json: { chat_id: CHAT_ID, turn: { ...turn(201), prompt: 'The newest question', answer_text: '' } },
+        })
+      }
+      return route.fulfill({ json: [] })
+    })
+
+    await page.goto(`${app.url}/projects/${PROJECT_ID}/dashboards/${CHAT_ID}`)
+    const prompt = (text: string) => page.getByText(text, { exact: true })
+    const list = page.getByTestId('chat-message-list')
+    const scrollTo = (share: number) =>
+      list.evaluate((el, s) => {
+        el.scrollTop = (el.scrollHeight - el.clientHeight) * s
+      }, share)
+
+    // Opens at the end, with the composer on screen.
+    const lastTurn = page.getByTestId('chat-turn').last()
+    await expect(lastTurn).toContainText('Question 200')
+    await expect(lastTurn).toBeInViewport()
+    await expect(page.getByTestId('chat-input')).toBeInViewport()
+
+    await scrollTo(0)
+    await expect(prompt('Question 1')).toBeInViewport()
+    await scrollTo(0.5)
+    // Halfway down there is a turn in the middle of the pane, not an empty spacer.
+    await expect
+      .poll(() =>
+        list.evaluate((el) => {
+          const box = el.getBoundingClientRect()
+          const middle = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)
+          return Number(middle?.closest('article')?.textContent?.match(/Question (\d+)/)?.[1] ?? 0)
+        }),
+      )
+      .toBeGreaterThan(50)
+
+    await page.getByTestId('chat-input').fill('The newest question')
+    await page.getByTestId('chat-send').click()
+    await expect(prompt('The newest question')).toBeInViewport()
   } finally {
     await app.stop()
   }

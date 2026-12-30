@@ -1,13 +1,13 @@
-import { createMemo, createSignal, For, Show } from 'solid-js'
+import { createEffect, createSignal, For, Show } from 'solid-js'
 import IconMessageSquare from '~icons/lucide/message-square'
 import IconSend from '~icons/lucide/send'
 import IconSquare from '~icons/lucide/square'
 import { translateApiError } from '../../api/errors'
 import { Button, EmptyState, Skeleton, Textarea } from '../../components'
-import { clampRange } from '../../components/virtual'
 import { useI18n } from '../../i18n/context'
 import type { RunnerAgent } from '../runners/agentApi'
 import { createChatStream } from './createChatStream'
+import { createVirtualTurns } from './createVirtualTurns'
 import { MessageItem } from './MessageItem'
 import { SetupBanner } from './SetupBanner'
 
@@ -21,10 +21,6 @@ export interface ChatPaneProps {
   onTitleUpdated?: (chatId: string, title: string) => void
 }
 
-const VIRTUALIZE_THRESHOLD = 50
-const ESTIMATED_TURN_HEIGHT_PX = 160
-const OVERSCAN_COUNT = 8
-
 export function ChatPane(props: ChatPaneProps) {
   const { t } = useI18n()
   const stream = createChatStream(
@@ -37,40 +33,23 @@ export function ChatPane(props: ChatPaneProps) {
   const [actionError, setActionError] = createSignal<{ turnId: string; error: unknown } | null>(
     null,
   )
-  const [scrollTop, setScrollTop] = createSignal(0)
-  const [viewportHeight, setViewportHeight] = createSignal(640)
 
   const turns = () => stream.detail()?.turns ?? []
+  const virtual = createVirtualTurns(turns)
+  // Another chat opens at its end.
+  createEffect(
+    () => props.chatId,
+    () => virtual.follow(),
+  )
   const activeTurn = () =>
     turns().find((turn) => turn.status === 'running' || turn.status === 'waiting_user')
-
-  const virtualRange = createMemo(() => {
-    const total = turns().length
-    if (total <= VIRTUALIZE_THRESHOLD) {
-      return { start: 0, end: total }
-    }
-    const visibleCount = Math.max(1, Math.ceil(viewportHeight() / ESTIMATED_TURN_HEIGHT_PX))
-    const firstVisible = Math.floor(scrollTop() / ESTIMATED_TURN_HEIGHT_PX)
-    return clampRange(total, {
-      start: firstVisible - OVERSCAN_COUNT,
-      end: firstVisible + visibleCount + OVERSCAN_COUNT,
-    })
-  })
-
-  const visibleTurns = createMemo(() => {
-    const range = virtualRange()
-    return turns().slice(range.start, range.end)
-  })
-
-  const topSpacerPx = () => virtualRange().start * ESTIMATED_TURN_HEIGHT_PX
-  const bottomSpacerPx = () =>
-    Math.max(0, turns().length - virtualRange().end) * ESTIMATED_TURN_HEIGHT_PX
 
   const submitDraft = async () => {
     const text = draft().trim()
     if (!text || stream.sending()) return
     setSendError(null)
     setDraft('')
+    virtual.follow()
     try {
       await stream.send(text)
     } catch (err) {
@@ -98,19 +77,12 @@ export function ChatPane(props: ChatPaneProps) {
     void submitDraft()
   }
 
-  const handleScroll = (event: Event) => {
-    const el = event.currentTarget as HTMLDivElement
-    setScrollTop(el.scrollTop)
-    if (el.clientHeight > 0) {
-      setViewportHeight(el.clientHeight)
-    }
-  }
-
   return (
     <div class="flex h-full min-h-0 flex-col" data-testid="chat-pane">
       <div
         class="flex-1 overflow-y-auto px-4 py-4"
-        onScroll={handleScroll}
+        ref={virtual.attachList}
+        onScroll={virtual.onScroll}
         data-testid="chat-message-list"
       >
         <Show when={stream.loading() && !stream.detail()}>
@@ -134,7 +106,7 @@ export function ChatPane(props: ChatPaneProps) {
         </Show>
 
         <Show when={!stream.loading() && !stream.error()}>
-          <div class="mx-auto flex max-w-3xl flex-col gap-4">
+          <div ref={virtual.observe} class="mx-auto flex max-w-3xl flex-col gap-4">
             <SetupBanner
               projectId={props.projectId}
               hasRunner={props.hasRunner}
@@ -155,11 +127,14 @@ export function ChatPane(props: ChatPaneProps) {
               }
             >
               <div class="flex flex-col">
-                <Show when={topSpacerPx() > 0}>
-                  <div style={{ height: `${topSpacerPx()}px` }} aria-hidden="true" />
-                </Show>
-                <For each={visibleTurns()} keyed={(turn) => turn.id}>
+                <div
+                  class="[overflow-anchor:none]"
+                  style={{ height: `${virtual.range().before}px` }}
+                  aria-hidden="true"
+                />
+                <For each={virtual.visible()} keyed={(turn) => turn.id}>
                   {(turn) => (
+                    <div ref={virtual.observe} data-turn-row={turn().id}>
                     <MessageItem
                       turn={turn()}
                       busy={stream.sending() || stream.retryingTurn()}
@@ -168,11 +143,14 @@ export function ChatPane(props: ChatPaneProps) {
                       onRetry={(id) => void runAction(id, () => stream.retry(id))}
                       onAnswerAsk={(answer) => runAction(turn().id, () => stream.send(answer))}
                     />
+                    </div>
                   )}
                 </For>
-                <Show when={bottomSpacerPx() > 0}>
-                  <div style={{ height: `${bottomSpacerPx()}px` }} aria-hidden="true" />
-                </Show>
+                <div
+                  class="[overflow-anchor:none]"
+                  style={{ height: `${virtual.range().after}px` }}
+                  aria-hidden="true"
+                />
               </div>
             </Show>
           </div>

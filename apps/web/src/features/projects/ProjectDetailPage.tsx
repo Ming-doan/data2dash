@@ -226,7 +226,14 @@ function ProjectDetailContent(props: { projectId: string; dashboardId?: string |
           </section>
         }
       >
-        <section class="d2d-grid flex min-h-0 flex-1 flex-col border-b border-border" data-testid="project-detail-page">
+        <section
+          // An open chat needs a bounded height, so that its messages scroll and not the page.
+          class={[
+            'd2d-grid flex flex-col border-b border-border',
+            activeChatId() ? 'h-[calc(100dvh-3.5rem)]' : 'min-h-0 flex-1',
+          ]}
+          data-testid="project-detail-page"
+        >
           <div
             class="h-24 w-full shrink-0"
             data-testid="project-detail-gradient"
