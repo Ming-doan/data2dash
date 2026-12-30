@@ -18,8 +18,8 @@ use axum::{
 use data2dash_protocol::{
     Bytes, Failure, Handlers, Incoming,
     queries::{
-        CancelAnswer, CancelQuery, EndState, ReadRows, RowsPage, RunEnd, RunError, RunEvent,
-        RunQuery,
+        CancelAnswer, CancelQuery, EndState, MAX_PARAM_VALUE_BYTES, ParameterInfo, ReadRows,
+        RowsPage, RunEnd, RunError, RunEvent, RunQuery,
     },
     sources::{
         CheckSourceConfig, CheckSourceConfigAnswer, DeleteSourceSecret, DeleteSourceSecretAnswer,
@@ -1943,4 +1943,174 @@ async fn part_c_contract_edge_cases_and_cancel_fallbacks(db: PgPool) {
     assert_eq!(st, StatusCode::ACCEPTED);
     let slow_done = wait_for_run_state(&owner, project_id, slow_id, "failed").await;
     assert_eq!(slow_done["error"]["code"], "cancel_unconfirmed");
+}
+
+#[sqlx::test]
+async fn untrusted_run_end_with_nul_bytes_and_excess_fields_never_leaves_run_open(db: PgPool) {
+    let server = start_on(db.clone(), test_runners(), Router::new()).await;
+    let id = identity();
+    let (owner_id, owner) = ApiCaller::new(&server, "198.51.100.31").await;
+    let (project_id, source_id) =
+        seed_paired_project_and_source(&db, owner_id, id.runner_id, "Hostile RunEnd").await;
+
+    let handlers = Handlers::new().on(|_req: RunQuery, incoming: Incoming<RunQuery>| async move {
+        let mut plan_bytes = Vec::new();
+        while let Some(chunk) = incoming.receive().await? {
+            plan_bytes.extend_from_slice(&chunk);
+        }
+        let plan: Value = serde_json::from_slice(&plan_bytes).unwrap();
+        let sql = plan["sql"].as_str().unwrap().to_owned();
+        if sql.contains("bad_error") {
+            let mut params = Vec::new();
+            for i in 0..150 {
+                params.push(ParameterInfo {
+                    name: format!("p\0_{i}_").repeat(10),
+                    kind: "text\0_kind_".repeat(10),
+                });
+            }
+            Ok(RunEnd {
+                state: EndState::Failed,
+                rows: 0,
+                bytes: 0,
+                elapsed_ms: 5,
+                cut: None,
+                parameters: params,
+                error: Some(RunError {
+                    code: "bad\0code_".repeat(20),
+                    message: "bad\0message".to_owned(),
+                    position: None,
+                }),
+            })
+        } else {
+            Ok(RunEnd {
+                state: EndState::Succeeded,
+                rows: 3,
+                bytes: 15,
+                elapsed_ms: 4,
+                cut: None,
+                parameters: vec![ParameterInfo {
+                    name: "a\0b".to_owned(),
+                    kind: "text".to_owned(),
+                }],
+                error: None,
+            })
+        }
+    });
+
+    let _runner = connect(server.address, id, handlers).await;
+    known(&server.state, id.runner_id).await;
+    let mut ws = browser::open_as(&server, &owner.token).await;
+
+    for (sql, expected_state) in [
+        ("SELECT 'bad_error'", "failed"),
+        ("SELECT 'bad_param_only'", "succeeded"),
+    ] {
+        let (st, created) = owner
+            .req(
+                Method::POST,
+                &format!("/api/v1/projects/{project_id}/query-runs"),
+                Some(json!({ "source_id": source_id, "sql": sql })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{created}");
+        let run_id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+
+        let done = wait_for_run_state(&owner, project_id, run_id, expected_state).await;
+        assert!(done["finished_at"].is_string(), "{done}");
+        assert!(done["parameters"].as_array().unwrap().len() <= 100);
+        assert!(!done.to_string().contains("\\u0000"), "{done}");
+        if expected_state == "failed" {
+            assert!(done["error"]["code"].as_str().unwrap().len() <= 64);
+        }
+
+        let (cst, cbody) = owner
+            .req(
+                Method::POST,
+                &format!("/api/v1/projects/{project_id}/query-runs/{run_id}/cancel"),
+                None,
+            )
+            .await;
+        assert_eq!(cst, StatusCode::OK, "{cbody}");
+        assert_eq!(cbody["state"], expected_state);
+
+        // Terminal live event must arrive once the DB transition succeeds.
+        let mut saw_terminal = false;
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if let Ok(ev) = tokio::time::timeout(remaining, next_event(&mut ws)).await
+                && ev["type"] == "query_run_changed"
+                && ev["run_id"] == run_id.to_string()
+                && ev["state"] == expected_state
+            {
+                saw_terminal = true;
+                break;
+            }
+        }
+        assert!(saw_terminal, "never received terminal event for {run_id}");
+    }
+}
+
+#[sqlx::test]
+async fn start_query_run_accepts_one_mib_params_and_rejects_over_limit_with_invalid_parameter(
+    db: PgPool,
+) {
+    let server = start_on(db.clone(), test_runners(), Router::new()).await;
+    let id = identity();
+    let (owner_id, owner) = ApiCaller::new(&server, "198.51.100.32").await;
+    let (project_id, source_id) =
+        seed_paired_project_and_source(&db, owner_id, id.runner_id, "One MiB Params").await;
+
+    let handlers = Handlers::new().on(|_req: RunQuery, incoming: Incoming<RunQuery>| async move {
+        while let Some(_chunk) = incoming.receive().await? {}
+        Ok(RunEnd {
+            state: EndState::Succeeded,
+            rows: 1,
+            bytes: 4,
+            elapsed_ms: 2,
+            cut: None,
+            parameters: Vec::new(),
+            error: None,
+        })
+    });
+    let _runner = connect(server.address, id, handlers).await;
+    known(&server.state, id.runner_id).await;
+
+    let one_mib = "a".repeat(MAX_PARAM_VALUE_BYTES);
+    let (st, created) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_id}/query-runs"),
+            Some(json!({
+                "source_id": source_id,
+                "sql": "SELECT :big",
+                "params": {
+                    "big": { "type": "text", "value": one_mib }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{created}");
+    let run_id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+    wait_for_run_state(&owner, project_id, run_id, "succeeded").await;
+
+    let over_one_mib = "a".repeat(MAX_PARAM_VALUE_BYTES + 1);
+    let (st, err_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_id}/query-runs"),
+            Some(json!({
+                "source_id": source_id,
+                "sql": "SELECT :big",
+                "params": {
+                    "big": { "type": "text", "value": over_one_mib }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(
+        (st, err_body["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_parameter")),
+        "{err_body}"
+    );
 }

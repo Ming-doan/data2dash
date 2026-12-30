@@ -11,7 +11,9 @@ use std::{
 /// The file that marks a data folder as ours. The image has it too, so Docker copies it into
 /// each new volume.
 pub const MARKER: &str = ".data2dash-runner";
-const MARKER_TEXT: &str = "This folder belongs to a Data2Dash runner. Do not delete this file.\n";
+/// Canonical text written inside [`MARKER`].
+pub const MARKER_TEXT: &str =
+    "This folder belongs to a Data2Dash runner. Do not delete this file.\n";
 
 /// Errors initializing or repairing the data folder layout.
 #[derive(Debug, thiserror::Error)]
@@ -51,10 +53,29 @@ pub fn check_owned(root: &Path) -> Result<(), LayoutError> {
 /// Marks `root` as ours, after [`check_owned`].
 pub fn mark(root: &Path) -> Result<(), LayoutError> {
     let path = root.join(MARKER);
-    if path.exists() {
-        return Ok(());
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => return Ok(()),
+        Ok(_) => return Err(LayoutError::Foreign(root.to_owned())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => return Err(LayoutError::Io { path, source }),
     }
-    fs::write(&path, MARKER_TEXT).map_err(|source| LayoutError::Io { path, source })
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    match opts.open(&path) {
+        Ok(mut file) => {
+            use std::io::Write;
+            file.write_all(MARKER_TEXT.as_bytes())
+                .map_err(|source| LayoutError::Io { path, source })
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                Ok(())
+            } else {
+                Err(LayoutError::Foreign(root.to_owned()))
+            }
+        }
+        Err(source) => Err(LayoutError::Io { path, source }),
+    }
 }
 
 /// Canonical folder layout under `D2D_DATA_DIR`.
