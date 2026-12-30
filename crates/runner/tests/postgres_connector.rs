@@ -2610,3 +2610,429 @@ async fn quotes_in_values_do_not_change_the_query() {
         ]
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn queries_stop_on_cancel_lost_call_and_sigterm() {
+    use std::process::Stdio;
+    use std::sync::Arc;
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+    use bytes::Bytes;
+    use data2dash_protocol::{
+        Handlers, Item, Peer,
+        handshake::{AuthChannel, receive_hello, send},
+        identity::{Base64, Challenge},
+        limits::Timing,
+        message::Welcome,
+        queries::{
+            CancelAnswer, CancelQuery, EndState, QueryPlan, RunEvent, RunOwner, RunParams, RunQuery,
+        },
+        sources::{PutSourceSecret, SealedSecret, secret_aad},
+        transport::{CloseReason, Frame, Transport, TransportError},
+    };
+    use data2dash_runner::{
+        agents::{Agents, Chats, TurnLimits},
+        connect::ServerAddress,
+        connectors::ConnectorRegistry,
+        connectors::source_secrets::SourceSecrets,
+        features::{self, FeatureContext},
+        files::Files,
+        identity::IdentityFiles,
+        layout::DataLayout,
+        projects::ProjectRegistry,
+        queries::Engine as QueryEngine,
+        scripts::unavailable_for_context,
+        secrets::SecretStore,
+    };
+    use futures_util::{SinkExt, StreamExt, stream};
+    use hpke::{
+        Deserializable, OpModeS, Serializable, aead::AesGcm256, kdf::HkdfSha256,
+        kem::X25519HkdfSha256, single_shot_seal,
+    };
+    use serde::Serialize;
+    use tokio::{net::TcpListener, sync::mpsc};
+    use tokio_tungstenite::{accept_async, tungstenite::Message as WsMessage};
+    use tokio_util::sync::PollSender;
+
+    async fn active_sleep_count(admin: &tokio_postgres::Client) -> i64 {
+        let row = admin
+            .query_one(
+                "SELECT count(*)::bigint FROM pg_stat_activity \
+                 WHERE state = 'active' AND query LIKE '%RECURSIVE%' AND pid <> pg_backend_pid()",
+                &[],
+            )
+            .await
+            .unwrap();
+        row.get(0)
+    }
+
+    async fn wait_for_sleep_count(admin: &tokio_postgres::Client, want: i64, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        loop {
+            if active_sleep_count(admin).await == want {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for pg_stat_activity slow query count == {want}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn seal_pg_secret(
+        pub_keys: &data2dash_protocol::identity::PublicKeys,
+        project_id: Uuid,
+        host: &str,
+        port: u16,
+    ) -> SealedSecret {
+        let content = json!({
+            "secrets": { "password": "qstop-ro-pass" },
+            "destination": {
+                "host": host,
+                "port": port,
+                "database": "analytics",
+                "tls_mode": "disable",
+            },
+        });
+        let pk = <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(&pub_keys.sealing_key.0)
+            .unwrap();
+        let aad = secret_aad(pub_keys, project_id, "postgres");
+        let (enc, ct) = single_shot_seal::<AesGcm256, HkdfSha256, X25519HkdfSha256>(
+            &OpModeS::Base,
+            &pk,
+            data2dash_protocol::sources::HPKE_INFO,
+            content.to_string().as_bytes(),
+            &aad,
+        )
+        .unwrap();
+        SealedSecret {
+            version: 1,
+            enc: Base64(enc.to_bytes().into()),
+            ciphertext: BASE64_STANDARD.encode(ct),
+        }
+    }
+
+    let pg = PgContainer::start("postgres:19-alpine", None).await;
+    let admin = pg.admin_client().await;
+    admin
+        .batch_execute("CREATE ROLE qstop_ro LOGIN PASSWORD 'qstop-ro-pass';")
+        .await
+        .unwrap();
+
+    let cfg = json!({
+        "host": "127.0.0.1",
+        "port": pg.port,
+        "database": "analytics",
+        "username": "qstop_ro",
+        "tls_mode": "disable",
+    });
+
+    // ------------------------------------------------------------------------
+    // Part 1 & 2: cancel & lost call over Peer
+    // ------------------------------------------------------------------------
+    let dir = TempDir::new("pg-qstop-peer");
+    let layout = DataLayout::init(&dir.0, None).unwrap();
+    let identity = Arc::new(
+        IdentityFiles::open(layout.root())
+            .unwrap()
+            .identity()
+            .unwrap(),
+    );
+    let secrets = Arc::new(SecretStore::open(&layout.secrets_dir()).unwrap());
+    let projects = Arc::new(ProjectRegistry::open(&layout, None).unwrap());
+    let mut registry = ConnectorRegistry::new();
+    registry.register(Arc::new(PostgresConnector::new()));
+    let files = Files::for_tests(&layout, &projects);
+    let queries = Arc::new(QueryEngine::open(layout.results_dir()).unwrap());
+    let handlers = Arc::new(features::handlers(FeatureContext {
+        identity: identity.clone(),
+        source_secrets: Arc::new(SourceSecrets::new(secrets)),
+        projects,
+        connectors: Arc::new(registry),
+        files,
+        agents: Arc::new(Agents::new(
+            layout.clone(),
+            Chats::open(&layout).unwrap(),
+            TurnLimits::default(),
+            Vec::new(),
+        )),
+        scripts: unavailable_for_context(
+            &layout,
+            data2dash_runner::launcher::UserSwitch::CurrentUser,
+        ),
+        queries,
+    }));
+
+    let (a_tx, mut b_rx) = mpsc::channel(32);
+    let (b_tx, mut a_rx) = mpsc::channel(32);
+    let t_a = Transport::new(
+        PollSender::new(a_tx).sink_map_err(|_| TransportError::Lost),
+        stream::poll_fn(move |cx| a_rx.poll_recv(cx).map(|item| item.map(Ok))),
+    );
+    let t_b = Transport::new(
+        PollSender::new(b_tx).sink_map_err(|_| TransportError::Lost),
+        stream::poll_fn(move |cx| b_rx.poll_recv(cx).map(|item| item.map(Ok))),
+    );
+    let (peer, client_conn) = Peer::new(t_a, 1, Arc::new(Handlers::new()), Timing::default());
+    let (_server_peer, server_conn) = Peer::new(t_b, 1, handlers, Timing::default());
+    tokio::spawn(client_conn.run());
+    tokio::spawn(server_conn.run());
+
+    let project_id = Uuid::now_v7();
+    let source_id = Uuid::now_v7();
+    peer.call(
+        PutSourceSecret {
+            idempotency_key: Uuid::now_v7(),
+            project_id,
+            source_id,
+            kind: "postgres".to_owned(),
+            config: cfg.clone(),
+            sealed_secret: seal_pg_secret(identity.public(), project_id, "127.0.0.1", pg.port),
+        },
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap()
+    .answer()
+    .await
+    .unwrap();
+
+    let slow_sql = "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 400) \
+         SELECT COUNT(*) FROM r a JOIN r b ON 1 = 1 JOIN r c ON 1 = 1 JOIN r d ON 1 = 1";
+    let sleep_plan = serde_json::to_vec(&QueryPlan::Source {
+        source_id,
+        kind: "postgres".to_owned(),
+        config: cfg.clone(),
+        sql: slow_sql.to_owned(),
+        params: RunParams::default(),
+    })
+    .unwrap();
+
+    // Explicit cancel: cancel returns ONLY after PG query is gone.
+    let cancel_run_id = Uuid::now_v7();
+    let call_cancel = peer
+        .call(
+            RunQuery {
+                run_id: cancel_run_id,
+                project_id,
+                owner: RunOwner::System,
+                timeout_secs: 30,
+                max_rows: 100,
+                max_bytes: 1024 * 1024,
+            },
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+    call_cancel
+        .send(Bytes::from(sleep_plan.clone()))
+        .await
+        .unwrap();
+    call_cancel.end_input().await.unwrap();
+    assert!(matches!(
+        call_cancel.next().await.unwrap(),
+        Some(Item::Event(RunEvent::Running))
+    ));
+    wait_for_sleep_count(&admin, 1, Duration::from_secs(5)).await;
+
+    let cancel_started = Instant::now();
+    let ans: CancelAnswer = peer
+        .call(
+            CancelQuery {
+                project_id,
+                run_id: cancel_run_id,
+            },
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap()
+        .answer()
+        .await
+        .unwrap();
+    assert!(ans.found);
+    assert!(cancel_started.elapsed() < Duration::from_secs(3));
+    assert_eq!(active_sleep_count(&admin).await, 0);
+    let end_cancelled = call_cancel.answer().await.unwrap();
+    assert_eq!(end_cancelled.state, EndState::Cancelled);
+
+    // Lost call: dropping the RunQuery call stops the PG query within 2s.
+    let lost_run_id = Uuid::now_v7();
+    let call_lost = peer
+        .call(
+            RunQuery {
+                run_id: lost_run_id,
+                project_id,
+                owner: RunOwner::System,
+                timeout_secs: 30,
+                max_rows: 100,
+                max_bytes: 1024 * 1024,
+            },
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+    call_lost
+        .send(Bytes::from(sleep_plan.clone()))
+        .await
+        .unwrap();
+    call_lost.end_input().await.unwrap();
+    assert!(matches!(
+        call_lost.next().await.unwrap(),
+        Some(Item::Event(RunEvent::Running))
+    ));
+    wait_for_sleep_count(&admin, 1, Duration::from_secs(5)).await;
+    drop(call_lost);
+    wait_for_sleep_count(&admin, 0, Duration::from_secs(2)).await;
+
+    // ------------------------------------------------------------------------
+    // Part 3: SIGTERM on real data2dash-runner process ends PG query before exit
+    // ------------------------------------------------------------------------
+    let runner_dir = TempDir::new("pg-qstop-proc");
+    let proc_layout = DataLayout::init(&runner_dir.0, None).unwrap();
+    let id_files = IdentityFiles::open(proc_layout.root()).unwrap();
+    let proc_identity = id_files.identity().unwrap();
+    id_files
+        .save_runner_id(&proc_identity, Uuid::now_v7())
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = listener.local_addr().unwrap().port();
+    let server_url = format!("http://127.0.0.1:{ws_port}");
+    let platform = ServerAddress::parse(&server_url).unwrap().to_string();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_data2dash-runner"))
+        .env_clear()
+        .env("D2D_SERVER_URL", &server_url)
+        .env("D2D_DATA_DIR", &runner_dir.0)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let (tcp, _) = listener.accept().await.unwrap();
+    let ws = accept_async(tcp).await.unwrap();
+    let (ws_sink, ws_stream) = ws.split();
+    let mapped_sink =
+        ws_sink
+            .sink_map_err(|_| TransportError::Lost)
+            .with(|frame: Frame| async move {
+                Ok::<WsMessage, TransportError>(match frame {
+                    Frame::Text(t) => WsMessage::Text(t.into()),
+                    Frame::Binary(b) => WsMessage::Binary(b),
+                    Frame::Ping => WsMessage::Ping(Bytes::new()),
+                    Frame::Pong => WsMessage::Pong(Bytes::new()),
+                    Frame::Close(_) => WsMessage::Close(None),
+                })
+            });
+    let mapped_stream = ws_stream.filter_map(|res| async move {
+        match res {
+            Ok(WsMessage::Text(t)) => Some(Ok(Frame::Text(t.to_string()))),
+            Ok(WsMessage::Binary(b)) => Some(Ok(Frame::Binary(b))),
+            Ok(WsMessage::Ping(_)) => Some(Ok(Frame::Ping)),
+            Ok(WsMessage::Pong(_)) => Some(Ok(Frame::Pong)),
+            Ok(WsMessage::Close(_)) => None,
+            Ok(_) => None,
+            Err(_) => Some(Err(TransportError::Lost)),
+        }
+    });
+    let mut transport = Transport::new(mapped_sink, mapped_stream);
+    let hello = receive_hello(&mut transport).await.unwrap();
+    let mut auth = AuthChannel::new(&mut transport);
+    #[derive(Serialize)]
+    struct RawChallenge<'a> {
+        #[serde(flatten)]
+        inner: &'a Challenge,
+    }
+    let ch = Challenge {
+        platform,
+        nonce: Base64([9u8; 32]),
+    };
+    auth.send(&RawChallenge { inner: &ch }).await.unwrap();
+    let _proof: serde_json::Value = auth.receive().await.unwrap();
+    send(
+        &mut transport,
+        &Welcome {
+            version: hello.versions.max,
+        },
+    )
+    .await
+    .unwrap();
+    let (proc_peer, proc_conn) = Peer::new(
+        transport,
+        hello.versions.max,
+        Arc::new(Handlers::new()),
+        Timing::default(),
+    );
+    tokio::spawn(proc_conn.run());
+
+    let proc_project = Uuid::now_v7();
+    let proc_source = Uuid::now_v7();
+    proc_peer
+        .call(
+            PutSourceSecret {
+                idempotency_key: Uuid::now_v7(),
+                project_id: proc_project,
+                source_id: proc_source,
+                kind: "postgres".to_owned(),
+                config: cfg.clone(),
+                sealed_secret: seal_pg_secret(
+                    proc_identity.public(),
+                    proc_project,
+                    "127.0.0.1",
+                    pg.port,
+                ),
+            },
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap()
+        .answer()
+        .await
+        .unwrap();
+
+    let proc_plan = serde_json::to_vec(&QueryPlan::Source {
+        source_id: proc_source,
+        kind: "postgres".to_owned(),
+        config: cfg,
+        sql: slow_sql.to_owned(),
+        params: RunParams::default(),
+    })
+    .unwrap();
+    let sig_call = proc_peer
+        .call(
+            RunQuery {
+                run_id: Uuid::now_v7(),
+                project_id: proc_project,
+                owner: RunOwner::System,
+                timeout_secs: 30,
+                max_rows: 100,
+                max_bytes: 1024 * 1024,
+            },
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+    sig_call.send(Bytes::from(proc_plan)).await.unwrap();
+    sig_call.end_input().await.unwrap();
+    assert!(matches!(
+        sig_call.next().await.unwrap(),
+        Some(Item::Event(RunEvent::Running))
+    ));
+    wait_for_sleep_count(&admin, 1, Duration::from_secs(5)).await;
+
+    let status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let wait_res = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(wait_res.success(), "runner exited with {wait_res}");
+    assert_eq!(active_sleep_count(&admin).await, 0);
+    proc_peer.close(CloseReason::new(CloseReason::STOPPING, "test done"));
+}

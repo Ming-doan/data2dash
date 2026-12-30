@@ -132,6 +132,76 @@ impl EngineInner {
     }
 }
 
+/// Outcome of requesting cancellation and waiting for the database query to settle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelOutcome {
+    NotFound,
+    Confirmed,
+    Unconfirmed,
+}
+
+/// Separate receiver for streaming `RunEvent`s from a [`RunHandle`].
+pub struct RunEvents {
+    events_rx: broadcast::Receiver<RunEvent>,
+}
+
+impl RunEvents {
+    pub async fn next_event(&mut self) -> Option<RunEvent> {
+        loop {
+            match self.events_rx.recv().await {
+                Ok(ev) => return Some(ev),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+
+    pub fn try_next_event(&mut self) -> Option<RunEvent> {
+        loop {
+            match self.events_rx.try_recv() {
+                Ok(ev) => return Some(ev),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => return None,
+            }
+        }
+    }
+}
+
+/// Separate receiver for awaiting the terminal [`RunEnd`] of a [`RunHandle`].
+pub struct RunWaiter {
+    ended_rx: watch::Receiver<Option<RunEnd>>,
+}
+
+impl RunWaiter {
+    pub async fn wait_end(&mut self) -> RunEnd {
+        if let Some(end) = self.ended_rx.borrow().clone() {
+            return end;
+        }
+        loop {
+            if self.ended_rx.changed().await.is_err() {
+                return self.ended_rx.borrow().clone().unwrap_or_else(|| RunEnd {
+                    state: EndState::Failed,
+                    rows: 0,
+                    bytes: 0,
+                    elapsed_ms: 0,
+                    cut: None,
+                    parameters: Vec::new(),
+                    error: Some(RunError {
+                        code: "internal_error".to_owned(),
+                        message: "query run state lost".to_owned(),
+                        position: None,
+                    }),
+                });
+            }
+            if let Some(end) = self.ended_rx.borrow().clone() {
+                return end;
+            }
+        }
+    }
+}
+
 /// Handle to a submitted or deduplicated query run.
 ///
 /// Dropping a `RunHandle` does **not** cancel the query; call [`Engine::cancel`] explicitly to
@@ -148,12 +218,36 @@ impl RunHandle {
         self.run_id
     }
 
+    #[must_use]
+    pub fn split(self) -> (RunEvents, RunWaiter) {
+        (
+            RunEvents {
+                events_rx: self.events_rx,
+            },
+            RunWaiter {
+                ended_rx: self.ended_rx,
+            },
+        )
+    }
+
     pub async fn next_event(&mut self) -> Option<RunEvent> {
         loop {
             match self.events_rx.recv().await {
                 Ok(ev) => return Some(ev),
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+
+    pub fn try_next_event(&mut self) -> Option<RunEvent> {
+        loop {
+            match self.events_rx.try_recv() {
+                Ok(ev) => return Some(ev),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => return None,
             }
         }
     }
@@ -216,6 +310,10 @@ impl Engine {
                 drain_notify: Notify::new(),
             }),
         }
+    }
+
+    pub fn open(results_dir: impl Into<std::path::PathBuf>) -> Result<Self, StoreError> {
+        Ok(Self::new(ResultStore::open(results_dir)?))
     }
 
     #[must_use]
@@ -326,6 +424,49 @@ impl Engine {
             .cancel(project_id, run_id, CancelReason::User)
     }
 
+    /// Cancels a waiting or running query owned by `project_id` and waits until the database
+    /// query has settled (or the confirmation grace period expires).
+    pub async fn cancel_and_wait(&self, project_id: Uuid, run_id: Uuid) -> CancelOutcome {
+        let mut ended_rx = {
+            let runs = self.inner.runs.lock().expect("engine runs mutex poisoned");
+            let Some(state) = runs.get(&run_id) else {
+                return CancelOutcome::NotFound;
+            };
+            if state.project_id != project_id {
+                return CancelOutcome::NotFound;
+            }
+            state.ended_tx.subscribe()
+        };
+
+        if !self.cancel(project_id, run_id) {
+            return CancelOutcome::NotFound;
+        }
+
+        let wait_fut = async {
+            loop {
+                if let Some(end) = ended_rx.borrow().as_ref() {
+                    return if end
+                        .error
+                        .as_ref()
+                        .is_some_and(|e| e.code == "cancel_unconfirmed")
+                    {
+                        CancelOutcome::Unconfirmed
+                    } else {
+                        CancelOutcome::Confirmed
+                    };
+                }
+                if ended_rx.changed().await.is_err() {
+                    return CancelOutcome::Confirmed;
+                }
+            }
+        };
+
+        match tokio::time::timeout(CANCEL_CONFIRM_GRACE + Duration::from_secs(1), wait_fut).await {
+            Ok(outcome) => outcome,
+            Err(_) => CancelOutcome::Unconfirmed,
+        }
+    }
+
     pub fn open_page(
         &self,
         project_id: Uuid,
@@ -338,10 +479,14 @@ impl Engine {
             .open_page(project_id, run_id, offset, limit)
     }
 
-    /// Cancels all waiting and running queries and waits up to `wait` for active database work
-    /// to confirm termination.
-    pub async fn shutdown(&self, wait: Duration) {
+    /// Immediately stops admitting new queries and triggers cancellation for all waiting and
+    /// running queries.
+    pub fn begin_shutdown(&self) {
         let _ = self.inner.scheduler.shutdown_all();
+    }
+
+    /// Waits up to `wait` for active query tasks to finish cancelling.
+    pub async fn wait_drained(&self, wait: Duration) {
         if self.inner.active_tasks.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -351,6 +496,13 @@ impl Engine {
             }
         })
         .await;
+    }
+
+    /// Cancels all waiting and running queries and waits up to `wait` for active database work
+    /// to confirm termination.
+    pub async fn shutdown(&self, wait: Duration) {
+        self.begin_shutdown();
+        self.wait_drained(wait).await;
     }
 }
 

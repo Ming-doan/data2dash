@@ -24,6 +24,7 @@ use data2dash_runner::{
     logging,
     net::SafeFetcher,
     projects::ProjectRegistry,
+    queries::{Engine as QueryEngine, store::ResultStore},
     scripts::{ScriptRunner, UnavailableQueryExecutor, config_from_env},
     secrets::SecretStore,
     wizard::{self, Failure, config_store::AgentKind},
@@ -139,6 +140,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Arc::new(UnavailableQueryExecutor),
     ));
     let projects = Arc::new(ProjectRegistry::open(&layout, helper)?);
+    let result_store = ResultStore::open(layout.results_dir())?;
+    result_store.recover()?;
+    clean_up_results_every_hour(result_store.clone());
+    let queries = Arc::new(QueryEngine::new(result_store));
     let worker = Arc::new(Worker::new(Launcher::new(layout.clone(), user_switch)));
     let files = Arc::new(Files::new(layout, Arc::clone(&projects), worker));
     files.recover();
@@ -158,6 +163,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         files,
         agents,
         scripts,
+        queries: Arc::clone(&queries),
     });
     let client = Client::new(server, network, credentials, handlers);
 
@@ -165,14 +171,18 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let stopping = stop.clone();
+    let stopping_queries = Arc::clone(&queries);
     tokio::spawn(async move {
         tokio::select! {
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
         }
+        stopping_queries.begin_shutdown();
         stopping.cancel();
     });
-    client.run(status_tx, stop).await?;
+    let client_res = client.run(status_tx, stop).await;
+    queries.wait_drained(Duration::from_secs(5)).await;
+    client_res?;
     tracing::info!("stopped");
     Ok(())
 }
@@ -183,6 +193,16 @@ fn clean_up_every_hour(files: Arc<Files>) {
         loop {
             hour.tick().await;
             files.clean_up(store::now());
+        }
+    });
+}
+
+fn clean_up_results_every_hour(results: ResultStore) {
+    tokio::spawn(async move {
+        let mut hour = tokio::time::interval(Duration::from_secs(60 * 60));
+        loop {
+            hour.tick().await;
+            results.cleanup();
         }
     });
 }
