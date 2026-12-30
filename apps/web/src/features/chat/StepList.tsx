@@ -111,7 +111,9 @@ export function StepList(props: StepListProps) {
         </button>
         <Show when={expanded()}>
           <div class="mt-2 flex flex-col gap-1.5 border-t border-border pt-2">
-            <For each={props.steps}>{(step) => <StepRow step={step} />}</For>
+            <For each={props.steps} keyed={(step) => step.call_id}>
+              {(step) => <StepRow step={step()} />}
+            </For>
           </div>
         </Show>
       </div>

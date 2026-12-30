@@ -141,10 +141,10 @@ export function ChatPane(props: ChatPaneProps) {
                 <Show when={topSpacerPx() > 0}>
                   <div style={{ height: `${topSpacerPx()}px` }} aria-hidden="true" />
                 </Show>
-                <For each={visibleTurns()}>
+                <For each={visibleTurns()} keyed={(turn) => turn.id}>
                   {(turn) => (
                     <MessageItem
-                      turn={turn}
+                      turn={turn()}
                       busy={stream.sending() || stream.retryingTurn()}
                       onCancel={(id) => void stream.cancel(id)}
                       onRetry={(id) => void stream.retry(id)}

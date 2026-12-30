@@ -1,3 +1,4 @@
+import { flush } from 'solid-js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { chatDetail, json, makeTurn, mockFetch, renderPane, settle } from './testSupport'
 
@@ -49,6 +50,39 @@ describe('ChatPane streaming', () => {
     expect(document.querySelector('[data-testid="chat-turn"]')?.getAttribute('data-turn-status')).toBe(
       'succeeded',
     )
+    pane.dispose()
+  })
+
+  it('keeps the message and its open SQL while events arrive', async () => {
+    const step = {
+      id: 's1',
+      turn_id: 'turn-1',
+      seq: 1,
+      call_id: 'c1',
+      tool: 'run_query',
+      input: {},
+      ok: null,
+      sql: 'SELECT 1',
+      run_id: null,
+      created_at: '2026-12-30T10:00:01Z',
+    }
+    mockFetch((request) =>
+      request.url.includes('/events')
+        ? json({ status: 'running', last_seq: 1, events: [] })
+        : json(chatDetail([makeTurn({ last_seq: 1, steps: [step] })])),
+    )
+    const pane = renderPane()
+    await settle()
+    document.querySelector<HTMLButtonElement>('[data-testid="step-sql-toggle"]')!.click()
+    flush()
+    const article = document.querySelector('article')
+
+    pane.emit(2, { type: 'tool_finished', call_id: 'c1', ok: true })
+    pane.emit(3, { type: 'text', block: 0, text: 'Done.' })
+
+    expect(document.querySelector('article')).toBe(article)
+    expect(article?.textContent).toContain('Done.')
+    expect(document.querySelector('[data-testid="step-sql-code"]')).not.toBeNull()
     pane.dispose()
   })
 })

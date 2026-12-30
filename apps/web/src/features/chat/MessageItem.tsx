@@ -62,7 +62,9 @@ export function MessageItem(props: MessageItemProps) {
             <Markdown text={props.turn.answer_text} />
           </Show>
 
-          <For each={props.turn.results}>{(result) => <InlineResult result={result} />}</For>
+          <For each={props.turn.results} keyed={(result) => result.id}>
+            {(result) => <InlineResult result={result()} />}
+          </For>
 
           <Show when={props.turn.status === 'waiting_user' && props.turn.ask_prompt}>
             {(ask) => (
