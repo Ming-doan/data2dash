@@ -1463,3 +1463,138 @@ async fn runaway_runner_events_text_and_oversized_metadata_are_bounded(db: PgPoo
         }
     }
 }
+
+#[sqlx::test]
+async fn downgraded_or_removed_member_turns_stop_and_owner_retry_succeeds(db: PgPool) {
+    let env = ChatEnv::new(db.clone()).await;
+    let turn1_started = Arc::new(Notify::new());
+    let seen_user_ids = Arc::new(Mutex::new(Vec::<Option<Uuid>>::new()));
+
+    let s1 = turn1_started.clone();
+    let su = seen_user_ids.clone();
+    let handlers = Handlers::new().on(move |req: RunTurn, incoming: Incoming<RunTurn>| {
+        let s1 = s1.clone();
+        let su = su.clone();
+        async move {
+            su.lock().unwrap().push(req.user_id);
+            if req.text == "editor_running" {
+                incoming.emit(&TurnEvent::Started { model: None }).await?;
+                s1.notify_one();
+                incoming.stop().cancelled().await;
+                return Err(Failure::new(Failure::CANCELLED, "cancelled"));
+            }
+            incoming
+                .emit(&TurnEvent::Text {
+                    block: 0,
+                    text: format!("Done: {}", req.text),
+                })
+                .await?;
+            Ok::<_, Failure>(TurnDone::default())
+        }
+    });
+    let _runner = env.connect_runner(handlers).await;
+
+    let editor_token = Uuid::now_v7().to_string();
+    let editor_id = support::accounts::sign_in(&db, &editor_token).await;
+    let editor_cookie = if env.server.state.config.is_https() {
+        support::accounts::cookie(&editor_token)
+    } else {
+        format!("d2d_session={editor_token}")
+    };
+    let member_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO project_members (id, project_id, user_id, role) VALUES ($1, $2, $3, 'editor')")
+        .bind(member_id)
+        .bind(env.project_id)
+        .bind(editor_id)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let chat = env.create_chat(Some("Member revocation")).await;
+    let chat_id: Uuid = chat["id"].as_str().unwrap().parse().unwrap();
+
+    let send_as_editor = |text: &str| {
+        let url = env.url(&format!("/chats/{chat_id}/messages"));
+        let client = env.http.clone();
+        let origin = env.server.state.config.public_origin.clone();
+        let cookie = editor_cookie.clone();
+        let body = json!({ "text": text }).to_string();
+        async move {
+            let resp = client
+                .post(url)
+                .header(header::ORIGIN, origin)
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap();
+            let text = resp.text().await.unwrap();
+            let val: Value = serde_json::from_str(&text).unwrap();
+            (status, val)
+        }
+    };
+
+    let (s, r1) = send_as_editor("editor_running").await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let t1: Uuid = r1["turn"]["id"].as_str().unwrap().parse().unwrap();
+    tokio::time::timeout(PATIENCE, turn1_started.notified())
+        .await
+        .unwrap();
+
+    let (s, r2) = send_as_editor("editor_queued").await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let t2: Uuid = r2["turn"]["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(r2["turn"]["status"], "queued");
+
+    // Owner downgrades editor to viewer: t1 must cancel, t2 must fail forbidden without calling runner.
+    let (patch_status, _) = env
+        .api(
+            reqwest::Method::PATCH,
+            &format!("/members/{member_id}"),
+            Some(json!({ "role": "viewer" })),
+        )
+        .await;
+    assert_eq!(patch_status, StatusCode::OK);
+
+    let final_t1 = tokio::time::timeout(
+        Duration::from_secs(3),
+        env.wait_turn_status(chat_id, t1, &["cancelled"]),
+    )
+    .await
+    .expect("downgrading member must cancel running turn");
+    assert_eq!(final_t1["status"], "cancelled");
+
+    let final_t2 = env.wait_turn_status(chat_id, t2, &["failed"]).await;
+    assert_eq!(final_t2["error_code"], "forbidden");
+    // Runner must only have seen t1, never t2!
+    assert_eq!(seen_user_ids.lock().unwrap().len(), 1);
+
+    // Owner removes member and retries t2: user_id updates to owner_id and retry succeeds.
+    let (del_status, _) = env
+        .api(
+            reqwest::Method::DELETE,
+            &format!("/members/{member_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(del_status, StatusCode::NO_CONTENT);
+
+    let (retry_status, retried) = env
+        .api(
+            reqwest::Method::POST,
+            &format!("/chats/{chat_id}/turns/{t2}/retry"),
+            None,
+        )
+        .await;
+    assert_eq!(retry_status, StatusCode::ACCEPTED, "{retried}");
+    assert_eq!(retried["user_id"], env.owner_id.to_string());
+
+    let done_t2 = env.wait_turn_status(chat_id, t2, &["succeeded"]).await;
+    assert_eq!(done_t2["answer_text"], "Done: editor_queued");
+    assert_eq!(
+        seen_user_ids.lock().unwrap().last().copied().flatten(),
+        Some(env.owner_id)
+    );
+}

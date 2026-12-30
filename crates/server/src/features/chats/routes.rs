@@ -466,7 +466,16 @@ pub(super) async fn retry_turn(
 
     let runner_id = require_online_runner(&state, access.project_id, access.owner_id).await?;
 
-    match queries::retry_turn(&state.db, access.project_id, chat_id, turn_id, runner_id).await? {
+    match queries::retry_turn(
+        &state.db,
+        access.project_id,
+        chat_id,
+        turn_id,
+        user.id,
+        runner_id,
+    )
+    .await?
+    {
         RetryTurnOutcome::NotFound => Err(not_found()),
         RetryTurnOutcome::NotRetryable => Err(ApiError::new(
             StatusCode::CONFLICT,

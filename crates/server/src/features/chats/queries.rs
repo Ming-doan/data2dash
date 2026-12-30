@@ -544,6 +544,7 @@ pub async fn retry_turn(
     project_id: Uuid,
     chat_id: Uuid,
     turn_id: Uuid,
+    user_id: Uuid,
     runner_id: Uuid,
 ) -> Result<RetryTurnOutcome, sqlx::Error> {
     let mut tx = db.begin().await?;
@@ -624,10 +625,11 @@ pub async fn retry_turn(
             ChatTurnRow,
             "UPDATE chat_turns
              SET status = 'queued',
+                 user_id = $2,
                  answer_text = '',
                  ask_prompt = NULL,
                  error_code = NULL,
-                 position = $2,
+                 position = $3,
                  last_seq = 0,
                  started_at = NULL,
                  finished_at = NULL
@@ -635,6 +637,7 @@ pub async fn retry_turn(
              RETURNING id, chat_id, user_id, status, prompt, answer_text, ask_prompt,
                        error_code, position, last_seq, created_at, started_at, finished_at",
             turn_id,
+            user_id,
             next_pos
         )
         .fetch_one(&mut *tx)
@@ -644,6 +647,7 @@ pub async fn retry_turn(
             ChatTurnRow,
             "UPDATE chat_turns
              SET status = 'running',
+                 user_id = $2,
                  answer_text = '',
                  ask_prompt = NULL,
                  error_code = NULL,
@@ -653,7 +657,8 @@ pub async fn retry_turn(
              WHERE id = $1
              RETURNING id, chat_id, user_id, status, prompt, answer_text, ask_prompt,
                        error_code, position, last_seq, created_at, started_at, finished_at",
-            turn_id
+            turn_id,
+            user_id
         )
         .fetch_one(&mut *tx)
         .await?

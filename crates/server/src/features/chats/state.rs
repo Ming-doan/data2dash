@@ -83,6 +83,10 @@ impl ChatTurns {
         self.cancel_matching(|t| t.project_id == project_id && Some(t.runner_id) != keep_runner_id);
     }
 
+    pub fn cancel_project_user(&self, project_id: Uuid, user_id: Uuid) {
+        self.cancel_matching(|t| t.project_id == project_id && t.user_id == user_id);
+    }
+
     pub fn cancel_user(&self, user_id: Uuid) {
         self.cancel_matching(|t| t.user_id == user_id);
     }

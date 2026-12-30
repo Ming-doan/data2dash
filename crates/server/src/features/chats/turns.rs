@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     features::{
-        projects::ProjectPermission,
+        projects::{ProjectPermission, require_project_access},
         queries::{PageStream, QueryColumnDto},
         sources::{project_runner, runner_owned_and_paired},
     },
@@ -323,6 +323,27 @@ async fn resolve_active_runner(
 }
 
 async fn execute_turn(state: AppState, launch: TurnLaunch, cancel: CancellationToken) {
+    if require_project_access(
+        &state.db,
+        launch.user_id,
+        launch.project_id,
+        ProjectPermission::RunQueries,
+    )
+    .await
+    .is_err()
+    {
+        finish_turn_with_status(
+            &state,
+            &launch,
+            ChatTurnStatus::Failed,
+            Some("forbidden"),
+            None,
+        )
+        .await;
+        promote_next(&state, launch.project_id, launch.owner_id, launch.chat_id).await;
+        return;
+    }
+
     if launch.emit_running_event {
         let mut update = empty_update();
         update.status = Some(StatusTransition {
