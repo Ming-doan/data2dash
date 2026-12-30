@@ -268,6 +268,11 @@ pub(super) async fn change_member_role(
     {
         ChangeRoleOutcome::Updated { member, changed } => {
             if changed {
+                if body.role == InviteRole::Viewer {
+                    state
+                        .query_runs
+                        .cancel_project_user(access.project_id, member.user_id);
+                }
                 state.live.publish(
                     member.user_id,
                     &ProjectAccessChangedEvent {
@@ -308,6 +313,9 @@ pub(super) async fn remove_member(
 
     match queries::remove_member(&state.db, access.project_id, member_id, user.id).await? {
         RemoveMemberOutcome::Removed { user_id } => {
+            state
+                .query_runs
+                .cancel_project_user(access.project_id, user_id);
             state.live.publish(
                 user_id,
                 &ProjectAccessChangedEvent {
@@ -346,6 +354,9 @@ pub(super) async fn leave_project(
     .await?;
 
     if queries::leave_project(&state.db, access.project_id, user.id, &user.email).await? {
+        state
+            .query_runs
+            .cancel_project_user(access.project_id, user.id);
         state.live.publish(
             user.id,
             &ProjectAccessChangedEvent {

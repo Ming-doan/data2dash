@@ -281,6 +281,7 @@ pub(super) async fn revoke_runner(
     let revoking = connections.spawn(async move {
         let found = queries::revoke(&state.db, user.id, id).await?;
         if found {
+            state.query_runs.cancel_runner(id);
             let identity = RunnerIdentity {
                 runner_id: id,
                 account_id: user.id,

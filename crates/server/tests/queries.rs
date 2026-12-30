@@ -2,8 +2,9 @@ mod runner_support;
 mod support;
 
 use std::{
+    collections::{HashMap, HashSet},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -18,6 +19,9 @@ use data2dash_protocol::{
     Bytes, Failure, Handlers, Incoming,
     queries::{
         CancelAnswer, CancelQuery, EndState, ReadRows, RowsPage, RunEnd, RunEvent, RunQuery,
+    },
+    sources::{
+        CheckSourceConfig, CheckSourceConfigAnswer, DeleteSourceSecret, DeleteSourceSecretAnswer,
     },
 };
 use data2dash_server::{
@@ -1275,4 +1279,346 @@ async fn rows_route_rejects_hostile_runner_allows_thousand_columns_and_caps_conc
         (st, body["code"].as_str()),
         (StatusCode::SERVICE_UNAVAILABLE, Some("runner_offline"))
     );
+}
+
+#[sqlx::test]
+async fn lost_rights_and_deleted_resources_cancel_open_runs_and_block_pages(db: PgPool) {
+    let server = start_on(db.clone(), test_runners(), Router::new()).await;
+    let id = identity();
+    let (owner_id, owner) = ApiCaller::new(&server, "198.51.100.15").await;
+    let (project_id, source_id) =
+        seed_paired_project_and_source(&db, owner_id, id.runner_id, "Revocation Project").await;
+
+    let active_tokens: Arc<Mutex<HashMap<Uuid, tokio_util::sync::CancellationToken>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let cancelled_runs: Arc<Mutex<HashSet<Uuid>>> = Arc::new(Mutex::new(HashSet::new()));
+    let cancelled_notify = Arc::new(Notify::new());
+
+    let tokens_run = active_tokens.clone();
+    let cancelled_run = cancelled_runs.clone();
+    let notify_run = cancelled_notify.clone();
+    let tokens_cancel = active_tokens.clone();
+
+    let handlers = Handlers::new()
+        .on(move |req: RunQuery, incoming: Incoming<RunQuery>| {
+            let tokens = tokens_run.clone();
+            let cancelled = cancelled_run.clone();
+            let notify = notify_run.clone();
+            async move {
+                while let Some(_chunk) = incoming.receive().await? {}
+                let token = tokio_util::sync::CancellationToken::new();
+                tokens.lock().unwrap().insert(req.run_id, token.clone());
+                incoming.emit(&RunEvent::Running).await?;
+                tokio::select! {
+                    () = incoming.stop().cancelled() => {}
+                    () = token.cancelled() => {}
+                }
+                tokens.lock().unwrap().remove(&req.run_id);
+                cancelled.lock().unwrap().insert(req.run_id);
+                notify.notify_waiters();
+                Ok(RunEnd {
+                    state: EndState::Cancelled,
+                    rows: 0,
+                    bytes: 0,
+                    elapsed_ms: 5,
+                    cut: None,
+                    parameters: Vec::new(),
+                    error: None,
+                })
+            }
+        })
+        .on(move |req: CancelQuery, _| {
+            let tokens = tokens_cancel.clone();
+            async move {
+                let token = tokens.lock().unwrap().get(&req.run_id).cloned();
+                if let Some(t) = token {
+                    t.cancel();
+                    Ok::<CancelAnswer, Failure>(CancelAnswer { found: true })
+                } else {
+                    Ok(CancelAnswer { found: false })
+                }
+            }
+        })
+        .on(move |_req: CheckSourceConfig, _| async move {
+            Ok::<CheckSourceConfigAnswer, Failure>(CheckSourceConfigAnswer {})
+        })
+        .on(move |_req: DeleteSourceSecret, _| async move {
+            Ok::<DeleteSourceSecretAnswer, Failure>(DeleteSourceSecretAnswer { deleted: true })
+        });
+
+    let _runner = connect(server.address, id, handlers).await;
+    known(&server.state, id.runner_id).await;
+
+    let start_open = |caller: &ApiCaller, proj: Uuid, src: Uuid| {
+        let token = caller.token.clone();
+        let app = caller.app.clone();
+        let origin = caller.origin.clone();
+        let peer = caller.peer.clone();
+        async move {
+            let c = ApiCaller {
+                token,
+                app,
+                origin,
+                peer,
+            };
+            let (st, body) = c
+                .req(
+                    Method::POST,
+                    &format!("/api/v1/projects/{proj}/query-runs"),
+                    Some(json!({ "source_id": src, "sql": "SELECT 1" })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+            let run_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+            wait_for_run_state(&c, proj, run_id, "running").await;
+            run_id
+        }
+    };
+
+    let assert_cancelled_on_runner = |run_id: Uuid| {
+        let cancelled = cancelled_runs.clone();
+        let notify = cancelled_notify.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !cancelled.lock().unwrap().contains(&run_id) {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "run {run_id} was not cancelled within 5s"
+                );
+                let _ = timeout(Duration::from_millis(50), notify.notified()).await;
+            }
+        }
+    };
+
+    // 1. Member removed -> run cancelled within 5s, pages give 404 at once.
+    let (rem_id, rem_caller) = ApiCaller::new(&server, "198.51.100.16").await;
+    let rem_member_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO project_members (id, project_id, user_id, role) VALUES ($1, $2, $3, 'editor')",
+    )
+    .bind(rem_member_id)
+    .bind(project_id)
+    .bind(rem_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let run_rem = start_open(&rem_caller, project_id, source_id).await;
+    let (st, _) = owner
+        .req(
+            Method::DELETE,
+            &format!("/api/v1/projects/{project_id}/members/{rem_member_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = rem_caller
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_id}/query-runs/{run_rem}/rows"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_cancelled_on_runner(run_rem).await;
+
+    // 2. Member leaves -> run cancelled within 5s, pages give 404 at once.
+    let (leave_id, leave_caller) = ApiCaller::new(&server, "198.51.100.17").await;
+    add_member(&db, project_id, leave_id, "editor").await;
+    let run_leave = start_open(&leave_caller, project_id, source_id).await;
+    let (st, _) = leave_caller
+        .req(
+            Method::POST,
+            &format!("/api/v1/projects/{project_id}/leave"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = leave_caller
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_id}/query-runs/{run_leave}/rows"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_cancelled_on_runner(run_leave).await;
+
+    // 3. Member demoted to viewer -> run cancelled within 5s, pages give 403 at once.
+    let (dem_id, dem_caller) = ApiCaller::new(&server, "198.51.100.18").await;
+    let dem_member_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO project_members (id, project_id, user_id, role) VALUES ($1, $2, $3, 'editor')",
+    )
+    .bind(dem_member_id)
+    .bind(project_id)
+    .bind(dem_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let run_dem = start_open(&dem_caller, project_id, source_id).await;
+    let (st, _) = owner
+        .req(
+            Method::PATCH,
+            &format!("/api/v1/projects/{project_id}/members/{dem_member_id}"),
+            Some(json!({ "role": "viewer" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = dem_caller
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_id}/query-runs/{run_dem}/rows"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_cancelled_on_runner(run_dem).await;
+
+    // 4. Account deleted (shared project member) -> run cancelled within 5s, pages give 401.
+    let (del_user_id, del_user_caller) = ApiCaller::new(&server, "198.51.100.19").await;
+    add_member(&db, project_id, del_user_id, "editor").await;
+    let del_email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+        .bind(del_user_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let run_del_user = start_open(&del_user_caller, project_id, source_id).await;
+    let (st, body) = del_user_caller
+        .req(
+            Method::DELETE,
+            "/api/v1/auth/account",
+            Some(json!({ "confirm_email": del_email })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{body}");
+    let (st, _) = del_user_caller
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_id}/query-runs/{run_del_user}/rows"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_cancelled_on_runner(run_del_user).await;
+
+    // 5. Source connection changed -> open run on that source cancelled within 5s.
+    let run_src_patch = start_open(&owner, project_id, source_id).await;
+    let (st, body) = owner
+        .req(
+            Method::PATCH,
+            &format!("/api/v1/projects/{project_id}/sources/{source_id}"),
+            Some(json!({ "config": { "host": "127.0.0.1" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_cancelled_on_runner(run_src_patch).await;
+    wait_for_run_state(&owner, project_id, run_src_patch, "cancelled").await;
+
+    // 6. Source deleted -> open run on that source cancelled within 5s.
+    let run_src_del = start_open(&owner, project_id, source_id).await;
+    let (st, _) = owner
+        .req(
+            Method::DELETE,
+            &format!("/api/v1/projects/{project_id}/sources/{source_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_cancelled_on_runner(run_src_del).await;
+    wait_for_run_state(&owner, project_id, run_src_del, "cancelled").await;
+
+    // 7. Project moved to another runner -> open run cancelled within 5s, succeeded run gives 410.
+    // Re-create a disposable source after deletion so no source blocks detaching the runner.
+    let old_done_run = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO query_runs (
+             id, project_id, runner_id, started_by, sql, state, timeout_secs, finished_at
+         )
+         VALUES ($1, $2, $3, $4, 'SELECT 1', 'succeeded', 30, now())",
+    )
+    .bind(old_done_run)
+    .bind(project_id)
+    .bind(id.runner_id)
+    .bind(owner_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let disposable_source = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO sources (id, project_id, runner_id, name, kind)
+         VALUES ($1, $2, $3, 'Temp DB', 'postgres')",
+    )
+    .bind(disposable_source)
+    .bind(project_id)
+    .bind(id.runner_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let run_moved = start_open(&owner, project_id, disposable_source).await;
+    // Remove disposable source so runner can be detached (in real usage, revoked runner also allows move).
+    sqlx::query("DELETE FROM sources WHERE id = $1")
+        .bind(disposable_source)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (st, body) = owner
+        .req(
+            Method::PATCH,
+            &format!("/api/v1/projects/{project_id}"),
+            Some(json!({ "runner_id": null })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_cancelled_on_runner(run_moved).await;
+    let (st, body) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_id}/query-runs/{old_done_run}/rows"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (st, body["code"].as_str()),
+        (StatusCode::GONE, Some("result_expired"))
+    );
+
+    // 8. Project deleted -> open run cancelled within 5s, pages give 404 at once.
+    let (st, body) = owner
+        .req(
+            Method::PATCH,
+            &format!("/api/v1/projects/{project_id}"),
+            Some(json!({ "runner_id": id.runner_id })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let del_source_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO sources (id, project_id, runner_id, name, kind)
+         VALUES ($1, $2, $3, 'Doomed DB', 'postgres')",
+    )
+    .bind(del_source_id)
+    .bind(project_id)
+    .bind(id.runner_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let run_del_proj = start_open(&owner, project_id, del_source_id).await;
+    let (st, body) = owner
+        .req(
+            Method::DELETE,
+            &format!("/api/v1/projects/{project_id}"),
+            Some(json!({ "confirm_name": "Revocation Project" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{body}");
+    let (st, _) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_id}/query-runs/{run_del_proj}/rows"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_cancelled_on_runner(run_del_proj).await;
 }
