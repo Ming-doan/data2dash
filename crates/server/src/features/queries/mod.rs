@@ -3,6 +3,7 @@
 #[allow(clippy::module_inception)]
 mod queries;
 mod routes;
+mod rows;
 mod runs;
 mod types;
 
@@ -38,4 +39,5 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .merge(list_and_start)
         .routes(routes!(routes::get_query_run))
         .routes(routes!(routes::cancel_query_run))
+        .routes(routes!(rows::get_query_run_rows))
 }

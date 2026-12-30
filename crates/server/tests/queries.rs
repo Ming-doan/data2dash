@@ -15,8 +15,10 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use data2dash_protocol::{
-    Failure, Handlers, Incoming,
-    queries::{CancelAnswer, CancelQuery, EndState, RunEnd, RunEvent, RunQuery},
+    Bytes, Failure, Handlers, Incoming,
+    queries::{
+        CancelAnswer, CancelQuery, EndState, ReadRows, RowsPage, RunEnd, RunEvent, RunQuery,
+    },
 };
 use data2dash_server::{
     app,
@@ -966,4 +968,311 @@ async fn runner_offline_outdated_broken_connection_41st_run_and_rate_limit(db: P
         )
         .await;
     assert_eq!(st, StatusCode::OK);
+}
+
+#[sqlx::test]
+async fn rows_route_rejects_hostile_runner_allows_thousand_columns_and_caps_concurrency(
+    db: PgPool,
+) {
+    let server = start_on(db.clone(), test_runners(), Router::new()).await;
+    let id = identity();
+    let (owner_id, owner) = ApiCaller::new(&server, "198.51.100.12").await;
+    let (project_a, source_a) =
+        seed_paired_project_and_source(&db, owner_id, id.runner_id, "Rows Project A").await;
+    let (project_b, _source_b) =
+        seed_paired_project_and_source(&db, owner_id, id.runner_id, "Rows Project B").await;
+
+    let run_endless = Uuid::now_v7();
+    let run_no_newline = Uuid::now_v7();
+    let run_100mb = Uuid::now_v7();
+    let run_bad_json = Uuid::now_v7();
+    let run_too_many_rows = Uuid::now_v7();
+    let run_bad_header = Uuid::now_v7();
+    let run_wide = Uuid::now_v7();
+    let run_expired = Uuid::now_v7();
+    let run_slow = Uuid::now_v7();
+
+    for run_id in [
+        run_endless,
+        run_no_newline,
+        run_100mb,
+        run_bad_json,
+        run_too_many_rows,
+        run_bad_header,
+        run_wide,
+        run_expired,
+        run_slow,
+    ] {
+        sqlx::query(
+            "INSERT INTO query_runs (
+                 id, project_id, source_id, runner_id, started_by, sql, state, timeout_secs, finished_at
+             )
+             VALUES ($1, $2, $3, $4, $5, 'SELECT 1', 'succeeded', 30, now())",
+        )
+        .bind(run_id)
+        .bind(project_a)
+        .bind(source_a)
+        .bind(id.runner_id)
+        .bind(owner_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    let (slow_release_tx, slow_release_rx) = tokio::sync::watch::channel(false);
+    let slow_entered = Arc::new(AtomicUsize::new(0));
+    let slow_entered_handler = slow_entered.clone();
+
+    let handlers = Handlers::new().on(move |req: ReadRows, incoming: Incoming<ReadRows>| {
+        let mut slow_release = slow_release_rx.clone();
+        let slow_entered = slow_entered_handler.clone();
+        async move {
+            let header = b"{\"columns\":[{\"name\":\"a\",\"data_type\":\"int4\",\"canonical_type\":\"int64\"}]}\n";
+            if req.run_id == run_endless {
+                incoming.send(Bytes::from_static(header)).await?;
+                let piece = Bytes::from(vec![b'1'; 256 * 1024]);
+                for _ in 0..100 {
+                    if incoming.send(piece.clone()).await.is_err() {
+                        break;
+                    }
+                }
+                return Ok(RowsPage {
+                    count: 1,
+                    next_offset: None,
+                    ready: 1,
+                    complete: true,
+                });
+            }
+            if req.run_id == run_no_newline {
+                incoming.send(Bytes::from_static(header)).await?;
+                incoming.send(Bytes::from_static(b"[1]")).await?;
+                return Ok(RowsPage {
+                    count: 1,
+                    next_offset: None,
+                    ready: 1,
+                    complete: true,
+                });
+            }
+            if req.run_id == run_100mb {
+                incoming.send(Bytes::from_static(header)).await?;
+                let mut line = Vec::with_capacity(256 * 1024);
+                while line.len() + 4 < 256 * 1024 {
+                    line.extend_from_slice(b"[1]\n");
+                }
+                let piece = Bytes::from(line);
+                for _ in 0..400 {
+                    if incoming.send(piece.clone()).await.is_err() {
+                        break;
+                    }
+                }
+                return Ok(RowsPage {
+                    count: 1,
+                    next_offset: None,
+                    ready: 1,
+                    complete: true,
+                });
+            }
+            if req.run_id == run_bad_json {
+                incoming.send(Bytes::from_static(header)).await?;
+                incoming.send(Bytes::from_static(b"{\"not\":\"array\"}\n")).await?;
+                return Ok(RowsPage {
+                    count: 1,
+                    next_offset: None,
+                    ready: 1,
+                    complete: true,
+                });
+            }
+            if req.run_id == run_too_many_rows {
+                incoming.send(Bytes::from_static(header)).await?;
+                incoming.send(Bytes::from_static(b"[1]\n[2]\n[3]\n")).await?;
+                return Ok(RowsPage {
+                    count: 3,
+                    next_offset: None,
+                    ready: 3,
+                    complete: true,
+                });
+            }
+            if req.run_id == run_bad_header {
+                incoming.send(Bytes::from_static(b"{\"bad\":1}\n[1]\n")).await?;
+                return Ok(RowsPage {
+                    count: 1,
+                    next_offset: None,
+                    ready: 1,
+                    complete: true,
+                });
+            }
+            if req.run_id == run_wide {
+                let col_prefix = "very_long_column_name_".repeat(5);
+                let cols: Vec<_> = (0..1_000)
+                    .map(|i| {
+                        json!({
+                            "name": format!("{col_prefix}{i}"),
+                            "data_type": "text",
+                            "canonical_type": "text"
+                        })
+                    })
+                    .collect();
+                let mut hdr = serde_json::to_vec(&json!({ "columns": cols })).unwrap();
+                hdr.push(b'\n');
+                for chunk in hdr.chunks(128 * 1024) {
+                    incoming.send(Bytes::copy_from_slice(chunk)).await?;
+                }
+                let mut row = String::from("[");
+                for i in 0..1_000 {
+                    if i > 0 {
+                        row.push(',');
+                    }
+                    row.push_str("\"v\"");
+                }
+                row.push_str("]\n");
+                incoming.send(Bytes::from(row)).await?;
+                return Ok(RowsPage {
+                    count: 1,
+                    next_offset: None,
+                    ready: 1,
+                    complete: true,
+                });
+            }
+            if req.run_id == run_expired {
+                return Err(Failure::new("result_expired", "expired"));
+            }
+            if req.run_id == run_slow {
+                slow_entered.fetch_add(1, Ordering::Relaxed);
+                let _ = slow_release.wait_for(|&v| v).await;
+                incoming.send(Bytes::from_static(header)).await?;
+                incoming.send(Bytes::from_static(b"[1]\n")).await?;
+                return Ok(RowsPage {
+                    count: 1,
+                    next_offset: None,
+                    ready: 1,
+                    complete: true,
+                });
+            }
+            Err(Failure::new("result_not_found", "missing"))
+        }
+    });
+    let runner = connect(server.address, id, handlers).await;
+    known(&server.state, id.runner_id).await;
+
+    // Cross-project run gives 404.
+    let (st, _) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_b}/query-runs/{run_wide}/rows"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Hostile runner responses are rejected cleanly with 502 runner_error.
+    for (run_id, query) in [
+        (run_endless, ""),
+        (run_no_newline, ""),
+        (run_100mb, "?limit=500"),
+        (run_bad_json, ""),
+        (run_too_many_rows, "?limit=2"),
+        (run_bad_header, ""),
+    ] {
+        let (st, body) = owner
+            .req(
+                Method::GET,
+                &format!("/api/v1/projects/{project_a}/query-runs/{run_id}/rows{query}"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            (st, body["code"].as_str()),
+            (StatusCode::BAD_GATEWAY, Some("runner_error")),
+            "run_id={run_id}: {body}"
+        );
+    }
+
+    // 1,000 columns with long names succeeds.
+    let (st, wide) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_a}/query-runs/{run_wide}/rows"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{wide}");
+    assert_eq!(wide["columns"].as_array().unwrap().len(), 1_000);
+    assert_eq!(wide["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(wide["complete"], true);
+
+    // Expired result gives 410 result_expired.
+    let (st, body) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_a}/query-runs/{run_expired}/rows"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (st, body["code"].as_str()),
+        (StatusCode::GONE, Some("result_expired"))
+    );
+
+    // 16 concurrent page reads are allowed; the 17th receives 503 overloaded.
+    let mut in_flight = Vec::with_capacity(16);
+    for i in 0..16 {
+        let caller = ApiCaller {
+            token: owner.token.clone(),
+            app: owner.app.clone(),
+            origin: owner.origin.clone(),
+            peer: format!("198.51.100.{}", 120 + i),
+        };
+        let path = format!("/api/v1/projects/{project_a}/query-runs/{run_slow}/rows");
+        in_flight.push(tokio::spawn(async move {
+            caller.req(Method::GET, &path, None).await
+        }));
+    }
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while slow_entered.load(Ordering::Relaxed) < 16 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let caller17 = ApiCaller {
+        token: owner.token.clone(),
+        app: owner.app.clone(),
+        origin: owner.origin.clone(),
+        peer: "198.51.100.140".to_owned(),
+    };
+    let (st17, body17) = caller17
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_a}/query-runs/{run_slow}/rows"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (st17, body17["code"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("overloaded"))
+    );
+
+    let _ = slow_release_tx.send(true);
+    for task in in_flight {
+        let (st, _) = task.await.unwrap();
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // Runner offline gives 503 runner_offline on an old succeeded run.
+    drop(runner);
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while server.state.runners.get(id.runner_id).is_some() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (st, body) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{project_a}/query-runs/{run_wide}/rows"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (st, body["code"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("runner_offline"))
+    );
 }

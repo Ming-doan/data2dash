@@ -1,9 +1,11 @@
 use std::{collections::BTreeMap, fmt};
 
-use data2dash_protocol::queries::{
-    CutReason, DateRange, EndState, ParamValue, ParameterInfo, RunError,
+use data2dash_protocol::{
+    queries::{CutReason, DateRange, EndState, ParamValue, ParameterInfo, QueryColumn, RunError},
+    sources::CanonicalType,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use time::{Date, Duration, OffsetDateTime, macros::format_description};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -376,4 +378,86 @@ pub struct QueryRunChangedEvent {
     pub state: QueryRunState,
     pub position: Option<u32>,
     pub rows_ready: u64,
+}
+
+#[derive(Default, Deserialize)]
+pub struct ListRowsQuery {
+    pub offset: Option<u64>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CanonicalTypeDto {
+    Boolean,
+    Int64,
+    Uint64,
+    Float64,
+    Decimal,
+    Text,
+    Date,
+    Time,
+    Timestamp,
+    TimestampTz,
+    Uuid,
+    Json,
+    Binary,
+    Array,
+    Unknown,
+}
+
+impl From<CanonicalType> for CanonicalTypeDto {
+    fn from(value: CanonicalType) -> Self {
+        match value {
+            CanonicalType::Boolean => Self::Boolean,
+            CanonicalType::Int64 => Self::Int64,
+            CanonicalType::Uint64 => Self::Uint64,
+            CanonicalType::Float64 => Self::Float64,
+            CanonicalType::Decimal => Self::Decimal,
+            CanonicalType::Text => Self::Text,
+            CanonicalType::Date => Self::Date,
+            CanonicalType::Time => Self::Time,
+            CanonicalType::Timestamp => Self::Timestamp,
+            CanonicalType::TimestampTz => Self::TimestampTz,
+            CanonicalType::Uuid => Self::Uuid,
+            CanonicalType::Json => Self::Json,
+            CanonicalType::Binary => Self::Binary,
+            CanonicalType::Array => Self::Array,
+            CanonicalType::Unknown => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+pub struct QueryColumnDto {
+    pub name: String,
+    pub data_type: String,
+    pub canonical_type: CanonicalTypeDto,
+    #[schema(required)]
+    pub precision: Option<u32>,
+    #[schema(required)]
+    pub scale: Option<i32>,
+}
+
+impl From<QueryColumn> for QueryColumnDto {
+    fn from(value: QueryColumn) -> Self {
+        Self {
+            name: value.name,
+            data_type: value.data_type,
+            canonical_type: value.canonical_type.into(),
+            precision: value.precision,
+            scale: value.scale,
+        }
+    }
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct QueryRowsPage {
+    pub columns: Vec<QueryColumnDto>,
+    #[schema(value_type = Vec<Vec<serde_json::Value>>)]
+    pub rows: Vec<Box<RawValue>>,
+    #[schema(required)]
+    pub next_offset: Option<u64>,
+    pub rows_ready: u64,
+    pub complete: bool,
 }

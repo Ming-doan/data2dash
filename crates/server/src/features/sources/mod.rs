@@ -16,7 +16,7 @@ pub use self::{
     queries::{fail_interrupted_discoveries, held_secrets, lock_runners},
 };
 pub(crate) use self::{
-    queries::{find_source, runner_owned_and_paired},
+    queries::{find_source, project_runner, runner_owned_and_paired},
     routes::require_project_runner,
     types::ErrorPositionDto,
 };
