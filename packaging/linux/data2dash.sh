@@ -2,7 +2,7 @@
 # data2dash: controls the native Data2Dash runner of this machine.
 set -eu
 
-PATH="${PATH}:/usr/sbin:/sbin"
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
 UNIT_NAME=data2dash-runner.service

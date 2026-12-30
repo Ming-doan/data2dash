@@ -319,6 +319,20 @@ impl SystemdContainer {
             assert!(status.success(), "docker cp D2D_TEST_CLI_PATH failed");
             self.exec_ok("chown root:root /usr/bin/data2dash && chmod 0755 /usr/bin/data2dash");
         }
+        if let Ok(exec_path) = std::env::var("D2D_TEST_EXEC_PATH") {
+            let status = Command::new("docker")
+                .args([
+                    "cp",
+                    &exec_path,
+                    &format!("{}:/usr/libexec/data2dash/data2dash-exec", self.name),
+                ])
+                .status()
+                .expect("docker cp D2D_TEST_EXEC_PATH");
+            assert!(status.success(), "docker cp D2D_TEST_EXEC_PATH failed");
+            self.exec_ok(
+                "chown root:data2dash /usr/libexec/data2dash/data2dash-exec && chmod 0750 /usr/libexec/data2dash/data2dash-exec && setcap cap_chown,cap_setgid,cap_setuid,cap_kill=ep /usr/libexec/data2dash/data2dash-exec",
+            );
+        }
     }
 
     fn run_as_d2d(&self, cmd: &str) -> Output {
@@ -1849,5 +1863,213 @@ DOCK
             "bad config --json accepted on {}",
             distro.name()
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon with systemd containers"]
+async fn data2dash_exec_refuses_non_data_paths_and_symlinks_on_debian_and_fedora() {
+    let _serial = container_lock().lock().await;
+
+    for distro in [Distro::DebianTrixie, Distro::Fedora42] {
+        let img = SystemdImageGuard::build(distro);
+        let c = SystemdContainer::start(&img.tag, distro, false);
+        c.install_package(distro);
+
+        let proj_gid = "65537";
+        let proj_uuid = "00000000-0000-7000-8000-000000000001";
+
+        c.exec_ok(
+            "set -eu
+             mkdir -p /opt/empty-root-dir /data /folder
+             chown root:root /opt/empty-root-dir /data /folder
+             chmod 0755 /opt/empty-root-dir /data /folder
+             useradd -m -u 15000 bob
+             mkdir -p /home/bob/owned-by-bob
+             chown 15000:15000 /home/bob/owned-by-bob
+             chmod 0755 /home/bob/owned-by-bob
+             ln -sfn /opt/empty-root-dir /tmp/d2d-link",
+        );
+
+        let cases = [
+            ("system /usr/local/sbin", "/usr/local/sbin"),
+            ("empty root dir", "/opt/empty-root-dir"),
+            ("other user dir", "/home/bob/owned-by-bob"),
+            ("docker-like /data", "/data"),
+            ("docker test /folder", "/folder"),
+        ];
+
+        for (label, path) in cases {
+            let quoted = path.replace('\'', "'\"'\"'");
+            let before_stat = c
+                .exec_ok(&format!("stat -c '%u:%g:%a' '{quoted}'"))
+                .trim()
+                .to_string();
+            let before_contents = c.exec_ok(&format!("ls -A '{quoted}'")).trim().to_string();
+            for subcmd in [
+                format!(
+                    "D2D_DATA_DIR='{quoted}' /usr/libexec/data2dash/data2dash-exec init-layout '{quoted}'"
+                ),
+                format!(
+                    "D2D_DATA_DIR='{quoted}' /usr/libexec/data2dash/data2dash-exec prepare-project '{quoted}' {proj_uuid} {proj_gid}"
+                ),
+            ] {
+                let out = c.run_as_d2d(&subcmd);
+                assert!(
+                    !out.status.success(),
+                    "{label} unexpectedly succeeded on {} for {subcmd}",
+                    distro.name()
+                );
+                let after = c.exec_ok(&format!("stat -c '%u:%g:%a' '{quoted}'"));
+                assert_eq!(
+                    after.trim(),
+                    before_stat,
+                    "{label} changed owner/mode on {}",
+                    distro.name()
+                );
+                let contents = c.exec_ok(&format!("ls -A '{quoted}'"));
+                assert_eq!(
+                    contents.trim(),
+                    before_contents,
+                    "{label} was modified on {}: {contents}",
+                    distro.name()
+                );
+            }
+        }
+
+        // Relative path (from /var/lib so "data2dash" would hit /var/lib/data2dash if resolved)
+        // and ".." paths must also be refused.
+        for bad_arg in [
+            "data2dash",
+            "/var/lib/../lib/data2dash",
+            "/var/lib/data2dash/..",
+            "/tmp/d2d-link",
+        ] {
+            for subcmd in [
+                format!(
+                    "cd /var/lib && /usr/libexec/data2dash/data2dash-exec init-layout '{bad_arg}'"
+                ),
+                format!(
+                    "cd /var/lib && /usr/libexec/data2dash/data2dash-exec prepare-project '{bad_arg}' {proj_uuid} {proj_gid}"
+                ),
+            ] {
+                let out = c.run_as_d2d(&subcmd);
+                assert!(
+                    !out.status.success(),
+                    "bad path '{bad_arg}' unexpectedly succeeded on {} for {subcmd}",
+                    distro.name()
+                );
+            }
+        }
+        assert_eq!(
+            c.exec_ok("stat -c '%u:%g:%a' /opt/empty-root-dir").trim(),
+            "0:0:755"
+        );
+        assert!(
+            c.exec_ok("ls -A /opt/empty-root-dir").trim().is_empty(),
+            "/opt/empty-root-dir modified through /tmp/d2d-link"
+        );
+        assert_eq!(c.exec_ok("stat -c '%u:%g:%a' /var/lib").trim(), "0:0:755");
+
+        // Replace /var/lib/data2dash with a symlink -> /opt/empty-root-dir; helper must refuse.
+        c.exec_ok(
+            "set -eu
+             mv /var/lib/data2dash /var/lib/data2dash.saved
+             ln -s /opt/empty-root-dir /var/lib/data2dash",
+        );
+        for subcmd in [
+            "/usr/libexec/data2dash/data2dash-exec init-layout /var/lib/data2dash".to_string(),
+            format!(
+                "/usr/libexec/data2dash/data2dash-exec prepare-project /var/lib/data2dash {proj_uuid} {proj_gid}"
+            ),
+        ] {
+            let out = c.run_as_d2d(&subcmd);
+            assert!(
+                !out.status.success(),
+                "symlink /var/lib/data2dash accepted on {} for {subcmd}",
+                distro.name()
+            );
+        }
+        assert_eq!(
+            c.exec_ok("stat -c '%u:%g:%a' /opt/empty-root-dir").trim(),
+            "0:0:755"
+        );
+        assert!(c.exec_ok("ls -A /opt/empty-root-dir").trim().is_empty());
+
+        // Missing /var/lib/data2dash must not be created by data2dash-exec.
+        c.exec_ok("rm /var/lib/data2dash");
+        let missing_init =
+            c.run_as_d2d("/usr/libexec/data2dash/data2dash-exec init-layout /var/lib/data2dash");
+        assert!(
+            !missing_init.status.success(),
+            "missing /var/lib/data2dash created by helper on {}",
+            distro.name()
+        );
+        c.exec_ok("! test -e /var/lib/data2dash");
+
+        // Restore real /var/lib/data2dash and confirm valid calls + non-d2d rejection work.
+        c.exec_ok("mv /var/lib/data2dash.saved /var/lib/data2dash");
+        let ok_init =
+            c.run_as_d2d("/usr/libexec/data2dash/data2dash-exec init-layout /var/lib/data2dash");
+        assert!(
+            ok_init.status.success(),
+            "valid init-layout failed on {}: {}",
+            distro.name(),
+            String::from_utf8_lossy(&ok_init.stderr)
+        );
+        let ok_prep = c.run_as_d2d(&format!(
+            "/usr/libexec/data2dash/data2dash-exec prepare-project /var/lib/data2dash {proj_uuid} {proj_gid}"
+        ));
+        assert!(
+            ok_prep.status.success(),
+            "valid prepare-project failed on {}: {}",
+            distro.name(),
+            String::from_utf8_lossy(&ok_prep.stderr)
+        );
+
+        for unpriv in ["data2dash-agent", "data2dash-sandbox"] {
+            let unpriv_out = c.exec(&format!(
+                "runuser -u {unpriv} -- /usr/libexec/data2dash/data2dash-exec init-layout /var/lib/data2dash"
+            ));
+            assert!(
+                !unpriv_out.status.success(),
+                "{unpriv} allowed to run init-layout on {}",
+                distro.name()
+            );
+        }
+
+        // Leaked non-CLOEXEC FD >= 3 must be refused before execve in data2dash-exec run.
+        let agent_uid: u32 = c.exec_ok("id -u data2dash-agent").trim().parse().unwrap();
+        let agent_gid: u32 = c.exec_ok("id -g data2dash-agent").trim().parse().unwrap();
+        let leak_spec = format!(
+            "{{\"uid\":{agent_uid},\"gid\":{agent_gid},\"umask\":63,\"program\":\"/bin/true\",\"args\":[],\"cwd\":\"/var/lib/data2dash/agent/home\",\"env\":[],\"cpu_seconds\":10,\"memory_bytes\":null,\"max_processes\":32,\"max_open_files\":64,\"max_file_bytes\":null,\"fs_lock\":null}}"
+        );
+        let leaked = c.run_as_d2d(&format!(
+            "exec 3</etc/passwd; D2D_EXEC_SPEC='{leak_spec}' /usr/libexec/data2dash/data2dash-exec run"
+        ));
+        assert!(
+            !leaked.status.success(),
+            "non-CLOEXEC fd 3 leaked across exec on {}",
+            distro.name()
+        );
+        let stderr = String::from_utf8_lossy(&leaked.stderr);
+        assert!(
+            stderr.contains("non-cloexec"),
+            "unexpected stderr: {stderr}"
+        );
+
+        // data2dash CLI resets PATH so a Trojan binary in caller PATH cannot hijack root execution.
+        c.exec_ok(
+            "set -eu
+             mkdir -p /tmp/evil-path
+             cat >/tmp/evil-path/systemctl <<'EVIL'
+#!/bin/sh
+touch /tmp/pwn-path
+exit 0
+EVIL
+             chmod 0755 /tmp/evil-path/systemctl",
+        );
+        let _ = c.exec("PATH=/tmp/evil-path:/usr/bin:/bin /usr/bin/data2dash status || true");
+        c.exec_ok("! test -e /tmp/pwn-path");
     }
 }

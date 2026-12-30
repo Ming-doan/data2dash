@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
 case "${1:-}" in
     remove | deconfigure)
         if [ -d /run/systemd/system ]; then

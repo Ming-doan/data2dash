@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
 systemd-sysusers /usr/lib/sysusers.d/data2dash-runner.conf
 systemd-tmpfiles --create /usr/lib/tmpfiles.d/data2dash-runner.conf
 
