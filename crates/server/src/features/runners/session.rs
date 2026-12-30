@@ -7,6 +7,7 @@ use data2dash_protocol::{
     handshake::{AuthChannel, HandshakeError, receive_hello, send},
     limits::HANDSHAKE_LIMIT,
     message::{Refused, Welcome, refusal},
+    oauth::RefreshOAuthToken,
     runners::RevokeSelf,
     transport::{CloseReason, Transport, TransportError},
     version::{Outdated, negotiate},
@@ -17,7 +18,17 @@ use super::{
     auth::{AuthError, Authenticated, RunnerIdentity, Sighting},
     registry::{Runners, Status, publish, revoked},
 };
-use crate::{features::live::Hub, http::client_ip::ClientIp, state::AppState};
+use crate::{
+    features::{
+        live::Hub,
+        sources::{
+            RefreshFailure, SourceOAuthProvider, compute_refresh_binding, refresh_source_owner,
+            verify_refresh_binding,
+        },
+    },
+    http::client_ip::ClientIp,
+    state::AppState,
+};
 
 struct Accepted {
     runner: Authenticated,
@@ -172,10 +183,12 @@ fn stopping() -> CloseReason {
 
 fn runner_handlers(state: AppState, identity: RunnerIdentity) -> Arc<Handlers> {
     let agent_handlers = crate::features::agent_tools::handlers(state.clone(), identity);
+    let revoke_state = state.clone();
+    let refresh_state = state;
     Arc::new(
         Handlers::new()
             .on(move |_: RevokeSelf, _: Incoming<RevokeSelf>| {
-                let state = state.clone();
+                let state = revoke_state.clone();
                 async move {
                     let found = state
                         .runners
@@ -195,6 +208,76 @@ fn runner_handlers(state: AppState, identity: RunnerIdentity) -> Arc<Handlers> {
                         });
                     }
                     Ok(())
+                }
+            })
+            .on(move |req: RefreshOAuthToken, _: Incoming<RefreshOAuthToken>| {
+                let state = refresh_state.clone();
+                async move {
+                    if !state.oauth_refresh_limits.take(identity.runner_id) {
+                        return Err(Failure::new(
+                            "rate_limited",
+                            "too many token refresh requests",
+                        ));
+                    }
+                    let provider = SourceOAuthProvider::named(&req.provider)
+                        .ok_or_else(|| Failure::new("oauth_not_configured", "unknown provider"))?;
+                    let client = match provider {
+                        SourceOAuthProvider::Google => {
+                            if state.config.google_sheets_ready() {
+                                state.config.oauth.google()
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                    .ok_or_else(|| {
+                        Failure::new("oauth_not_configured", "provider is not configured")
+                    })?;
+
+                    let owned = refresh_source_owner(&state.db, req.source_id, identity.runner_id)
+                        .await
+                        .map_err(|error| {
+                            tracing::error!(%error, source_id = %req.source_id, "source lookup failed");
+                            Failure::new(Failure::INTERNAL, "database error")
+                        })?
+                        .filter(|owned| provider.supports_kind(&owned.kind))
+                        .ok_or_else(|| {
+                            Failure::new("forbidden", "source is not owned by this runner")
+                        })?;
+
+                    if !verify_refresh_binding(
+                        &client.secret,
+                        identity.runner_id,
+                        owned.project_id,
+                        &owned.kind,
+                        &req.refresh_token,
+                        &req.binding,
+                    ) {
+                        return Err(Failure::new("forbidden", "invalid token binding"));
+                    }
+
+                    let mut answer = state
+                        .source_oauth
+                        .refresh(provider, client, &req.refresh_token)
+                        .await
+                        .map_err(|err| match err {
+                            RefreshFailure::Revoked => {
+                                Failure::new("oauth_revoked", "Google access was revoked or expired")
+                            }
+                            RefreshFailure::Failed => {
+                                Failure::new("oauth_failed", "could not renew Google access token")
+                            }
+                        })?;
+                    if let Some(new_refresh) = answer.refresh_token.as_deref() {
+                        answer.binding = Some(compute_refresh_binding(
+                            &client.secret,
+                            identity.runner_id,
+                            owned.project_id,
+                            &owned.kind,
+                            new_refresh,
+                        ));
+                    }
+                    Ok(answer)
                 }
             })
             .merge(agent_handlers),

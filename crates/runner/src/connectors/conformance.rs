@@ -195,6 +195,32 @@ fn secrets_are_bound_to_a_destination(desc: &ConnectorDescriptor) {
     if !desc.fields.iter().any(|field| field.secret) {
         return;
     }
+    if desc.oauth.is_some() {
+        // OAuth connectors talk only to fixed provider endpoints in the runner, and the server
+        // seals the token right after sign-in before a file is picked.
+        for field in &desc.fields {
+            assert!(
+                !(field.secret && field.destination),
+                "the field {} cannot be a secret and a destination",
+                field.key
+            );
+            assert!(
+                field.destination
+                    || !matches!(
+                        field.key.as_str(),
+                        "host"
+                            | "port"
+                            | "connection_url"
+                            | "tls_mode"
+                            | "ca_cert"
+                            | "tls_server_name"
+                    ),
+                "the field {} must be a destination, because it routes secrets",
+                field.key
+            );
+        }
+        return;
+    }
     let leads_to_the_server = |field: &&FieldSpec| {
         !field.secret && matches!(field.group, FieldGroup::Connection | FieldGroup::Tls)
     };

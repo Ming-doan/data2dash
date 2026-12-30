@@ -22,9 +22,11 @@ export type Catalog =
  * The source that the flow saved, and the tables that the runner found in it. The tables of a
  * source can only be listed once it is saved.
  */
-export function createSaved(projectId: string) {
+export function createSaved(projectId: string, initialId?: string) {
   const [catalog, setCatalog] = createSignal<Catalog>({ status: 'reading' })
-  let saved: { id: string; settings: string; config: string } | undefined
+  let saved: { id: string; settings: string; config: string } | undefined = initialId
+    ? { id: initialId, settings: '', config: '' }
+    : undefined
   let reading = 0
 
   const read = async (id: string) => {

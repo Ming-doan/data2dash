@@ -1,11 +1,16 @@
-import { createEffect, createSignal, For, onSettled, Show, untrack } from 'solid-js'
+import { createEffect, createSignal, For, onCleanup, onSettled, Show, untrack } from 'solid-js'
 import IconDatabase from '~icons/lucide/database'
 import { translateApiError } from '../../api/errors'
 import { useLiveSocket } from '../../api/wsContext'
 import { Badge, Button, EmptyState } from '../../components'
 import { useI18n } from '../../i18n/context'
-import { listSources, refreshSource, type Source } from './api'
+import { listSources, refreshSource, type Source, startSourceOAuth, updateSource } from './api'
 import { LoadError, PageLoading } from './LoadState'
+import {
+  consumeStoredOAuthResult,
+  openOAuthWindow,
+  type SourceOAuthResult,
+} from './oauth/sourceOAuth'
 import { Warnings } from './Warnings'
 
 /** The sources of a project with their state. */
@@ -15,6 +20,10 @@ export function SourceList(props: { projectId: string; canManage: boolean }) {
   const [sources, setSources] = createSignal<Source[]>()
   const [error, setError] = createSignal<unknown>()
   const [refreshError, setRefreshError] = createSignal<string>()
+  const [reconnectingId, setReconnectingId] = createSignal<string>()
+  let cancelOAuth: (() => void) | undefined
+
+  onCleanup(() => cancelOAuth?.())
 
   const read = async () => {
     try {
@@ -47,6 +56,62 @@ export function SourceList(props: { projectId: string; canManage: boolean }) {
       setRefreshError(translateApiError(t, failure))
     }
   }
+
+  const finishReconnect = async (result: SourceOAuthResult) => {
+    setReconnectingId(undefined)
+    if (result.error) {
+      setRefreshError(
+        translateApiError(t, { code: result.error, message_key: `errors.${result.error}` }),
+      )
+      return
+    }
+    if (!result.sealedSecret || !result.sourceId) {
+      setRefreshError(t('errors.oauth_failed'))
+      return
+    }
+    try {
+      await updateSource(props.projectId, result.sourceId, { sealed_secret: result.sealedSecret })
+      await refreshSource(props.projectId, result.sourceId)
+      await read()
+    } catch (failure) {
+      setRefreshError(translateApiError(t, failure))
+    }
+  }
+
+  const stored = consumeStoredOAuthResult(props.projectId, 'google_sheets')
+  if (stored?.sourceId) {
+    void finishReconnect(stored)
+  }
+
+  const reconnect = async (source: Source) => {
+    setRefreshError(undefined)
+    setReconnectingId(source.id)
+    try {
+      const { url } = await startSourceOAuth(props.projectId, 'google', {
+        kind: source.kind,
+        source_id: source.id,
+        picker: false,
+        next: `${window.location.pathname}${window.location.search}`,
+      })
+      cancelOAuth?.()
+      cancelOAuth = openOAuthWindow(
+        url,
+        (res) => void finishReconnect(res),
+        () => {
+          setReconnectingId(undefined)
+        },
+      )
+    } catch (failure) {
+      setReconnectingId(undefined)
+      setRefreshError(translateApiError(t, failure))
+    }
+  }
+
+  const needsReconnect = (source: Source) =>
+    source.discovery_status === 'failed' &&
+    (source.discovery_error_code === 'source_auth_failed' ||
+      source.discovery_error_code === 'source_permission_denied' ||
+      source.discovery_error_code === 'source_secret_required')
 
   const status = (source: Source) => {
     switch (source.discovery_status) {
@@ -100,7 +165,37 @@ export function SourceList(props: { projectId: string; canManage: boolean }) {
                           {t('sources.list.readAgain')}
                         </Button>
                       </Show>
+                      <Show when={props.canManage && source.kind === 'google_sheets'}>
+                        <Button
+                          variant={needsReconnect(source) ? 'primary' : 'secondary'}
+                          size="sm"
+                          loading={reconnectingId() === source.id}
+                          onClick={() => void reconnect(source)}
+                          data-testid="reconnect-source"
+                        >
+                          {t('sources.oauth.reconnect')}
+                        </Button>
+                        <Show when={needsReconnect(source)}>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            href={`/projects/${props.projectId}/sources/new?kind=${encodeURIComponent(source.kind)}&source=${encodeURIComponent(source.id)}`}
+                            rel="external"
+                            data-testid="repick-sheet"
+                          >
+                            {t('sources.oauth.chooseSheet')}
+                          </Button>
+                        </Show>
+                      </Show>
                     </div>
+                    <Show when={needsReconnect(source)}>
+                      <p class="m-0 text-xs text-status-err" data-testid="source-auth-error">
+                        {translateApiError(t, {
+                          code: source.discovery_error_code ?? 'source_auth_failed',
+                          message_key: `errors.${source.discovery_error_code ?? 'source_auth_failed'}`,
+                        })}
+                      </p>
+                    </Show>
                     <Warnings warnings={source.warnings} />
                   </li>
                 )}

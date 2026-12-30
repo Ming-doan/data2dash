@@ -140,6 +140,12 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.oauth_identity_taken')
     case 'oauth_provider_linked':
       return t('errors.oauth_provider_linked')
+    case 'oauth_not_configured':
+      return t('errors.oauth_not_configured')
+    case 'source_auth_failed':
+      return t('errors.source_auth_failed')
+    case 'source_permission_denied':
+      return t('errors.source_permission_denied')
     case 'signup_closed':
       return t('errors.signup_closed')
     case 'reauthentication_required':

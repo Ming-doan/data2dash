@@ -1,6 +1,7 @@
 //! CSV, TSV and Excel files as sheets of texts in DuckDB.
 
 mod csv_file;
+pub mod sheet_values;
 mod split;
 mod text;
 mod xlsx;
@@ -43,6 +44,10 @@ pub fn open(connection: &Connection, source: &Source, work: &std::path::Path) ->
         FileFormat::Excel => xlsx::open(&source.input),
         FileFormat::Parquet | FileFormat::Sqlite => Err(FileErrorCode::UnsupportedFormat.into()),
     }
+}
+
+pub fn open_sheet_values(path: &std::path::Path) -> Result<Workbook> {
+    sheet_values::open(path)
 }
 
 impl Workbook {

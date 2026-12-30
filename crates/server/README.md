@@ -6,34 +6,35 @@ One program that serves the API, the websockets and the built web app.
 
 All settings are environment variables.
 
-| Variable                             | Required | Meaning                                                                                                |
-| ------------------------------------ | -------- | ------------------------------------------------------------------------------------------------------ |
-| `D2D_DATABASE_URL`                   | yes      | PostgreSQL 18                                                                                          |
-| `D2D_PUBLIC_URL`                     | yes      | The one public address. The `Origin` check and email links use it. With `https`, the server sends HSTS |
-| `D2D_SMTP_HOST`                      | yes      | Mail server                                                                                            |
-| `D2D_SMTP_FROM`                      | yes      | Sender of all email, such as `Data2Dash <no-reply@example.com>`                                        |
-| `D2D_SMTP_TLS`                       | no       | `starttls` (default), `tls` or `none`                                                                  |
-| `D2D_SMTP_PORT`                      | no       | Default 587 with `starttls`, 465 with `tls`, 25 with `none`                                            |
-| `D2D_SMTP_USERNAME`                  | no       | Login at the mail server. Needs a password and TLS                                                     |
-| `D2D_SMTP_PASSWORD`                  | no       | Password or API key at the mail server                                                                 |
-| `D2D_SIGNUP`                         | no       | `closed` (default) or `open`: who may register                                                         |
-| `D2D_SIGNUP_ALLOWED_EMAILS`          | no       | Comma-separated addresses that may register while sign-up is closed                                    |
-| `D2D_GOOGLE_CLIENT_ID`               | no       | Login with Google, with the secret below. [docs/oauth.md](../../docs/oauth.md) says how to get both    |
-| `D2D_GOOGLE_CLIENT_SECRET`           | no       | Secret of the Google app                                                                               |
-| `D2D_GITHUB_CLIENT_ID`               | no       | Login with GitHub, with the secret below                                                               |
-| `D2D_GITHUB_CLIENT_SECRET`           | no       | Secret of the GitHub app                                                                               |
-| `D2D_LISTEN_ADDR`                    | no       | Default `127.0.0.1:8081`. In a container use `0.0.0.0` and a port                                      |
-| `D2D_WEB_DIR`                        | no       | Folder of the built web app (`apps/web/dist`). Without it, only the API is served                      |
-| `D2D_RUNNER_IMAGE`                   | no       | Runner image that [`/install.sh`](../../docs/runner-install.md) starts. The server image sets it       |
-| `D2D_TRUSTED_PROXIES`                | no       | Comma-separated addresses and ranges of the reverse proxies in front of the server                     |
-| `D2D_APP_SOCKETS_MAX`                | no       | Open `/ws/app` websockets in total, default `1000`                                                     |
-| `D2D_APP_SOCKETS_MAX_PER_ADDRESS`    | no       | Open `/ws/app` websockets from one visitor address, default `100`                                      |
-| `D2D_APP_SOCKETS_MAX_PER_ACCOUNT`    | no       | Open `/ws/app` websockets of one account, default `20`                                                 |
-| `D2D_RUNNER_SOCKETS_MAX`             | no       | Open `/ws/runner` websockets in total, default `1000`                                                  |
-| `D2D_RUNNER_SOCKETS_MAX_PER_ADDRESS` | no       | Open `/ws/runner` websockets from one address, default `20`                                            |
-| `D2D_PASSWORD_HASHES_MAX`            | no       | Passwords hashed at the same time, each with 19 MiB. Default: the cores, at most `4`                   |
-| `D2D_PROJECT_MEMBERS_MAX`            | no       | Maximum members allowed in one project, including the owner, default `25`                              |
-| `D2D_LOG`                            | no       | Log levels, default `info`. Libraries never log below `info`, because they would write secrets         |
+| Variable                             | Required | Meaning                                                                                                          |
+| ------------------------------------ | -------- | ---------------------------------------------------------------------------------------------------------------- |
+| `D2D_DATABASE_URL`                   | yes      | PostgreSQL 18                                                                                                    |
+| `D2D_PUBLIC_URL`                     | yes      | The one public address. The `Origin` check and email links use it. With `https`, the server sends HSTS           |
+| `D2D_SMTP_HOST`                      | yes      | Mail server                                                                                                      |
+| `D2D_SMTP_FROM`                      | yes      | Sender of all email, such as `Data2Dash <no-reply@example.com>`                                                  |
+| `D2D_SMTP_TLS`                       | no       | `starttls` (default), `tls` or `none`                                                                            |
+| `D2D_SMTP_PORT`                      | no       | Default 587 with `starttls`, 465 with `tls`, 25 with `none`                                                      |
+| `D2D_SMTP_USERNAME`                  | no       | Login at the mail server. Needs a password and TLS                                                               |
+| `D2D_SMTP_PASSWORD`                  | no       | Password or API key at the mail server                                                                           |
+| `D2D_SIGNUP`                         | no       | `closed` (default) or `open`: who may register                                                                   |
+| `D2D_SIGNUP_ALLOWED_EMAILS`          | no       | Comma-separated addresses that may register while sign-up is closed                                              |
+| `D2D_GOOGLE_CLIENT_ID`               | no       | Login with Google and Google Sheets source, with the secret below. [docs/oauth.md](../../docs/oauth.md) says how |
+| `D2D_GOOGLE_CLIENT_SECRET`           | no       | Secret of the Google app                                                                                         |
+| `D2D_GOOGLE_PICKER_KEY`              | no       | Google Picker API key for the Google Sheets source. Needs Google client ID and secret                            |
+| `D2D_GITHUB_CLIENT_ID`               | no       | Login with GitHub, with the secret below                                                                         |
+| `D2D_GITHUB_CLIENT_SECRET`           | no       | Secret of the GitHub app                                                                                         |
+| `D2D_LISTEN_ADDR`                    | no       | Default `127.0.0.1:8081`. In a container use `0.0.0.0` and a port                                                |
+| `D2D_WEB_DIR`                        | no       | Folder of the built web app (`apps/web/dist`). Without it, only the API is served                                |
+| `D2D_RUNNER_IMAGE`                   | no       | Runner image that [`/install.sh`](../../docs/runner-install.md) starts. The server image sets it                 |
+| `D2D_TRUSTED_PROXIES`                | no       | Comma-separated addresses and ranges of the reverse proxies in front of the server                               |
+| `D2D_APP_SOCKETS_MAX`                | no       | Open `/ws/app` websockets in total, default `1000`                                                               |
+| `D2D_APP_SOCKETS_MAX_PER_ADDRESS`    | no       | Open `/ws/app` websockets from one visitor address, default `100`                                                |
+| `D2D_APP_SOCKETS_MAX_PER_ACCOUNT`    | no       | Open `/ws/app` websockets of one account, default `20`                                                           |
+| `D2D_RUNNER_SOCKETS_MAX`             | no       | Open `/ws/runner` websockets in total, default `1000`                                                            |
+| `D2D_RUNNER_SOCKETS_MAX_PER_ADDRESS` | no       | Open `/ws/runner` websockets from one address, default `20`                                                      |
+| `D2D_PASSWORD_HASHES_MAX`            | no       | Passwords hashed at the same time, each with 19 MiB. Default: the cores, at most `4`                             |
+| `D2D_PROJECT_MEMBERS_MAX`            | no       | Maximum members allowed in one project, including the owner, default `25`                                        |
+| `D2D_LOG`                            | no       | Log levels, default `info`. Libraries never log below `info`, because they would write secrets                   |
 
 The server stops at start when a required value is missing or wrong. It applies the migrations before it listens.
 

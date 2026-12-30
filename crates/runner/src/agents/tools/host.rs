@@ -58,6 +58,10 @@ pub trait ToolGroup: Send + Sync + 'static {
 
     fn tools(&self) -> Vec<Tool>;
 
+    fn has_tool(&self, name: &str) -> bool {
+        self.tools().iter().any(|t| t.name == name)
+    }
+
     fn call<'a>(
         &'a self,
         name: &'a str,
@@ -455,47 +459,32 @@ impl ToolHost {
 
         let child_cancel = session.cancel.child_token();
         let fut = groups.into_iter().find_map(|group| {
-            if !session.enabled_groups.contains(group.name()) {
+            if !session.enabled_groups.contains(group.name()) || !group.has_tool(name) {
                 return None;
             }
-            let ctx = ToolExecutionContext {
-                project_id: session.project_id,
-                chat_id: session.chat_id,
-                user_id: session.user_id,
-                turn_id: session.turn_id,
-                events: &session.events,
-                host: self,
-                turn_state: &session.state,
-                cancel: child_cancel.clone(),
-            };
-            // Clone into owned async block so `group` outlives the call future.
-            if group.tools().iter().any(|t| t.name == name) {
-                let group = Arc::clone(&group);
-                let name = name.to_owned();
-                let args = arguments.clone();
-                let session = Arc::clone(&session);
-                let cancel = child_cancel.clone();
-                return Some(Box::pin(async move {
-                    let ctx = ToolExecutionContext {
-                        project_id: session.project_id,
-                        chat_id: session.chat_id,
-                        user_id: session.user_id,
-                        turn_id: session.turn_id,
-                        events: &session.events,
-                        host: self,
-                        turn_state: &session.state,
-                        cancel,
-                    };
-                    match group.call(&name, args, ctx) {
-                        Some(f) => f.await,
-                        None => CallToolResult::error(vec![ContentBlock::text(format!(
-                            "Tool '{name}' is not available."
-                        ))]),
-                    }
-                }) as BoxFuture<'_, CallToolResult>);
-            }
-            let _ = ctx;
-            None
+            let group = Arc::clone(&group);
+            let name = name.to_owned();
+            let args = arguments.clone();
+            let session = Arc::clone(&session);
+            let cancel = child_cancel.clone();
+            Some(Box::pin(async move {
+                let ctx = ToolExecutionContext {
+                    project_id: session.project_id,
+                    chat_id: session.chat_id,
+                    user_id: session.user_id,
+                    turn_id: session.turn_id,
+                    events: &session.events,
+                    host: self,
+                    turn_state: &session.state,
+                    cancel,
+                };
+                match group.call(&name, args, ctx) {
+                    Some(f) => f.await,
+                    None => CallToolResult::error(vec![ContentBlock::text(format!(
+                        "Tool '{name}' is not available."
+                    ))]),
+                }
+            }) as BoxFuture<'_, CallToolResult>)
         });
 
         let Some(fut) = fut else {

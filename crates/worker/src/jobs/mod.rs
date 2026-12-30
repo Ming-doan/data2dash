@@ -189,6 +189,14 @@ fn dispatch(request: &JobRequest) -> Result<Reply> {
             share(out, &imported)?;
             Ok(Reply::Imported(imported))
         }
+        Job::PreviewSheetValues(source) => {
+            tables::preview_sheet_values(&connection, source).map(Reply::Preview)
+        }
+        Job::ImportSheetValues { source, out } => {
+            let imported = tables::import_sheet_values(&connection, source, out)?;
+            share(out, &imported)?;
+            Ok(Reply::Imported(imported))
+        }
         Job::Page { .. }
         | Job::Query { .. }
         | Job::SqliteTest { .. }

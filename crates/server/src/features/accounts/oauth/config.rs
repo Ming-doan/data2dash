@@ -29,11 +29,15 @@ impl OauthClients {
         })
     }
 
-    pub(super) fn get(&self, provider: Provider) -> Option<&Client> {
+    pub(crate) fn get(&self, provider: Provider) -> Option<&Client> {
         match provider {
             Provider::Google => self.google.as_ref(),
             Provider::Github => self.github.as_ref(),
         }
+    }
+
+    pub fn google(&self) -> Option<&Client> {
+        self.google.as_ref()
     }
 
     pub(super) fn configured(&self) -> impl Iterator<Item = Provider> {
