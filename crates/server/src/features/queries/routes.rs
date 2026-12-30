@@ -301,13 +301,23 @@ pub(super) async fn cancel_query_run(
         return Ok((StatusCode::OK, Json(QueryRun::from_row(row, None, None))));
     }
 
-    queries::mark_cancel_requested(&state.db, access.project_id, run_id).await?;
+    let was_open_in_db =
+        queries::mark_cancel_requested(&state.db, access.project_id, run_id).await?;
     let cancelled_in_memory = state.query_runs.cancel_run(run_id);
 
     let updated = queries::find_run(&state.db, access.project_id, run_id)
         .await?
         .ok_or_else(not_found)?;
-    let status = if QueryRunState::from_db(&updated.state).is_terminal() || !cancelled_in_memory {
+    let updated_state = QueryRunState::from_db(&updated.state);
+    // Return 202 when this request initiated cancellation of an open run, even if the runner
+    // finished cancelling before `find_run` completed; return 200 if it had already finished or
+    // reached a non-cancel terminal state (`succeeded`/`failed`).
+    let status = if !was_open_in_db
+        || !cancelled_in_memory
+        || matches!(
+            updated_state,
+            QueryRunState::Succeeded | QueryRunState::Failed
+        ) {
         StatusCode::OK
     } else {
         StatusCode::ACCEPTED
