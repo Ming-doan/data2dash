@@ -2370,7 +2370,12 @@ async fn preview_100_4mb_rows_stays_bounded() {
         match mode.as_str() {
             "4mb" => {
                 assert_eq!(page.rows.len(), 2);
-                assert_eq!(page.next_cursor, Some(PageCursor::Offset(2)));
+                // The next page starts after the key of the last row that fits.
+                let marker = r#"{"order":[["id",false]],"values":[{"text":"2"}]}"#;
+                assert_eq!(
+                    page.next_cursor,
+                    Some(PageCursor::Keyset(marker.to_owned()))
+                );
             }
             "arr_6d_93" => {
                 assert!(!page.rows.is_empty());

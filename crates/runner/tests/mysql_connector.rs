@@ -1760,9 +1760,13 @@ async fn preview_100_4mb_rows_stays_bounded() {
                     page.rows.len(),
                 );
                 assert_eq!(page.rows.len(), 2);
+                // The next page starts after the key of the last row that fits.
+                let marker = r#"{"order":[["id",false]],"values":[{"int":2}]}"#;
                 assert_eq!(
                     page.next_cursor,
-                    Some(data2dash_runner::connectors::PageCursor::Offset(2))
+                    Some(data2dash_runner::connectors::PageCursor::Keyset(
+                        marker.to_owned()
+                    ))
                 );
                 assert!(
                     delta_kib < 100 * 1024,
