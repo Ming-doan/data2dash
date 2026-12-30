@@ -89,6 +89,7 @@ impl Connector for StubSourceConnector {
             presets: Vec::new(),
             connection_url: None,
             file_input: None,
+            oauth: None,
             read_only_sql: None,
         }
     }
