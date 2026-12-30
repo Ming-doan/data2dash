@@ -8,14 +8,14 @@ import { buildEChartsOption, type ChartSpec, type QueryColumnDto } from './spec'
 const setOptionSpy = vi.fn()
 const resizeSpy = vi.fn()
 const disposeSpy = vi.fn()
+const initSpy = vi.fn()
 
 vi.mock('./echartsLoader', () => ({
   loadECharts: vi.fn(async () => ({
-    init: () => ({
-      setOption: setOptionSpy,
-      resize: resizeSpy,
-      dispose: disposeSpy,
-    }),
+    init: (element: HTMLElement) => {
+      initSpy(element)
+      return { setOption: setOptionSpy, resize: resizeSpy, dispose: disposeSpy }
+    },
   })),
 }))
 
@@ -115,5 +115,32 @@ describe('ChartRenderer', () => {
     expect(setOptionSpy).toHaveBeenCalled()
     dispose()
     expect(disposeSpy).toHaveBeenCalled()
+  })
+
+  it('draws the chart again after a switch to the table and back', async () => {
+    const dispose = render(
+      () => (
+        <I18nProvider>
+          <ChartRenderer spec={{ kind: 'bar', x: 'month' }} columns={columns} rows={rows} />
+        </I18nProvider>
+      ),
+      document.body,
+    )
+    const settle = async () => {
+      await new Promise((r) => setTimeout(r, 0))
+      flush()
+    }
+    const click = async (testId: string) => {
+      document.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`)!.click()
+      await settle()
+    }
+    await settle()
+    await click('chart-toggle-table')
+    await click('chart-toggle-chart')
+
+    const container = document.querySelector('[data-testid="echarts-container"]')
+    expect(initSpy.mock.calls.at(-1)?.[0]).toBe(container)
+    expect(disposeSpy).toHaveBeenCalledTimes(1)
+    dispose()
   })
 })

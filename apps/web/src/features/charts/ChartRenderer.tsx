@@ -1,20 +1,13 @@
-import { createEffect, createMemo, createSignal, onSettled, Show } from 'solid-js'
+import { createMemo, createSignal, Show } from 'solid-js'
 import IconBarChart2 from '~icons/lucide/bar-chart-2'
 import IconChevronLeft from '~icons/lucide/chevron-left'
 import IconChevronRight from '~icons/lucide/chevron-right'
 import IconTable from '~icons/lucide/table'
 import { Button, Table, type TableColumn, type TableSort } from '../../components'
 import { useI18n } from '../../i18n/context'
-import { type EChartsInstance, loadECharts } from './echartsLoader'
+import { EChart } from './EChart'
 import { NumberCard } from './NumberCard'
-import {
-  buildEChartsOption,
-  type ChartSpec,
-  formatCellValue,
-  isNumericColumn,
-  type QueryColumnDto,
-  readChartThemeColors,
-} from './spec'
+import { type ChartSpec, formatCellValue, isNumericColumn, type QueryColumnDto } from './spec'
 
 export interface ChartRendererProps {
   spec: ChartSpec
@@ -45,10 +38,6 @@ export function ChartRenderer(props: ChartRendererProps) {
   )
   const [sort, setSort] = createSignal<TableSort | null>(null)
   const [page, setPage] = createSignal(0)
-  const [chartState, setChartState] = createSignal<'loading' | 'ready' | 'error'>('loading')
-
-  let containerRef: HTMLDivElement | undefined
-  let chartInstance: EChartsInstance | undefined
 
   const pageSize = () => props.pageSize ?? DEFAULT_PAGE_SIZE
 
@@ -84,50 +73,6 @@ export function ChartRenderer(props: ChartRendererProps) {
       align: isNumericColumn(col) ? 'right' : 'left',
       accessor: (row) => formatCellValue(row.cells[idx]),
     })),
-  )
-
-  const renderChart = async (
-    currentView: 'chart' | 'table',
-    spec: ChartSpec,
-    columns: readonly QueryColumnDto[],
-    rows: readonly unknown[][],
-  ) => {
-    if (currentView !== 'chart' || spec.kind === 'table' || spec.kind === 'number') return
-    if (!containerRef || rows.length === 0) return
-    setChartState('loading')
-    try {
-      const echarts = await loadECharts()
-      if (!containerRef) return
-      if (!chartInstance) {
-        chartInstance = echarts.init(containerRef)
-      }
-      const theme = readChartThemeColors(containerRef)
-      const option = buildEChartsOption(spec, columns, rows, theme)
-      chartInstance.setOption(option, true)
-      setChartState('ready')
-    } catch {
-      setChartState('error')
-    }
-  }
-
-  onSettled(() => {
-    if (!containerRef || typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(() => {
-      chartInstance?.resize()
-    })
-    observer.observe(containerRef)
-    return () => {
-      observer.disconnect()
-      chartInstance?.dispose()
-      chartInstance = undefined
-    }
-  })
-
-  createEffect(
-    () => [view(), props.spec, props.columns, props.rows] as const,
-    ([currentView, spec, columns, rows]) => {
-      void renderChart(currentView, spec, columns, rows)
-    },
   )
 
   return (
@@ -185,25 +130,7 @@ export function ChartRenderer(props: ChartRendererProps) {
           >
             <Show
               when={props.spec.kind === 'number'}
-              fallback={
-                <div class="relative min-h-64 w-full">
-                  <div
-                    ref={containerRef}
-                    class="h-64 w-full"
-                    data-testid="echarts-container"
-                  />
-                  <Show when={chartState() === 'loading'}>
-                    <div class="absolute inset-0 flex items-center justify-center bg-surface text-xs text-text-muted">
-                      {t('charts.loading')}
-                    </div>
-                  </Show>
-                  <Show when={chartState() === 'error'}>
-                    <div class="absolute inset-0 flex items-center justify-center bg-surface text-xs text-status-err">
-                      {t('charts.error')}
-                    </div>
-                  </Show>
-                </div>
-              }
+              fallback={<EChart spec={props.spec} columns={props.columns} rows={props.rows} />}
             >
               <NumberCard
                 spec={props.spec}
