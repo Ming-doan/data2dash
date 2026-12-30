@@ -1,7 +1,12 @@
 import { createEffect, createSignal, onSettled, Show } from 'solid-js'
 import { useI18n } from '../../i18n/context'
 import { type EChartsInstance, loadECharts } from './echartsLoader'
-import { buildEChartsOption, type ChartSpec, type QueryColumnDto, readChartThemeColors } from './spec'
+import {
+  buildEChartsOption,
+  type ChartSpec,
+  type QueryColumnDto,
+  readChartThemeColors,
+} from './spec'
 
 export interface EChartProps {
   spec: ChartSpec

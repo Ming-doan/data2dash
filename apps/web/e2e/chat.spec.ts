@@ -182,7 +182,10 @@ test('creates a dashboard chat, streams steps, markdown, and chart/table switch'
           },
         })
       }
-      if (path === `/api/v1/projects/${PROJECT_ID}/chats/${CHAT_ID}/messages` && method === 'POST') {
+      if (
+        path === `/api/v1/projects/${PROJECT_ID}/chats/${CHAT_ID}/messages` &&
+        method === 'POST'
+      ) {
         return route.fulfill({
           status: 201,
           json: {
@@ -220,8 +223,20 @@ test('creates a dashboard chat, streams steps, markdown, and chart/table switch'
             title: 'Monthly Revenue',
             spec: { kind: 'bar', x: 'month', y: ['revenue'], title: 'Monthly Revenue' },
             columns: [
-              { name: 'month', data_type: 'text', canonical_type: 'text', precision: null, scale: null },
-              { name: 'revenue', data_type: 'float8', canonical_type: 'float64', precision: null, scale: null },
+              {
+                name: 'month',
+                data_type: 'text',
+                canonical_type: 'text',
+                precision: null,
+                scale: null,
+              },
+              {
+                name: 'revenue',
+                data_type: 'float8',
+                canonical_type: 'float64',
+                precision: null,
+                scale: null,
+              },
             ],
             rows: [
               ['Jan', 1200],
@@ -263,7 +278,12 @@ test('creates a dashboard chat, streams steps, markdown, and chart/table switch'
       )
     }
 
-    emit(1, { type: 'tool_started', call_id: 'c1', tool: 'run_query', sql: 'SELECT month, revenue FROM rev' })
+    emit(1, {
+      type: 'tool_started',
+      call_id: 'c1',
+      tool: 'run_query',
+      sql: 'SELECT month, revenue FROM rev',
+    })
     emit(2, { type: 'tool_finished', call_id: 'c1', ok: true })
     emit(3, { type: 'text', block: 0, text: 'Here is <script>alert(1)</script> revenue.' })
     emit(4, {
@@ -275,7 +295,13 @@ test('creates a dashboard chat, streams steps, markdown, and chart/table switch'
       spec: { kind: 'bar', x: 'month', y: ['revenue'], title: 'Monthly Revenue' },
       columns: [
         { name: 'month', data_type: 'text', canonical_type: 'text', precision: null, scale: null },
-        { name: 'revenue', data_type: 'float8', canonical_type: 'float64', precision: null, scale: null },
+        {
+          name: 'revenue',
+          data_type: 'float8',
+          canonical_type: 'float64',
+          precision: null,
+          scale: null,
+        },
       ],
       row_count: 2,
       truncated: false,
@@ -373,7 +399,10 @@ test('a chat with 200 messages scrolls inside the pane and follows new messages'
       if (path === `${project}/chats/${CHAT_ID}/messages`) {
         return route.fulfill({
           status: 201,
-          json: { chat_id: CHAT_ID, turn: { ...turn(201), prompt: 'The newest question', answer_text: '' } },
+          json: {
+            chat_id: CHAT_ID,
+            turn: { ...turn(201), prompt: 'The newest question', answer_text: '' },
+          },
         })
       }
       return route.fulfill({ json: [] })

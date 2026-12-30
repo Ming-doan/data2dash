@@ -96,7 +96,10 @@ export function ChartRenderer(props: ChartRendererProps) {
         </div>
 
         <Show when={!isTableOnly()}>
-          <div class="flex items-center gap-1" role="group" aria-label={displayTitle() || t('charts.viewChart')}>
+          <fieldset
+            class="flex items-center gap-1"
+            aria-label={displayTitle() || t('charts.viewChart')}
+          >
             <Button
               size="sm"
               variant={view() === 'chart' ? 'primary' : 'secondary'}
@@ -115,7 +118,7 @@ export function ChartRenderer(props: ChartRendererProps) {
             >
               {t('charts.viewTable')}
             </Button>
-          </div>
+          </fieldset>
         </Show>
       </div>
 
@@ -158,9 +161,7 @@ export function ChartRenderer(props: ChartRendererProps) {
           />
           <Show when={totalPages() > 1}>
             <div class="flex items-center justify-between gap-2 text-xs text-text-muted">
-              <span>
-                {t('charts.page', { current: clampedPage() + 1, total: totalPages() })}
-              </span>
+              <span>{t('charts.page', { current: clampedPage() + 1, total: totalPages() })}</span>
               <div class="flex items-center gap-1">
                 <Button
                   size="sm"

@@ -47,9 +47,9 @@ describe('ChatPane streaming', () => {
     pane.drop()
     await settle()
 
-    expect(document.querySelector('[data-testid="chat-turn"]')?.getAttribute('data-turn-status')).toBe(
-      'succeeded',
-    )
+    expect(
+      document.querySelector('[data-testid="chat-turn"]')?.getAttribute('data-turn-status'),
+    ).toBe('succeeded')
     pane.dispose()
   })
 

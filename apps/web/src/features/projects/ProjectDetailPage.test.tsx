@@ -74,7 +74,10 @@ describe('ProjectDetailPage dashboards', () => {
   })
 
   it('shows a failed list with a retry', async () => {
-    const list = vi.spyOn(chatApi, 'listChats').mockRejectedValueOnce(offline()).mockResolvedValue([])
+    const list = vi
+      .spyOn(chatApi, 'listChats')
+      .mockRejectedValueOnce(offline())
+      .mockResolvedValue([])
     const dispose = open('editor')
     await appears('dashboards-error')
     find('dashboards-retry')!.click()

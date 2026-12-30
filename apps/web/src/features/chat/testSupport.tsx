@@ -55,7 +55,9 @@ export function json(body: unknown, status = 200): Response {
 
 export function mockFetch(handler: (request: Request) => Response | Promise<Response>) {
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) =>
-    handler(input instanceof Request ? input : new Request(new URL(String(input), location.href), init)),
+    handler(
+      input instanceof Request ? input : new Request(new URL(String(input), location.href), init),
+    ),
   )
 }
 
@@ -85,7 +87,9 @@ export function renderPane() {
   const dispose = render(
     () => (
       <I18nProvider>
-        <LiveSocketProvider options={{ createWebSocket, reconnect: { baseDelayMs: 1, maxDelayMs: 1 } }}>
+        <LiveSocketProvider
+          options={{ createWebSocket, reconnect: { baseDelayMs: 1, maxDelayMs: 1 } }}
+        >
           <ChatPane
             projectId={PROJECT_ID}
             chatId={CHAT_ID}

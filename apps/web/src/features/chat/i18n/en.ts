@@ -4,7 +4,8 @@ export const chatEn = {
     loadError: 'Could not load this chat: {{reason}}',
     retryLoad: 'Try again',
     emptyTitle: 'Ask a question about your data',
-    emptyBody: 'Ask for numbers, tables, or charts. The AI will query your sources and show the results here.',
+    emptyBody:
+      'Ask for numbers, tables, or charts. The AI will query your sources and show the results here.',
     inputLabel: 'Ask a question',
     inputPlaceholder: 'Ask a question about your data...',
     send: 'Send',

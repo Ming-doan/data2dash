@@ -7,7 +7,7 @@ import IconSettings from '~icons/lucide/settings'
 import IconTrash2 from '~icons/lucide/trash-2'
 import { ApiRequestError, translateApiError } from '../../api/errors'
 import { NotFoundPage } from '../../app/NotFoundPage'
-import { Badge, Button, ScrollingTabStrip, type ScrollingTabItem, Skeleton } from '../../components'
+import { Badge, Button, type ScrollingTabItem, ScrollingTabStrip, Skeleton } from '../../components'
 import { seedGradient } from '../../design/seedGradient'
 import { useI18n } from '../../i18n/context'
 import { type ChatSummary, createChat, listChats } from '../chat/api'
@@ -306,16 +306,16 @@ function ProjectDetailContent(props: { projectId: string; dashboardId?: string |
             data-testid="project-tabs"
             trailingAction={
               <Show when={canChat()}>
-              <Button
-                size="sm"
-                variant="primary"
-                loading={creating()}
-                onClick={() => void handleNewDashboard()}
-                leadingIcon={<IconPlus class="size-3.5" aria-hidden="true" />}
-                data-testid="new-dashboard-button"
-              >
-                {t('projects.detail.newDashboard')}
-              </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={creating()}
+                  onClick={() => void handleNewDashboard()}
+                  leadingIcon={<IconPlus class="size-3.5" aria-hidden="true" />}
+                  data-testid="new-dashboard-button"
+                >
+                  {t('projects.detail.newDashboard')}
+                </Button>
               </Show>
             }
           />
@@ -362,45 +362,50 @@ function ProjectDetailContent(props: { projectId: string; dashboardId?: string |
                   )}
                 </Show>
                 <Show when={canChat() && !chatsError()}>
-                <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                  <For each={chats()}>
-                    {(chat) => (
-                      <button
-                        type="button"
-                        class="flex flex-col items-start justify-between gap-3 rounded-sm border border-border bg-surface-elevated p-4 text-left transition-colors hover:border-border-strong hover:bg-surface-hover"
-                        onClick={() =>
-                          navigate(`/projects/${props.projectId}/dashboards/${chat.dashboard_id}`)
-                        }
-                        data-testid="dashboard-card"
-                      >
-                        <div class="flex items-center gap-2 text-sm font-semibold text-text">
-                          <IconLayoutDashboard class="size-4 shrink-0 text-accent-fg" aria-hidden="true" />
-                          <span class="break-words">{chat.title}</span>
-                        </div>
-                        <span class="text-xs font-medium text-accent-fg">
-                          {t('projects.detail.openDashboard')}
+                  <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    <For each={chats()}>
+                      {(chat) => (
+                        <button
+                          type="button"
+                          class="flex flex-col items-start justify-between gap-3 rounded-sm border border-border bg-surface-elevated p-4 text-left transition-colors hover:border-border-strong hover:bg-surface-hover"
+                          onClick={() =>
+                            navigate(`/projects/${props.projectId}/dashboards/${chat.dashboard_id}`)
+                          }
+                          data-testid="dashboard-card"
+                        >
+                          <div class="flex items-center gap-2 text-sm font-semibold text-text">
+                            <IconLayoutDashboard
+                              class="size-4 shrink-0 text-accent-fg"
+                              aria-hidden="true"
+                            />
+                            <span class="break-words">{chat.title}</span>
+                          </div>
+                          <span class="text-xs font-medium text-accent-fg">
+                            {t('projects.detail.openDashboard')}
+                          </span>
+                        </button>
+                      )}
+                    </For>
+                    <button
+                      type="button"
+                      disabled={creating()}
+                      onClick={() => void handleNewDashboard()}
+                      class="flex flex-col items-start justify-center gap-2 rounded-sm border border-dashed border-border-strong bg-surface p-4 text-left transition-colors hover:border-accent hover:bg-surface-hover disabled:opacity-60"
+                      data-testid="new-dashboard-card"
+                    >
+                      <div class="flex items-center gap-2 text-sm font-semibold text-accent-fg">
+                        <IconPlus class="size-4 shrink-0" aria-hidden="true" />
+                        <span>
+                          {creating()
+                            ? t('projects.detail.creatingDashboard')
+                            : t('projects.detail.newDashboard')}
                         </span>
-                      </button>
-                    )}
-                  </For>
-                  <button
-                    type="button"
-                    disabled={creating()}
-                    onClick={() => void handleNewDashboard()}
-                    class="flex flex-col items-start justify-center gap-2 rounded-sm border border-dashed border-border-strong bg-surface p-4 text-left transition-colors hover:border-accent hover:bg-surface-hover disabled:opacity-60"
-                    data-testid="new-dashboard-card"
-                  >
-                    <div class="flex items-center gap-2 text-sm font-semibold text-accent-fg">
-                      <IconPlus class="size-4 shrink-0" aria-hidden="true" />
-                      <span>
-                        {creating()
-                          ? t('projects.detail.creatingDashboard')
-                          : t('projects.detail.newDashboard')}
-                      </span>
-                    </div>
-                    <p class="m-0 text-xs text-text-muted">{t('projects.detail.newDashboardDesc')}</p>
-                  </button>
-                </div>
+                      </div>
+                      <p class="m-0 text-xs text-text-muted">
+                        {t('projects.detail.newDashboardDesc')}
+                      </p>
+                    </button>
+                  </div>
                 </Show>
               </div>
             }

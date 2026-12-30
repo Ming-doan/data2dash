@@ -29,7 +29,9 @@ function renderInline(tokens: readonly Token[] | undefined): JSX.Element {
             return t.tokens ? renderInline(t.tokens) : <>{t.text}</>
           }
           case 'strong':
-            return <strong class="font-semibold">{renderInline((token as Tokens.Strong).tokens)}</strong>
+            return (
+              <strong class="font-semibold">{renderInline((token as Tokens.Strong).tokens)}</strong>
+            )
           case 'em':
             return <em class="italic">{renderInline((token as Tokens.Em).tokens)}</em>
           case 'del':
@@ -105,7 +107,11 @@ function renderBlocks(tokens: readonly Token[]): JSX.Element {
             )
           case 'text': {
             const t = token as Tokens.Text
-            return <p class="m-0 text-sm leading-relaxed text-text">{t.tokens ? renderInline(t.tokens) : t.text}</p>
+            return (
+              <p class="m-0 text-sm leading-relaxed text-text">
+                {t.tokens ? renderInline(t.tokens) : t.text}
+              </p>
+            )
           }
           case 'code': {
             const code = token as Tokens.Code
@@ -126,9 +132,7 @@ function renderBlocks(tokens: readonly Token[]): JSX.Element {
             const items = (
               <For each={list.items}>
                 {(item) => (
-                  <li class="text-sm leading-relaxed text-text">
-                    {renderBlocks(item.tokens)}
-                  </li>
+                  <li class="text-sm leading-relaxed text-text">{renderBlocks(item.tokens)}</li>
                 )}
               </For>
             )

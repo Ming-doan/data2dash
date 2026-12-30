@@ -47,13 +47,28 @@ describe('ChartRenderer', () => {
       surfaceColor: 'var(--d2d-surface-elevated)',
     }
 
-    const bar = buildEChartsOption({ kind: 'bar', x: 'month', y: ['revenue'] }, columns, rows, theme)
+    const bar = buildEChartsOption(
+      { kind: 'bar', x: 'month', y: ['revenue'] },
+      columns,
+      rows,
+      theme,
+    )
     expect((bar.series as { type: string }[])[0]?.type).toBe('bar')
 
-    const area = buildEChartsOption({ kind: 'area', x: 'month', y: ['revenue'] }, columns, rows, theme)
+    const area = buildEChartsOption(
+      { kind: 'area', x: 'month', y: ['revenue'] },
+      columns,
+      rows,
+      theme,
+    )
     expect((area.series as { areaStyle?: unknown }[])[0]?.areaStyle).toBeDefined()
 
-    const pie = buildEChartsOption({ kind: 'pie', x: 'month', y: ['revenue'] }, columns, rows, theme)
+    const pie = buildEChartsOption(
+      { kind: 'pie', x: 'month', y: ['revenue'] },
+      columns,
+      rows,
+      theme,
+    )
     expect((pie.series as { type: string }[])[0]?.type).toBe('pie')
   })
 
@@ -68,7 +83,9 @@ describe('ChartRenderer', () => {
       document.body,
     )
     flush()
-    expect(document.querySelector('[data-testid="number-card"]')?.textContent).toContain('$1,234.50')
+    expect(document.querySelector('[data-testid="number-card"]')?.textContent).toContain(
+      '$1,234.50',
+    )
 
     const tableBtn = document.querySelector<HTMLButtonElement>('[data-testid="chart-toggle-table"]')
     tableBtn?.click()

@@ -1,18 +1,18 @@
 import { createEffect, createSignal, onSettled } from 'solid-js'
 import { useLiveSocket } from '../../api/wsContext'
 import {
-  cancelOrDequeueTurn,
   type ChatDetail,
   type ChatResultDto,
   type ChatStepDto,
   type ChatTurnDto,
   type ChatTurnStreamEvent,
-  type TurnEventsPage,
+  cancelOrDequeueTurn,
   getChat,
   getChatResult,
   listTurnEvents,
   retryTurn,
   sendMessage,
+  type TurnEventsPage,
 } from './api'
 
 export interface ChatStream {
@@ -83,9 +83,7 @@ export function applyTurnEvent(
       break
     }
     case 'tool_finished': {
-      next.steps = next.steps.map((s) =>
-        s.call_id === event.call_id ? { ...s, ok: event.ok } : s,
-      )
+      next.steps = next.steps.map((s) => (s.call_id === event.call_id ? { ...s, ok: event.ok } : s))
       break
     }
     case 'artifact': {
@@ -179,7 +177,12 @@ export function createChatStream(
     return blocks
   }
 
-  const fetchAndStoreResult = async (pId: string, cId: string, turnId: string, resultId: string) => {
+  const fetchAndStoreResult = async (
+    pId: string,
+    cId: string,
+    turnId: string,
+    resultId: string,
+  ) => {
     try {
       const full = await getChatResult(pId, cId, resultId)
       setDetail((prev) => {
@@ -198,7 +201,13 @@ export function createChatStream(
     }
   }
 
-  const applyEventToState = (pId: string, cId: string, turnId: string, seq: number, event: ChatTurnStreamEvent) => {
+  const applyEventToState = (
+    pId: string,
+    cId: string,
+    turnId: string,
+    seq: number,
+    event: ChatTurnStreamEvent,
+  ) => {
     let resultToFetch: string | undefined
     let titleUpdate: string | undefined
 

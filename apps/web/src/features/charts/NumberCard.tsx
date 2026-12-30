@@ -16,9 +16,7 @@ export function NumberCard(props: NumberCardProps) {
     const firstRow = props.rows[0]
     if (!firstRow) return null
     const targetName = props.spec.value ?? props.spec.y?.[0] ?? props.columns[0]?.name
-    const colIndex = targetName
-      ? props.columns.findIndex((col) => col.name === targetName)
-      : 0
+    const colIndex = targetName ? props.columns.findIndex((col) => col.name === targetName) : 0
     const idx = colIndex >= 0 ? colIndex : 0
     return {
       value: firstRow[idx],

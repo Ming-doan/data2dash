@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { buildEChartsOption, formatCellValue, type QueryColumnDto, readChartThemeColors } from './spec'
+import {
+  buildEChartsOption,
+  formatCellValue,
+  type QueryColumnDto,
+  readChartThemeColors,
+} from './spec'
 
 const col = (name: string, canonical_type: QueryColumnDto['canonical_type']): QueryColumnDto => ({
   name,

@@ -32,7 +32,8 @@ function makeTurn(index: number, overrides: Partial<ChatTurnDto> = {}): ChatTurn
 
 function mockDetailFetch(detail: ChatDetail) {
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-    const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input)
+    const url =
+      typeof input === 'string' ? input : input instanceof Request ? input.url : String(input)
     if (url.includes(`/chats/${CHAT_ID}`)) {
       return new Response(JSON.stringify(detail), {
         status: 200,
@@ -76,7 +77,13 @@ describe('ChatPane', () => {
       () => (
         <I18nProvider>
           <LiveSocketProvider>
-            <ChatPane projectId={PROJECT_ID} chatId={CHAT_ID} hasRunner={false} runnerOnline={false} sourcesCount={0} />
+            <ChatPane
+              projectId={PROJECT_ID}
+              chatId={CHAT_ID}
+              hasRunner={false}
+              runnerOnline={false}
+              sourcesCount={0}
+            />
           </LiveSocketProvider>
         </I18nProvider>
       ),
@@ -92,7 +99,13 @@ describe('ChatPane', () => {
       () => (
         <I18nProvider>
           <LiveSocketProvider>
-            <ChatPane projectId={PROJECT_ID} chatId={CHAT_ID} hasRunner={true} runnerOnline={false} sourcesCount={1} />
+            <ChatPane
+              projectId={PROJECT_ID}
+              chatId={CHAT_ID}
+              hasRunner={true}
+              runnerOnline={false}
+              sourcesCount={1}
+            />
           </LiveSocketProvider>
         </I18nProvider>
       ),
@@ -139,7 +152,13 @@ describe('ChatPane', () => {
       () => (
         <I18nProvider>
           <LiveSocketProvider>
-            <ChatPane projectId={PROJECT_ID} chatId={CHAT_ID} hasRunner={true} runnerOnline={true} sourcesCount={0} />
+            <ChatPane
+              projectId={PROJECT_ID}
+              chatId={CHAT_ID}
+              hasRunner={true}
+              runnerOnline={true}
+              sourcesCount={0}
+            />
           </LiveSocketProvider>
         </I18nProvider>
       ),
@@ -185,7 +204,13 @@ describe('ChatPane', () => {
       () => (
         <I18nProvider>
           <LiveSocketProvider>
-            <ChatPane projectId={PROJECT_ID} chatId={CHAT_ID} hasRunner={true} runnerOnline={true} sourcesCount={1} />
+            <ChatPane
+              projectId={PROJECT_ID}
+              chatId={CHAT_ID}
+              hasRunner={true}
+              runnerOnline={true}
+              sourcesCount={1}
+            />
           </LiveSocketProvider>
         </I18nProvider>
       ),
@@ -222,7 +247,13 @@ describe('ChatPane', () => {
       () => (
         <I18nProvider>
           <LiveSocketProvider>
-            <ChatPane projectId={PROJECT_ID} chatId={CHAT_ID} hasRunner={true} runnerOnline={true} sourcesCount={1} />
+            <ChatPane
+              projectId={PROJECT_ID}
+              chatId={CHAT_ID}
+              hasRunner={true}
+              runnerOnline={true}
+              sourcesCount={1}
+            />
           </LiveSocketProvider>
         </I18nProvider>
       ),

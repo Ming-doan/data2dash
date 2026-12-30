@@ -5,8 +5,8 @@ import IconTrash2 from '~icons/lucide/trash-2'
 import { ApiRequestError, translateApiError } from '../../api/errors'
 import { Badge, Button } from '../../components'
 import { useI18n } from '../../i18n/context'
-import type { ChatTurnDto } from './api'
 import { AskUserCard } from './AskUserCard'
+import type { ChatTurnDto } from './api'
 import { InlineResult } from './InlineResult'
 import { Markdown } from './Markdown'
 import { StepList } from './StepList'
@@ -70,11 +70,7 @@ export function MessageItem(props: MessageItemProps) {
 
           <Show when={props.turn.status === 'waiting_user' && props.turn.ask_prompt}>
             {(ask) => (
-              <AskUserCard
-                prompt={ask()}
-                disabled={props.busy}
-                onAnswer={props.onAnswerAsk}
-              />
+              <AskUserCard prompt={ask()} disabled={props.busy} onAnswer={props.onAnswerAsk} />
             )}
           </Show>
 

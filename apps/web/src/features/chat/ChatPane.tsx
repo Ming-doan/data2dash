@@ -135,14 +135,16 @@ export function ChatPane(props: ChatPaneProps) {
                 <For each={virtual.visible()} keyed={(turn) => turn.id}>
                   {(turn) => (
                     <div ref={virtual.observe} data-turn-row={turn().id}>
-                    <MessageItem
-                      turn={turn()}
-                      busy={stream.sending() || stream.retryingTurn()}
-                      error={actionError()?.turnId === turn().id ? actionError()?.error : undefined}
-                      onCancel={stop}
-                      onRetry={(id) => void runAction(id, () => stream.retry(id))}
-                      onAnswerAsk={(answer) => runAction(turn().id, () => stream.send(answer))}
-                    />
+                      <MessageItem
+                        turn={turn()}
+                        busy={stream.sending() || stream.retryingTurn()}
+                        error={
+                          actionError()?.turnId === turn().id ? actionError()?.error : undefined
+                        }
+                        onCancel={stop}
+                        onRetry={(id) => void runAction(id, () => stream.retry(id))}
+                        onAnswerAsk={(answer) => runAction(turn().id, () => stream.send(answer))}
+                      />
                     </div>
                   )}
                 </For>

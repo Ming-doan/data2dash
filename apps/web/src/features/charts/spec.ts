@@ -89,7 +89,9 @@ export function readChartThemeColors(el?: HTMLElement | null): ChartThemeColors 
 
 function colIndexMap(columns: readonly QueryColumnDto[]): Map<string, number> {
   const map = new Map<string, number>()
-  columns.forEach((col, index) => map.set(col.name, index))
+  columns.forEach((col, index) => {
+    map.set(col.name, index)
+  })
   return map
 }
 

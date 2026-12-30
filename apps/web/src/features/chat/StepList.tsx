@@ -93,7 +93,10 @@ export function StepList(props: StepListProps) {
 
   return (
     <Show when={props.steps.length > 0}>
-      <div class="rounded-sm border border-border bg-surface-elevated px-3 py-2" data-testid="step-list">
+      <div
+        class="rounded-sm border border-border bg-surface-elevated px-3 py-2"
+        data-testid="step-list"
+      >
         <button
           type="button"
           class="flex w-full items-center justify-between gap-2 text-left text-xs font-medium text-text-muted hover:text-text"

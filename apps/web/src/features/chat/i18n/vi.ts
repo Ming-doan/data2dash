@@ -4,7 +4,8 @@ export const chatVi = {
     loadError: 'Không thể tải cuộc trò chuyện: {{reason}}',
     retryLoad: 'Thử lại',
     emptyTitle: 'Đặt câu hỏi về dữ liệu của bạn',
-    emptyBody: 'Hỏi về số liệu, bảng hoặc biểu đồ. AI sẽ truy vấn nguồn dữ liệu và hiển thị kết quả tại đây.',
+    emptyBody:
+      'Hỏi về số liệu, bảng hoặc biểu đồ. AI sẽ truy vấn nguồn dữ liệu và hiển thị kết quả tại đây.',
     inputLabel: 'Đặt câu hỏi',
     inputPlaceholder: 'Đặt câu hỏi về dữ liệu của bạn...',
     send: 'Gửi',
