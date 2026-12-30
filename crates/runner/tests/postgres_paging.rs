@@ -4,7 +4,7 @@ mod paging_support;
 
 use std::time::{Duration, Instant};
 
-use data2dash_protocol::preview::SORT_NOT_ALLOWED;
+use data2dash_protocol::{preview::SORT_NOT_ALLOWED, sources::ConnectorErrorCode};
 use data2dash_runner::connectors::{
     Connector, ConnectorContext, ConnectorError, PageCursor, PreviewPage, PreviewRequest,
     SecretMap, SortDirection, SortSpec, TableRef, postgres::PostgresConnector,
@@ -379,4 +379,51 @@ async fn a_cursor_that_no_page_made_is_refused_on_postgres_14() {
 #[ignore = "requires Docker daemon"]
 async fn a_cursor_that_no_page_made_is_refused_on_postgres_19() {
     verify_forged_cursors("postgres:19").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon"]
+async fn the_time_limit_ends_a_slow_page_of_a_large_group_in_the_database() {
+    let mut pg = Postgres::start("postgres:19-alpine").await;
+    // Each row that the reader reads takes half a second, so a page of the group takes too long.
+    pg.run(&format!(
+        "CREATE TABLE slow (id int PRIMARY KEY, grp int);
+         INSERT INTO slow SELECT n, NULL FROM generate_series(1, 5000) n;
+         CREATE INDEX ON slow (grp);
+         ANALYZE slow;
+         CREATE ROLE reader LOGIN PASSWORD '{PASSWORD}';
+         GRANT SELECT ON slow TO reader;
+         ALTER TABLE slow ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY slowly ON slow USING (pg_sleep(0.5) IS NOT NULL);"
+    ))
+    .await;
+    pg.config["username"] = json!("reader");
+
+    let error = pg
+        .browse(&request("slow", Some(("grp", SortDirection::Asc))))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code, ConnectorErrorCode::QueryTimeout, "{error}");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let running: i64 = pg
+            .admin
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE usename = 'reader' AND state = 'active'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if running == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the query runs on in the database"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
