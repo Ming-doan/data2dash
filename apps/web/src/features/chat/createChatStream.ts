@@ -166,6 +166,7 @@ export function createChatStream(
 
   const turnBlocks = new Map<string, Map<number, string>>()
   const catchingUp = new Set<string>()
+  const newestSeen = new Map<string, number>()
   let loadController: AbortController | undefined
 
   const getBlocks = (turnId: string, initialText: string): Map<number, string> => {
@@ -241,20 +242,26 @@ export function createChatStream(
         const page = await listTurnEvents(pId, cId, turnId, cursor)
         events.push(...page.events)
         cursor = events.at(-1)?.seq ?? cursor
-        if (page.events.length === 0 || cursor >= page.last_seq) break
-      }
-      if (events.length === 0) return
-      setDetail((prev) => {
-        const turn = prev?.turns.find((t) => t.id === turnId)
-        if (turn) {
-          const blocks = new Map<number, string>()
-          for (const item of events) {
-            if (item.seq <= turn.last_seq) applyText(blocks, item.event)
+        const more = page.events.length > 0
+        if (more && cursor < page.last_seq) continue
+        // Live events can move the turn past what was fetched while a request is open. Blocks
+        // built without them would lose their text, so those events are fetched too.
+        let behind = false
+        setDetail((prev) => {
+          const turn = prev?.turns.find((t) => t.id === turnId)
+          if (!turn || events.length === 0) return prev
+          behind = more && Math.max(turn.last_seq, newestSeen.get(turnId) ?? 0) > cursor
+          if (!behind) {
+            const blocks = new Map<number, string>()
+            for (const item of events) {
+              if (item.seq <= turn.last_seq) applyText(blocks, item.event)
+            }
+            turnBlocks.set(turnId, blocks)
           }
-          turnBlocks.set(turnId, blocks)
-        }
-        return prev
-      })
+          return prev
+        })
+        if (!behind) break
+      }
       for (const item of events) {
         applyEventToState(pId, cId, turnId, item.seq, item.event)
       }
@@ -318,6 +325,7 @@ export function createChatStream(
       if (msg.project_id !== projectId() || msg.chat_id !== chatId()) return
       const current = detail()
       const turn = current?.turns.find((t) => t.id === msg.turn_id)
+      newestSeen.set(msg.turn_id, msg.seq)
       if (!turn) {
         void load()
         return

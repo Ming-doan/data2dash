@@ -235,7 +235,8 @@ function ProjectDetailContent(props: { projectId: string; dashboardId?: string |
           data-testid="project-detail-page"
         >
           <div
-            class="h-24 w-full shrink-0"
+            // A phone has no room for it above an open chat.
+            class={['h-24 w-full shrink-0', activeChatId() && 'max-sm:hidden']}
             data-testid="project-detail-gradient"
             data-gradient-seed={project().gradient_seed}
             style={{ 'background-image': seedGradient(project().gradient_seed) }}

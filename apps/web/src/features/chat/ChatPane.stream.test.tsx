@@ -85,4 +85,33 @@ describe('ChatPane streaming', () => {
     expect(document.querySelector('[data-testid="step-sql-code"]')).not.toBeNull()
     pane.dispose()
   })
+
+  it('keeps text that arrives while the turn is replayed', async () => {
+    const text = (seq: number, value: string) => ({
+      seq,
+      event: { type: 'text' as const, block: 0, text: value },
+    })
+    const page = (events: ReturnType<typeof text>[]) =>
+      json({ status: 'running', last_seq: events.at(-1)!.seq, events })
+    let answer = () => {}
+    mockFetch((request) => {
+      if (!request.url.includes('/events')) {
+        return json(chatDetail([makeTurn({ last_seq: 3, answer_text: 'one two three' })]))
+      }
+      if (!request.url.endsWith('=0')) return page([text(4, ' FOUR')])
+      return new Promise((resolve) => {
+        answer = () => resolve(page([text(1, 'one'), text(2, ' two'), text(3, ' three')]))
+      })
+    })
+    const pane = renderPane()
+    await settle()
+
+    pane.emit(4, text(4, ' FOUR').event)
+    answer()
+    await settle()
+    pane.emit(5, text(5, ' five').event)
+
+    expect(document.querySelector('article')?.textContent).toContain('one two three FOUR five')
+    pane.dispose()
+  })
 })

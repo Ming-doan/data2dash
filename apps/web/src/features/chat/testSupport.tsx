@@ -53,7 +53,7 @@ export function json(body: unknown, status = 200): Response {
   })
 }
 
-export function mockFetch(handler: (request: Request) => Response) {
+export function mockFetch(handler: (request: Request) => Response | Promise<Response>) {
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) =>
     handler(input instanceof Request ? input : new Request(new URL(String(input), location.href), init)),
   )
