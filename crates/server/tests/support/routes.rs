@@ -254,6 +254,31 @@ pub const ROUTES: &[(&str, &str, RouteAccess)] = &[
         "/api/v1/projects/{project_id}/query-runs/{run_id}/rows",
         Project(RunQueries),
     ),
+    (
+        "GET",
+        "/api/v1/projects/{project_id}/saved-queries",
+        Project(RunQueries),
+    ),
+    (
+        "POST",
+        "/api/v1/projects/{project_id}/saved-queries",
+        Project(RunQueries),
+    ),
+    (
+        "GET",
+        "/api/v1/projects/{project_id}/saved-queries/{query_id}",
+        Project(RunQueries),
+    ),
+    (
+        "PATCH",
+        "/api/v1/projects/{project_id}/saved-queries/{query_id}",
+        Project(RunQueries),
+    ),
+    (
+        "DELETE",
+        "/api/v1/projects/{project_id}/saved-queries/{query_id}",
+        Project(RunQueries),
+    ),
     ("GET", "/ws/app", LoggedIn),
     ("GET", "/ws/runner", Public),
     ("GET", "/install.sh", Public),

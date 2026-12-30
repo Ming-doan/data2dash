@@ -188,6 +188,9 @@ export const shellVi: MatchDictionary<typeof shellEn> = {
     ambiguous_parameter: 'Hãy đặt tham số trong ngoặc đơn để rõ nghĩa hơn.',
     too_many_parameters: 'Truy vấn có hơn 100 tham số.',
     sql_too_large: 'Câu lệnh SQL lớn hơn 64 KB.',
+    saved_query_name_invalid:
+      'Hãy dùng từ 1 đến 63 chữ cái, chữ số hoặc dấu gạch dưới, bắt đầu bằng chữ cái hoặc dấu gạch dưới.',
+    saved_query_name_taken: 'Một truy vấn đã lưu khác trong dự án này đã dùng tên đó.',
     network_error: 'Không thể kết nối tới máy chủ.',
     unknown: 'Đã xảy ra lỗi không mong muốn.',
   },

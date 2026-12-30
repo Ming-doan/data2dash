@@ -229,6 +229,12 @@ fn payload_for(method: &str, path: &str, project_name: &str) -> Option<Value> {
         ("POST", "/api/v1/projects/{project_id}/query-runs") => {
             Some(json!({ "source_id": Uuid::nil(), "sql": "SELECT 1" }))
         }
+        ("POST", "/api/v1/projects/{project_id}/saved-queries") => {
+            Some(json!({ "name": "rights_query", "sql": "SELECT 1" }))
+        }
+        ("PATCH", "/api/v1/projects/{project_id}/saved-queries/{query_id}") => {
+            Some(json!({ "description": "Updated description" }))
+        }
         _ => None,
     }
 }
@@ -289,6 +295,19 @@ async fn every_project_endpoint_matches_the_rights_table(db: PgPool) {
     .bind(project_id)
     .bind(source_id)
     .bind(actors.editor_id)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let saved_query_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO saved_queries (id, project_id, source_id, name, sql, created_by)
+         VALUES ($1, $2, $3, 'existing_rights_query', 'SELECT 1', $4)",
+    )
+    .bind(saved_query_id)
+    .bind(project_id)
+    .bind(source_id)
+    .bind(actors.owner_id)
     .execute(&db)
     .await
     .unwrap();
@@ -365,6 +384,7 @@ async fn every_project_endpoint_matches_the_rights_table(db: PgPool) {
             .replace("{column_id}", &column_id.to_string())
             .replace("{file_id}", &Uuid::now_v7().to_string())
             .replace("{run_id}", &run_id.to_string())
+            .replace("{query_id}", &saved_query_id.to_string())
             .replace("{index}", "0");
         // A search without its text is a bad request, which says nothing about the rights.
         let path = if template == "/api/v1/projects/{project_id}/catalog-search" {
@@ -403,9 +423,34 @@ async fn every_project_endpoint_matches_the_rights_table(db: PgPool) {
         ];
 
         for (role, cookie) in checks {
+            let role_path = if template == "/api/v1/projects/{project_id}/saved-queries/{query_id}"
+                && method == "DELETE"
+                && role.allows(permission)
+            {
+                let disposable_query_id = Uuid::now_v7();
+                let disposable_name = format!("disposable_{}", role.as_str());
+                sqlx::query(
+                    "INSERT INTO saved_queries (id, project_id, source_id, name, sql, created_by)
+                     VALUES ($1, $2, $3, $4, 'SELECT 1', $5)",
+                )
+                .bind(disposable_query_id)
+                .bind(project_id)
+                .bind(source_id)
+                .bind(disposable_name)
+                .bind(actors.owner_id)
+                .execute(&db)
+                .await
+                .unwrap();
+                path.replace(
+                    &saved_query_id.to_string(),
+                    &disposable_query_id.to_string(),
+                )
+            } else {
+                path.clone()
+            };
             let role_peer = next_peer();
             let (status, resp_body) =
-                send_api(&app, &role_peer, method, &path, cookie, body.clone()).await;
+                send_api(&app, &role_peer, method, &role_path, cookie, body.clone()).await;
             if role.allows(permission) {
                 assert!(
                     !matches!(

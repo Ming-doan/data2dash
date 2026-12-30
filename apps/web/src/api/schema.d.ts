@@ -723,6 +723,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/saved-queries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists saved SQL queries in a project, newest updated first. */
+        get: operations["list_saved_queries"];
+        put?: never;
+        /** Creates a saved SQL query in a project. */
+        post: operations["create_saved_query"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/saved-queries/{query_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns a single saved SQL query. */
+        get: operations["get_saved_query"];
+        put?: never;
+        post?: never;
+        /** Deletes a saved SQL query. */
+        delete: operations["delete_saved_query"];
+        options?: never;
+        head?: never;
+        /** Updates a saved SQL query's source, name, SQL text, or description. */
+        patch: operations["update_saved_query"];
+        trace?: never;
+    };
     "/api/v1/projects/{project_id}/sources": {
         parameters: {
             query?: never;
@@ -1309,6 +1346,13 @@ export interface components {
              */
             runner_id?: string | null;
         };
+        CreateSavedQuery: {
+            description?: string | null;
+            name: string;
+            /** Format: uuid */
+            source_id?: string | null;
+            sql: string;
+        };
         CreateSource: {
             config?: unknown;
             kind: string;
@@ -1809,6 +1853,26 @@ export interface components {
         };
         /** @enum {string} */
         RunnerStatus: "not_paired" | "online" | "offline" | "update_needed";
+        SavedQuery: {
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            created_by: string | null;
+            description: string | null;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            last_run_id: string | null;
+            last_run_ok: boolean;
+            name: string;
+            /** Format: uuid */
+            project_id: string;
+            /** Format: uuid */
+            source_id: string | null;
+            sql: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
         SealedSecretInput: {
             /** @description Base64-encoded AES-256-GCM ciphertext and authentication tag. */
             ciphertext: string;
@@ -1990,6 +2054,13 @@ export interface components {
              * @description Runner attachment. Send `null` to detach.
              */
             runner_id?: string | null;
+        };
+        UpdateSavedQuery: {
+            description?: string | null;
+            name?: string | null;
+            /** Format: uuid */
+            source_id?: string | null;
+            sql?: string | null;
         };
         UpdateSelection: {
             /** @description Schemas to list with all their tables, also the ones that are added later. */
@@ -3518,6 +3589,162 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["QueryRowsPage"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_saved_queries: {
+        parameters: {
+            query?: {
+                source_id?: string;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedQuery"][];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    create_saved_query: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSavedQuery"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedQuery"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_saved_query: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                query_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedQuery"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    delete_saved_query: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                query_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    update_saved_query: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                query_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateSavedQuery"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedQuery"];
                 };
             };
             "4XX": {

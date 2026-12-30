@@ -280,6 +280,10 @@ export function translateApiError(t: AppTranslator, error: unknown): string {
       return t('errors.too_many_parameters')
     case 'sql_too_large':
       return t('errors.sql_too_large')
+    case 'saved_query_name_invalid':
+      return t('errors.saved_query_name_invalid')
+    case 'saved_query_name_taken':
+      return t('errors.saved_query_name_taken')
     case 'network_error':
       return t('errors.network_error')
     default:
