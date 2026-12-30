@@ -2,6 +2,7 @@
 import { shellVi } from '../app/i18n/vi'
 import { uiVi } from '../components/i18n/vi'
 import { authVi } from '../features/auth/i18n/vi'
+import { chartsVi } from '../features/charts/i18n/vi'
 import { devUiVi } from '../features/dev-ui/i18n/vi'
 import { projectsVi } from '../features/projects/i18n/vi'
 import { runnersVi } from '../features/runners/i18n/vi'
@@ -17,6 +18,7 @@ export const viDict: MatchDictionary<typeof enDict> = {
   ...shellVi,
   ...uiVi,
   ...authVi,
+  ...chartsVi,
   ...projectsVi,
   ...runnersVi,
   ...settingsVi,
