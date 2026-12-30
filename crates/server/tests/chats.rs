@@ -1187,3 +1187,127 @@ async fn delete_chat_cannot_cancel_foreign_project_turn(db: PgPool) {
         .await;
     assert_eq!(final_turn["status"], "succeeded", "{final_turn}");
 }
+
+#[sqlx::test]
+async fn non_advancing_and_hung_artifact_read_is_bounded_and_cancellable(db: PgPool) {
+    let env = ChatEnv::new(db).await;
+    let run_loop_id = Uuid::now_v7();
+    let run_hang_id = Uuid::now_v7();
+    let hang_started = Arc::new(Notify::new());
+    let hang_notify = hang_started.clone();
+
+    let handlers = Handlers::new()
+        .on(move |req: RunTurn, incoming: Incoming<RunTurn>| async move {
+            if req.text == "loop" {
+                incoming
+                    .emit(&TurnEvent::Artifact {
+                        kind: ArtifactKind::Table,
+                        run_id: run_loop_id,
+                        saved_query_id: None,
+                        title: "Looping".to_owned(),
+                        spec: Box::new(table_spec("Looping", &["n"])),
+                    })
+                    .await?;
+                return Ok::<_, Failure>(TurnDone::default());
+            }
+            incoming
+                .emit(&TurnEvent::Artifact {
+                    kind: ArtifactKind::Table,
+                    run_id: run_hang_id,
+                    saved_query_id: None,
+                    title: "Hanging".to_owned(),
+                    spec: Box::new(table_spec("Hanging", &["n"])),
+                })
+                .await?;
+            incoming.stop().cancelled().await;
+            Err(Failure::new(Failure::CANCELLED, "cancelled"))
+        })
+        .on(move |req: ReadRows, incoming: Incoming<ReadRows>| {
+            let hang_notify = hang_notify.clone();
+            async move {
+                if req.run_id == run_loop_id {
+                    let header = ResultHeader {
+                        columns: vec![QueryColumn {
+                            name: "n".to_owned(),
+                            data_type: "bigint".to_owned(),
+                            canonical_type: CanonicalType::Int64,
+                            precision: None,
+                            scale: None,
+                        }],
+                    };
+                    let mut payload = serde_json::to_vec(&header).unwrap();
+                    payload.push(b'\n');
+                    incoming.send(Bytes::from(payload)).await?;
+                    // Non-advancing offset=0 with empty rows and complete=false.
+                    return Ok::<_, Failure>(RowsPage {
+                        count: 0,
+                        next_offset: Some(0),
+                        ready: 10,
+                        complete: false,
+                    });
+                }
+                hang_notify.notify_one();
+                std::future::pending::<()>().await;
+                #[allow(unreachable_code)]
+                Ok::<_, Failure>(RowsPage {
+                    count: 0,
+                    next_offset: None,
+                    ready: 0,
+                    complete: true,
+                })
+            }
+        });
+    let _runner = env.connect_runner(handlers).await;
+
+    // 1. Non-advancing ReadRows must terminate quickly rather than looping forever.
+    let chat1 = env.create_chat(Some("Non-advancing")).await;
+    let chat1_id: Uuid = chat1["id"].as_str().unwrap().parse().unwrap();
+    let (_, r1) = env
+        .api(
+            reqwest::Method::POST,
+            &format!("/chats/{chat1_id}/messages"),
+            Some(json!({ "text": "loop" })),
+        )
+        .await;
+    let t1: Uuid = r1["turn"]["id"].as_str().unwrap().parse().unwrap();
+    let loop_turn = tokio::time::timeout(
+        Duration::from_secs(3),
+        env.wait_turn_status(chat1_id, t1, &["succeeded", "failed"]),
+    )
+    .await
+    .expect("non-advancing ReadRows must not hang");
+    assert_eq!(loop_turn["status"], "succeeded");
+    assert_eq!(loop_turn["results"][0]["truncated"], true);
+
+    // 2. Hung ReadRows must cancel immediately when DELETE .../turns/{turn_id} is called.
+    let chat2 = env.create_chat(Some("Hung read")).await;
+    let chat2_id: Uuid = chat2["id"].as_str().unwrap().parse().unwrap();
+    let (_, r2) = env
+        .api(
+            reqwest::Method::POST,
+            &format!("/chats/{chat2_id}/messages"),
+            Some(json!({ "text": "hang" })),
+        )
+        .await;
+    let t2: Uuid = r2["turn"]["id"].as_str().unwrap().parse().unwrap();
+    tokio::time::timeout(PATIENCE, hang_started.notified())
+        .await
+        .unwrap();
+
+    let (del_status, _) = env
+        .api(
+            reqwest::Method::DELETE,
+            &format!("/chats/{chat2_id}/turns/{t2}"),
+            None,
+        )
+        .await;
+    assert_eq!(del_status, StatusCode::NO_CONTENT);
+
+    let cancelled = tokio::time::timeout(
+        Duration::from_secs(3),
+        env.wait_turn_status(chat2_id, t2, &["cancelled"]),
+    )
+    .await
+    .expect("cancelling during hung ReadRows must succeed quickly");
+    assert_eq!(cancelled["status"], "cancelled");
+}

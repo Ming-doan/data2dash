@@ -32,6 +32,8 @@ use crate::{
 
 const TURN_CALL_TIMEOUT: Duration = Duration::from_secs(660);
 const READ_ROWS_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_RESULT_PULL_DURATION: Duration = Duration::from_secs(30);
+const MAX_RESULT_PAGES: usize = 64;
 const TEXT_COALESCE_WINDOW: Duration = Duration::from_millis(50);
 const TEXT_COALESCE_MAX_BYTES: usize = 16 * 1024;
 const DATE_FMT: &[time::format_description::FormatItem<'static>] =
@@ -422,8 +424,19 @@ async fn run_single_attempt(
 
         match next_event {
             Ok(Some(Item::Event(event))) => {
-                if let Err(outcome) = handle_turn_event(state, runner_id, launch, acc, event).await
-                {
+                let handled = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        drop(call);
+                        return AttemptOutcome::Cancelled;
+                    }
+                    () = state.shutdown.cancelled() => {
+                        drop(call);
+                        return AttemptOutcome::Failed("server_restarted".to_owned());
+                    }
+                    res = handle_turn_event(state, runner_id, launch, acc, event) => res,
+                };
+                if let Err(outcome) = handled {
                     drop(call);
                     return outcome;
                 }
@@ -698,13 +711,27 @@ async fn pull_chat_result(
     project_id: Uuid,
     run_id: Uuid,
 ) -> Result<PulledResult, CallError> {
+    tokio::time::timeout(
+        MAX_RESULT_PULL_DURATION,
+        pull_chat_result_inner(state, runner_id, project_id, run_id),
+    )
+    .await
+    .map_err(|_| CallError::DeadlineExceeded)?
+}
+
+async fn pull_chat_result_inner(
+    state: &AppState,
+    runner_id: Uuid,
+    project_id: Uuid,
+    run_id: Uuid,
+) -> Result<PulledResult, CallError> {
     let mut columns: Option<Vec<QueryColumnDto>> = None;
     let mut rows: Vec<Value> = Vec::new();
     let mut total_bytes: usize = 2; // `[]`
     let mut truncated = false;
     let mut offset: u64 = 0;
 
-    loop {
+    for _ in 0..MAX_RESULT_PAGES {
         let call = state
             .runners
             .call(
@@ -738,6 +765,10 @@ async fn pull_chat_result(
             columns = Some(page_cols);
         }
 
+        if page_rows.is_empty() && !page.complete {
+            return Err(CallError::InvalidAnswer);
+        }
+
         for raw in page_rows {
             if rows.len() >= MAX_CHAT_RESULT_ROWS {
                 truncated = true;
@@ -761,11 +792,18 @@ async fn pull_chat_result(
         let Some(next) = page.next_offset else {
             break;
         };
+        if next <= offset {
+            return Err(CallError::InvalidAnswer);
+        }
         if rows.len() >= MAX_CHAT_RESULT_ROWS {
             truncated = true;
             break;
         }
         offset = next;
+    }
+
+    if !truncated && rows.len() >= MAX_CHAT_RESULT_ROWS {
+        truncated = true;
     }
 
     if !truncated
