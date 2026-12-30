@@ -6,17 +6,24 @@ use std::{
 
 use axum::http::StatusCode;
 use data2dash_protocol::{
-    Bytes, CallError, Failure, Item,
+    Bytes, Call, CallError, Failure, Item,
     files::PIECE_BYTES,
-    queries::{CancelAnswer, CancelQuery, RunEnd, RunEvent, RunQuery},
+    queries::{
+        CancelAnswer, CancelQuery, MAX_PARAM_COUNT, MAX_PARAM_NAME_BYTES, RunEnd, RunEvent,
+        RunQuery,
+    },
 };
+use futures_util::FutureExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
     queries::{self, FinishQueryRun},
-    types::{CutReasonDto, ParameterInfoDto, QueryRunChangedEvent, QueryRunState},
+    types::{
+        CutReasonDto, MAX_ERROR_MESSAGE_CHARS, ParameterInfoDto, QueryRunChangedEvent,
+        QueryRunState, truncate_chars,
+    },
 };
 use crate::{error::ApiError, features::projects::ProjectPermission, state::AppState};
 
@@ -26,6 +33,8 @@ const RUN_CALL_GRACE: Duration = Duration::from_secs(330);
 const CANCEL_GRACE: Duration = Duration::from_secs(7);
 const CANCEL_RPC_TIMEOUT: Duration = Duration::from_secs(7);
 const LIVE_EVENT_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_ERROR_CODE_CHARS: usize = 64;
+const MAX_PARAM_KIND_CHARS: usize = 64;
 
 struct ActiveRun {
     user_id: Uuid,
@@ -338,12 +347,94 @@ async fn execute_run(
     }
     let _ = call.end_input().await;
 
+    let outcome = drive_run_call(
+        call,
+        cancel_token,
+        state.shutdown.clone(),
+        || {
+            let (tx, rx) = oneshot::channel();
+            let cancel_state = state.clone();
+            tokio::spawn(async move {
+                let res = match cancel_state
+                    .runners
+                    .call(
+                        runner_id,
+                        CancelQuery { project_id, run_id },
+                        CANCEL_RPC_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(c) => c.answer().await,
+                    Err(err) => Err(err),
+                };
+                let _ = tx.send(res);
+            });
+            rx
+        },
+        |ev, allow_live| {
+            let state = state.clone();
+            async move {
+                let event = match ev {
+                    RunEvent::Waiting { position } => state.query_runs.update_progress(
+                        run_id,
+                        QueryRunState::Waiting,
+                        Some(position),
+                        None,
+                    ),
+                    RunEvent::Running => {
+                        if let Err(error) = queries::mark_run_running(&state.db, run_id).await {
+                            tracing::warn!(%error, %run_id, "failed to mark query run running");
+                        }
+                        state
+                            .query_runs
+                            .update_progress(run_id, QueryRunState::Running, None, None)
+                    }
+                    RunEvent::Rows { ready } => state.query_runs.update_progress(
+                        run_id,
+                        QueryRunState::Running,
+                        None,
+                        Some(ready),
+                    ),
+                };
+                if allow_live && let Some(event) = event {
+                    state
+                        .live
+                        .publish_project(
+                            &state.db,
+                            project_id,
+                            ProjectPermission::RunQueries,
+                            &event,
+                        )
+                        .await;
+                    true
+                } else {
+                    false
+                }
+            }
+        },
+    )
+    .await;
+
+    finalize_run(&state, project_id, run_id, outcome).await;
+}
+
+async fn drive_run_call<F, Fut>(
+    call: Call<RunQuery>,
+    cancel_token: CancellationToken,
+    shutdown: CancellationToken,
+    mut start_cancel: impl FnMut() -> oneshot::Receiver<Result<CancelAnswer, CallError>>,
+    mut on_event: F,
+) -> TerminalOutcome
+where
+    F: FnMut(RunEvent, bool) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let mut last_live_at = Instant::now() - LIVE_EVENT_INTERVAL;
     let mut cancel_sent = false;
     let mut cancel_rx: Option<oneshot::Receiver<Result<CancelAnswer, CallError>>> = None;
     let mut cancel_deadline: Option<tokio::time::Instant> = None;
 
-    let outcome = loop {
+    loop {
         let cancel_rpc_fut = async {
             match cancel_rx.as_mut() {
                 Some(rx) => rx.await,
@@ -359,41 +450,53 @@ async fn execute_run(
 
         tokio::select! {
             biased;
-            () = state.shutdown.cancelled() => {
+            () = shutdown.cancelled() => {
                 drop(call);
                 break TerminalOutcome::failed(
                     "server_restarted",
                     "The server restarted while the query was open.",
                 );
             }
+            item = call.next() => {
+                match handle_call_item(item, &mut last_live_at, &mut on_event).await {
+                    CallProgress::Continue => {}
+                    CallProgress::AnswerReady => {
+                        break match call.answer().await {
+                            Ok(end) => map_run_end(end),
+                            Err(err) => map_call_error(err),
+                        };
+                    }
+                    CallProgress::Failed(outcome) => {
+                        drop(call);
+                        break outcome;
+                    }
+                }
+            }
             () = cancel_token.cancelled(), if !cancel_sent => {
                 cancel_sent = true;
                 cancel_deadline = Some(tokio::time::Instant::now() + CANCEL_GRACE);
-                let (tx, rx) = oneshot::channel();
-                cancel_rx = Some(rx);
-                let cancel_state = state.clone();
-                tokio::spawn(async move {
-                    let res = match cancel_state
-                        .runners
-                        .call(
-                            runner_id,
-                            CancelQuery { project_id, run_id },
-                            CANCEL_RPC_TIMEOUT,
-                        )
-                        .await
-                    {
-                        Ok(c) => c.answer().await,
-                        Err(err) => Err(err),
-                    };
-                    let _ = tx.send(res);
-                });
+                cancel_rx = Some(start_cancel());
             }
             res = cancel_rpc_fut => {
                 cancel_rx = None;
                 match res {
                     Ok(Ok(CancelAnswer { found: false })) => {
-                        // Runner does not know the run; if no terminal answer is already waiting,
-                        // drop the call and mark cancelled.
+                        // Drain any terminal answer that arrived on `call` before dropping it.
+                        while let Some(item) = call.next().now_or_never() {
+                            match handle_call_item(item, &mut last_live_at, &mut on_event).await {
+                                CallProgress::Continue => {}
+                                CallProgress::AnswerReady => {
+                                    return match call.answer().await {
+                                        Ok(end) => map_run_end(end),
+                                        Err(err) => map_call_error(err),
+                                    };
+                                }
+                                CallProgress::Failed(outcome) => {
+                                    drop(call);
+                                    return outcome;
+                                }
+                            }
+                        }
                         drop(call);
                         break TerminalOutcome::cancelled();
                     }
@@ -414,75 +517,46 @@ async fn execute_run(
                     "Could not confirm that the query stopped on the data source.",
                 );
             }
-            item = call.next() => {
-                match item {
-                    Ok(Some(Item::Event(ev))) => {
-                        let event = match ev {
-                            RunEvent::Waiting { position } => state.query_runs.update_progress(
-                                run_id,
-                                QueryRunState::Waiting,
-                                Some(position),
-                                None,
-                            ),
-                            RunEvent::Running => {
-                                if let Err(error) = queries::mark_run_running(&state.db, run_id).await {
-                                    tracing::warn!(%error, %run_id, "failed to mark query run running");
-                                }
-                                state.query_runs.update_progress(
-                                    run_id,
-                                    QueryRunState::Running,
-                                    None,
-                                    None,
-                                )
-                            }
-                            RunEvent::Rows { ready } => state.query_runs.update_progress(
-                                run_id,
-                                QueryRunState::Running,
-                                None,
-                                Some(ready),
-                            ),
-                        };
-                        if let Some(event) = event
-                            && last_live_at.elapsed() >= LIVE_EVENT_INTERVAL
-                        {
-                            state
-                                .live
-                                .publish_project(
-                                    &state.db,
-                                    project_id,
-                                    ProjectPermission::RunQueries,
-                                    &event,
-                                )
-                                .await;
-                            last_live_at = Instant::now();
-                        }
-                    }
-                    Ok(Some(Item::Data(_))) => {}
-                    Ok(None) => {
-                        break match call.answer().await {
-                            Ok(end) => map_run_end(end),
-                            Err(err) => map_call_error(err),
-                        };
-                    }
-                    Err(err) => {
-                        drop(call);
-                        break map_call_error(err);
-                    }
-                }
-            }
         }
-    };
+    }
+}
 
-    finalize_run(&state, project_id, run_id, outcome).await;
+enum CallProgress {
+    Continue,
+    AnswerReady,
+    Failed(TerminalOutcome),
+}
+
+async fn handle_call_item<F, Fut>(
+    item: Result<Option<Item<RunEvent>>, CallError>,
+    last_live_at: &mut Instant,
+    on_event: &mut F,
+) -> CallProgress
+where
+    F: FnMut(RunEvent, bool) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    match item {
+        Ok(Some(Item::Event(ev))) => {
+            let allow_live = last_live_at.elapsed() >= LIVE_EVENT_INTERVAL;
+            if on_event(ev, allow_live).await {
+                *last_live_at = Instant::now();
+            }
+            CallProgress::Continue
+        }
+        Ok(Some(Item::Data(_))) => CallProgress::Continue,
+        Ok(None) => CallProgress::AnswerReady,
+        Err(err) => CallProgress::Failed(map_call_error(err)),
+    }
 }
 
 async fn finalize_run(state: &AppState, project_id: Uuid, run_id: Uuid, outcome: TerminalOutcome) {
-    let rows_ready = outcome.rows;
-    let final_state = outcome.state;
-    let error_code_log = outcome.error_code.clone();
-    let elapsed_ms_log = outcome.elapsed_ms;
-    let row_count_log = outcome.rows;
-    let byte_count_log = outcome.bytes;
+    let mut rows_ready = outcome.rows;
+    let mut final_state = outcome.state;
+    let mut error_code_log = outcome.error_code.clone();
+    let mut elapsed_ms_log = outcome.elapsed_ms;
+    let mut row_count_log = outcome.rows;
+    let mut byte_count_log = outcome.bytes;
 
     let transitioned = match queries::finish_run(
         &state.db,
@@ -505,8 +579,52 @@ async fn finalize_run(state: &AppState, project_id: Uuid, run_id: Uuid, outcome:
     {
         Ok(changed) => changed,
         Err(error) => {
-            tracing::error!(%error, %run_id, %project_id, "failed to record finished query run");
-            false
+            tracing::error!(
+                %error,
+                %run_id,
+                %project_id,
+                "failed to record finished query run; falling back to runner_error"
+            );
+            // Fall back to a minimal ASCII terminal row so an invalid payload can never leave
+            // the run open in `query_runs`.
+            match queries::finish_run(
+                &state.db,
+                FinishQueryRun {
+                    id: run_id,
+                    project_id,
+                    state: QueryRunState::Failed,
+                    row_count: 0,
+                    byte_count: 0,
+                    cut: None,
+                    parameters: &[],
+                    error_code: Some("runner_error"),
+                    error_message: Some("The runner sent an invalid answer."),
+                    error_line: None,
+                    error_column: None,
+                    elapsed_ms: None,
+                },
+            )
+            .await
+            {
+                Ok(changed) => {
+                    final_state = QueryRunState::Failed;
+                    rows_ready = 0;
+                    error_code_log = Some("runner_error".to_owned());
+                    elapsed_ms_log = None;
+                    row_count_log = 0;
+                    byte_count_log = 0;
+                    changed
+                }
+                Err(fallback_error) => {
+                    tracing::error!(
+                        %fallback_error,
+                        %run_id,
+                        %project_id,
+                        "fallback query run finish failed"
+                    );
+                    false
+                }
+            }
         }
     };
 
@@ -541,20 +659,45 @@ async fn finalize_run(state: &AppState, project_id: Uuid, run_id: Uuid, outcome:
     }
 }
 
+fn sanitize_text(raw: String, max_chars: usize) -> String {
+    let stripped = if raw.contains('\0') {
+        raw.replace('\0', "")
+    } else {
+        raw
+    };
+    truncate_chars(&stripped, max_chars)
+}
+
 fn map_run_end(end: RunEnd) -> TerminalOutcome {
-    let parameters = end.parameters.into_iter().map(Into::into).collect();
+    let parameters = end
+        .parameters
+        .into_iter()
+        .take(MAX_PARAM_COUNT)
+        .map(|p| ParameterInfoDto {
+            name: sanitize_text(p.name, MAX_PARAM_NAME_BYTES),
+            kind: sanitize_text(p.kind, MAX_PARAM_KIND_CHARS),
+        })
+        .collect();
     let (error_code, error_message, error_line, error_column) = match end.error {
         Some(err) => {
             let code = match err.code.as_str() {
                 "queue_full" => "too_many_queries".to_owned(),
                 "shutting_down" => "runner_offline".to_owned(),
-                _ => err.code,
+                _ => {
+                    let sanitized = sanitize_text(err.code, MAX_ERROR_CODE_CHARS);
+                    if sanitized.is_empty() {
+                        "runner_error".to_owned()
+                    } else {
+                        sanitized
+                    }
+                }
             };
+            let message = sanitize_text(err.message, MAX_ERROR_MESSAGE_CHARS);
             let (line, col) = match err.position {
                 Some(pos) => (i32::try_from(pos.line).ok(), i32::try_from(pos.column).ok()),
                 None => (None, None),
             };
-            (Some(code), Some(err.message), line, col)
+            (Some(code), Some(message), line, col)
         }
         None => (None, None, None, None),
     };
@@ -610,5 +753,104 @@ fn map_call_error(err: CallError) -> TerminalOutcome {
                 TerminalOutcome::failed("runner_error", "The runner could not run this query.")
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use data2dash_protocol::{
+        Handlers, Incoming, Peer,
+        limits::Timing,
+        queries::{EndState, RunOwner},
+        transport::{Frame, Transport, TransportError},
+    };
+    use futures_util::{SinkExt, stream};
+    use tokio::sync::mpsc;
+    use tokio_util::sync::PollSender;
+
+    use super::*;
+
+    fn transport_pair() -> (Transport, Transport) {
+        let (tx_a, mut rx_b) = mpsc::channel::<Frame>(16);
+        let (tx_b, mut rx_a) = mpsc::channel::<Frame>(16);
+        let a = Transport::new(
+            PollSender::new(tx_a).sink_map_err(|_| TransportError::Lost),
+            stream::poll_fn(move |cx| rx_a.poll_recv(cx).map(|opt| opt.map(Ok))),
+        );
+        let b = Transport::new(
+            PollSender::new(tx_b).sink_map_err(|_| TransportError::Lost),
+            stream::poll_fn(move |cx| rx_b.poll_recv(cx).map(|opt| opt.map(Ok))),
+        );
+        (a, b)
+    }
+
+    #[tokio::test]
+    async fn found_false_cancel_keeps_already_ready_run_end() {
+        let (srv_transport, run_transport) = transport_pair();
+
+        let handlers = Handlers::new().on(|_req: RunQuery, _incoming: Incoming<RunQuery>| async {
+            Ok(RunEnd {
+                state: EndState::Succeeded,
+                rows: 5,
+                bytes: 42,
+                elapsed_ms: 10,
+                cut: None,
+                parameters: Vec::new(),
+                error: None,
+            })
+        });
+
+        let (server_peer, server_conn) = Peer::new(
+            srv_transport,
+            1,
+            Arc::new(Handlers::new()),
+            Timing::default(),
+        );
+        let (_runner_peer, runner_conn) =
+            Peer::new(run_transport, 1, Arc::new(handlers), Timing::default());
+        let srv_task = tokio::spawn(server_conn.run());
+        let run_task = tokio::spawn(runner_conn.run());
+
+        let call = server_peer
+            .call(
+                RunQuery {
+                    run_id: Uuid::now_v7(),
+                    project_id: Uuid::now_v7(),
+                    owner: RunOwner::User { id: Uuid::now_v7() },
+                    timeout_secs: 30,
+                    max_rows: 10_000,
+                    max_bytes: 10 * 1024 * 1024,
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+
+        // Give the peer tasks a moment so `RunEnd(Succeeded)` is already buffered on `call`.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let cancel_token = CancellationToken::new();
+        cancel_token.cancel();
+        let shutdown = CancellationToken::new();
+
+        let outcome = drive_run_call(
+            call,
+            cancel_token,
+            shutdown,
+            || {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Ok(CancelAnswer { found: false }));
+                rx
+            },
+            |_, _| async { false },
+        )
+        .await;
+
+        assert_eq!(outcome.state, QueryRunState::Succeeded);
+        assert_eq!(outcome.rows, 5);
+        assert_eq!(outcome.bytes, 42);
+
+        srv_task.abort();
+        run_task.abort();
     }
 }
