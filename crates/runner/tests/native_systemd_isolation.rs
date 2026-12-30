@@ -5,7 +5,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -15,13 +18,20 @@ use data2dash_protocol::{
     identity::{Base64, Challenge, Paired},
     limits::Timing,
     message::{Auth, Message, Welcome, encode},
+    runners::RevokeSelf,
     scripts::{RunScript, ScriptErrorCode},
     transport::{CloseReason, Frame, Transport, TransportError},
     worker::{Job, JobRequest, Reply, Source, StreamEnd, StreamHeader, TableFile},
 };
 use futures_util::{SinkExt, StreamExt};
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, SanType};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json, value::to_raw_value};
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
+};
+use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::{
     accept_async,
     tungstenite::{Error as WsError, Message as WsMessage, protocol::CloseFrame},
@@ -208,6 +218,19 @@ struct SystemdContainer {
 
 impl SystemdContainer {
     fn start(image_tag: &str, distro: Distro, use_host_net: bool) -> Self {
+        Self::start_inner(image_tag, distro, use_host_net, false)
+    }
+
+    fn start_no_unshare(image_tag: &str, distro: Distro) -> Self {
+        Self::start_inner(image_tag, distro, false, true)
+    }
+
+    fn start_inner(
+        image_tag: &str,
+        distro: Distro,
+        use_host_net: bool,
+        deny_unshare: bool,
+    ) -> Self {
         let pkgs = packages();
         let pkg_mount_dir =
             std::env::temp_dir().join(format!("d2d-52-pkgmnt-{}", Uuid::now_v7().simple()));
@@ -222,6 +245,14 @@ impl SystemdContainer {
             pkg_mount_dir.join(pkgs.rpm_path.file_name().unwrap()),
         )
         .unwrap();
+        let seccomp_path = pkg_mount_dir.join("no-unshare.json");
+        if deny_unshare {
+            fs::write(
+                &seccomp_path,
+                r#"{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["unshare"],"action":"SCMP_ACT_ERRNO","errnoRet":1}]}"#,
+            )
+            .unwrap();
+        }
 
         let name = format!("d2d-52-{}-{}", distro.name(), Uuid::now_v7().simple());
         let mut cmd = Command::new("docker");
@@ -249,6 +280,12 @@ impl SystemdContainer {
             "-v",
             &format!("{}:/pkgs:ro", pkg_mount_dir.display()),
         ]);
+        if deny_unshare {
+            cmd.args([
+                "--security-opt",
+                &format!("seccomp={}", seccomp_path.display()),
+            ]);
+        }
         if use_host_net {
             cmd.args(["--network", "host"]);
         }
@@ -332,6 +369,48 @@ impl SystemdContainer {
             self.exec_ok(
                 "chown root:data2dash /usr/libexec/data2dash/data2dash-exec && chmod 0750 /usr/libexec/data2dash/data2dash-exec && setcap cap_chown,cap_setgid,cap_setuid,cap_kill=ep /usr/libexec/data2dash/data2dash-exec",
             );
+        }
+        if let Ok(migrate_path) = std::env::var("D2D_TEST_MIGRATE_PATH") {
+            let status = Command::new("docker")
+                .args([
+                    "cp",
+                    &migrate_path,
+                    &format!(
+                        "{}:/usr/libexec/data2dash/migrate-from-docker.sh",
+                        self.name
+                    ),
+                ])
+                .status()
+                .expect("docker cp D2D_TEST_MIGRATE_PATH");
+            assert!(status.success(), "docker cp D2D_TEST_MIGRATE_PATH failed");
+            self.exec_ok("chown root:root /usr/libexec/data2dash/migrate-from-docker.sh && chmod 0755 /usr/libexec/data2dash/migrate-from-docker.sh");
+        }
+        if let Ok(service_path) = std::env::var("D2D_TEST_SERVICE_PATH") {
+            let status = Command::new("docker")
+                .args([
+                    "cp",
+                    &service_path,
+                    &format!(
+                        "{}:/usr/lib/systemd/system/data2dash-runner.service",
+                        self.name
+                    ),
+                ])
+                .status()
+                .expect("docker cp D2D_TEST_SERVICE_PATH");
+            assert!(status.success(), "docker cp D2D_TEST_SERVICE_PATH failed");
+            self.exec_ok("chown root:root /usr/lib/systemd/system/data2dash-runner.service && chmod 0644 /usr/lib/systemd/system/data2dash-runner.service && systemctl daemon-reload");
+        }
+        if let Ok(runner_path) = std::env::var("D2D_TEST_RUNNER_PATH") {
+            let status = Command::new("docker")
+                .args([
+                    "cp",
+                    &runner_path,
+                    &format!("{}:/usr/libexec/data2dash/data2dash-runner", self.name),
+                ])
+                .status()
+                .expect("docker cp D2D_TEST_RUNNER_PATH");
+            assert!(status.success(), "docker cp D2D_TEST_RUNNER_PATH failed");
+            self.exec_ok("chown root:data2dash /usr/libexec/data2dash/data2dash-runner && chmod 0750 /usr/libexec/data2dash/data2dash-runner");
         }
     }
 
@@ -458,7 +537,10 @@ impl Drop for SystemdContainer {
     }
 }
 
-fn ws_to_transport(ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Transport {
+fn ws_to_transport<S>(ws: tokio_tungstenite::WebSocketStream<S>) -> Transport
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (sink, stream) = ws.split();
     let mapped_sink = sink
         .sink_map_err(|err| match err {
@@ -2071,5 +2153,602 @@ EVIL
         );
         let _ = c.exec("PATH=/tmp/evil-path:/usr/bin:/bin /usr/bin/data2dash status || true");
         c.exec_ok("! test -e /tmp/pwn-path");
+    }
+}
+
+async fn start_tls_runner_server() -> (
+    u16,
+    String,
+    Arc<AtomicBool>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mut ca_params = CertificateParams::new(vec!["d2d-test-ca".to_owned()]).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().unwrap();
+    let ca = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+    let ca_pem = ca.pem();
+
+    let mut leaf_params = CertificateParams::default();
+    leaf_params.subject_alt_names = vec![
+        SanType::DnsName("localhost".try_into().unwrap()),
+        SanType::IpAddress("127.0.0.1".parse().unwrap()),
+    ];
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &ca).unwrap();
+    let cert_der = CertificateDer::from(leaf_cert.der().to_vec());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+
+    let tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(tls_config));
+    let listener = bind_port().await;
+    let port = listener.local_addr().unwrap().port();
+    let revoked = Arc::new(AtomicBool::new(false));
+    let revoked_ref = Arc::clone(&revoked);
+    let auth_count = Arc::new(AtomicUsize::new(0));
+    let auth_count_ref = Arc::clone(&auth_count);
+
+    let task = tokio::spawn(async move {
+        let mut active = Vec::new();
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let revoked = Arc::clone(&revoked_ref);
+            let auth_count = Arc::clone(&auth_count_ref);
+            let handle = tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let Ok(mut ws) = accept_async(tls).await else {
+                    return;
+                };
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let WsMessage::Text(txt) = msg
+                        && matches!(Message::decode(&txt), Ok(Some(Message::Hello(_))))
+                    {
+                        break;
+                    }
+                }
+                let challenge = Auth {
+                    data: to_raw_value(&Challenge {
+                        platform: format!("https://127.0.0.1:{port}"),
+                        nonce: Base64([9u8; 32]),
+                    })
+                    .unwrap(),
+                };
+                if ws
+                    .send(WsMessage::Text(encode(&challenge).into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut is_pair = false;
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let WsMessage::Text(txt) = msg
+                        && let Ok(Some(Message::Auth(auth))) = Message::decode(&txt)
+                    {
+                        if let Ok(val) = serde_json::from_str::<Value>(auth.data.get())
+                            && val.get("code").is_some()
+                        {
+                            is_pair = true;
+                        }
+                        break;
+                    }
+                }
+                auth_count.fetch_add(1, Ordering::SeqCst);
+                if is_pair {
+                    let paired = Auth {
+                        data: to_raw_value(&Paired {
+                            runner_id: Uuid::now_v7(),
+                        })
+                        .unwrap(),
+                    };
+                    if ws
+                        .send(WsMessage::Text(encode(&paired).into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                if ws
+                    .send(WsMessage::Text(encode(&Welcome { version: 1 }).into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let handlers = Handlers::new().on(move |_req: RevokeSelf, _| {
+                    let flag = Arc::clone(&revoked);
+                    async move {
+                        flag.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }
+                });
+                let transport = ws_to_transport(ws);
+                let (_peer, connection) =
+                    Peer::new(transport, 1, Arc::new(handlers), Timing::default());
+                let _ = connection.run().await;
+            });
+            active.push(handle);
+        }
+    });
+
+    (port, ca_pem, revoked, auth_count, task)
+}
+
+fn install_fake_codex(c: &SystemdContainer) {
+    c.run_as_d2d("/usr/libexec/data2dash/data2dash-exec init-layout /var/lib/data2dash");
+    c.exec_ok(
+        "set -eu
+         cat >/var/lib/data2dash/agent/bin/codex <<'CODEX'
+#!/bin/sh
+set -eu
+[ -d \"${CODEX_HOME:-}\" ] || exit 1
+if [ -n \"${SSL_CERT_FILE:-}\" ]; then
+    test -r \"$SSL_CERT_FILE\" || { echo \"as $(id -un): cannot read SSL_CERT_FILE=$SSL_CERT_FILE\" >&2; exit 1; }
+fi
+if [ -f /tmp/codex-fail-login ]; then
+    echo 'forced codex failure' >&2
+    exit 1
+fi
+case \"${1:-} ${2:-}\" in
+  \"login --with-api-key\") key=$(cat); printf '%s\\n' \"$key\" >\"$CODEX_HOME/auth.json\" ;;
+  \"login status\") test -f \"$CODEX_HOME/auth.json\" ;;
+  \"--version \") echo 'codex-cli 0.1.0' ;;
+  *) exit 0 ;;
+esac
+CODEX
+         chown data2dash-agent:data2dash-agent /var/lib/data2dash/agent/bin/codex
+         chmod 0700 /var/lib/data2dash/agent/bin/codex",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon with systemd containers"]
+async fn real_runner_setup_with_tls_and_custom_ca_on_debian_and_fedora() {
+    let _serial = container_lock().lock().await;
+
+    for distro in [Distro::DebianTrixie, Distro::Fedora42] {
+        let img = SystemdImageGuard::build(distro);
+        let c = SystemdContainer::start(&img.tag, distro, true);
+        c.install_package(distro);
+
+        let (port, ca_pem, revoked, _auth_count, server_task) = start_tls_runner_server().await;
+        let quoted_ca = ca_pem.replace('\'', "'\"'\"'");
+        c.exec_ok(&format!(
+            "set -eu
+             printf '%s' '{quoted_ca}' >/tmp/test-ca.pem
+             chmod 0644 /tmp/test-ca.pem
+             printf 'sk-test-1234567890abcdef\\n' >/tmp/fake-api-key
+             chmod 0600 /tmp/fake-api-key"
+        ));
+
+        // Part A: Without --ca-file (CA in system trust store). Empty SSL_CERT_FILE must stay unset.
+        if distro.is_rpm() {
+            c.exec_ok("cp /tmp/test-ca.pem /etc/pki/ca-trust/source/anchors/d2d-test.crt && update-ca-trust");
+        } else {
+            c.exec_ok("cp /tmp/test-ca.pem /usr/local/share/ca-certificates/d2d-test.crt && update-ca-certificates");
+        }
+        install_fake_codex(&c);
+
+        // Verify check_model_name aligns with wizard (allows '+', '~', space).
+        c.exec_ok(
+            "sh -c 'set -eu; eval \"$(sed -n \"/^check_model_name()/,/^}/p\" /usr/bin/data2dash)\"; check_model_name \"gpt-4o+2024~test v1\"'",
+        );
+        let setup_a = c.exec(&format!(
+            "env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/data2dash setup \
+                --non-interactive --server-url https://127.0.0.1:{port} \
+                --pairing-code 7Q2M-0XKD-93TB --agent codex --auth openai-api-key \
+                --api-key-file /tmp/fake-api-key --cpus 1 --memory 4"
+        ));
+        assert!(
+            setup_a.status.success(),
+            "setup without --ca-file failed on {}:\nstdout={}\nstderr={}",
+            distro.name(),
+            String::from_utf8_lossy(&setup_a.stdout),
+            String::from_utf8_lossy(&setup_a.stderr)
+        );
+        let status_a = c.exec_ok("/usr/bin/data2dash status");
+        assert!(
+            status_a.contains("Connection: online"),
+            "status not online on {}: {status_a}",
+            distro.name()
+        );
+
+        let stop_prune = c.exec("/usr/bin/data2dash stop --prune --yes");
+        assert!(
+            stop_prune.status.success(),
+            "stop --prune failed on {}: {}",
+            distro.name(),
+            String::from_utf8_lossy(&stop_prune.stderr)
+        );
+        assert!(
+            revoked.swap(false, Ordering::SeqCst),
+            "stop --prune did not revoke on TLS server on {}",
+            distro.name()
+        );
+
+        // Part B: Remove CA from system store, use --ca-file. Also test retry without second code after failed sign-in.
+        if distro.is_rpm() {
+            c.exec_ok("rm -f /etc/pki/ca-trust/source/anchors/d2d-test.crt && update-ca-trust");
+        } else {
+            c.exec_ok("rm -f /usr/local/share/ca-certificates/d2d-test.crt && update-ca-certificates --fresh");
+        }
+        install_fake_codex(&c);
+
+        c.exec_ok("touch /tmp/codex-fail-login");
+        let failed_signin = c.exec(&format!(
+            "/usr/bin/data2dash setup --non-interactive --server-url https://127.0.0.1:{port} \
+                --pairing-code 7Q2M-0XKD-93TB --agent codex --auth openai-api-key \
+                --api-key-file /tmp/fake-api-key --ca-file /tmp/test-ca.pem --cpus 1 --memory 4"
+        ));
+        assert!(!failed_signin.status.success());
+        let has_paired = c.exec("test -f /var/lib/data2dash/runner.json");
+        assert!(
+            has_paired.status.success(),
+            "runner.json not persisted after pairing before sign-in failure on {}:\nstdout={}\nstderr={}",
+            distro.name(),
+            String::from_utf8_lossy(&failed_signin.stdout),
+            String::from_utf8_lossy(&failed_signin.stderr)
+        );
+        c.exec_ok("rm -f /tmp/codex-fail-login");
+
+        // Retry without passing --pairing-code again (pairing already persisted).
+        let setup_b = c.exec(&format!(
+            "/usr/bin/data2dash setup --non-interactive --server-url https://127.0.0.1:{port} \
+                --agent codex --auth openai-api-key --api-key-file /tmp/fake-api-key \
+                --ca-file /tmp/test-ca.pem --cpus 1 --memory 4"
+        ));
+        assert!(
+            setup_b.status.success(),
+            "setup with --ca-file (retry without 2nd code) failed on {}:\nstdout={}\nstderr={}",
+            distro.name(),
+            String::from_utf8_lossy(&setup_b.stdout),
+            String::from_utf8_lossy(&setup_b.stderr)
+        );
+        assert_eq!(
+            c.exec_ok("stat -c '%u:%g:%a' /etc/data2dash").trim(),
+            "0:0:751".replace(
+                "0:0:",
+                &format!("0:{}:", c.exec_ok("id -g data2dash").trim())
+            )
+        );
+        assert_eq!(
+            c.exec_ok("stat -c '%u:%g:%a' /etc/data2dash/ca.pem").trim(),
+            "0:0:644"
+        );
+        assert!(c.exec_ok("stat -c '%a' /etc/data2dash/runner.env").trim() == "640");
+        assert!(
+            c.exec_ok("/usr/bin/data2dash status")
+                .contains("Connection: online"),
+            "status with --ca-file not online on {}",
+            distro.name()
+        );
+
+        let uninst = c.exec("/usr/bin/data2dash uninstall --prune --yes");
+        assert!(
+            uninst.status.success(),
+            "uninstall --prune failed on {}: {}",
+            distro.name(),
+            String::from_utf8_lossy(&uninst.stderr)
+        );
+        assert!(
+            revoked.load(Ordering::SeqCst),
+            "uninstall --prune did not revoke on TLS server on {}",
+            distro.name()
+        );
+        c.exec_ok("! test -e /etc/data2dash/runner.env && ! test -e /etc/data2dash/ca.pem");
+        server_task.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon with systemd containers"]
+async fn package_reinstall_resumes_service_and_respects_admin_disable() {
+    let _serial = container_lock().lock().await;
+
+    for distro in [Distro::DebianTrixie, Distro::Fedora42] {
+        let img = SystemdImageGuard::build(distro);
+        let c = SystemdContainer::start(&img.tag, distro, true);
+        c.install_package(distro);
+
+        let listener = bind_port().await;
+        let port = listener.local_addr().unwrap().port();
+        let ((_peer, conn), ()) = tokio::join!(accept_runner_peer(listener, true), async {
+            c.configure_and_start_service(
+                &format!("http://127.0.0.1:{port}"),
+                Some("7Q2M-0XKD-93TB"),
+            );
+            c.wait_for_init();
+        });
+
+        // Remove without purge (keeps runner.env + data), then reinstall: must enable and start.
+        if distro.is_rpm() {
+            c.exec_ok("rpm -e data2dash-runner && rpm -ivh /pkgs/data2dash-runner-*-1.*.rpm");
+        } else {
+            c.exec_ok("dpkg -r data2dash-runner && dpkg -i /pkgs/data2dash-runner_*-1_*.deb");
+        }
+        if let Ok(cli_path) = std::env::var("D2D_TEST_CLI_PATH") {
+            Command::new("docker")
+                .args(["cp", &cli_path, &format!("{}:/usr/bin/data2dash", c.name)])
+                .status()
+                .unwrap();
+        }
+        assert_eq!(
+            c.exec_ok("systemctl is-enabled data2dash-runner.service")
+                .trim(),
+            "enabled",
+            "reinstall did not enable service on {}",
+            distro.name()
+        );
+        assert_eq!(
+            c.exec_ok("systemctl is-active data2dash-runner.service")
+                .trim(),
+            "active",
+            "reinstall did not start service on {}",
+            distro.name()
+        );
+
+        // Admin deliberately disables service; simulated package upgrade must NOT re-enable or start it.
+        c.exec_ok("systemctl disable --now data2dash-runner.service");
+        if distro.is_rpm() {
+            c.exec_ok("rpm -Uvh --replacepkgs /pkgs/data2dash-runner-*-1.*.rpm");
+        } else {
+            c.exec_ok("dpkg -i /pkgs/data2dash-runner_*-1_*.deb");
+        }
+        assert_ne!(
+            c.exec("systemctl is-enabled data2dash-runner.service")
+                .status
+                .code(),
+            Some(0),
+            "upgrade re-enabled deliberately disabled service on {}",
+            distro.name()
+        );
+        assert_ne!(
+            c.exec("systemctl is-active data2dash-runner.service")
+                .status
+                .code(),
+            Some(0),
+            "upgrade started deliberately stopped service on {}",
+            distro.name()
+        );
+
+        // Re-enable via data2dash start; data2dash stop reports boot behavior.
+        let listener2 = bind_port().await;
+        let port2 = listener2.local_addr().unwrap().port();
+        c.exec_ok(&format!(
+            "sed -i 's|^D2D_SERVER_URL=.*|D2D_SERVER_URL=http://127.0.0.1:{port2}|' /etc/data2dash/runner.env"
+        ));
+        let ((_peer2, conn2), ()) = tokio::join!(accept_runner_peer(listener2, false), async {
+            let started = c.exec("/usr/bin/data2dash start");
+            assert!(
+                started.status.success(),
+                "data2dash start failed on {}: {}",
+                distro.name(),
+                String::from_utf8_lossy(&started.stderr)
+            );
+        });
+        assert_eq!(
+            c.exec_ok("systemctl is-enabled data2dash-runner.service")
+                .trim(),
+            "enabled",
+            "data2dash start did not enable service on {}",
+            distro.name()
+        );
+        let stopped = c.exec_ok("/usr/bin/data2dash stop");
+        assert!(
+            stopped.to_lowercase().contains("boot"),
+            "data2dash stop did not explain boot behavior on {}: {stopped}",
+            distro.name()
+        );
+        conn2.abort();
+        conn.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon with systemd containers"]
+async fn migrate_from_docker_prechecks_links_own_disk_and_recovery() {
+    let _serial = container_lock().lock().await;
+    let img = SystemdImageGuard::build(Distro::DebianTrixie);
+    let c = SystemdContainer::start(&img.tag, Distro::DebianTrixie, true);
+    c.install_package(Distro::DebianTrixie);
+
+    let proj_uuid = Uuid::now_v7().to_string();
+    // Create mock source data tree + mock docker binary recording calls & container state.
+    c.exec_ok(&format!(
+        "set -eu
+         mkdir -p /tmp/mock-vol/secrets /tmp/mock-vol/state /tmp/mock-vol/projects/{proj_uuid}/work/sub /tmp/mock-vol/projects/{proj_uuid}/data /tmp/mock-vol/agent/bin /tmp/mock-vol/agent/home/.codex/tmp /tmp/mock-vol/agent/tmp /tmp/mock-vol/agent/empty
+         printf 'This folder belongs to a Data2Dash runner. Do not delete this file.\\n' >/tmp/mock-vol/.data2dash-runner
+         mkdir -p /tmp/seed
+         cp /tmp/mock-vol/.data2dash-runner /tmp/seed/.data2dash-runner
+         D2D_SERVER_URL=http://127.0.0.1:9 D2D_DATA_DIR=/tmp/seed D2D_PAIRING_CODE=7Q2M-0XKD-93TB timeout 2 /usr/libexec/data2dash/data2dash-runner || true
+         cp /tmp/seed/identity.json /tmp/mock-vol/identity.json
+         python3 -c 'import json; d=json.load(open(\"/tmp/seed/identity.json\")); json.dump({{\"runner_id\":\"01950000-0000-7000-8000-0000000000bb\",\"fingerprint\":d[\"fingerprint\"]}}, open(\"/tmp/mock-vol/runner.json\",\"w\"))'
+         cp -a /tmp/seed/secrets/* /tmp/mock-vol/secrets/
+         chmod 0600 /tmp/mock-vol/identity.json /tmp/mock-vol/runner.json /tmp/mock-vol/secrets/secrets.key /tmp/mock-vol/secrets/secrets.db
+         rm -rf /tmp/seed
+         printf 'hello' >/tmp/mock-vol/projects/{proj_uuid}/work/sub/real.txt
+         ln -s sub/real.txt /tmp/mock-vol/projects/{proj_uuid}/work/good-link
+         ln -s /nonexistent /tmp/mock-vol/agent/home/.codex/tmp/ephemeral-link
+         ln -s /etc/passwd /tmp/mock-vol/agent/tmp/tmp-link
+         sqlite3_missing_ok() {{ python3 -c \"import sqlite3, sys; db=sqlite3.connect(sys.argv[1]); db.execute('CREATE TABLE projects (project_id TEXT PRIMARY KEY, gid INTEGER NOT NULL UNIQUE) STRICT'); db.execute('PRAGMA user_version = 1'); db.execute('INSERT INTO projects VALUES (?, 20000)', (sys.argv[2],)); db.commit()\" \"$@\"; }}
+         sqlite3_missing_ok /tmp/mock-vol/state/projects.db {proj_uuid}
+
+         mkdir -p /tmp/mock-docker-state
+         printf 'running' >/tmp/mock-docker-state/status
+         printf 'always' >/tmp/mock-docker-state/restart
+
+         cat >/usr/local/bin/docker <<'DOCK'
+#!/bin/sh
+set -eu
+echo \"$*\" >>/tmp/mock-docker-state/calls
+cmd=${{1:-}}
+shift || true
+case \"$cmd\" in
+  info) exit 0 ;;
+  ps) echo 'c1' ;;
+  volume)
+    [ \"${{1:-}}\" = inspect ] && exit 0
+    ;;
+  image)
+    [ \"${{1:-}}\" = inspect ] && exit 0
+    ;;
+  container)
+    [ \"${{1:-}}\" = inspect ] && exit 0
+    ;;
+  inspect)
+    fmt=
+    if [ \"${{1:-}}\" = --format ]; then fmt=$2; shift 2; fi
+    case \"$fmt\" in
+      *Mounts*) echo 'volume:data2dash-data:/var/lib/data2dash' ;;
+      *'.Name'*) echo '/data2dash-runner' ;;
+      *'.Config.Image'*) echo 'fake-runner:1' ;;
+      *RestartPolicy*) cat /tmp/mock-docker-state/restart ;;
+      *State.Status*) cat /tmp/mock-docker-state/status ;;
+      *Config.Env*) printf 'D2D_SERVER_URL=http://127.0.0.1:9\\n' ;;
+      *) ;;
+    esac
+    ;;
+  update)
+    for a in \"$@\"; do
+      case \"$a\" in --restart=*) printf '%s' \"${{a#--restart=}}\" >/tmp/mock-docker-state/restart ;; esac
+    done
+    ;;
+  stop) printf 'exited' >/tmp/mock-docker-state/status ;;
+  start) printf 'running' >/tmp/mock-docker-state/status ;;
+  run)
+    sh_cmd=\"$*\"
+    case \"$sh_cmd\" in
+      *find*|*du*|*stat*)
+        script_arg=
+        for a in \"$@\"; do script_arg=$a; done
+        mkdir -p /src
+        mountpoint -q /src || mount --bind /tmp/mock-vol /src
+        sh -eu -c \"$script_arg\"
+        ;;
+      *tar*)
+        tar -C /tmp/mock-vol \
+          --exclude=./agent/tmp/* \
+          --exclude=./agent/home/.codex/tmp/* \
+          --exclude=./agent/home/*/.codex/tmp/* \
+          --exclude=./agent/home/.claude/tmp/* \
+          --exclude=./agent/home/*/.claude/tmp/* \
+          -cf - .
+        ;;
+    esac
+    ;;
+esac
+DOCK
+         chmod 0755 /usr/local/bin/docker"
+    ));
+
+    // Failure A: Escaping symlink in source must fail BEFORE stopping Docker container.
+    c.exec_ok(&format!(
+        "ln -s /etc/passwd /tmp/mock-vol/projects/{proj_uuid}/work/escape-link
+         : >/tmp/mock-docker-state/calls"
+    ));
+    let bad_mig = c.exec(
+        "PATH=/usr/local/bin:/usr/bin:/bin /usr/bin/data2dash migrate-from-docker --volume data2dash-data --server-url http://127.0.0.1:9",
+    );
+    assert!(!bad_mig.status.success());
+    assert_eq!(
+        c.exec_ok("cat /tmp/mock-docker-state/status").trim(),
+        "running"
+    );
+    assert_eq!(
+        c.exec_ok("cat /tmp/mock-docker-state/restart").trim(),
+        "always"
+    );
+    let calls = c.exec_ok("cat /tmp/mock-docker-state/calls");
+    assert!(
+        !calls.contains("stop ") && !calls.contains("update "),
+        "container touched before preflight check: {calls}"
+    );
+    c.exec_ok(&format!(
+        "rm -f /tmp/mock-vol/projects/{proj_uuid}/work/escape-link"
+    ));
+
+    // Simulate /var/lib/data2dash as its own mount with empty lost+found, leftover migrate dir,
+    // and interrupted migration state (.migrate.in-progress + partial copy).
+    c.exec_ok(
+        "set -eu
+         mount -t tmpfs tmpfs /var/lib/data2dash
+         mkdir -m 0700 /var/lib/data2dash/lost+found
+         mkdir -m 0700 /var/lib/data2dash.migrate.leftover
+         printf 'stale-key' >/var/lib/data2dash.migrate.leftover/secret
+         mkdir -p /etc/data2dash /var/lib/data2dash/secrets
+         : >/etc/data2dash/.migrate.in-progress
+         printf 'partial' >/var/lib/data2dash/secrets/partial
+         printf '# data2dash: old docker script\\n' >/usr/local/bin/data2dash
+         chmod 0755 /usr/local/bin/data2dash",
+    );
+
+    let listener = bind_port().await;
+    let port = listener.local_addr().unwrap().port();
+    let ((_peer, conn), ()) = tokio::join!(accept_runner_peer(listener, false), async {
+        let ok = c.exec(&format!(
+                "PATH=/usr/local/bin:/usr/bin:/bin /usr/bin/data2dash migrate-from-docker --volume data2dash-data --server-url http://127.0.0.1:{port}"
+            ));
+        let stdout = String::from_utf8_lossy(&ok.stdout);
+        let stderr = String::from_utf8_lossy(&ok.stderr);
+        assert!(
+            ok.status.success(),
+            "migration on own mount + internal symlink failed:\nstdout={stdout}\nstderr={stderr}"
+        );
+        assert!(
+            stderr.contains("/usr/local/bin/data2dash")
+                || stdout.contains("/usr/local/bin/data2dash"),
+            "missing warning about shadowed Docker data2dash in PATH"
+        );
+    });
+    c.exec_ok(&format!(
+        "set -eu
+         test ! -e /var/lib/data2dash.migrate.leftover
+         test -L /var/lib/data2dash/projects/{proj_uuid}/work/good-link
+         test ! -e /var/lib/data2dash/agent/home/.codex/tmp/ephemeral-link
+         test ! -e /var/lib/data2dash/agent/tmp/tmp-link"
+    ));
+    conn.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker daemon with systemd containers"]
+async fn service_refuses_to_touch_real_tmp_without_mount_namespace() {
+    let _serial = container_lock().lock().await;
+
+    for distro in [Distro::DebianTrixie, Distro::Fedora42] {
+        let img = SystemdImageGuard::build(distro);
+        let c = SystemdContainer::start_no_unshare(&img.tag, distro);
+        c.install_package(distro);
+
+        c.exec_ok(
+            "set -eu
+             useradd -m -u 15000 bob
+             mkdir -p /etc/data2dash
+             printf 'D2D_SERVER_URL=http://127.0.0.1:9\\nD2D_DATA_DIR=/var/lib/data2dash\\n' >/etc/data2dash/runner.env",
+        );
+
+        let started = c.exec("systemctl start data2dash-runner.service");
+        assert!(
+            !started.status.success(),
+            "service started without private /tmp on {}",
+            distro.name()
+        );
+        assert_eq!(c.exec_ok("stat -c '%u:%g:%a' /tmp").trim(), "0:0:1777");
+        assert_eq!(c.exec_ok("stat -c '%u:%g:%a' /var/tmp").trim(), "0:0:1777");
+        c.exec_ok("runuser -u bob -- mktemp /tmp/bob-ok.XXXXXX");
     }
 }

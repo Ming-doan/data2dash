@@ -2,17 +2,20 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     ops::RangeInclusive,
-    os::unix::ffi::OsStrExt,
-    path::Path,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::{Component, Path, PathBuf},
 };
 
 use rusqlite::{Connection, TransactionBehavior, params};
 use rustix::{
     fd::{AsFd, OwnedFd},
-    fs::{AtFlags, FileType, Mode, OFlags, chmodat, chownat, fchmod, fchown, openat, statat},
+    fs::{
+        AtFlags, FileType, Mode, OFlags, chmodat, chownat, fchmod, fchown, openat, readlinkat,
+        statat,
+    },
     process::getuid,
 };
 
@@ -83,9 +86,11 @@ pub fn remap_ownership_dir(
         match (ftype, name_str.as_ref()) {
             (FileType::Directory, "secrets") | (FileType::Directory, "state") => {
                 let sub_fd = open_dir_nofollow(&root_fd, Path::new(&name))?;
+                let sub_dir = dir.join(&name);
                 walk_uniform(
                     &sub_fd,
-                    &dir.join(&name),
+                    &sub_dir,
+                    &sub_dir,
                     0o700,
                     ids.d2d_uid,
                     ids.d2d_gid,
@@ -106,12 +111,16 @@ pub fn remap_ownership_dir(
                     apply_chown,
                 )?;
             }
+            (FileType::Directory, "lost+found") if read_dir_names(&dir.join(&name))?.is_empty() => {
+            }
             (FileType::Directory, other) => {
                 let sub_fd = open_dir_nofollow(&root_fd, Path::new(&name))?;
+                let sub_dir = dir.join(other);
                 let mode = st.st_mode & 0o777;
                 walk_uniform(
                     &sub_fd,
-                    &dir.join(other),
+                    &sub_dir,
+                    &sub_dir,
                     mode,
                     ids.d2d_uid,
                     ids.d2d_gid,
@@ -120,10 +129,19 @@ pub fn remap_ownership_dir(
             }
             (FileType::RegularFile, _) => {
                 check_regular_file(&st, &dir.join(&name))?;
-                set_file_owner_mode(
+                let mode = if matches!(name_str.as_ref(), "identity.json" | "runner.json") {
+                    0o600
+                } else {
+                    st.st_mode & 0o777
+                };
+                set_file_owner_mode(&root_fd, &name, mode, ids.d2d_uid, ids.d2d_gid, apply_chown)?;
+            }
+            (FileType::Symlink, _) => {
+                remap_intra_folder_symlink(
+                    dir,
                     &root_fd,
+                    dir,
                     &name,
-                    st.st_mode & 0o777,
                     ids.d2d_uid,
                     ids.d2d_gid,
                     apply_chown,
@@ -251,9 +269,11 @@ fn remap_agent_tree(
         match (ftype, name_str.as_ref()) {
             (FileType::Directory, "empty") => {
                 let sub_fd = open_dir_nofollow(agent_fd, Path::new("empty"))?;
+                let empty_dir = agent_dir.join("empty");
                 walk_uniform(
                     &sub_fd,
-                    &agent_dir.join("empty"),
+                    &empty_dir,
+                    &empty_dir,
                     0o550,
                     ids.d2d_uid,
                     ids.agent_gid,
@@ -262,9 +282,11 @@ fn remap_agent_tree(
             }
             (FileType::Directory, "bin" | "home" | "tmp") => {
                 let sub_fd = open_dir_nofollow(agent_fd, Path::new(&name))?;
+                let sub_dir = agent_dir.join(&name);
                 walk_uniform(
                     &sub_fd,
-                    &agent_dir.join(&name),
+                    &sub_dir,
+                    &sub_dir,
                     0o700,
                     ids.agent_uid,
                     ids.agent_gid,
@@ -273,9 +295,11 @@ fn remap_agent_tree(
             }
             (FileType::Directory, _) => {
                 let sub_fd = open_dir_nofollow(agent_fd, Path::new(&name))?;
+                let sub_dir = agent_dir.join(&name);
                 walk_uniform(
                     &sub_fd,
-                    &agent_dir.join(&name),
+                    &sub_dir,
+                    &sub_dir,
                     st.st_mode & 0o777,
                     ids.agent_uid,
                     ids.agent_gid,
@@ -288,6 +312,17 @@ fn remap_agent_tree(
                     agent_fd,
                     &name,
                     st.st_mode & 0o777,
+                    ids.agent_uid,
+                    ids.agent_gid,
+                    apply_chown,
+                )?;
+            }
+            (FileType::Symlink, _) => {
+                remap_intra_folder_symlink(
+                    agent_dir,
+                    agent_fd,
+                    agent_dir,
+                    &name,
                     ids.agent_uid,
                     ids.agent_gid,
                     apply_chown,
@@ -358,9 +393,11 @@ fn remap_single_project(
         match (ftype, name_str.as_ref()) {
             (FileType::Directory, "data") => {
                 let data_fd = open_dir_nofollow(proj_fd, Path::new("data"))?;
+                let data_dir = proj_dir.join("data");
                 walk_project_subtree(
                     &data_fd,
-                    &proj_dir.join("data"),
+                    &data_dir,
+                    &data_dir,
                     0o2750,
                     proj_gid,
                     false,
@@ -370,9 +407,11 @@ fn remap_single_project(
             }
             (FileType::Directory, "work") => {
                 let work_fd = open_dir_nofollow(proj_fd, Path::new("work"))?;
+                let work_dir = proj_dir.join("work");
                 walk_project_subtree(
                     &work_fd,
-                    &proj_dir.join("work"),
+                    &work_dir,
+                    &work_dir,
                     0o2770,
                     proj_gid,
                     true,
@@ -382,9 +421,11 @@ fn remap_single_project(
             }
             (FileType::Directory, _) => {
                 let sub_fd = open_dir_nofollow(proj_fd, Path::new(&name))?;
+                let sub_dir = proj_dir.join(&name);
                 walk_project_subtree(
                     &sub_fd,
-                    &proj_dir.join(&name),
+                    &sub_dir,
+                    &sub_dir,
                     st.st_mode & 0o7777,
                     proj_gid,
                     false,
@@ -403,6 +444,17 @@ fn remap_single_project(
                     apply_chown,
                 )?;
             }
+            (FileType::Symlink, _) => {
+                remap_intra_folder_symlink(
+                    proj_dir,
+                    proj_fd,
+                    proj_dir,
+                    &name,
+                    ids.d2d_uid,
+                    proj_gid,
+                    apply_chown,
+                )?;
+            }
             _ => {
                 return Err(format!(
                     "refusing unsupported entry type at {}",
@@ -414,8 +466,10 @@ fn remap_single_project(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_project_subtree(
     dir_fd: &OwnedFd,
+    scope_root: &Path,
     dir: &Path,
     dir_mode: u32,
     proj_gid: u32,
@@ -442,6 +496,7 @@ fn walk_project_subtree(
                 let child_mode = st.st_mode & 0o7777;
                 walk_project_subtree(
                     &sub_fd,
+                    scope_root,
                     &dir.join(&name),
                     child_mode,
                     proj_gid,
@@ -468,6 +523,24 @@ fn walk_project_subtree(
                     apply_chown,
                 )?;
             }
+            FileType::Symlink => {
+                let link_uid = if preserve_sandbox_uid
+                    && (st.st_uid == SANDBOX_UID || st.st_uid == ids.sandbox_uid)
+                {
+                    ids.sandbox_uid
+                } else {
+                    ids.d2d_uid
+                };
+                remap_intra_folder_symlink(
+                    scope_root,
+                    dir_fd,
+                    dir,
+                    &name,
+                    link_uid,
+                    proj_gid,
+                    apply_chown,
+                )?;
+            }
             _ => {
                 return Err(format!(
                     "refusing unsupported entry type at {}",
@@ -481,6 +554,7 @@ fn walk_project_subtree(
 
 fn walk_uniform(
     dir_fd: &OwnedFd,
+    scope_root: &Path,
     dir: &Path,
     top_mode: u32,
     uid: u32,
@@ -496,6 +570,7 @@ fn walk_uniform(
                 let sub_fd = open_dir_nofollow(dir_fd, Path::new(&name))?;
                 walk_uniform(
                     &sub_fd,
+                    scope_root,
                     &dir.join(&name),
                     st.st_mode & 0o7777,
                     uid,
@@ -507,6 +582,9 @@ fn walk_uniform(
                 check_regular_file(&st, &dir.join(&name))?;
                 set_file_owner_mode(dir_fd, &name, st.st_mode & 0o777, uid, gid, apply_chown)?;
             }
+            FileType::Symlink => {
+                remap_intra_folder_symlink(scope_root, dir_fd, dir, &name, uid, gid, apply_chown)?;
+            }
             _ => {
                 return Err(format!(
                     "refusing unsupported entry type at {}",
@@ -514,6 +592,59 @@ fn walk_uniform(
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+fn remap_intra_folder_symlink(
+    scope_root: &Path,
+    dir_fd: &OwnedFd,
+    link_dir: &Path,
+    name: &OsStr,
+    uid: u32,
+    gid: u32,
+    apply_chown: bool,
+) -> Result<(), String> {
+    let raw = readlinkat(dir_fd, name, Vec::new())
+        .map_err(|e| format!("readlink {}: {e}", link_dir.join(name).display()))?;
+    let target = PathBuf::from(OsString::from_vec(raw.into_bytes()));
+    let full = link_dir.join(name);
+    if target.as_os_str().is_empty() || target.is_absolute() {
+        return Err(format!("refusing escaping symlink at {}", full.display()));
+    }
+    let rel_dir = link_dir
+        .strip_prefix(scope_root)
+        .map_err(|_| format!("refusing symlink outside folder at {}", full.display()))?;
+    let mut depth = 0usize;
+    for comp in rel_dir.components() {
+        if matches!(comp, Component::Normal(_)) {
+            depth += 1;
+        }
+    }
+    for comp in target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                if depth == 0 {
+                    return Err(format!("refusing escaping symlink at {}", full.display()));
+                }
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("refusing escaping symlink at {}", full.display()));
+            }
+        }
+    }
+    if apply_chown {
+        chownat(
+            dir_fd,
+            name,
+            Some(rustix::thread::Uid::from_raw(uid)),
+            Some(rustix::thread::Gid::from_raw(gid)),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(|e| format!("chown symlink {}: {e}", full.display()))?;
     }
     Ok(())
 }
@@ -700,9 +831,28 @@ mod tests {
 
         let sym_dir = TempDir::new();
         let layout = DataLayout::init(&sym_dir.0, None).unwrap();
+        // Relative symlink staying inside agent/home is preserved as a symlink without following.
+        fs::write(layout.agent_home_dir().join("target.txt"), "ok").unwrap();
+        std::os::unix::fs::symlink("target.txt", layout.agent_home_dir().join("local-link"))
+            .unwrap();
+        remap_ownership_dir(&sym_dir.0, &native_ids(), &[], false).unwrap();
+        assert!(
+            fs::symlink_metadata(layout.agent_home_dir().join("local-link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Escaping symlinks (absolute or ../ out of folder) are refused.
+        std::os::unix::fs::symlink("../escape", layout.agent_home_dir().join("rel-escape"))
+            .unwrap();
+        let rel_err = remap_ownership_dir(&sym_dir.0, &native_ids(), &[], false).unwrap_err();
+        assert!(rel_err.contains("escaping symlink"), "{rel_err}");
+        fs::remove_file(layout.agent_home_dir().join("rel-escape")).unwrap();
+
         std::os::unix::fs::symlink("/etc/passwd", layout.agent_home_dir().join("escape")).unwrap();
         let err = remap_ownership_dir(&sym_dir.0, &native_ids(), &[], false).unwrap_err();
-        assert!(err.contains("unsupported entry"), "{err}");
+        assert!(err.contains("escaping symlink"), "{err}");
 
         let link_dir = TempDir::new();
         let layout = DataLayout::init(&link_dir.0, None).unwrap();

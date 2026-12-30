@@ -20,8 +20,9 @@ WorkingDirectory=/var/lib/data2dash
 RuntimeDirectory=data2dash data2dash/tmp
 RuntimeDirectoryMode=0700
 # Isolate /tmp and /var/tmp inside the unit mount namespace and restrict group access to
-# data2dash-agent, leaving the host's /tmp untouched.
-ExecStartPre=!/bin/sh -ec 'chown root:data2dash-agent /tmp /var/tmp && chmod 1770 /tmp /var/tmp'
+# data2dash-agent, leaving the host's /tmp untouched. Refuse to touch real host directories
+# if PrivateTmp=yes did not establish private mountpoints (e.g. unprivileged container).
+ExecStartPre=!/bin/sh -ec 'awk '\''$5=="/tmp" && $4~/systemd-private-/ {t=1} $5=="/var/tmp" && $4~/systemd-private-/ {v=1} END {exit !(t && v)}'\'' /proc/self/mountinfo || { echo "data2dash-runner: PrivateTmp did not isolate /tmp and /var/tmp; refusing to modify system temp directories" >&2; exit 1; }; chown root:data2dash-agent /tmp /var/tmp && chmod 1770 /tmp /var/tmp'
 ExecStart=/usr/libexec/data2dash/data2dash-runner
 Restart=on-failure
 RestartSec=5s

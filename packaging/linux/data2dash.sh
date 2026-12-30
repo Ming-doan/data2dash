@@ -2,6 +2,7 @@
 # data2dash: controls the native Data2Dash runner of this machine.
 set -eu
 
+CALLER_PATH=${PATH:-}
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
@@ -15,6 +16,7 @@ RESOURCES_DROPIN=$DROPIN_DIR/resources.conf
 RUNNER_BIN=/usr/libexec/data2dash/data2dash-runner
 EXEC_HELPER=/usr/libexec/data2dash/data2dash-exec
 DENO_BIN=/usr/libexec/data2dash/deno
+MIGRATE_SCRIPT=/usr/libexec/data2dash/migrate-from-docker.sh
 SANDBOX_DIR=/usr/share/data2dash/sandbox
 DATA_DIR=/var/lib/data2dash
 HEALTH_SOCKET=/run/data2dash/health.sock
@@ -65,6 +67,17 @@ check_whole_range() {
     fi
 }
 
+check_nonneg_int() {
+    val=$1
+    label=$2
+    case "$val" in
+        '' | *[!0-9]*) die "$label must be a whole number." ;;
+        0) return 0 ;;
+        0*) die "$label must not have leading zeros." ;;
+    esac
+    [ "${#val}" -le 15 ] || die "$label is too large."
+}
+
 check_single_line() {
     [ "${#1}" -le 4096 ] || die "$2 is too long."
     cleaned=$(printf '%s' "$1" | tr -d '\000-\037\177')
@@ -101,12 +114,10 @@ check_provider_url() {
 }
 
 check_model_name() {
-    case "$1" in
-        '' | -* | *[!A-Za-z0-9._:/@-]*)
-            die "Invalid model name."
-            ;;
-    esac
-    [ "${#1}" -le 256 ] || die "Model name is too long."
+    trimmed=$(printf '%s' "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    [ -n "$trimmed" ] || die "Model name is required."
+    cleaned=$(printf '%s' "$1" | tr -d '\000-\037\177')
+    [ "$cleaned" = "$1" ] || die "Model name must not contain control characters."
 }
 
 check_pairing_code() {
@@ -156,6 +167,13 @@ load_env_file() {
     fi
 }
 
+check_native_parent_dirs() {
+    [ ! -L /var ] || die "/var must not be a symbolic link."
+    [ -d /var ] || die "/var is not a directory."
+    [ ! -L /var/lib ] || die "/var/lib must not be a symbolic link."
+    [ -d /var/lib ] || die "/var/lib is not a directory."
+}
+
 # Runs data2dash-runner as the `data2dash` user. Passes proxy/env variables via exported shell
 # variables + `runuser -w` so proxy credentials never appear in argv / `ps`.
 run_as_d2d() {
@@ -167,17 +185,21 @@ run_as_d2d() {
     export D2D_EXEC_HELPER="$EXEC_HELPER"
     export D2D_DENO_BIN="$DENO_BIN"
     export D2D_SANDBOX_DIR="$SANDBOX_DIR"
-    export D2D_SERVER_URL="${server:-}"
-    export HTTPS_PROXY="${proxy:-}"
-    export NO_PROXY="${no_proxy_for:-}"
-    export SSL_CERT_FILE="${ca_file:-}"
 
     whitelist="D2D_DATA_DIR,D2D_HEALTH_SOCKET,D2D_EXEC_HELPER,D2D_DENO_BIN,D2D_SANDBOX_DIR"
     for var in D2D_SERVER_URL HTTPS_PROXY NO_PROXY SSL_CERT_FILE TERM; do
-        eval "val=\${$var:-}"
+        case "$var" in
+            D2D_SERVER_URL) val=${server:-} ;;
+            HTTPS_PROXY) val=${proxy:-} ;;
+            NO_PROXY) val=${no_proxy_for:-} ;;
+            SSL_CERT_FILE) val=${ca_file:-} ;;
+            TERM) val=${TERM:-} ;;
+        esac
         if [ -n "$val" ]; then
-            export "${var?}"
+            export "$var=$val"
             whitelist="${whitelist},${var}"
+        else
+            unset "$var"
         fi
     done
 
@@ -218,7 +240,7 @@ wait_until_online() {
 write_runner_env() {
     mkdir -p "$ENV_DIR"
     chown root:data2dash "$ENV_DIR"
-    chmod 0750 "$ENV_DIR"
+    chmod 0751 "$ENV_DIR"
 
     tmp_env=$(mktemp "$ENV_DIR/.runner.env.XXXXXX")
     chmod 0640 "$tmp_env"
@@ -265,7 +287,7 @@ install_ca_file_if_needed() {
     fi
     mkdir -p "$ENV_DIR"
     chown root:data2dash "$ENV_DIR"
-    chmod 0750 "$ENV_DIR"
+    chmod 0751 "$ENV_DIR"
     tmp_ca=$(mktemp "$ENV_DIR/.ca.pem.XXXXXX")
     if ! dd if="$src_ca" of="$tmp_ca" iflag=nonblock bs=1048577 count=1 2>/dev/null; then
         rm -f "$tmp_ca"
@@ -276,8 +298,8 @@ install_ca_file_if_needed() {
         rm -f "$tmp_ca"
         die "CA certificate file $src_ca must be between 1 byte and 1 MiB."
     fi
-    chown root:data2dash "$tmp_ca"
-    chmod 0640 "$tmp_ca"
+    chown root:root "$tmp_ca"
+    chmod 0644 "$tmp_ca"
     mv "$tmp_ca" "$CA_STORE_FILE"
     ca_file=$CA_STORE_FILE
 }
@@ -315,6 +337,7 @@ ensure_data_dir() {
 cmd_setup() {
     require_root setup
     require_systemd
+    check_native_parent_dirs
 
     interactive=1
     code=
@@ -344,6 +367,7 @@ cmd_setup() {
             --pairing-code-file=*) code=$(first_line "${arg#*=}") ;;
             --api-key-file=*) key=$(first_line "${arg#*=}") ;;
             --server-url=*) server_arg=${arg#*=} ;;
+            --ca-file=*) ca_arg=${arg#*=} ;;
             --cpus=*)
                 check_whole_range "${arg#*=}" 1 1024 "--cpus"
                 set -- "$@" "$arg"
@@ -355,7 +379,7 @@ cmd_setup() {
                 check_whole_range "$mem_val" 4 16384 "--memory"
                 set -- "$@" --memory "$mem_val"
                 ;;
-            --pairing-code | --pairing-code-file | --api-key-file | --server-url | --cpus | --memory)
+            --pairing-code | --pairing-code-file | --api-key-file | --server-url | --ca-file | --cpus | --memory)
                 [ "$count" -gt 0 ] || die "$arg needs a value."
                 val=$1
                 shift
@@ -365,6 +389,7 @@ cmd_setup() {
                     --pairing-code-file) code=$(first_line "$val") ;;
                     --api-key-file) key=$(first_line "$val") ;;
                     --server-url) server_arg=$val ;;
+                    --ca-file) ca_arg=$val ;;
                     --cpus)
                         check_whole_range "$val" 1 1024 "--cpus"
                         set -- "$@" --cpus "$val"
@@ -425,12 +450,15 @@ cmd_setup() {
     ensure_data_dir
 
     plan_dir=$(mktemp -d /tmp/d2d-setup.XXXXXX)
-    chown data2dash:data2dash "$plan_dir"
+    chown -h data2dash:data2dash "$plan_dir"
     chmod 0700 "$plan_dir"
     plan_file=$plan_dir/plan.env
     safe_plan=$(mktemp /tmp/d2d-plan.XXXXXX)
     chmod 0600 "$safe_plan"
     trap 'rm -rf "$plan_dir" "$safe_plan"' EXIT HUP INT TERM
+
+    already_paired=0
+    [ "$repair" = 1 ] || [ ! -f "$DATA_DIR/runner.json" ] || already_paired=1
 
     set -- wizard --native --plan "$plan_file" --server-url "$server" \
         --host-cpus "$host_cpus" --host-mem-mb "$host_mem_mb" "$@"
@@ -444,9 +472,11 @@ cmd_setup() {
     elif command -v codex >/dev/null 2>&1; then
         set -- "$@" --suggest-agent codex
     fi
-    if [ "$repair" = 1 ]; then
+    if [ "$repair" = 1 ] || [ "$already_paired" = 1 ]; then
         set -- "$@" --existing-name "$DEFAULT_RUNNER_NAME" --existing-data-kind bind \
             --existing-data-source "$DATA_DIR"
+    fi
+    if [ "$repair" = 1 ]; then
         [ -z "$cpus" ] || set -- "$@" --existing-cpus "$cpus"
         [ -z "$memory" ] || set -- "$@" --existing-memory "$memory"
         [ -z "$old_agent" ] || set -- "$@" --existing-agent "$old_agent"
@@ -459,9 +489,8 @@ cmd_setup() {
         run_as_d2d 0 "$@" </dev/null
     fi
 
-    # Lock plan_dir to root, then read without following symlinks or blocking on a FIFO,
-    # capped at 16 KiB with no control characters other than newlines.
-    chown root:root "$plan_dir" 2>/dev/null || true
+    # Lock plan_dir to root without following symlinks, then read without symlinks/FIFOs.
+    chown -h root:root "$plan_dir" 2>/dev/null || true
     chmod 0700 "$plan_dir" 2>/dev/null || true
     [ ! -L "$plan_file" ] || die "Refusing symbolic link at setup plan."
     [ -f "$plan_file" ] || die "Setup did not write a regular plan file."
@@ -528,7 +557,7 @@ cmd_setup() {
 
     set -- setup --agent "$agent" --auth "$auth"
     [ -z "$provider_url" ] || set -- "$@" --provider-url "$provider_url"
-    [ -z "$model" ] || set -- "$@" --model "$model"
+    [ -z "$model" ] || set -- "$@" "--model=$model"
     if [ -n "$key" ]; then
         printf '%s\n' "$key" | run_as_d2d 0 "$@" --non-interactive --api-key-stdin
         key=
@@ -588,6 +617,7 @@ cmd_start() {
     require_root start
     require_systemd
     load_env_file
+    systemctl enable "$UNIT_NAME" >/dev/null
     systemctl start "$UNIT_NAME"
     wait_until_online || die "The runner is not online yet. It keeps trying while running."
     say "The runner is online."
@@ -608,7 +638,11 @@ cmd_stop() {
 
     if [ "$prune" -eq 0 ]; then
         systemctl stop "$UNIT_NAME" >/dev/null 2>&1 || true
-        say "The runner is stopped. All data stays in $DATA_DIR."
+        if systemctl is-enabled --quiet "$UNIT_NAME" 2>/dev/null; then
+            say "The runner is stopped. All data stays in $DATA_DIR. The service will still start at next boot (disable with: sudo systemctl disable $UNIT_NAME)."
+        else
+            say "The runner is stopped. All data stays in $DATA_DIR. It is disabled and will stay stopped at next boot."
+        fi
         return 0
     fi
 
@@ -633,8 +667,8 @@ cmd_stop() {
     fi
 
     revoked=0
-    if [ -n "$server" ] && [ -f "$data_dir/runner.json" ]; then
-        if run_as_d2d 0 revoke </dev/null; then
+    if [ -f "$data_dir/runner.json" ]; then
+        if [ -n "$server" ] && run_as_d2d 0 revoke </dev/null; then
             revoked=1
         fi
     else
@@ -663,7 +697,11 @@ cmd_stop() {
 
     say "The runner configuration and data were deleted."
     if [ "$revoked" -eq 0 ]; then
-        warn "Could not revoke the runner on $server. Revoke it in the app."
+        if [ -n "$server" ]; then
+            warn "Could not revoke the runner on $server. Revoke it in the app."
+        else
+            warn "Could not revoke the runner because no server URL was saved yet. Revoke it in the app."
+        fi
     fi
 }
 
@@ -767,255 +805,11 @@ cmd_uninstall() {
     say "  sudo data2dash uninstall --prune"
 }
 
-docker_env_val() {
-    docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null |
-        sed -n "s/^$2=//p" | head -n 1
-}
-
 cmd_migrate_from_docker() {
-    require_root migrate-from-docker
-    require_systemd
-    command -v docker >/dev/null 2>&1 || die "Docker is not installed."
-    docker info >/dev/null 2>&1 || die "Docker does not answer."
-
-    src_volume=
-    src_dir=
-    src_container=
-    cfg_dir=
-    server_arg=
-    cpus_arg=
-    memory_arg=
-
-    while [ "$#" -gt 0 ]; do
-        arg=$1
-        shift
-        case "$arg" in
-            --volume)
-                [ "$#" -gt 0 ] || die "--volume needs a name."
-                src_volume=$1; shift ;;
-            --volume=*) src_volume=${arg#*=} ;;
-            --data-dir)
-                [ "$#" -gt 0 ] || die "--data-dir needs a folder."
-                src_dir=$1; shift ;;
-            --data-dir=*) src_dir=${arg#*=} ;;
-            --container)
-                [ "$#" -gt 0 ] || die "--container needs a name."
-                src_container=$1; shift ;;
-            --container=*) src_container=${arg#*=} ;;
-            --config-dir)
-                [ "$#" -gt 0 ] || die "--config-dir needs a folder."
-                cfg_dir=$1; shift ;;
-            --config-dir=*) cfg_dir=${arg#*=} ;;
-            --server-url)
-                [ "$#" -gt 0 ] || die "--server-url needs a URL."
-                server_arg=$1; shift ;;
-            --server-url=*) server_arg=${arg#*=} ;;
-            --cpus)
-                [ "$#" -gt 0 ] || die "--cpus needs a number."
-                cpus_arg=$1
-                check_whole_range "$cpus_arg" 1 1024 "--cpus"
-                shift ;;
-            --cpus=*)
-                cpus_arg=${arg#*=}
-                check_whole_range "$cpus_arg" 1 1024 "--cpus"
-                ;;
-            --memory)
-                [ "$#" -gt 0 ] || die "--memory needs a number."
-                memory_arg=${1%g}; memory_arg=${memory_arg%G}
-                check_whole_range "$memory_arg" 4 16384 "--memory"
-                shift ;;
-            --memory=*)
-                memory_arg=${arg#*=}; memory_arg=${memory_arg%g}; memory_arg=${memory_arg%G}
-                check_whole_range "$memory_arg" 4 16384 "--memory"
-                ;;
-            *) die "migrate-from-docker does not know $arg." ;;
-        esac
-    done
-
-    [ -z "$src_volume" ] || [ -z "$src_dir" ] || die "Pass either --volume or --data-dir, not both."
-
-    # Refuse to overwrite an existing native runner.
-    [ ! -f "$ENV_FILE" ] || die "Native runner is already configured ($ENV_FILE exists)."
-    if [ -e "$DATA_DIR" ] && [ -n "$(ls -A "$DATA_DIR" 2>/dev/null)" ]; then
-        die "Target $DATA_DIR is not empty. Refusing to overwrite existing data."
-    fi
-
-    # Discover Docker runner.env if present.
-    cfg_file=
-    if [ -n "$cfg_dir" ] && [ -f "$cfg_dir/runner.env" ]; then
-        cfg_file=$cfg_dir/runner.env
-    elif [ -n "${SUDO_USER:-}" ]; then
-        sudo_home=$(awk -F: -v u="$SUDO_USER" '$1 == u { print $6; exit }' /etc/passwd)
-        [ -n "$sudo_home" ] && [ -f "$sudo_home/.config/data2dash/runner.env" ] &&
-            cfg_file=$sudo_home/.config/data2dash/runner.env
-    fi
-    if [ -z "$cfg_file" ] && [ -f /root/.config/data2dash/runner.env ]; then
-        cfg_file=/root/.config/data2dash/runner.env
-    fi
-
-    data_kind=
-    data_source=
-    image=
-    server=
-    cpus=
-    memory=
-    proxy=
-    no_proxy_for=
-    ca_src=
-    if [ -n "$cfg_file" ]; then
-        [ -n "$src_container" ] || src_container=$(env_setting "$cfg_file" NAME)
-        data_kind=$(env_setting "$cfg_file" DATA_KIND)
-        data_source=$(env_setting "$cfg_file" DATA_SOURCE)
-        image=$(env_setting "$cfg_file" IMAGE)
-        server=$(env_setting "$cfg_file" SERVER_URL)
-        cpus=$(env_setting "$cfg_file" CPUS)
-        if [ -n "$cpus" ]; then
-            check_whole_range "$cpus" 1 1024 "CPUS in $cfg_file"
-        fi
-        memory=$(env_setting "$cfg_file" MEMORY_GB)
-        if [ -n "$memory" ]; then
-            check_whole_range "$memory" 4 16384 "MEMORY_GB in $cfg_file"
-        fi
-        proxy=$(env_setting "$cfg_file" HTTPS_PROXY)
-        [ -z "$proxy" ] || check_single_line "$proxy" "HTTPS_PROXY in $cfg_file"
-        no_proxy_for=$(env_setting "$cfg_file" NO_PROXY)
-        [ -z "$no_proxy_for" ] || check_single_line "$no_proxy_for" "NO_PROXY in $cfg_file"
-        ca_src=$(env_setting "$cfg_file" CA_FILE)
-        [ -z "$ca_src" ] || check_single_line "$ca_src" "CA_FILE in $cfg_file"
-    fi
-
-    if [ -n "$src_volume" ]; then
-        data_kind=volume
-        data_source=$src_volume
-    elif [ -n "$src_dir" ]; then
-        data_kind=bind
-        data_source=$src_dir
-    elif [ -z "$data_source" ]; then
-        data_kind=volume
-        data_source=data2dash-data
-    fi
-    check_single_line "$data_source" "DATA_SOURCE"
-    case "$data_source" in
-        '' | -* | *,*) die "DATA_SOURCE contains invalid characters." ;;
-    esac
-    [ -n "$src_container" ] || src_container=$DEFAULT_RUNNER_NAME
-    check_single_line "$src_container" "container name"
-    case "$src_container" in
-        -* | *[!A-Za-z0-9._/-]*) die "Invalid container name." ;;
-    esac
-
-    if [ "$data_kind" = volume ]; then
-        docker volume inspect "$data_source" >/dev/null 2>&1 ||
-            die "Docker volume $data_source does not exist."
-    else
-        [ -d "$data_source" ] || die "Source folder $data_source does not exist."
-    fi
-
-    # Stop every container mounting the source or matching the container name, and disable restart.
-    containers_to_stop=
-    if docker container inspect "$src_container" >/dev/null 2>&1; then
-        containers_to_stop=$src_container
-    fi
-    for cid in $(docker ps -a --quiet); do
-        mounts=$(docker inspect --format '{{range .Mounts}}{{.Type}}:{{.Name}}:{{.Source}} {{end}}' "$cid" 2>/dev/null || true)
-        matched=0
-        case " $mounts " in
-            *" volume:$data_source:"* | *" bind::$data_source "*) matched=1 ;;
-        esac
-        if [ "$matched" -eq 1 ]; then
-            cname=$(docker inspect --format '{{.Name}}' "$cid" | sed 's|^/||')
-            case " $containers_to_stop " in
-                *" $cname "*) ;;
-                *) containers_to_stop="${containers_to_stop:+$containers_to_stop }$cname" ;;
-            esac
-            if [ -z "$image" ]; then
-                image=$(docker inspect --format '{{.Config.Image}}' "$cid" 2>/dev/null || true)
-            fi
-            [ -n "$server" ] || server=$(docker_env_val "$cid" D2D_SERVER_URL)
-            [ -n "$proxy" ] || proxy=$(docker_env_val "$cid" HTTPS_PROXY)
-            [ -n "$no_proxy_for" ] || no_proxy_for=$(docker_env_val "$cid" NO_PROXY)
-        fi
-    done
-
-    if [ -z "$image" ] && docker container inspect "$src_container" >/dev/null 2>&1; then
-        image=$(docker inspect --format '{{.Config.Image}}' "$src_container" 2>/dev/null || true)
-    fi
-    [ -n "$server" ] || [ -z "$src_container" ] || server=$(docker_env_val "$src_container" D2D_SERVER_URL)
-    [ -z "$server_arg" ] || server=$server_arg
-    [ -n "$server" ] || die "Cannot determine D2D_SERVER_URL from Docker config; pass --server-url URL."
-    check_provider_url "$server" "server URL"
-    [ -z "$proxy" ] || check_single_line "$proxy" "HTTPS_PROXY"
-    [ -z "$no_proxy_for" ] || check_single_line "$no_proxy_for" "NO_PROXY"
-    [ -z "$cpus_arg" ] || cpus=$cpus_arg
-    [ -z "$memory_arg" ] || memory=$memory_arg
-    [ -n "$cpus" ] || cpus=2
-    [ -n "$memory" ] || memory=4
-    check_whole_range "$cpus" 1 1024 "CPUS"
-    check_whole_range "$memory" 4 16384 "MEMORY_GB"
-    if [ -n "$image" ]; then
-        check_single_line "$image" "Docker image"
-    fi
-
-    if [ -z "$image" ] || ! docker image inspect "$image" >/dev/null 2>&1; then
-        die "Cannot find the Docker runner image locally to read the volume safely."
-    fi
-
-    for cname in $containers_to_stop; do
-        say "Stopping Docker runner container $cname and disabling auto-restart..."
-        docker update --restart=no "$cname" >/dev/null 2>&1 || true
-        docker stop "$cname" >/dev/null 2>&1 || true
-        status=$(docker inspect --format '{{.State.Status}}' "$cname" 2>/dev/null || echo missing)
-        [ "$status" != running ] || die "Container $cname is still running; stop it first."
-    done
-
-    staging=$(mktemp -d /var/lib/data2dash.migrate.XXXXXX)
-    chmod 0700 "$staging"
-    cleanup_staging() {
-        rm -rf "$staging"
-    }
-    trap cleanup_staging EXIT HUP INT TERM
-
-    say "Copying runner data from $data_kind $data_source (read-only)..."
-    # Safe to extract as root: GNU tar strips leading '/' and rejects '..' by default without
-    # -P and does not set suid/sgid without -p, and `remap-ownership` next walks $staging with
-    # O_NOFOLLOW, refusing symlinks/special files/hardlinks and resetting all ownership/modes.
-    docker run --rm --user 0:0 --network none --entrypoint /bin/sh \
-        --mount "type=$data_kind,src=$data_source,dst=/src,readonly" \
-        "$image" -c 'tar -C /src -cf - .' | tar -C "$staging" -xf -
-
-    [ -f "$staging/.data2dash-runner" ] ||
-        die "Source $data_source does not look like a Data2Dash runner (.data2dash-runner missing)."
-
-    say "Remapping file ownership and project GIDs..."
-    "$RUNNER_BIN" remap-ownership --dir "$staging"
-
-    ca_file=
-    [ -z "$ca_src" ] || install_ca_file_if_needed "$ca_src"
-
-    if [ -d "$DATA_DIR" ]; then
-        rmdir "$DATA_DIR"
-    fi
-    mv "$staging" "$DATA_DIR"
-    trap - EXIT HUP INT TERM
-
-    data_dir=$DATA_DIR
-    write_runner_env
-    write_resources_dropin
-    systemctl daemon-reload
-    systemctl enable "$UNIT_NAME" >/dev/null
-    say "Starting $UNIT_NAME..."
-    systemctl start "$UNIT_NAME"
-    wait_until_online || die "Native runner did not reach $server within 30 seconds."
-
-    say ""
-    say "Migration complete. The native runner is online."
-    say "The old Docker volume ($data_source) and container were NOT modified or deleted."
-    say "If your data sources used host.docker.internal, update them to 127.0.0.1 in the app."
-    say "After verifying everything works, you may remove the old Docker resources yourself:"
-    [ -z "$containers_to_stop" ] || say "  docker rm $containers_to_stop"
-    if [ "$data_kind" = volume ]; then
-        say "  docker volume rm $data_source"
-    fi
+    [ -r "$MIGRATE_SCRIPT" ] || die "Migration helper $MIGRATE_SCRIPT is missing."
+    # shellcheck source=scripts/migrate-from-docker.sh
+    . "$MIGRATE_SCRIPT"
+    run_migrate_from_docker "$@"
 }
 
 usage() {

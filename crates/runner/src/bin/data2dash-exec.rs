@@ -419,7 +419,7 @@ fn open_trusted_dir_checked(root_path: &Path, components: &[&str]) -> Result<Own
     let mut cur = openat(
         rustix::fs::CWD,
         root_path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|e| format!("open {} failed: {e}", root_path.display()))?;
@@ -436,7 +436,7 @@ fn open_trusted_dir_checked(root_path: &Path, components: &[&str]) -> Result<Own
         cur = openat(
             &cur,
             comp,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(|e| format!("open {} failed: {e}", walked.display()))?;

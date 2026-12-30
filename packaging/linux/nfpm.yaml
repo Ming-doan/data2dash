@@ -48,6 +48,13 @@ contents:
       owner: root
       group: root
 
+  - src: "packaging/linux/scripts/migrate-from-docker.sh"
+    dst: "/usr/libexec/data2dash/migrate-from-docker.sh"
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+
   - dst: "/usr/libexec/data2dash"
     type: dir
     file_info:
@@ -156,7 +163,7 @@ contents:
   - dst: "/etc/data2dash"
     type: dir
     file_info:
-      mode: 0750
+      mode: 0751
       owner: root
       group: root
 
