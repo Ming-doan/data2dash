@@ -196,7 +196,9 @@ impl ResolvedIds {
     }
 }
 
-fn parse_passwd(contents: &str) -> Result<Vec<(String, (u32, u32))>, IdError> {
+type PasswdEntry = (String, (u32, u32));
+
+fn parse_passwd(contents: &str) -> Result<Vec<PasswdEntry>, IdError> {
     let mut out = Vec::new();
     for line in contents.lines() {
         let line = line.trim();
@@ -204,12 +206,9 @@ fn parse_passwd(contents: &str) -> Result<Vec<(String, (u32, u32))>, IdError> {
             continue;
         }
         let mut fields = line.split(':');
-        let (Some(name), Some(_pw), Some(uid_s), Some(gid_s)) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) else {
+        let (Some(name), Some(_pw), Some(uid_s), Some(gid_s)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
             continue;
         };
         let (Ok(uid), Ok(gid)) = (uid_s.parse::<u32>(), gid_s.parse::<u32>()) else {
@@ -496,7 +495,9 @@ script-3:x:10103:
 
     #[test]
     fn rejects_partial_native_set_instead_of_falling_back_to_container() {
-        let partial_passwd = format!("{CONTAINER_PASSWD}data2dash:x:998:998::/var/lib/data2dash:/usr/sbin/nologin\n");
+        let partial_passwd = format!(
+            "{CONTAINER_PASSWD}data2dash:x:998:998::/var/lib/data2dash:/usr/sbin/nologin\n"
+        );
         let partial_group = format!("{CONTAINER_GROUP}data2dash:x:998:\n");
         let err = ResolvedIds::from_passwd_and_group(&partial_passwd, &partial_group).unwrap_err();
         assert!(matches!(err, IdError::MissingOrInvalid(_)));

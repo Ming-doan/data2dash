@@ -6,11 +6,11 @@ A runner opens all connections by itself. It needs no open port and works in a n
 
 All use HTTPS on port 443. Your data sources come on top, with their own addresses and ports.
 
-| Address                                                                                       | Needed for                                         | When                               |
-| --------------------------------------------------------------------------------------------- | -------------------------------------------------- | ---------------------------------- |
-| Your platform server, for example `data.example.com`                                          | The websocket `/ws/runner`                         | Always                             |
-| `ghcr.io`, `pkg-containers.githubusercontent.com`                                             | The runner image. Docker on the host loads it      | Setup and updates (Docker)         |
-| `github.com`, `release-assets.githubusercontent.com`                                          | Native `.deb` / `.rpm` runner packages             | Setup and updates (Linux systemd)  |
+| Address                                                                                       | Needed for                                    | When                               |
+| --------------------------------------------------------------------------------------------- | --------------------------------------------- | ---------------------------------- |
+| Your platform server, for example `data.example.com`                                          | The websocket `/ws/runner`                    | Always                             |
+| `ghcr.io`, `pkg-containers.githubusercontent.com`                                             | The runner image. Docker on the host loads it | Setup and updates (Docker)         |
+| `github.com`, `release-assets.githubusercontent.com`                                          | Native `.deb` / `.rpm` runner packages        | Setup and updates (Linux systemd)  |
 | `claude.ai`, `downloads.claude.ai`                                                            | Download of Claude Code                       | Setup, with Claude Code            |
 | `api.anthropic.com`                                                                           | Claude                                        | Always, with Claude Code           |
 | `claude.ai`, `platform.claude.com`                                                            | Sign-in with a plan or a Console account      | With Claude Code, not for API keys |

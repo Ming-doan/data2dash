@@ -60,8 +60,14 @@ fn packages() -> &'static BuiltPackages {
         {
             let deb_path = PathBuf::from(deb);
             let rpm_path = PathBuf::from(rpm);
-            assert!(deb_path.is_file(), "D2D_TEST_DEB_PATH missing: {deb_path:?}");
-            assert!(rpm_path.is_file(), "D2D_TEST_RPM_PATH missing: {rpm_path:?}");
+            assert!(
+                deb_path.is_file(),
+                "D2D_TEST_DEB_PATH missing: {deb_path:?}"
+            );
+            assert!(
+                rpm_path.is_file(),
+                "D2D_TEST_RPM_PATH missing: {rpm_path:?}"
+            );
             return BuiltPackages {
                 _temp_dir: None,
                 deb_path,
@@ -178,14 +184,20 @@ impl SystemdImageGuard {
             .status()
             .expect("docker build systemd test image");
         let _ = fs::remove_dir_all(&ctx);
-        assert!(status.success(), "failed to build systemd image for {}", distro.name());
+        assert!(
+            status.success(),
+            "failed to build systemd image for {}",
+            distro.name()
+        );
         Self { tag }
     }
 }
 
 impl Drop for SystemdImageGuard {
     fn drop(&mut self) {
-        let _ = Command::new("docker").args(["rmi", "-f", &self.tag]).output();
+        let _ = Command::new("docker")
+            .args(["rmi", "-f", &self.tag])
+            .output();
     }
 }
 
@@ -469,7 +481,10 @@ async fn bind_port() -> TcpListener {
 async fn accept_runner_peer(
     listener: TcpListener,
     expect_pair: bool,
-) -> (Peer, tokio::task::JoinHandle<data2dash_protocol::peer::Ended>) {
+) -> (
+    Peer,
+    tokio::task::JoinHandle<data2dash_protocol::peer::Ended>,
+) {
     let port = listener.local_addr().unwrap().port();
     let (tcp, _) = listener.accept().await.unwrap();
     drop(listener);
@@ -515,13 +530,18 @@ async fn accept_runner_peer(
         .unwrap();
 
     let transport = ws_to_transport(ws);
-    let (peer, connection) =
-        Peer::new(transport, 1, Arc::new(Handlers::new()), Timing::default());
+    let (peer, connection) = Peer::new(transport, 1, Arc::new(Handlers::new()), Timing::default());
     let conn_task = tokio::spawn(connection.run());
     (peer, conn_task)
 }
 
-fn run_worker_native(c: &SystemdContainer, sandbox_uid: u32, gid: u32, work: &str, job: Job) -> Reply {
+fn run_worker_native(
+    c: &SystemdContainer,
+    sandbox_uid: u32,
+    gid: u32,
+    work: &str,
+    job: Job,
+) -> Reply {
     let request = JobRequest {
         work: work.into(),
         memory_bytes: 256 * 1024 * 1024,
@@ -561,7 +581,12 @@ async fn native_systemd_isolation_across_debian_ubuntu_and_fedora() {
     // Also verify the glibc 2.35 package installs and runs cleanly on Debian 12 (bookworm).
     {
         let pkgs = packages();
-        let deb_name = pkgs.deb_path.file_name().unwrap().to_string_lossy().into_owned();
+        let deb_name = pkgs
+            .deb_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let out = Command::new("docker")
             .args([
                 "run",
@@ -637,10 +662,16 @@ async fn native_systemd_isolation_across_debian_ubuntu_and_fedora() {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let h = c.run_as_d2d("D2D_HEALTH_SOCKET=/run/data2dash/health.sock /usr/libexec/data2dash/data2dash-runner health");
-            if h.status.success() && String::from_utf8_lossy(&h.stdout).contains(r#""state":"online""#) {
+            if h.status.success()
+                && String::from_utf8_lossy(&h.stdout).contains(r#""state":"online""#)
+            {
                 break;
             }
-            assert!(Instant::now() < deadline, "health never online on {}", distro.name());
+            assert!(
+                Instant::now() < deadline,
+                "health never online on {}",
+                distro.name()
+            );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
@@ -665,8 +696,16 @@ async fn native_systemd_isolation_across_debian_ubuntu_and_fedora() {
         let d2d_uid: u32 = c.exec_ok("id -u data2dash").trim().parse().unwrap();
         let agent_uid: u32 = c.exec_ok("id -u data2dash-agent").trim().parse().unwrap();
         let sandbox_uid: u32 = c.exec_ok("id -u data2dash-sandbox").trim().parse().unwrap();
-        let script0_uid: u32 = c.exec_ok("id -u data2dash-script-0").trim().parse().unwrap();
-        let script1_uid: u32 = c.exec_ok("id -u data2dash-script-1").trim().parse().unwrap();
+        let script0_uid: u32 = c
+            .exec_ok("id -u data2dash-script-0")
+            .trim()
+            .parse()
+            .unwrap();
+        let script1_uid: u32 = c
+            .exec_ok("id -u data2dash-script-1")
+            .trim()
+            .parse()
+            .unwrap();
         assert_ne!(agent_uid, 10002);
         assert_ne!(sandbox_uid, 10003);
 
@@ -676,7 +715,10 @@ async fn native_systemd_isolation_across_debian_ubuntu_and_fedora() {
         let collide = c.run_as_d2d(&format!(
             "/usr/libexec/data2dash/data2dash-exec prepare-project /var/lib/data2dash {proj_a} 65536"
         ));
-        assert!(!collide.status.success(), "prepare-project accepted colliding GID 65536");
+        assert!(
+            !collide.status.success(),
+            "prepare-project accepted colliding GID 65536"
+        );
 
         let setup_out = c.run_as_d2d(&format!(
             "set -eu
@@ -687,7 +729,11 @@ async fn native_systemd_isolation_across_debian_ubuntu_and_fedora() {
              printf 'project-b-data' > /var/lib/data2dash/projects/{proj_b}/data/marker.txt
              chmod 0640 /var/lib/data2dash/projects/{proj_b}/data/marker.txt"
         ));
-        assert!(setup_out.status.success(), "{}", String::from_utf8_lossy(&setup_out.stderr));
+        assert!(
+            setup_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&setup_out.stderr)
+        );
 
         c.exec_ok(&format!(
             "printf '{{\"version\":3,\"sources\":[\"secret-leak.ts\"],\"names\":[],\"mappings\":\"AAAA\"}}' > /var/lib/data2dash/probe-map.json && chmod 0644 /var/lib/data2dash/probe-map.json && chown {d2d_uid}:{d2d_uid} /var/lib/data2dash/probe-map.json"
@@ -805,7 +851,10 @@ async fn native_systemd_isolation_across_debian_ubuntu_and_fedora() {
                 max_bytes: 1024,
             },
         );
-        assert!(matches!(q, Reply::Rows(ref r) if r.rows == [[Some("007".to_owned())]]), "{q:?}");
+        assert!(
+            matches!(q, Reply::Rows(ref r) if r.rows == [[Some("007".to_owned())]]),
+            "{q:?}"
+        );
         for forbidden_sql in [
             format!("SELECT * FROM read_csv('{csv_b}')"),
             "SELECT * FROM read_text('/var/lib/data2dash/secrets/secrets.key')".into(),
@@ -916,7 +965,11 @@ async fn native_systemd_isolation_across_debian_ubuntu_and_fedora() {
         );
         let _ = slot1_child.kill();
         let _ = slot1_child.wait();
-        assert!(cross_out.status.success(), "cross-slot failed on {}", distro.name());
+        assert!(
+            cross_out.status.success(),
+            "cross-slot failed on {}",
+            distro.name()
+        );
 
         // Real script over live WebSocket + source-map escape attempt + memory bomb + cancel.
         let script_call = peer
@@ -1038,7 +1091,11 @@ export default async (ctx) => {
             id_json["sealing_key"].as_str().unwrap(),
             key_b64.trim(),
         ] {
-            assert!(!logs.contains(secret), "secret leaked in journal on {}", distro.name());
+            assert!(
+                !logs.contains(secret),
+                "secret leaked in journal on {}",
+                distro.name()
+            );
         }
 
         // 6. KillMode=control-group + init-layout symlink resistance.
@@ -1049,7 +1106,10 @@ export default async (ctx) => {
              /usr/libexec/data2dash/data2dash-exec init-layout /var/lib/data2dash
              test -d /var/lib/data2dash/agent/home && test ! -L /var/lib/data2dash/agent/home",
         );
-        assert!(symlink_res.status.success(), "init-layout symlink regression failed");
+        assert!(
+            symlink_res.status.success(),
+            "init-layout symlink regression failed"
+        );
 
         peer.close(CloseReason::new(CloseReason::STOPPING, "done"));
         let _ = conn_task.await;
@@ -1250,7 +1310,10 @@ async fn cross_user_pty_login_and_proxy_cmdline_safety() {
     let install_out = c.exec("dpkg -i /pkgs/data2dash-runner_*-1_*.deb");
     assert!(install_out.status.success());
     let stderr = String::from_utf8_lossy(&install_out.stderr);
-    assert!(stderr.contains("/usr/local/bin/data2dash"), "missing shadow notice: {stderr}");
+    assert!(
+        stderr.contains("/usr/local/bin/data2dash"),
+        "missing shadow notice: {stderr}"
+    );
 
     // Initialize layout + mock claude binary + runner.env with credentialed HTTPS_PROXY.
     c.exec_ok(
@@ -1466,7 +1529,10 @@ DOCKER
     );
 
     let migrate_out = c.exec_ok("PATH=/usr/local/bin:/usr/bin:/bin data2dash migrate-from-docker");
-    assert!(migrate_out.contains("NOT modified or deleted"), "{migrate_out}");
+    assert!(
+        migrate_out.contains("NOT modified or deleted"),
+        "{migrate_out}"
+    );
 
     let (_peer, conn) = tokio::time::timeout(Duration::from_secs(20), peer_task)
         .await
@@ -1501,7 +1567,9 @@ DOCKER
 
     // Run worker against migrated project using new GID.
     let new_gid: u32 = c
-        .exec_ok(&format!("stat -c '%g' /var/lib/data2dash/projects/{proj_id}"))
+        .exec_ok(&format!(
+            "stat -c '%g' /var/lib/data2dash/projects/{proj_id}"
+        ))
         .trim()
         .parse()
         .unwrap();
@@ -1531,5 +1599,5 @@ DOCKER
     let second = c.exec("PATH=/usr/local/bin:/usr/bin:/bin data2dash migrate-from-docker");
     assert!(!second.status.success());
 
-    let _ = conn.abort();
+    conn.abort();
 }

@@ -55,10 +55,17 @@ pub fn remap_ownership_dir(
     apply_chown: bool,
 ) -> Result<(), String> {
     let root_fd = open_dir_nofollow(rustix::fs::CWD, dir)?;
-    let marker_st = statat(&root_fd, MARKER, AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(|_| format!("{} is not a Data2Dash runner data folder (missing {MARKER})", dir.display()))?;
+    let marker_st = statat(&root_fd, MARKER, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| {
+        format!(
+            "{} is not a Data2Dash runner data folder (missing {MARKER})",
+            dir.display()
+        )
+    })?;
     if FileType::from_raw_mode(marker_st.st_mode) != FileType::RegularFile {
-        return Err(format!("{MARKER} in {} is not a regular file", dir.display()));
+        return Err(format!(
+            "{MARKER} in {} is not a regular file",
+            dir.display()
+        ));
     }
 
     let gid_map = remap_projects_db(&root_fd, dir, ids, used_gids)?;
@@ -76,7 +83,14 @@ pub fn remap_ownership_dir(
         match (ftype, name_str.as_ref()) {
             (FileType::Directory, "secrets") | (FileType::Directory, "state") => {
                 let sub_fd = open_dir_nofollow(&root_fd, Path::new(&name))?;
-                walk_uniform(&sub_fd, &dir.join(&name), 0o700, ids.d2d_uid, ids.d2d_gid, apply_chown)?;
+                walk_uniform(
+                    &sub_fd,
+                    &dir.join(&name),
+                    0o700,
+                    ids.d2d_uid,
+                    ids.d2d_gid,
+                    apply_chown,
+                )?;
             }
             (FileType::Directory, "agent") => {
                 let agent_fd = open_dir_nofollow(&root_fd, Path::new("agent"))?;
@@ -84,7 +98,13 @@ pub fn remap_ownership_dir(
             }
             (FileType::Directory, "projects") => {
                 let projects_fd = open_dir_nofollow(&root_fd, Path::new("projects"))?;
-                remap_projects_tree(&projects_fd, &dir.join("projects"), &gid_map, ids, apply_chown)?;
+                remap_projects_tree(
+                    &projects_fd,
+                    &dir.join("projects"),
+                    &gid_map,
+                    ids,
+                    apply_chown,
+                )?;
             }
             (FileType::Directory, other) => {
                 let sub_fd = open_dir_nofollow(&root_fd, Path::new(&name))?;
@@ -147,8 +167,8 @@ fn remap_projects_db(
     check_regular_file(db_st.st_nlink, &root.join("state/projects.db"))?;
 
     let db_path = root.join("state/projects.db");
-    let mut conn = Connection::open(&db_path)
-        .map_err(|e| format!("open {}: {e}", db_path.display()))?;
+    let mut conn =
+        Connection::open(&db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| format!("configure projects.db: {e}"))?;
 
@@ -164,7 +184,8 @@ fn remap_projects_db(
         )
         .map_err(|e| format!("inspect projects.db schema: {e}"))?;
     if !has_table {
-        tx.commit().map_err(|e| format!("commit projects.db: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit projects.db: {e}"))?;
         return Ok(HashMap::new());
     }
 
@@ -309,7 +330,13 @@ fn remap_projects_tree(
             )
         })?;
         let proj_fd = open_dir_nofollow(projects_fd, Path::new(&name))?;
-        remap_single_project(&proj_fd, &projects_dir.join(&name), proj_gid, ids, apply_chown)?;
+        remap_single_project(
+            &proj_fd,
+            &projects_dir.join(&name),
+            proj_gid,
+            ids,
+            apply_chown,
+        )?;
     }
     Ok(())
 }
@@ -560,8 +587,13 @@ fn set_file_owner_mode(
         )
         .map_err(|e| format!("chown {}: {e}", name.to_string_lossy()))?;
     }
-    chmodat(parent, name, Mode::from_raw_mode(mode & 0o777), AtFlags::empty())
-        .map_err(|e| format!("chmod {}: {e}", name.to_string_lossy()))
+    chmodat(
+        parent,
+        name,
+        Mode::from_raw_mode(mode & 0o777),
+        AtFlags::empty(),
+    )
+    .map_err(|e| format!("chmod {}: {e}", name.to_string_lossy()))
 }
 
 #[cfg(test)]
@@ -637,8 +669,14 @@ mod tests {
 
         drop(registry);
 
-        let used = vec![65536..=65536];
-        remap_ownership_dir(&dir.0, &native_ids(), &used, false).unwrap();
+        let reserved = 65536..=65536;
+        remap_ownership_dir(
+            &dir.0,
+            &native_ids(),
+            std::slice::from_ref(&reserved),
+            false,
+        )
+        .unwrap();
 
         let reopened = ProjectRegistry::open(&layout, None).unwrap();
         assert_eq!(reopened.get(p1).unwrap().unwrap().gid, 65537);

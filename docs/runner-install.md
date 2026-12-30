@@ -87,14 +87,14 @@ Project data lives in `/var/lib/data2dash`, service configuration in `/etc/data2
 
 These hardening options are intentionally left out:
 
-| Option | Why it is left out |
-| --- | --- |
-| `NoNewPrivileges=yes` | `data2dash-exec` uses file capabilities (`cap_chown,cap_setgid,cap_setuid,cap_kill=ep`) to switch into `data2dash-agent`, `data2dash-sandbox`, and `data2dash-script-0..3`. `data2dash-runner` itself runs with `CapEff=0`, and `data2dash-exec` drops all capabilities and sets `PR_SET_NO_NEW_PRIVS=1` before `exec`. |
-| `RestrictSUIDSGID=yes` | `data2dash-exec prepare-project` sets the directory setgid bit (`02750` and `02770`) on project `data/` and `work/` folders so files belong to the project's Linux group. Child processes still run with `PR_SET_NO_NEW_PRIVS=1`. |
-| `MemoryDenyWriteExecute=yes` | Deno (V8 JIT) and AI vendor binaries (Claude Code, Codex) require writable-executable memory mappings. |
-| `ProtectProc=invisible` | `data2dash` must read `/proc/<pid>/status` for `data2dash-exec kill` and the script RSS memory watchdog. `PR_SET_DUMPABLE=0`, per-slot UIDs, and Landlock protect child `/proc/<pid>/fd` and `/proc/<pid>/mem`. |
-| `PrivateNetwork=yes` | The runner connects outbound to the platform server, AI providers, databases, and script `ctx.fetch` hosts. |
-| `DynamicUser=yes`, `PrivateUsers=yes` | Persistent ownership under `/var/lib/data2dash` and UID/GID transitions require fixed system accounts; user namespaces remain blocked by `RestrictNamespaces=yes`. |
+| Option                                | Why it is left out                                                                                                                                                                                                                                                                                                      |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `NoNewPrivileges=yes`                 | `data2dash-exec` uses file capabilities (`cap_chown,cap_setgid,cap_setuid,cap_kill=ep`) to switch into `data2dash-agent`, `data2dash-sandbox`, and `data2dash-script-0..3`. `data2dash-runner` itself runs with `CapEff=0`, and `data2dash-exec` drops all capabilities and sets `PR_SET_NO_NEW_PRIVS=1` before `exec`. |
+| `RestrictSUIDSGID=yes`                | `data2dash-exec prepare-project` sets the directory setgid bit (`02750` and `02770`) on project `data/` and `work/` folders so files belong to the project's Linux group. Child processes still run with `PR_SET_NO_NEW_PRIVS=1`.                                                                                       |
+| `MemoryDenyWriteExecute=yes`          | Deno (V8 JIT) and AI vendor binaries (Claude Code, Codex) require writable-executable memory mappings.                                                                                                                                                                                                                  |
+| `ProtectProc=invisible`               | `data2dash` must read `/proc/<pid>/status` for `data2dash-exec kill` and the script RSS memory watchdog. `PR_SET_DUMPABLE=0`, per-slot UIDs, and Landlock protect child `/proc/<pid>/fd` and `/proc/<pid>/mem`.                                                                                                         |
+| `PrivateNetwork=yes`                  | The runner connects outbound to the platform server, AI providers, databases, and script `ctx.fetch` hosts.                                                                                                                                                                                                             |
+| `DynamicUser=yes`, `PrivateUsers=yes` | Persistent ownership under `/var/lib/data2dash` and UID/GID transitions require fixed system accounts; user namespaces remain blocked by `RestrictNamespaces=yes`.                                                                                                                                                      |
 
 ### Updates, rollback and uninstall on Linux (`systemd`)
 
@@ -158,30 +158,30 @@ In PowerShell, options need this form:
 
 These variables change where things go:
 
-| Variable                                   | Meaning                                                                                           |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| Variable                                   | Meaning                                                                                            |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------- |
 | `D2D_CONFIG_DIR`                           | Folder for the settings (Docker). Default: `~/.config/data2dash`, on Windows `%APPDATA%\data2dash` |
-| `D2D_BIN_DIR`                              | Folder for the Docker `data2dash` command                                                         |
-| `D2D_RUNNER_IMAGE`                         | Another Docker runner image                                                                       |
-| `D2D_SKIP_PULL=1`                          | Uses the image that Docker has, without loading it                                                |
-| `D2D_DOCKER_NETWORK`                       | Docker network of the container. `host` on Linux reaches a server on `localhost`                  |
-| `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE` | See the [network guide](network.md#proxy). The setup stores them for later starts and updates     |
+| `D2D_BIN_DIR`                              | Folder for the Docker `data2dash` command                                                          |
+| `D2D_RUNNER_IMAGE`                         | Another Docker runner image                                                                        |
+| `D2D_SKIP_PULL=1`                          | Uses the image that Docker has, without loading it                                                 |
+| `D2D_DOCKER_NETWORK`                       | Docker network of the container. `host` on Linux reaches a server on `localhost`                   |
+| `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE` | See the [network guide](network.md#proxy). The setup stores them for later starts and updates      |
 
 ## The command `data2dash`
 
-| Command              | What it does                                                                                             |
-| -------------------- | -------------------------------------------------------------------------------------------------------- |
-| `setup`              | Configures and pairs a native `systemd` runner (native Linux only)                                       |
-| `status`             | Shows the runner, its connection and its sign-in                                                         |
-| `stop`, `start`      | Stops and starts the runner. All data stays                                                              |
-| `update`             | Docker: updates to the server's image and Claude Code. Native: shows package update instructions          |
-| `logs`               | Shows the log, with the options of `docker logs` (Docker) or `journalctl` (native Linux)                 |
-| `login`              | Signs in again or in another way                                                                         |
-| `login -- <options>` | Gives options to the login command of the vendor, such as `--sso` for Claude Code                        |
-| `config`             | Shows or changes the AI program, the address and the model                                               |
-| `stop --prune`       | Deletes the runner data and revokes the runner. It asks for the name, or needs `--yes`                   |
-| `uninstall`          | Docker: like `stop --prune` and removes the command. Native: keeps data unless `--prune` is given        |
-| `migrate-from-docker`| Copies a Docker runner volume into `/var/lib/data2dash` for native `systemd` (native Linux only)         |
+| Command               | What it does                                                                                      |
+| --------------------- | ------------------------------------------------------------------------------------------------- |
+| `setup`               | Configures and pairs a native `systemd` runner (native Linux only)                                |
+| `status`              | Shows the runner, its connection and its sign-in                                                  |
+| `stop`, `start`       | Stops and starts the runner. All data stays                                                       |
+| `update`              | Docker: updates to the server's image and Claude Code. Native: shows package update instructions  |
+| `logs`                | Shows the log, with the options of `docker logs` (Docker) or `journalctl` (native Linux)          |
+| `login`               | Signs in again or in another way                                                                  |
+| `login -- <options>`  | Gives options to the login command of the vendor, such as `--sso` for Claude Code                 |
+| `config`              | Shows or changes the AI program, the address and the model                                        |
+| `stop --prune`        | Deletes the runner data and revokes the runner. It asks for the name, or needs `--yes`            |
+| `uninstall`           | Docker: like `stop --prune` and removes the command. Native: keeps data unless `--prune` is given |
+| `migrate-from-docker` | Copies a Docker runner volume into `/var/lib/data2dash` for native `systemd` (native Linux only)  |
 
 Run the Docker installer or `sudo data2dash setup` again to repair the runner, to change its CPU/memory limits or its configuration.
 

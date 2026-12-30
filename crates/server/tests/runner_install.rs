@@ -193,9 +193,13 @@ async fn install_guide_includes_native_linux_metadata_only_when_configured(db: P
     let _user_id = support::accounts::sign_in(&db, token).await;
     let cookie = support::accounts::cookie(token);
 
-    let unconfigured =
-        support::accounts::Api::with(AppState::new(db.clone(), support::config(&[("D2D_RUNNER_IMAGE", IMAGE)])));
-    let res = unconfigured.get("/api/v1/runners/install-guide", &cookie).await;
+    let unconfigured = support::accounts::Api::with(AppState::new(
+        db.clone(),
+        support::config(&[("D2D_RUNNER_IMAGE", IMAGE)]),
+    ));
+    let res = unconfigured
+        .get("/api/v1/runners/install-guide", &cookie)
+        .await;
     assert_eq!(res.status(), StatusCode::OK);
     let body: serde_json::Value = support::json(res).await;
     assert_eq!(body["has_runner_image"], true);
@@ -212,7 +216,9 @@ async fn install_guide_includes_native_linux_metadata_only_when_configured(db: P
             ("D2D_RUNNER_VERSION", "0.2.0"),
         ]),
     ));
-    let res = configured.get("/api/v1/runners/install-guide", &cookie).await;
+    let res = configured
+        .get("/api/v1/runners/install-guide", &cookie)
+        .await;
     assert_eq!(res.status(), StatusCode::OK);
     let body: serde_json::Value = support::json(res).await;
     assert_eq!(body["native_linux"]["version"], "0.2.0");

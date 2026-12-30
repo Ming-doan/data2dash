@@ -105,7 +105,10 @@ fn cmd_run(same_user: bool, foreground: bool) -> Result<(), String> {
                 }
                 let used = read_host_used_gids().map_err(|e| e.to_string())?;
                 if is_gid_used(spec.gid, &used) {
-                    return Err(format!("project GID {} collides with a host group", spec.gid));
+                    return Err(format!(
+                        "project GID {} collides with a host group",
+                        spec.gid
+                    ));
                 }
             }
             uid if ids.is_script_uid(uid) => {
@@ -235,9 +238,9 @@ fn cmd_kill(pid_str: &str, sig_str: &str) -> Result<(), String> {
         if caller_uid != ids.d2d_uid {
             return Err("unsupported caller UID".to_owned());
         }
-        let valid_target = uids.iter().all(|&uid| {
-            uid == ids.agent_uid || uid == ids.sandbox_uid || ids.is_script_uid(uid)
-        });
+        let valid_target = uids
+            .iter()
+            .all(|&uid| uid == ids.agent_uid || uid == ids.sandbox_uid || ids.is_script_uid(uid));
         if !valid_target {
             return Err("refusing to signal process not owned by agent or sandbox".to_owned());
         }
@@ -301,12 +304,18 @@ fn cmd_init_layout(data_dir: &Path) -> Result<(), String> {
     }
 
     // agent/ is d2d:agent 0750 so agent can traverse it without replacing empty/ or planting symlinks.
-    let agent_fd = ensure_subdir(&root_fd, "agent", 0o750, d2d_uid, agent_gid, d2d_uid, d2d_gid)?;
+    let agent_fd = ensure_subdir(
+        &root_fd, "agent", 0o750, d2d_uid, agent_gid, d2d_uid, d2d_gid,
+    )?;
     for name in ["bin", "home", "tmp"] {
-        let child = ensure_subdir(&agent_fd, name, 0o700, agent_uid, agent_gid, d2d_uid, d2d_gid)?;
+        let child = ensure_subdir(
+            &agent_fd, name, 0o700, agent_uid, agent_gid, d2d_uid, d2d_gid,
+        )?;
         drop(child);
     }
-    let empty_fd = ensure_subdir(&agent_fd, "empty", 0o550, d2d_uid, agent_gid, d2d_uid, d2d_gid)?;
+    let empty_fd = ensure_subdir(
+        &agent_fd, "empty", 0o550, d2d_uid, agent_gid, d2d_uid, d2d_gid,
+    )?;
     drop(empty_fd);
     Ok(())
 }
@@ -335,8 +344,18 @@ fn cmd_prepare_project(data_dir: &Path, project_uuid: &str, gid_str: &str) -> Re
     let proj_gid = Gid::from_raw(gid_raw);
 
     let root_fd = open_dir_nofollow(rustix::fs::CWD, data_dir)?;
-    let projects_fd = ensure_subdir(&root_fd, "projects", 0o711, d2d_uid, d2d_gid, d2d_uid, d2d_gid)?;
-    let proj_fd = ensure_subdir(&projects_fd, &uuid, 0o750, d2d_uid, proj_gid, d2d_uid, d2d_gid)?;
+    let projects_fd = ensure_subdir(
+        &root_fd, "projects", 0o711, d2d_uid, d2d_gid, d2d_uid, d2d_gid,
+    )?;
+    let proj_fd = ensure_subdir(
+        &projects_fd,
+        &uuid,
+        0o750,
+        d2d_uid,
+        proj_gid,
+        d2d_uid,
+        d2d_gid,
+    )?;
     // Setgid on both: what the runner writes in `data/` belongs to the project, so that its
     // sandbox user can read it.
     let data_fd = ensure_subdir(&proj_fd, "data", 0o750, d2d_uid, proj_gid, d2d_uid, d2d_gid)?;
