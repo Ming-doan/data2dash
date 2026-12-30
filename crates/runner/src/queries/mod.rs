@@ -45,6 +45,8 @@ pub const QUEUE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const CANCEL_CONFIRM_GRACE: Duration = Duration::from_secs(5);
 pub const WAITING_EVENT_THROTTLE: Duration = Duration::from_secs(1);
 pub const ROWS_EVENT_THROTTLE: Duration = Duration::from_millis(500);
+pub const MAX_RUN_ROWS: u32 = 1_000_000;
+pub const MAX_RUN_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_FINISHED_RUN_CACHE: usize = 4096;
 
 /// Resolved connector and bound query inputs passed into [`Engine::submit`].
@@ -338,10 +340,16 @@ impl Engine {
                 position: None,
             });
         }
-        if spec.max_rows == 0 || spec.max_bytes == 0 {
+        if spec.max_rows == 0
+            || spec.max_rows > MAX_RUN_ROWS
+            || spec.max_bytes == 0
+            || spec.max_bytes > MAX_RUN_BYTES
+        {
             return Err(RunError {
                 code: "invalid_argument".to_owned(),
-                message: "max_rows and max_bytes must be positive".to_owned(),
+                message: format!(
+                    "max_rows must be 1..={MAX_RUN_ROWS} and max_bytes must be 1..={MAX_RUN_BYTES}"
+                ),
                 position: None,
             });
         }
@@ -487,12 +495,15 @@ impl Engine {
 
     /// Waits up to `wait` for active query tasks to finish cancelling.
     pub async fn wait_drained(&self, wait: Duration) {
-        if self.inner.active_tasks.load(Ordering::Acquire) == 0 {
-            return;
-        }
         let _ = tokio::time::timeout(wait, async {
-            while self.inner.active_tasks.load(Ordering::Acquire) > 0 {
-                self.inner.drain_notify.notified().await;
+            loop {
+                let notified = self.inner.drain_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.inner.active_tasks.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
             }
         })
         .await;
@@ -690,6 +701,7 @@ async fn run_supervisor(
 
     let run_deadline = run_started_at + timeout_dur;
     let cancel_token = inner.scheduler.running_token(run_id).unwrap_or_default();
+    let mut ready_rx = progress.subscribe();
 
     let mut last_emitted_ready = 0u64;
     let mut last_rows_emit: Option<tokio::time::Instant> = None;
@@ -729,16 +741,18 @@ async fn run_supervisor(
                     inner.scheduler.cancel_internal(run_id, CancelReason::Timeout);
                     confirm_deadline = Some(tokio::time::Instant::now() + CANCEL_CONFIRM_GRACE);
                 }
-                () = progress.notified() => {
-                    let (ready, _, _, _) = progress.snapshot();
-                    if ready > last_emitted_ready {
-                        if last_rows_emit.is_none_or(|t| t.elapsed() >= ROWS_EVENT_THROTTLE) {
-                            let _ = state.events_tx.send(RunEvent::Rows { ready });
-                            last_emitted_ready = ready;
-                            last_rows_emit = Some(tokio::time::Instant::now());
-                            pending_rows = false;
-                        } else {
-                            pending_rows = true;
+                changed = ready_rx.changed() => {
+                    if changed.is_ok() {
+                        let ready = *ready_rx.borrow_and_update();
+                        if ready > last_emitted_ready {
+                            if last_rows_emit.is_none_or(|t| t.elapsed() >= ROWS_EVENT_THROTTLE) {
+                                let _ = state.events_tx.send(RunEvent::Rows { ready });
+                                last_emitted_ready = ready;
+                                last_rows_emit = Some(tokio::time::Instant::now());
+                                pending_rows = false;
+                            } else {
+                                pending_rows = true;
+                            }
                         }
                     }
                 }
@@ -821,6 +835,17 @@ async fn run_supervisor(
                 } else {
                     cancelled_end(rows, bytes, elapsed_ms, cut, param_info)
                 }
+            } else if conn_err.is_cancel_unconfirmed() {
+                failed_end(
+                    rows,
+                    bytes,
+                    elapsed_ms,
+                    cut,
+                    param_info,
+                    "cancel_unconfirmed",
+                    conn_err.message,
+                    None,
+                )
             } else {
                 let code = match conn_err.code {
                     ConnectorErrorCode::Internal => "internal_error",
@@ -1678,5 +1703,40 @@ mod tests {
         for mut b in wave2 {
             assert_eq!(b.wait_end().await.state, EndState::Cancelled);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn engine_rejects_max_rows_or_max_bytes_above_runner_upper_limit() {
+        let dir = TestDir::new();
+        let engine = new_engine(&dir);
+        let proj = Uuid::now_v7();
+
+        let mut too_many_rows = make_spec(
+            Uuid::now_v7(),
+            proj,
+            RunOwner::System,
+            30,
+            FakeConnector::new(false, FakeMode::ImmediateFinish, FakeGate::new()),
+        );
+        too_many_rows.max_rows = MAX_RUN_ROWS + 1;
+        let err_rows = match engine.submit(too_many_rows) {
+            Ok(_) => panic!("expected max_rows above upper limit to fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err_rows.code, "invalid_argument");
+
+        let mut too_many_bytes = make_spec(
+            Uuid::now_v7(),
+            proj,
+            RunOwner::System,
+            30,
+            FakeConnector::new(false, FakeMode::ImmediateFinish, FakeGate::new()),
+        );
+        too_many_bytes.max_bytes = MAX_RUN_BYTES + 1;
+        let err_bytes = match engine.submit(too_many_bytes) {
+            Ok(_) => panic!("expected max_bytes above upper limit to fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err_bytes.code, "invalid_argument");
     }
 }

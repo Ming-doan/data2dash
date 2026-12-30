@@ -196,24 +196,24 @@ pub async fn kill_query(opts: Opts, connection_id: u32) {
     let _ = spawn_kill_query(opts, connection_id).await;
 }
 
-struct KillOnDrop {
+pub(super) struct KillOnDrop {
     opts: Option<Opts>,
     connection_id: u32,
 }
 
 impl KillOnDrop {
-    fn new(opts: Opts, connection_id: u32) -> Self {
+    pub(super) fn new(opts: Opts, connection_id: u32) -> Self {
         Self {
             opts: Some(opts),
             connection_id,
         }
     }
 
-    fn disarm(&mut self) {
+    pub(super) fn disarm(&mut self) {
         self.opts = None;
     }
 
-    fn trigger(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+    pub(super) fn trigger(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         self.opts
             .take()
             .map(|opts| spawn_kill_query(opts, self.connection_id))
@@ -346,10 +346,6 @@ pub fn map_query_error(err: MysqlError, sql: &str, cancelled: bool) -> Connector
 }
 
 fn map_mysql_error(err: MysqlError, sql: Option<&str>, cancelled: bool) -> ConnectorError {
-    if cancelled {
-        return ConnectorError::cancelled();
-    }
-
     match err {
         MysqlError::Server(server) => map_server_error(&server, sql, cancelled),
         MysqlError::Io(io_err) => map_io_error(&io_err),

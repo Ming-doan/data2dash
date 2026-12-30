@@ -435,6 +435,16 @@ impl ConnectorError {
     }
 
     #[must_use]
+    pub fn cancel_unconfirmed(message: impl Into<String>) -> Self {
+        Self::new(ConnectorErrorCode::Internal, message).with_hint("queries.cancel_unconfirmed")
+    }
+
+    #[must_use]
+    pub fn is_cancel_unconfirmed(&self) -> bool {
+        self.hint_key.as_deref() == Some("queries.cancel_unconfirmed")
+    }
+
+    #[must_use]
     pub fn with_position(mut self, position: ErrorPosition) -> Self {
         self.position = Some(position);
         self

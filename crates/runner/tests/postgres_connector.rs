@@ -3222,3 +3222,301 @@ async fn queries_stop_on_cancel_lost_call_and_sigterm() {
     assert_eq!(active_sleep_count(&admin).await, 0);
     proc_peer.close(CloseReason::new(CloseReason::STOPPING, "test done"));
 }
+
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn postgres_i2_timeout_i3_i4_parameter_matrix_and_minor4_cancel_unconfirmed() {
+    use data2dash_protocol::queries::{ParamValue, RunParams};
+    use data2dash_runner::queries::params::{Dialect, bind_query};
+    use std::{collections::BTreeMap, sync::Arc};
+    use tokio::io::AsyncWriteExt;
+
+    let pg = PgContainer::start("postgres:19-alpine", None).await;
+    {
+        let admin = pg.admin_client().await;
+        admin
+            .batch_execute(
+                "CREATE TABLE public.matrix (
+                    id INTEGER PRIMARY KEY,
+                    i_col INTEGER NOT NULL,
+                    bi_col BIGINT NOT NULL,
+                    num_col NUMERIC(18,2) NOT NULL,
+                    dbl_col DOUBLE PRECISION NOT NULL,
+                    flt_col REAL NOT NULL,
+                    txt_col TEXT NOT NULL,
+                    date_col DATE NOT NULL,
+                    ts_col TIMESTAMP NOT NULL,
+                    tstz_col TIMESTAMPTZ NOT NULL,
+                    bool_col BOOLEAN NOT NULL
+                );
+                INSERT INTO public.matrix VALUES (
+                    1, 10, 9007199254740993, 12.50, 2.5, 2.5, 'alpha',
+                    '2026-01-31', '2026-01-31 05:30:00', '2026-01-31 12:30:00+07:00', true
+                ), (
+                    2, 90, 100, 90.00, 9.5, 9.5, 'beta',
+                    '2026-02-01', '2026-02-01 00:00:00', '2026-02-01 00:00:00+00:00', false
+                );
+                CREATE ROLE ro_user LOGIN PASSWORD 'ro-pass';
+                GRANT SELECT ON public.matrix TO ro_user;",
+            )
+            .await
+            .unwrap();
+    }
+
+    let pg_conn = PostgresConnector::new();
+    let cfg = json!({
+        "host": "127.0.0.1",
+        "port": pg.port,
+        "database": "analytics",
+        "username": "ro_user",
+        "tls_mode": "disable",
+        "query_timeout_secs": 1,
+    });
+    let secrets = SecretMap::from_pairs([("password", "ro-pass")]);
+    let ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &cfg,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: CancellationToken::new(),
+    };
+
+    // I2: Run timeout sets PG statement_timeout to 90s (90000ms) even when source query_timeout_secs = 1.
+    let mut t_sink = CollectSink::new(ResultLimits::default());
+    pg_conn
+        .query(
+            &ctx,
+            &QueryRequest::raw(
+                "SELECT setting FROM pg_settings WHERE name = 'statement_timeout'".to_owned(),
+                Vec::new(),
+                Duration::from_secs(90),
+            ),
+            &mut t_sink,
+        )
+        .await
+        .unwrap();
+    let timeout_ms: u64 = t_sink.row_json_values(0)[0]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (60_000..=90_000).contains(&timeout_ms),
+        "expected PG statement_timeout near 90000ms (remaining after connect), got {timeout_ms}"
+    );
+
+    // I3 & I4: Parameter-type vs column-type matrix on real PG 19.
+    let cols = [
+        "i_col", "bi_col", "num_col", "dbl_col", "flt_col", "txt_col", "date_col", "ts_col",
+        "tstz_col", "bool_col",
+    ];
+    type MatrixCase<'a> = (&'a str, ParamValue, Vec<(&'a str, usize)>);
+    let params_matrix: Vec<MatrixCase<'_>> = vec![
+        ("null", ParamValue::Null, vec![]),
+        (
+            "text_alpha",
+            ParamValue::Text("alpha".to_owned()),
+            vec![("txt_col", 1)],
+        ),
+        (
+            "integer_10",
+            ParamValue::Integer("10".to_owned()),
+            vec![("i_col", 1)],
+        ),
+        (
+            "decimal_2_5",
+            ParamValue::Decimal("2.5".to_owned()),
+            vec![("dbl_col", 1), ("flt_col", 1)],
+        ),
+        (
+            "decimal_12_50",
+            ParamValue::Decimal("12.50".to_owned()),
+            vec![("num_col", 1)],
+        ),
+        (
+            "decimal_i64_exact",
+            ParamValue::Decimal("9007199254740993".to_owned()),
+            vec![("bi_col", 1)],
+        ),
+        (
+            "bool_true",
+            ParamValue::Boolean(true),
+            vec![("bool_col", 1)],
+        ),
+        (
+            "date_jan31",
+            ParamValue::Date("2026-01-31".to_owned()),
+            vec![("date_col", 1)],
+        ),
+        (
+            "ts_naive",
+            ParamValue::Timestamp("2026-01-31T05:30:00".to_owned()),
+            vec![("ts_col", 1), ("tstz_col", 1)],
+        ),
+        (
+            "ts_offset",
+            ParamValue::Timestamp("2026-01-31 12:30:00+07:00".to_owned()),
+            vec![("ts_col", 1), ("tstz_col", 1)],
+        ),
+    ];
+
+    for (pname, pval, expected_matches) in params_matrix {
+        for col in cols {
+            let expected = expected_matches
+                .iter()
+                .find(|(c, _)| *c == col)
+                .map(|(_, n)| *n);
+            let bound = bind_query(
+                &format!("SELECT id FROM public.matrix WHERE {col} = :p"),
+                Dialect::PostgreSql,
+                &RunParams {
+                    values: BTreeMap::from([("p".to_owned(), pval.clone())]),
+                    date_range: None,
+                },
+            )
+            .unwrap();
+            let mut sink = CollectSink::new(ResultLimits::default());
+            let res = pg_conn
+                .query(
+                    &ctx,
+                    &QueryRequest::checked(bound.query, bound.params, DEFAULT_QUERY_TIMEOUT),
+                    &mut sink,
+                )
+                .await;
+            match (res, expected) {
+                (Ok(()), Some(exp)) => assert_eq!(
+                    sink.row_count(),
+                    exp as u64,
+                    "PG matrix ({pname} vs {col}) returned {} rows, expected {exp}",
+                    sink.row_count()
+                ),
+                (Ok(()), None) => assert_eq!(
+                    sink.row_count(),
+                    0,
+                    "PG matrix ({pname} vs {col}) returned wrong rows: {:?}",
+                    sink.rows
+                ),
+                (Err(e), None) => {
+                    assert!(
+                        matches!(
+                            e.code,
+                            ConnectorErrorCode::SyntaxError
+                                | ConnectorErrorCode::ValueError
+                                | ConnectorErrorCode::InvalidConfig
+                        ),
+                        "PG unexpected error {:?} for ({pname} vs {col})",
+                        e
+                    );
+                }
+                (Err(e), Some(exp)) => panic!(
+                    "PG matrix ({pname} vs {col}) failed instead of returning {exp} rows: {e:?}"
+                ),
+            }
+        }
+    }
+
+    // I4: Decimal parameter compared against DOUBLE PRECISION, REAL, and BIGINT with `>`.
+    for cond in ["dbl_col > :v", "flt_col > :v", "bi_col > :v"] {
+        let bound_gt = bind_query(
+            &format!("SELECT id FROM public.matrix WHERE {cond} ORDER BY id"),
+            Dialect::PostgreSql,
+            &RunParams {
+                values: BTreeMap::from([("v".to_owned(), ParamValue::Decimal("0.75".to_owned()))]),
+                date_range: None,
+            },
+        )
+        .unwrap();
+        let mut gt_sink = CollectSink::new(ResultLimits::default());
+        pg_conn
+            .query(
+                &ctx,
+                &QueryRequest::checked(bound_gt.query, bound_gt.params, DEFAULT_QUERY_TIMEOUT),
+                &mut gt_sink,
+            )
+            .await
+            .unwrap();
+        assert_eq!(gt_sink.row_count(), 2, "expected 2 rows for {cond}");
+    }
+
+    // Minor 4: Main connection lost during cancel (and CancelRequest fails) reports
+    // cancel_unconfirmed, never Cancelled.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let drop_proxy = Arc::new(tokio::sync::Notify::new());
+    let drop_proxy_srv = drop_proxy.clone();
+    let target_port = pg.port;
+    let proxy_task = tokio::spawn(async move {
+        let (mut client_sock, _) = listener.accept().await.unwrap();
+        // Drop listener right after first connection so CancelRequest cannot connect!
+        drop(listener);
+        let mut upstream_sock = tokio::net::TcpStream::connect(("127.0.0.1", target_port))
+            .await
+            .unwrap();
+        let (mut cr, mut cw) = client_sock.split();
+        let (mut ur, mut uw) = upstream_sock.split();
+        tokio::select! {
+            _ = tokio::io::copy(&mut cr, &mut uw) => {}
+            _ = tokio::io::copy(&mut ur, &mut cw) => {}
+            () = drop_proxy_srv.notified() => {
+                let _ = cw.shutdown().await;
+            }
+        }
+    });
+
+    let proxy_cfg = json!({
+        "host": "127.0.0.1",
+        "port": proxy_port,
+        "database": "analytics",
+        "username": "ro_user",
+        "tls_mode": "disable",
+    });
+    let cancel_token = CancellationToken::new();
+    let proxy_ctx = ConnectorContext {
+        project_id: Uuid::now_v7(),
+        source_id: None,
+        config: &proxy_cfg,
+        secrets: &secrets,
+        project_dir: None,
+        cancel: cancel_token.clone(),
+    };
+    let slow_sql = "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 400) \
+         SELECT COUNT(*) FROM r a JOIN r b ON 1 = 1 JOIN r c ON 1 = 1 JOIN r d ON 1 = 1";
+    let mut slow_sink = CollectSink::new(ResultLimits::default());
+    let admin = pg.admin_client().await;
+    let cancel_fut = async {
+        // Wait until the slow query actually appears on PG, then cancel + sever TCP proxy.
+        for _ in 0..50 {
+            let n: i64 = admin
+                .query_one(
+                    "SELECT COUNT(*) FROM pg_stat_activity WHERE usename = 'ro_user' AND state = 'active' AND query LIKE '%RECURSIVE%'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if n >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        cancel_token.cancel();
+        drop_proxy.notify_waiters();
+    };
+    let slow_req = QueryRequest::raw(slow_sql.to_owned(), Vec::new(), Duration::from_secs(30));
+    let (q_res, ()) = tokio::join!(
+        pg_conn.query(&proxy_ctx, &slow_req, &mut slow_sink),
+        cancel_fut
+    );
+    let q_err = q_res.unwrap_err();
+    assert!(
+        q_err.is_cancel_unconfirmed(),
+        "expected cancel_unconfirmed when PG socket breaks mid-cancel, got: {q_err:?}"
+    );
+    proxy_task.abort();
+    let _ = admin
+        .batch_execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'ro_user' AND pid <> pg_backend_pid()",
+        )
+        .await;
+}

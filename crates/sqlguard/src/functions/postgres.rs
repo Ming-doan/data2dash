@@ -33,6 +33,7 @@ const COLUMN_NAMES: &[&str] = &[
     "radius",
     "time",
     "timestamp",
+    "uuid",
     "width",
 ];
 

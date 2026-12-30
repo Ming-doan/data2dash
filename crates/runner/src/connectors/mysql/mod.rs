@@ -236,9 +236,7 @@ impl Connector for MysqlConnector {
             let password = load_password(ctx)?;
             let opts = cfg.build_opts(&password)?;
             let kill_opts = opts.clone();
-            let timeout = req
-                .clamped_timeout()
-                .min(Duration::from_secs(cfg.query_timeout_secs));
+            let timeout = req.clamped_timeout();
             let deadline = tokio::time::Instant::now() + timeout;
 
             let (conn, info) =

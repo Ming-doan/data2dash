@@ -32,14 +32,14 @@ fn postgres_qualified_names_refuse_every_unlisted_built_in() {
             "SELECT g.pg_sleep FROM generate_series(1,1) AS g(pg_sleep)",
             "SELECT t.to_regdatabase FROM t",
             "SELECT t.pg_get_publication_sequences FROM t",
-            "SELECT t.uuid FROM t",
             "SELECT t.tid_block FROM t",
         ],
     );
     assert_accepted(
         Dialect::PostgreSql,
         &[
-            "SELECT u.name, u.date, u.time, u.path, u.width, u.count, u.oid FROM users u",
+            "SELECT u.name, u.date, u.time, u.path, u.width, u.count, u.oid, u.uuid FROM users u",
+            "SELECT t.uuid FROM t",
             "SELECT public.users.name FROM public.users",
         ],
     );
@@ -47,7 +47,12 @@ fn postgres_qualified_names_refuse_every_unlisted_built_in() {
     assert_refused(
         Dialect::PostgreSql,
         ErrorCode::DisallowedFunction,
-        &["SELECT name('a')", "SELECT isnan(1.0)", "SELECT isinf(1.0)"],
+        &[
+            "SELECT name('a')",
+            "SELECT uuid(1)",
+            "SELECT isnan(1.0)",
+            "SELECT isinf(1.0)",
+        ],
     );
 }
 

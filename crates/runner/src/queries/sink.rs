@@ -7,7 +7,7 @@ use data2dash_protocol::{
     sources::ConnectorErrorCode,
 };
 use futures_util::future::BoxFuture;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 use crate::connectors::{
     ConnectorError,
@@ -25,16 +25,27 @@ pub struct SinkStats {
     pub storage_error: Option<StoreError>,
 }
 
-/// Shared handle to observe streaming progress while the query task runs.
-#[derive(Clone, Default)]
+/// Shared handle to observe streaming progress while the query task runs without missing signals.
+#[derive(Clone)]
 pub struct SinkProgress {
     inner: Arc<SinkProgressInner>,
 }
 
-#[derive(Default)]
 struct SinkProgressInner {
     stats: Mutex<SinkStats>,
-    notify: Notify,
+    ready_tx: watch::Sender<u64>,
+}
+
+impl Default for SinkProgress {
+    fn default() -> Self {
+        let (ready_tx, _) = watch::channel(0u64);
+        Self {
+            inner: Arc::new(SinkProgressInner {
+                stats: Mutex::new(SinkStats::default()),
+                ready_tx,
+            }),
+        }
+    }
 }
 
 impl SinkProgress {
@@ -44,8 +55,9 @@ impl SinkProgress {
         (s.ready_rows, s.bytes, s.cut, s.storage_error.clone())
     }
 
-    pub async fn notified(&self) {
-        self.inner.notify.notified().await;
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.inner.ready_tx.subscribe()
     }
 
     fn update(&self, rows: u64, bytes: u64, cut: Option<CutReason>) {
@@ -54,14 +66,12 @@ impl SinkProgress {
         s.bytes = bytes;
         s.cut = cut;
         drop(s);
-        self.inner.notify.notify_waiters();
+        let _ = self.inner.ready_tx.send(rows);
     }
 
     fn set_storage_error(&self, err: StoreError) {
         let mut s = self.inner.stats.lock().expect("sink stats poisoned");
         s.storage_error = Some(err);
-        drop(s);
-        self.inner.notify.notify_waiters();
     }
 }
 
@@ -250,5 +260,28 @@ mod tests {
             store.open_page(project_id, run_id, 0, 10),
             Err(StoreError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn progress_watch_never_loses_update_emitted_before_await() {
+        let tmp = TestDir::new();
+        let store = ResultStore::open(tmp.path().join("results")).unwrap();
+        let project_id = Uuid::now_v7();
+        let run_id = Uuid::now_v7();
+        let progress = SinkProgress::default();
+        let mut rx = progress.subscribe();
+
+        let mut sink =
+            FileResultSink::create(&store, project_id, run_id, 10, 1024, progress.clone()).unwrap();
+        sink.columns(one_col()).await.unwrap();
+        sink.row_json(b"[1]\n").await.unwrap();
+
+        // Update arrived BEFORE awaiting rx.changed(); watch retains it instead of dropping it.
+        tokio::time::timeout(std::time::Duration::from_millis(50), rx.changed())
+            .await
+            .expect("watch channel must retain update sent prior to awaiting")
+            .unwrap();
+        assert_eq!(*rx.borrow(), 1);
+        sink.finish().unwrap();
     }
 }

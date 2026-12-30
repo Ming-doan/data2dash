@@ -5,6 +5,10 @@ use data2dash_protocol::{
     worker::{Param, SqliteError, SqliteErrorKind},
 };
 use rusqlite::{ErrorCode, types::Value};
+use time::{
+    OffsetDateTime, PrimitiveDateTime, UtcOffset,
+    format_description::well_known::{Iso8601, Rfc3339},
+};
 
 use super::{sqlite_error, sqlite_error_at};
 
@@ -80,17 +84,167 @@ pub fn canonical_type(declared: Option<&str>) -> CanonicalType {
     CanonicalType::Unknown
 }
 
-#[must_use]
-pub fn param_to_sqlite(param: &Param) -> Value {
+pub fn param_to_sqlite(param: &Param) -> Result<Value, SqliteError> {
     match param {
-        Param::Null => Value::Null,
-        Param::Boolean(b) => Value::Integer(i64::from(*b)),
-        Param::Int64(n) => Value::Integer(*n),
-        Param::Float64(f) => Value::Real(*f),
-        Param::Decimal(s) | Param::Text(s) | Param::Timestamp(s) => Value::Text(s.clone()),
-        Param::Date(d) => Value::Text(d.to_string()),
-        Param::Bytes(b) => Value::Blob(b.clone()),
+        Param::Null => Ok(Value::Null),
+        Param::Boolean(b) => Ok(Value::Integer(i64::from(*b))),
+        Param::Int64(n) => Ok(Value::Integer(*n)),
+        Param::Float64(f) => {
+            if !f.is_finite() {
+                return Err(sqlite_error(
+                    SqliteErrorKind::ValueError,
+                    "non-finite floating-point parameters are not supported",
+                ));
+            }
+            Ok(Value::Real(*f))
+        }
+        Param::Decimal(s) => decimal_to_sqlite(s),
+        Param::Text(s) => Ok(Value::Text(s.clone())),
+        Param::Date(d) => Ok(Value::Text(d.to_string())),
+        Param::Timestamp(s) => timestamp_to_sqlite_utc(s).map(Value::Text),
+        Param::Bytes(b) => Ok(Value::Blob(b.clone())),
     }
+}
+
+/// Converts a validated decimal string to SQLite `INTEGER` (when whole and within `i64`) or
+/// `REAL` (when representable within 15 significant digits in finite `f64`), refusing decimals that
+/// would silently lose precision.
+fn decimal_to_sqlite(raw: &str) -> Result<Value, SqliteError> {
+    let s = raw.trim();
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let (int_raw, frac_raw) = rest.split_once('.').unwrap_or((rest, ""));
+    if int_raw.is_empty()
+        || !int_raw.bytes().all(|b| b.is_ascii_digit())
+        || (rest.contains('.') && frac_raw.is_empty())
+        || !frac_raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(sqlite_error(
+            SqliteErrorKind::ValueError,
+            "decimal parameter has invalid format",
+        ));
+    }
+
+    let int_trimmed = int_raw.trim_start_matches('0');
+    let frac_trimmed = frac_raw.trim_end_matches('0');
+
+    if int_trimmed.is_empty() && frac_trimmed.is_empty() {
+        return Ok(Value::Integer(0));
+    }
+
+    if frac_trimmed.is_empty() {
+        let signed = if neg {
+            format!("-{int_trimmed}")
+        } else {
+            int_trimmed.to_owned()
+        };
+        if let Ok(n) = signed.parse::<i64>() {
+            return Ok(Value::Integer(n));
+        }
+    }
+
+    // Count significant decimal digits from first non-zero digit to last non-zero digit.
+    let sig_digits = if !int_trimmed.is_empty() {
+        let total = int_trimmed.len() + frac_trimmed.len();
+        if frac_trimmed.is_empty() {
+            int_trimmed.trim_end_matches('0').len()
+        } else {
+            total
+        }
+    } else {
+        frac_trimmed.trim_start_matches('0').len()
+    };
+
+    if sig_digits > 15 {
+        return Err(sqlite_error(
+            SqliteErrorKind::ValueError,
+            "decimal parameter exceeds SQLite numeric precision",
+        ));
+    }
+
+    let parsed: f64 = s.parse().map_err(|_| {
+        sqlite_error(
+            SqliteErrorKind::ValueError,
+            "decimal parameter cannot be represented as a number",
+        )
+    })?;
+    if !parsed.is_finite() || parsed == 0.0 {
+        return Err(sqlite_error(
+            SqliteErrorKind::ValueError,
+            "decimal parameter is out of SQLite numeric range",
+        ));
+    }
+    Ok(Value::Real(parsed))
+}
+
+fn timestamp_to_sqlite_utc(raw: &str) -> Result<String, SqliteError> {
+    let s = raw.trim();
+    let normalized = normalize_space_separator(s);
+    let utc = if has_explicit_offset(&normalized) {
+        OffsetDateTime::parse(&normalized, &Rfc3339)
+            .map_err(|_| {
+                sqlite_error(
+                    SqliteErrorKind::ValueError,
+                    "timestamp parameter has invalid format",
+                )
+            })?
+            .to_offset(UtcOffset::UTC)
+    } else {
+        PrimitiveDateTime::parse(&normalized, &Iso8601::DATE_TIME)
+            .map_err(|_| {
+                sqlite_error(
+                    SqliteErrorKind::ValueError,
+                    "timestamp parameter has invalid format",
+                )
+            })?
+            .assume_utc()
+    };
+    let micros = utc.microsecond();
+    if micros == 0 {
+        Ok(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            utc.year(),
+            utc.month() as u8,
+            utc.day(),
+            utc.hour(),
+            utc.minute(),
+            utc.second()
+        ))
+    } else {
+        let mut frac = format!("{micros:06}");
+        while frac.ends_with('0') {
+            frac.pop();
+        }
+        Ok(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{frac}Z",
+            utc.year(),
+            utc.month() as u8,
+            utc.day(),
+            utc.hour(),
+            utc.minute(),
+            utc.second()
+        ))
+    }
+}
+
+fn normalize_space_separator(s: &str) -> String {
+    if let Some((date_part, time_part)) = s.split_once(' ') {
+        format!("{date_part}T{time_part}")
+    } else {
+        s.to_owned()
+    }
+}
+
+fn has_explicit_offset(iso_dt: &str) -> bool {
+    let Some((_, time_part)) = iso_dt.split_once(['T', 't']) else {
+        return false;
+    };
+    time_part.contains(['Z', 'z', '+', '-'])
 }
 
 /// Maps `rusqlite::Error` safely. Row values can appear in runtime step errors, so `ErrorStage::Step`

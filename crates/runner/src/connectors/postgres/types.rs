@@ -756,6 +756,26 @@ impl ToSql for BoundParam<'_> {
             },
             QueryParam::Decimal(s) => match *ty {
                 Type::NUMERIC => encode_numeric_from_str(s.trim(), out),
+                Type::FLOAT4 => {
+                    let parsed: f32 = s
+                        .trim()
+                        .parse()
+                        .map_err(|_| "decimal parameter cannot fit float4")?;
+                    if !parsed.is_finite() {
+                        return Err("decimal parameter overflows float4".into());
+                    }
+                    parsed.to_sql(ty, out)
+                }
+                Type::FLOAT8 => {
+                    let parsed: f64 = s
+                        .trim()
+                        .parse()
+                        .map_err(|_| "decimal parameter cannot fit float8")?;
+                    if !parsed.is_finite() {
+                        return Err("decimal parameter overflows float8".into());
+                    }
+                    parsed.to_sql(ty, out)
+                }
                 Type::TEXT | Type::VARCHAR | Type::UNKNOWN => s.to_sql(ty, out),
                 _ => Err("decimal parameter is incompatible with PostgreSQL column type".into()),
             },
@@ -833,25 +853,30 @@ impl ToSql for BoundParam<'_> {
     to_sql_checked!();
 }
 
-fn parse_pg_offset_dt(s: &str) -> Result<OffsetDateTime, Box<dyn StdError + Sync + Send>> {
-    if let Ok(odt) = OffsetDateTime::parse(s, &Rfc3339) {
-        return Ok(odt);
+fn parse_pg_utc(s: &str) -> Result<OffsetDateTime, Box<dyn StdError + Sync + Send>> {
+    let trimmed = s.trim();
+    let normalized = if let Some((d, t)) = trimmed.split_once(' ') {
+        format!("{d}T{t}")
+    } else {
+        trimmed.to_owned()
+    };
+    let has_offset = normalized
+        .split_once(['T', 't'])
+        .is_some_and(|(_, t)| t.contains(['Z', 'z', '+', '-']));
+    if has_offset {
+        Ok(OffsetDateTime::parse(&normalized, &Rfc3339)?.to_offset(UtcOffset::UTC))
+    } else {
+        Ok(PrimitiveDateTime::parse(&normalized, &Iso8601::DATE_TIME)?.assume_utc())
     }
-    Ok(parse_pg_primitive_dt(s)?.assume_utc())
+}
+
+fn parse_pg_offset_dt(s: &str) -> Result<OffsetDateTime, Box<dyn StdError + Sync + Send>> {
+    parse_pg_utc(s)
 }
 
 fn parse_pg_primitive_dt(s: &str) -> Result<PrimitiveDateTime, Box<dyn StdError + Sync + Send>> {
-    if let Ok(pdt) = PrimitiveDateTime::parse(s, &Iso8601::DATE_TIME) {
-        return Ok(pdt);
-    }
-    if let Some((d, t)) = s.split_once(' ') {
-        let joined = format!("{d}T{t}");
-        if let Ok(pdt) = PrimitiveDateTime::parse(&joined, &Iso8601::DATE_TIME) {
-            return Ok(pdt);
-        }
-    }
-    let odt = OffsetDateTime::parse(s, &Rfc3339)?.to_offset(UtcOffset::UTC);
-    Ok(PrimitiveDateTime::new(odt.date(), odt.time()))
+    let utc = parse_pg_utc(s)?;
+    Ok(PrimitiveDateTime::new(utc.date(), utc.time()))
 }
 
 fn encode_numeric_from_str(
