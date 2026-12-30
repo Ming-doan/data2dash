@@ -4,7 +4,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use uuid::Uuid;
 
 use crate::{
@@ -19,9 +19,9 @@ pub const MAX_CELL_BYTES: usize = 4 * 1024;
 /// How much of a long value a connector reads from the source: enough to see that the cell has to
 /// be cut, also for bytes that become longer as base64 or hex.
 pub const SOURCE_VALUE_BYTES: usize = 2 * MAX_CELL_BYTES + 2;
-/// A page with more bytes holds fewer rows.
-pub const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
-/// The most that the server takes for one page. One very wide row may pass [`MAX_PAGE_BYTES`].
+/// A page with more bytes of rows holds fewer rows. A single row with more is too large.
+pub const MAX_PAGE_BYTES: u64 = 5 * 1024 * 1024;
+/// The most that the server takes for one page: the rows, and room for the columns.
 pub const MAX_PAGE_REPLY_BYTES: usize = 8 * 1024 * 1024;
 /// The longest page marker that a browser may send back.
 pub const MAX_CURSOR_BYTES: usize = 128 * 1024;
@@ -97,7 +97,7 @@ pub struct Page {
     pub columns: Vec<PageColumn>,
     /// 64-bit integers and decimals are text. Bytes are base64.
     #[cfg_attr(feature = "openapi", schema(value_type = Vec<Vec<Object>>))]
-    pub rows: Vec<Vec<Value>>,
+    pub rows: Vec<Vec<Box<RawValue>>>,
     pub cut: Vec<CutCell>,
     /// The marker of the next page, when there is one that can be read.
     #[cfg_attr(feature = "openapi", schema(required))]

@@ -187,7 +187,7 @@ fn reads_times_of_day_and_every_separator_of_a_date() {
     );
     assert_eq!(
         column(&rows, "iso"),
-        texts(&["2026-01-31T10:30:00", "2026-02-01T08:05:09.500"])
+        texts(&["2026-01-31T10:30:00", "2026-02-01T08:05:09.5"])
     );
 }
 

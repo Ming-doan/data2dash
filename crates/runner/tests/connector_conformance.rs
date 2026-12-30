@@ -17,8 +17,7 @@ use data2dash_runner::{
     agents::{Agents, Chats, TurnLimits},
     connectors::{
         CellValue, Connector, ConnectorContext, ConnectorError, ConnectorRegistry, DiscoverSink,
-        PreviewPage, PreviewRequest, QueryChunk, QueryParam, QueryRequest, QuerySummary, SecretMap,
-        TableRef,
+        PreviewPage, PreviewRequest, QueryParam, QueryRequest, ResultSink, SecretMap, TableRef,
         conformance::{BadCredentials, ConformanceFixture, run_conformance_suite},
         memory::MemoryConnector,
         source_secrets::{SecretBinding, SourceSecretError, SourceSecrets},
@@ -251,11 +250,11 @@ impl Connector for Changed {
         &'a self,
         ctx: &'a ConnectorContext<'a>,
         req: &'a QueryRequest,
-        tx: mpsc::Sender<QueryChunk>,
-    ) -> BoxFuture<'a, Result<QuerySummary, ConnectorError>> {
+        sink: &'a mut dyn ResultSink,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>> {
         Box::pin(async {
             self.check_file(ctx)?;
-            self.inner.query(ctx, req, tx).await
+            self.inner.query(ctx, req, sink).await
         })
     }
 }

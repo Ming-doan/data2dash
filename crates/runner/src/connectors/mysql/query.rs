@@ -1,39 +1,43 @@
-use std::{collections::HashSet, time::Instant};
+use std::collections::HashSet;
 
-use data2dash_protocol::sources::{ConnectorErrorCode, ErrorPosition};
-use data2dash_sqlguard::{Dialect, ErrorCode as GuardErrorCode, GuardError};
+use data2dash_protocol::sources::ConnectorErrorCode;
+use data2dash_sqlguard::Dialect;
 use futures_util::TryStreamExt;
 use mysql_async::{Conn, Opts, Params, Row, Value, prelude::Queryable};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::{
     config::MysqlConfig,
     paging::{self, Keyset},
-    session::{ServerKind, SessionInfo, map_driver_error, run_with_cancel},
-    types::{cell_from_mysql, estimate_cell_bytes, param_to_mysql, result_column_from_mysql},
+    session::{
+        RunningQuery, ServerKind, SessionInfo, disconnect_clean, map_driver_error, map_query_error,
+    },
+    types::{
+        decode_mysql_row_to_json, param_to_mysql, query_column_from_mysql, result_column_from_mysql,
+    },
 };
 use crate::connectors::{
-    CellValue, ConnectorError, MAX_PREVIEW_OFFSET, PageCursor, PreviewPage, PreviewRequest,
-    QueryChunk, QueryRequest, QuerySummary, SortDirection, SortSpec, TruncationReason,
-    sort_not_allowed,
+    ConnectorError, DEFAULT_QUERY_MAX_BYTES, Flow, MAX_PREVIEW_OFFSET, OverLimit, PageCursor,
+    PreviewPage, PreviewRequest, QueryRequest, ResultLimits, ResultSink, RowBudget, SortDirection,
+    SortSpec, map_guard_error, sort_not_allowed,
 };
 
 /// Name, key, type, length, whether NULL may be in it, and digits after the point of a column.
 type ColumnRow = (String, String, String, Option<u64>, String, Option<u32>);
 
-const STREAM_BATCH_SIZE: usize = 64;
 /// The server compares only the first `max_sort_length` bytes of a text, 1024 by default.
 const MAX_FULLY_SORTED_CHARS: u64 = 255;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_preview(
-    conn: &mut Conn,
+    conn: Conn,
     config: &MysqlConfig,
     req: &PreviewRequest,
-    by_index: bool,
+    browse: bool,
     info: &SessionInfo,
     cancel: &CancellationToken,
     kill_opts: Opts,
+    deadline: tokio::time::Instant,
 ) -> Result<PreviewPage, ConnectorError> {
     let offset = match &req.cursor {
         None | Some(PageCursor::Keyset(_)) => 0u64,
@@ -66,27 +70,66 @@ pub async fn execute_preview(
         ));
     }
 
-    run_with_cancel(kill_opts, info.connection_id, cancel, async {
+    let mut running = RunningQuery::new(conn, kill_opts, info.connection_id);
+
+    let run = async {
+        let conn = running.conn();
         conn.query_drop("START TRANSACTION READ ONLY")
             .await
             .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
 
-        let res = preview_inside_tx(
+        let (page, stopped_early) = preview_inside_tx(
             conn,
             db_name,
             &req.table.name,
             page_size,
             offset,
             req,
-            by_index,
+            browse,
             info.kind,
             cancel,
         )
-        .await;
-        let _ = conn.query_drop("ROLLBACK").await;
-        res
-    })
-    .await
+        .await?;
+
+        if !stopped_early {
+            conn.query_drop("ROLLBACK")
+                .await
+                .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
+        }
+        Ok::<(PreviewPage, bool), ConnectorError>((page, stopped_early))
+    };
+
+    let outcome = tokio::select! {
+        res = run => res,
+        () = cancel.cancelled() => Err(ConnectorError::cancelled()),
+        () = tokio::time::sleep_until(deadline) => Err(ConnectorError::new(
+            ConnectorErrorCode::QueryTimeout,
+            "MySQL preview exceeded timeout",
+        )),
+    };
+
+    match outcome {
+        Ok((page, false)) => {
+            if let Some(conn) = running.finish() {
+                disconnect_clean(conn).await;
+            }
+            Ok(page)
+        }
+        Ok((page, true)) => {
+            // Stopped early at the row or byte limit: kill, so that mysql_async does not drain
+            // megabytes of unread rows on ROLLBACK or disconnect.
+            running.kill().await;
+            Ok(page)
+        }
+        Err(err) => {
+            running.kill().await;
+            if cancel.is_cancelled() {
+                Err(ConnectorError::cancelled())
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -97,10 +140,10 @@ async fn preview_inside_tx(
     page_size: u32,
     offset: u64,
     req: &PreviewRequest,
-    by_index: bool,
+    browse: bool,
     kind: ServerKind,
     cancel: &CancellationToken,
-) -> Result<PreviewPage, ConnectorError> {
+) -> Result<(PreviewPage, bool), ConnectorError> {
     let table_meta: Option<(Option<u64>,)> = conn
         .exec_first(
             "SELECT TABLE_ROWS
@@ -169,7 +212,7 @@ async fn preview_inside_tx(
 
     let parts = paging::index_parts(conn, db_name, table_name, || cancel.is_cancelled()).await?;
     let key = paging::row_key(&parts, &typed);
-    if by_index && !req.sort.is_empty() {
+    if browse && !req.sort.is_empty() {
         let [sort] = req.sort.as_slice() else {
             return Err(sort_not_allowed());
         };
@@ -220,7 +263,7 @@ async fn preview_inside_tx(
             typed
                 .iter()
                 .find(|c| c.name == name)
-                .filter(|_| !is_key)
+                .filter(|_| browse && !is_key)
                 .map_or_else(
                     || format!("t.{}", quote_ident(&name)),
                     |c| c.select_expr(&name),
@@ -228,15 +271,20 @@ async fn preview_inside_tx(
         })
         .collect();
 
-    let fetch_limit = u64::from(page_size) + 1;
-    let columns = shown.iter().map(result_column_from_mysql).collect();
-    let mut rows: Vec<Vec<CellValue>> = Vec::new();
-    let mut has_more = false;
+    let mut rows: Vec<Vec<u8>> = Vec::new();
+    let mut budget = RowBudget::new(ResultLimits {
+        max_rows: u64::from(page_size),
+        max_bytes: DEFAULT_QUERY_MAX_BYTES,
+        over: OverLimit::Cut,
+    });
+    let mut row_line_buf = Vec::new();
     let mut last_key = Vec::new();
+    let mut stopped_early = false;
+    // Rows that are still wanted: one more than the page tells whether there is a next one.
+    let mut wanted = u64::from(page_size) + 1;
 
-    for range in ranges {
-        let wanted = fetch_limit.saturating_sub(rows.len() as u64);
-        if has_more || wanted == 0 {
+    'preview: for range in ranges {
+        if wanted == 0 {
             break;
         }
         let order_sql = match order_clauses.get(range.order_from..) {
@@ -257,33 +305,50 @@ async fn preview_inside_tx(
             .await
             .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
 
-        if let Some(mut stream) = result
+        let Some(mut stream) = result
             .stream_and_drop::<Row>()
             .await
             .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?
+        else {
+            continue;
+        };
+        while let Some(row) = stream
+            .try_next()
+            .await
+            .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?
         {
-            while let Some(row) = stream
-                .try_next()
-                .await
-                .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?
-            {
-                if rows.len() >= page_size as usize {
-                    has_more = true;
-                    break;
+            wanted = wanted.saturating_sub(1);
+            let cap = budget.row_byte_cap();
+            if cap == 0 {
+                let _ = budget.on_row_exceeded_cap()?;
+                stopped_early = true;
+                break 'preview;
+            }
+            match decode_mysql_row_to_json(&row, &shown, &mut row_line_buf, cap)? {
+                Err(_) => {
+                    if budget.on_row_exceeded_cap()? == Flow::Stop {
+                        stopped_early = true;
+                        break 'preview;
+                    }
                 }
-                let values = row.unwrap();
-                if let Some(positions) = &key_positions {
-                    last_key = positions.iter().map(|&i| values[i].clone()).collect();
+                Ok(()) => {
+                    if budget.admit(row_line_buf.len() as u64)? == Flow::Stop {
+                        stopped_early = true;
+                        break 'preview;
+                    }
+                    rows.push(row_line_buf.clone());
+                    if let Some(positions) = &key_positions {
+                        last_key = positions
+                            .iter()
+                            .map(|&index| row.as_ref(index).cloned().unwrap_or(Value::NULL))
+                            .collect();
+                    }
                 }
-                let mut cells = Vec::with_capacity(values.len());
-                for (col, val) in shown.iter().zip(values) {
-                    cells.push(cell_from_mysql(col, val)?);
-                }
-                rows.push(cells);
             }
         }
     }
 
+    let has_more = budget.cut().is_some();
     let next_cursor = match &keyset {
         Some(keyset) => has_more.then(|| keyset.marker(&last_key)).flatten(),
         None => {
@@ -293,12 +358,15 @@ async fn preview_inside_tx(
         }
     };
 
-    Ok(PreviewPage {
-        columns,
-        rows,
-        next_cursor,
-        total_rows_estimate,
-    })
+    Ok((
+        PreviewPage {
+            columns: shown.iter().map(result_column_from_mysql).collect(),
+            rows,
+            next_cursor,
+            total_rows_estimate,
+        },
+        stopped_early,
+    ))
 }
 
 struct PreviewColumn {
@@ -351,13 +419,14 @@ fn row_digest<'a>(columns: impl Iterator<Item = &'a PreviewColumn>) -> String {
 }
 
 pub async fn execute_query(
-    conn: &mut Conn,
+    conn: Conn,
     req: &QueryRequest,
     info: &SessionInfo,
-    tx: mpsc::Sender<QueryChunk>,
+    sink: &mut dyn ResultSink,
     cancel: &CancellationToken,
     kill_opts: Opts,
-) -> Result<QuerySummary, ConnectorError> {
+    deadline: tokio::time::Instant,
+) -> Result<(), ConnectorError> {
     let checked = data2dash_sqlguard::check(&req.sql, Dialect::MySql).map_err(map_guard_error)?;
     let mysql_params: Vec<Value> = req
         .params
@@ -365,117 +434,96 @@ pub async fn execute_query(
         .map(param_to_mysql)
         .collect::<Result<Vec<_>, _>>()?;
 
-    let started = Instant::now();
+    let mut running = RunningQuery::new(conn, kill_opts, info.connection_id);
 
-    run_with_cancel(kill_opts.clone(), info.connection_id, cancel, async {
+    let run = async {
+        let sql = checked.sql();
+        let conn = running.conn();
         conn.query_drop("START TRANSACTION READ ONLY")
             .await
             .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
 
         let result = conn
-            .exec_iter(checked.sql(), Params::Positional(mysql_params))
+            .exec_iter(sql, Params::Positional(mysql_params))
             .await
-            .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
+            .map_err(|e| map_query_error(e, sql, cancel.is_cancelled()))?;
 
-        let mut row_count = 0u64;
-        let mut bytes_sent = 0u64;
-        let mut truncated = None;
+        let mut stopped = false;
 
         if let Some(mut stream) = result
             .stream_and_drop::<Row>()
             .await
-            .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?
+            .map_err(|e| map_query_error(e, sql, cancel.is_cancelled()))?
         {
             let columns: Vec<_> = stream
                 .columns_ref()
                 .iter()
-                .map(result_column_from_mysql)
+                .map(query_column_from_mysql)
                 .collect();
-            let mut pending_columns = Some(columns);
-            let mut batch: Vec<Vec<CellValue>> = Vec::with_capacity(STREAM_BATCH_SIZE);
+            sink.columns(columns).await?;
 
+            let mut row_buf = Vec::new();
             while let Some(row) = stream
                 .try_next()
                 .await
-                .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?
+                .map_err(|e| map_query_error(e, sql, cancel.is_cancelled()))?
             {
-                if row_count as usize >= req.limits.max_rows {
-                    truncated = Some(TruncationReason::RowLimit);
-                    break;
-                }
-
-                let raw_cols = row.columns();
-                let values = row.unwrap();
-                let mut cells = Vec::with_capacity(values.len());
-                let mut row_bytes = 0usize;
-                for (col, val) in raw_cols.iter().zip(values) {
-                    let cell = cell_from_mysql(col, val)?;
-                    row_bytes += estimate_cell_bytes(&cell);
-                    cells.push(cell);
-                }
-
-                if bytes_sent.saturating_add(row_bytes as u64) > req.limits.max_bytes as u64
-                    && row_count > 0
-                {
-                    truncated = Some(TruncationReason::ByteLimit);
-                    break;
-                }
-
-                bytes_sent = bytes_sent.saturating_add(row_bytes as u64);
-                row_count += 1;
-                batch.push(cells);
-
-                if batch.len() >= STREAM_BATCH_SIZE {
-                    let chunk = QueryChunk {
-                        columns: pending_columns.take(),
-                        rows: std::mem::take(&mut batch),
-                    };
-                    if tx.send(chunk).await.is_err() {
-                        return Err(ConnectorError::cancelled());
+                let cap = sink.row_byte_cap();
+                let flow = if cap == 0 {
+                    sink.row_exceeded_cap().await?
+                } else {
+                    match decode_mysql_row_to_json(&row, row.columns_ref(), &mut row_buf, cap)? {
+                        Ok(()) => sink.row_json(&row_buf).await?,
+                        Err(_) => sink.row_exceeded_cap().await?,
                     }
-                }
-            }
-
-            if pending_columns.is_some() || !batch.is_empty() {
-                let chunk = QueryChunk {
-                    columns: pending_columns.take(),
-                    rows: batch,
                 };
-                if tx.send(chunk).await.is_err() {
-                    return Err(ConnectorError::cancelled());
+                if flow == Flow::Stop {
+                    stopped = true;
+                    break;
                 }
             }
-        }
-
-        if truncated.is_some() {
-            // Stop any huge unconsumed result set on the server rather than draining it.
-            super::session::kill_query(kill_opts, info.connection_id).await;
         } else {
-            let _ = conn.query_drop("ROLLBACK").await;
+            sink.columns(Vec::new()).await?;
         }
 
-        Ok(QuerySummary {
-            row_count,
-            bytes_sent,
-            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            truncated,
-        })
-    })
-    .await
-}
-
-fn map_guard_error(err: GuardError) -> ConnectorError {
-    let code = match err.code {
-        GuardErrorCode::EmptyQuery | GuardErrorCode::ParseError | GuardErrorCode::TokenizeError => {
-            ConnectorErrorCode::SyntaxError
+        if !stopped {
+            conn.query_drop("ROLLBACK")
+                .await
+                .map_err(|e| map_driver_error(e, cancel.is_cancelled()))?;
         }
-        _ => ConnectorErrorCode::ReadOnlyViolation,
+
+        Ok::<bool, ConnectorError>(stopped)
     };
-    let pos = ErrorPosition {
-        line: u32::try_from(err.line).unwrap_or(u32::MAX),
-        column: u32::try_from(err.column).unwrap_or(u32::MAX),
+
+    let outcome = tokio::select! {
+        res = run => res,
+        () = cancel.cancelled() => Err(ConnectorError::cancelled()),
+        () = tokio::time::sleep_until(deadline) => Err(ConnectorError::new(
+            ConnectorErrorCode::QueryTimeout,
+            "query exceeded execution time limit",
+        )),
     };
-    ConnectorError::new(code, err.detail).with_position(pos)
+
+    match outcome {
+        Ok(false) => {
+            if let Some(conn) = running.finish() {
+                disconnect_clean(conn).await;
+            }
+            Ok(())
+        }
+        Ok(true) => {
+            running.kill().await;
+            Ok(())
+        }
+        Err(err) => {
+            running.kill().await;
+            if cancel.is_cancelled() {
+                Err(ConnectorError::cancelled())
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 pub(super) fn quote_ident(name: &str) -> String {

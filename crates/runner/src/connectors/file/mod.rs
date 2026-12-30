@@ -1,37 +1,35 @@
 //! Sources made from an uploaded file. `csv`, `excel` and `parquet` differ only in the files that
 //! they take. Every read of the data happens in the worker.
 
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 use data2dash_protocol::{
     files::{FileErrorCode, FileFormat},
     sources::{
-        CanonicalType, CatalogHierarchy, ConnectorCategory, ConnectorDescriptor,
-        ConnectorErrorCode, DiscoverSummary, DiscoveredColumn, DiscoveredTable, FieldGroup,
-        FieldKind, FieldSpec, FileInputSpec, SourceWarning, SqlDialect, TableKind,
-        TestSourceAnswer,
+        CatalogHierarchy, ConnectorCategory, ConnectorDescriptor, ConnectorErrorCode,
+        DiscoverSummary, DiscoveredColumn, DiscoveredTable, FieldGroup, FieldKind, FieldSpec,
+        FileInputSpec, SourceWarning, SqlDialect, TableKind, TestSourceAnswer,
     },
-    worker::{Cut, ImportedTable, Job, Param, Reply, Rows, TableFile},
+    worker::{ColumnInfo, ImportedTable, Job, Param, QueryErrorKind, TableFile},
 };
 use data2dash_sqlguard::Dialect;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::{
-    CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, MAX_PREVIEW_OFFSET,
-    PageCursor, PreviewPage, PreviewRequest, QueryChunk, QueryParam, QueryRequest, QuerySummary,
-    ResultColumn, SortDirection, TableRef, TruncationReason,
+    CollectSink, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow,
+    MAX_PREVIEW_OFFSET, PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam,
+    QueryRequest, ResultColumn, ResultSink, SortDirection, TableRef, map_guard_error,
+    sort_not_allowed, validate_json_row_line,
 };
 use crate::{
     files::{Files, store},
     projects::ProjectDir,
-    worker::{JobDir, WorkerError},
+    worker::{JobDir, StreamFailure, StreamHandler, WorkerError},
 };
 
 const PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-const CHUNK_ROWS: usize = 500;
 
 #[derive(Clone, Copy)]
 pub enum FileKind {
@@ -129,39 +127,158 @@ impl FileConnector {
         })
     }
 
-    async fn run(
+    /// `short` reads only the start of a long value.
+    fn page<'a>(
+        &'a self,
+        ctx: &'a ConnectorContext<'a>,
+        req: &'a PreviewRequest,
+        short: bool,
+    ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
+        Box::pin(async move {
+            let ready = self.open(ctx.config, ctx.project_dir)?;
+            let index = table_index(&ready.tables, &req.table)?;
+            let table = &ready.tables[index];
+            let offset = match &req.cursor {
+                None => 0,
+                Some(PageCursor::Offset(offset)) if *offset <= MAX_PREVIEW_OFFSET => *offset,
+                Some(_) => return Err(ConnectorError::invalid_config("invalid page cursor")),
+            };
+            let mut sort = Vec::with_capacity(req.sort.len());
+            for spec in &req.sort {
+                if !table
+                    .columns
+                    .iter()
+                    .any(|column| column.name == spec.column)
+                {
+                    return Err(ConnectorError::invalid_config("unknown sort column"));
+                }
+                sort.push((spec.column.clone(), spec.direction == SortDirection::Desc));
+            }
+            let page_size = req.clamped_page_size();
+            let job = Job::Page {
+                table: ready.files[index].clone(),
+                offset,
+                limit: page_size.saturating_add(1),
+                sort,
+                short,
+            };
+            let mut sink = CollectSink::for_preview(page_size);
+            let mut stopped_by_oversized_next = false;
+            match self
+                .run_stream_job(ctx, ready.project, job, PAGE_TIMEOUT, &mut sink)
+                .await
+            {
+                Ok(()) => {}
+                Err(err)
+                    if err.code == ConnectorErrorCode::RowTooLarge && !sink.rows.is_empty() =>
+                {
+                    stopped_by_oversized_next = true;
+                }
+                Err(err) => return Err(err),
+            }
+            let next = offset + sink.rows.len() as u64;
+            let more = sink.cut().is_some() || stopped_by_oversized_next;
+            let columns = sink
+                .columns
+                .into_iter()
+                .map(|col| ResultColumn {
+                    name: col.name,
+                    data_type: col.data_type,
+                    canonical_type: col.canonical_type,
+                })
+                .collect();
+            Ok(PreviewPage {
+                columns,
+                rows: sink.rows,
+                next_cursor: (more && next <= MAX_PREVIEW_OFFSET)
+                    .then_some(PageCursor::Offset(next)),
+                total_rows_estimate: Some(table.row_count),
+            })
+        })
+    }
+
+    async fn run_stream_job(
         &self,
         ctx: &ConnectorContext<'_>,
         project: &ProjectDir,
         job: Job,
         wall_time: std::time::Duration,
-    ) -> Result<Rows, ConnectorError> {
+        sink: &mut dyn ResultSink,
+    ) -> Result<(), ConnectorError> {
         let dir = JobDir::create(project).map_err(|_| internal("cannot prepare the job"))?;
-        let reply = self
+        let mut handler = FileStreamHandler {
+            column_count: 0,
+            sink,
+        };
+        let res = self
             .files
             .worker()
-            .run(project, &dir, job, wall_time, &ctx.cancel)
+            .run_stream(project, &dir, job, wall_time, &ctx.cancel, &mut handler)
             .await;
-        match reply {
-            Ok(Reply::Rows(rows)) => Ok(rows),
-            Ok(Reply::Query(message)) => Err(ConnectorError::new(
-                ConnectorErrorCode::SyntaxError,
-                message,
+        match res {
+            Ok(()) => Ok(()),
+            Err(StreamFailure::Sink(err)) => Err(err),
+            Err(StreamFailure::RowTooLarge)
+            | Err(StreamFailure::QueryError {
+                kind: QueryErrorKind::RowTooLarge,
+                ..
+            }) => Err(ConnectorError::new(
+                ConnectorErrorCode::RowTooLarge,
+                "a single row exceeds the maximum byte limit",
             )),
-            Ok(Reply::File(error)) if error.code == FileErrorCode::WorkerOutOfMemory => {
+            Err(StreamFailure::QueryError {
+                kind: QueryErrorKind::Value,
+                message,
+                position,
+            }) => {
+                let mut err = ConnectorError::new(ConnectorErrorCode::ValueError, message);
+                if let Some(pos) = position {
+                    err = err.with_position(pos);
+                }
+                Err(err)
+            }
+            Err(StreamFailure::QueryError {
+                kind: QueryErrorKind::Unsupported,
+                message,
+                position,
+            }) => {
+                let mut err = ConnectorError::new(ConnectorErrorCode::Unsupported, message);
+                if let Some(pos) = position {
+                    err = err.with_position(pos);
+                }
+                Err(err)
+            }
+            Err(StreamFailure::QueryError {
+                kind: QueryErrorKind::Syntax,
+                message,
+                position,
+            }) => {
+                let mut err = ConnectorError::new(ConnectorErrorCode::SyntaxError, message);
+                if let Some(pos) = position {
+                    err = err.with_position(pos);
+                }
+                Err(err)
+            }
+            Err(StreamFailure::FileError(error))
+                if error.code == FileErrorCode::WorkerOutOfMemory =>
+            {
                 Err(internal("the query needs too much memory"))
             }
-            Ok(_) => Err(ConnectorError::new(
-                ConnectorErrorCode::CorruptedFile,
-                "the imported data cannot be read",
-            )),
-            Err(WorkerError::Cancelled) => Err(ConnectorError::cancelled()),
-            Err(WorkerError::Timeout) => Err(ConnectorError::new(
+            Err(StreamFailure::FileError(_)) | Err(StreamFailure::SqliteError(_)) => {
+                Err(ConnectorError::new(
+                    ConnectorErrorCode::CorruptedFile,
+                    "the imported data cannot be read",
+                ))
+            }
+            Err(StreamFailure::Worker(WorkerError::Cancelled)) => Err(ConnectorError::cancelled()),
+            Err(StreamFailure::Worker(WorkerError::Timeout)) => Err(ConnectorError::new(
                 ConnectorErrorCode::QueryTimeout,
                 "the query took too long",
             )),
-            Err(WorkerError::OutOfMemory) => Err(internal("the query needs too much memory")),
-            Err(WorkerError::Failed(reason)) => {
+            Err(StreamFailure::Worker(WorkerError::OutOfMemory)) => {
+                Err(internal("the query needs too much memory"))
+            }
+            Err(StreamFailure::Worker(WorkerError::Failed(reason))) => {
                 tracing::warn!(reason, "a query of a file did not finish");
                 Err(internal("the query failed"))
             }
@@ -200,80 +317,16 @@ fn discovered(kind: FileKind, table: &ImportedTable) -> DiscoveredTable {
     }
 }
 
-fn columns(rows: &Rows) -> Vec<ResultColumn> {
-    rows.columns
-        .iter()
-        .map(|column| ResultColumn {
-            name: column.name.clone(),
-            data_type: column.data_type.clone(),
-            canonical_type: column.canonical_type,
-        })
-        .collect()
-}
-
-/// The worker answers with text. A value that does not parse stays text.
-fn cell(canonical_type: CanonicalType, text: Option<String>) -> CellValue {
-    let Some(text) = text else {
-        return CellValue::Null;
-    };
-    match canonical_type {
-        CanonicalType::Boolean => text.parse().map(CellValue::Boolean).ok(),
-        CanonicalType::Int64 => text.parse().map(CellValue::Int64).ok(),
-        CanonicalType::Uint64 => text.parse().map(CellValue::Uint64).ok(),
-        CanonicalType::Float64 => text.parse().map(CellValue::Float64).ok(),
-        CanonicalType::Decimal => return CellValue::Decimal(text),
-        CanonicalType::Date => return CellValue::Date(text),
-        CanonicalType::Time => return CellValue::Time(text),
-        CanonicalType::Timestamp => return CellValue::Timestamp(text),
-        CanonicalType::TimestampTz => return CellValue::TimestampTz(text),
-        _ => None,
-    }
-    .unwrap_or(CellValue::Text(text))
-}
-
-fn cells(columns: &[ResultColumn], rows: Vec<Vec<Option<String>>>) -> Vec<Vec<CellValue>> {
-    rows.into_iter()
-        .map(|row| {
-            row.into_iter()
-                .zip(columns)
-                .map(|(value, column)| cell(column.canonical_type, value))
-                .collect()
-        })
-        .collect()
-}
-
-/// The worker writes bytes as hex. A page shows them like the bytes of every other source.
-fn binary_from_hex(columns: &[ResultColumn], rows: &mut [Vec<CellValue>]) {
-    for row in rows {
-        for (cell, column) in row.iter_mut().zip(columns) {
-            if column.canonical_type == CanonicalType::Binary
-                && let CellValue::Text(hex) = cell
-                && let Some(bytes) = from_hex(hex)
-            {
-                *cell = CellValue::Bytes(bytes);
-            }
-        }
-    }
-}
-
-fn from_hex(hex: &str) -> Option<Vec<u8>> {
-    let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
-    if !rest.is_empty() {
-        return None;
-    }
-    pairs
-        .iter()
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-        .collect()
-}
-
 fn param(param: &QueryParam) -> Param {
     match param {
         QueryParam::Null => Param::Null,
         QueryParam::Boolean(value) => Param::Boolean(*value),
         QueryParam::Int64(value) => Param::Int64(*value),
         QueryParam::Float64(value) => Param::Float64(*value),
-        QueryParam::Text(value) => Param::Text(value.clone()),
+        QueryParam::Decimal(value) | QueryParam::Text(value) | QueryParam::Timestamp(value) => {
+            Param::Text(value.clone())
+        }
+        QueryParam::Date(value) => Param::Text(value.to_string()),
         QueryParam::Bytes(value) => Param::Bytes(value.clone()),
     }
 }
@@ -403,96 +456,84 @@ impl Connector for FileConnector {
         ctx: &'a ConnectorContext<'a>,
         req: &'a PreviewRequest,
     ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
-        Box::pin(async move {
-            let ready = self.open(ctx.config, ctx.project_dir)?;
-            let index = table_index(&ready.tables, &req.table)?;
-            let table = &ready.tables[index];
-            let offset = match &req.cursor {
-                None => 0,
-                Some(PageCursor::Offset(offset)) if *offset <= MAX_PREVIEW_OFFSET => *offset,
-                Some(_) => return Err(ConnectorError::invalid_config("invalid page cursor")),
-            };
-            let mut sort = Vec::with_capacity(req.sort.len());
-            for spec in &req.sort {
-                if !table
-                    .columns
-                    .iter()
-                    .any(|column| column.name == spec.column)
-                {
-                    return Err(ConnectorError::invalid_config("unknown sort column"));
-                }
-                sort.push((spec.column.clone(), spec.direction == SortDirection::Desc));
-            }
-            let page_size = req.clamped_page_size();
-            let job = Job::Page {
-                table: ready.files[index].clone(),
-                offset,
-                limit: page_size,
-                sort,
-            };
-            let rows = self.run(ctx, ready.project, job, PAGE_TIMEOUT).await?;
-            let next = offset + rows.rows.len() as u64;
-            let more = next < table.row_count && !rows.rows.is_empty();
-            let columns = columns(&rows);
-            let mut page_cells = cells(&columns, rows.rows);
-            binary_from_hex(&columns, &mut page_cells);
-            Ok(PreviewPage {
-                rows: page_cells,
-                columns,
-                next_cursor: (more && next <= MAX_PREVIEW_OFFSET)
-                    .then_some(PageCursor::Offset(next)),
-                total_rows_estimate: Some(table.row_count),
-            })
-        })
+        self.page(ctx, req, false)
+    }
+
+    fn browse_page<'a>(
+        &'a self,
+        ctx: &'a ConnectorContext<'a>,
+        req: &'a PreviewRequest,
+    ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
+        // A file has no index that gives an order.
+        if !req.sort.is_empty() {
+            return Box::pin(async { Err(sort_not_allowed()) });
+        }
+        self.page(ctx, req, true)
     }
 
     fn query<'a>(
         &'a self,
         ctx: &'a ConnectorContext<'a>,
         req: &'a QueryRequest,
-        tx: mpsc::Sender<QueryChunk>,
-    ) -> BoxFuture<'a, Result<QuerySummary, ConnectorError>> {
+        sink: &'a mut dyn ResultSink,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>> {
         Box::pin(async move {
-            let started = Instant::now();
-            let sql = data2dash_sqlguard::check(&req.sql, Dialect::DuckDb).map_err(|error| {
-                ConnectorError::read_only_violation("only queries that read are allowed")
-                    .with_hint(error.message_key)
-            })?;
+            let sql =
+                data2dash_sqlguard::check(&req.sql, Dialect::DuckDb).map_err(map_guard_error)?;
             let ready = self.open(ctx.config, ctx.project_dir)?;
             let job = Job::Query {
                 tables: ready.files,
                 sql: sql.sql().to_owned(),
                 params: req.params.iter().map(param).collect(),
-                max_rows: req.limits.max_rows,
-                max_bytes: req.limits.max_bytes,
             };
-            let rows = self
-                .run(ctx, ready.project, job, req.limits.clamped_timeout())
-                .await?;
-            let columns = columns(&rows);
-            let summary = QuerySummary {
-                row_count: rows.rows.len() as u64,
-                bytes_sent: rows.bytes,
-                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                truncated: rows.cut.map(|cut| match cut {
-                    Cut::Rows => TruncationReason::RowLimit,
-                    Cut::Bytes => TruncationReason::ByteLimit,
-                }),
-            };
-            let mut cells = cells(&columns, rows.rows);
-            let mut first = Some(columns);
-            // The first chunk carries the columns, also when there is no row.
-            while first.is_some() || !cells.is_empty() {
-                let rest = cells.split_off(cells.len().min(CHUNK_ROWS));
-                let chunk = QueryChunk {
-                    columns: first.take(),
-                    rows: std::mem::replace(&mut cells, rest),
-                };
-                tx.send(chunk)
-                    .await
-                    .map_err(|_| ConnectorError::cancelled())?;
-            }
-            Ok(summary)
+            self.run_stream_job(ctx, ready.project, job, req.clamped_timeout(), sink)
+                .await
         })
+    }
+}
+
+struct FileStreamHandler<'a> {
+    column_count: usize,
+    sink: &'a mut dyn ResultSink,
+}
+
+impl StreamHandler for FileStreamHandler<'_> {
+    fn on_columns<'a>(
+        &'a mut self,
+        columns: Vec<ColumnInfo>,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>> {
+        Box::pin(async move {
+            let query_cols: Vec<QueryColumn> = columns
+                .into_iter()
+                .map(|column| QueryColumn {
+                    name: column.name,
+                    data_type: column.data_type,
+                    canonical_type: column.canonical_type,
+                    precision: None,
+                    scale: None,
+                })
+                .collect();
+            self.column_count = query_cols.len();
+            self.sink.columns(query_cols).await
+        })
+    }
+
+    fn row_byte_cap(&self) -> usize {
+        self.sink.row_byte_cap()
+    }
+
+    fn on_row_line<'a>(
+        &'a mut self,
+        line: &'a [u8],
+    ) -> BoxFuture<'a, Result<Flow, ConnectorError>> {
+        Box::pin(async move {
+            validate_json_row_line(line, self.column_count)
+                .map_err(|_| internal("malformed row from file worker"))?;
+            self.sink.row_json(line).await
+        })
+    }
+
+    fn on_row_exceeded_cap<'a>(&'a mut self) -> BoxFuture<'a, Result<Flow, ConnectorError>> {
+        Box::pin(async move { self.sink.row_exceeded_cap().await })
     }
 }

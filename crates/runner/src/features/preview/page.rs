@@ -2,14 +2,17 @@
 //! and a marker for the next page.
 
 use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD};
-use data2dash_protocol::preview::{
-    CutCell, MAX_CELL_BYTES, MAX_CURSOR_BYTES, MAX_PAGE_BYTES, PAGE_ROWS, Page, PageColumn,
+use data2dash_protocol::{
+    preview::{
+        CutCell, MAX_CELL_BYTES, MAX_CURSOR_BYTES, MAX_PAGE_BYTES, PAGE_ROWS, Page, PageColumn,
+    },
+    sources::ConnectorErrorCode,
 };
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::connectors::{
-    CellValue, Connector, ConnectorContext, ConnectorError, MAX_PREVIEW_OFFSET, PageCursor,
-    PreviewRequest, SortSpec, TableRef,
+    Connector, ConnectorContext, ConnectorError, Flow, MAX_PREVIEW_OFFSET, OverLimit, PageCursor,
+    PreviewRequest, ResultLimits, RowBudget, SortSpec, TableRef,
 };
 
 fn encode_cursor(cursor: &PageCursor) -> Option<String> {
@@ -55,31 +58,25 @@ pub async fn read(
     loop {
         request.page_size = page_size;
         let read = connector.browse_page(source, &request).await?;
+        let mut budget = RowBudget::new(ResultLimits {
+            max_rows: u64::from(page_size),
+            max_bytes: MAX_PAGE_BYTES,
+            over: OverLimit::Cut,
+        });
         let mut cut = Vec::new();
         let mut rows = Vec::with_capacity(read.rows.len());
-        let mut bytes = 0;
-        let mut fitting = 0;
-        for (row, cells) in (0u32..).zip(&read.rows) {
-            let cells: Vec<Value> = (0u32..)
-                .zip(cells)
-                .map(|(column, cell)| {
-                    let (value, was_cut) = wire_cell(cell);
-                    if was_cut {
-                        cut.push(CutCell { row, column });
-                    }
-                    value
-                })
-                .collect();
-            bytes += cells.iter().map(wire_bytes).sum::<usize>();
-            if bytes <= MAX_PAGE_BYTES {
-                fitting = row + 1;
+        for (row, line) in (0u32..).zip(&read.rows) {
+            let (cells, long, bytes) = cut_row(line)?;
+            if budget.admit(bytes)? == Flow::Stop {
+                break;
             }
+            cut.extend(long.into_iter().map(|column| CutCell { row, column }));
             rows.push(cells);
         }
-        // The marker belongs to the last row, so a page that is too large is read again with fewer
+        // The marker belongs to the last row, so a page that does not fit is read again with fewer
         // rows.
-        if bytes > MAX_PAGE_BYTES && rows.len() > 1 {
-            page_size = fitting.max(1);
+        if rows.len() < read.rows.len() {
+            page_size = u32::try_from(rows.len()).unwrap_or(PAGE_ROWS);
             continue;
         }
         let (next, offset_limit_reached) = match read.next_cursor {
@@ -105,34 +102,46 @@ pub async fn read(
     }
 }
 
-/// A cell as it goes to the browser, and whether it was cut.
-fn wire_cell(cell: &CellValue) -> (Value, bool) {
-    let shorten = |mut text: String| {
-        // A multiple of four, so that shortened base64 can still be read.
-        text.truncate(text.floor_char_boundary(MAX_CELL_BYTES));
-        (Value::String(text), true)
-    };
-    match cell.to_wire_json() {
-        Value::String(text) if text.len() > MAX_CELL_BYTES => shorten(text),
-        value @ (Value::Array(_) | Value::Object(_)) => {
-            let text = value.to_string();
-            if text.len() > MAX_CELL_BYTES {
-                shorten(text)
-            } else {
-                (value, false)
-            }
+/// The cells of a row, each as the JSON text that the connector wrote.
+type Cells = Vec<Box<RawValue>>;
+
+/// The cells of one line of a connector with the long ones cut, the columns of the cut ones, and
+/// the bytes of the line after that.
+fn cut_row(line: &[u8]) -> Result<(Cells, Vec<u32>, u64), ConnectorError> {
+    let mut cells: Cells = serde_json::from_slice(line)
+        .map_err(|_| ConnectorError::new(ConnectorErrorCode::Internal, "cannot read a row"))?;
+    let mut long = Vec::new();
+    // The brackets and the end of the line.
+    let mut bytes = 3;
+    for (column, cell) in (0u32..).zip(&mut cells) {
+        if let Some(shorter) = cut_cell(cell) {
+            *cell = shorter;
+            long.push(column);
         }
-        value => (value, false),
+        bytes += cell.get().len() as u64 + 1;
     }
+    Ok((cells, long, bytes))
 }
 
-/// About how many bytes a cell takes in the answer.
-fn wire_bytes(value: &Value) -> usize {
-    match value {
-        Value::String(text) => text.len() + 3,
-        Value::Null | Value::Bool(_) | Value::Number(_) => 8,
-        other => other.to_string().len(),
+/// A shorter form of a cell that is too long for a page.
+fn cut_cell(cell: &RawValue) -> Option<Box<RawValue>> {
+    let json = cell.get();
+    // A text is never longer than the JSON that says it.
+    if json.len() <= MAX_CELL_BYTES {
+        return None;
     }
+    // A list is cut as the text that it is in JSON.
+    let mut text = if json.starts_with('"') {
+        serde_json::from_str::<String>(json).ok()?
+    } else {
+        json.to_owned()
+    };
+    if text.len() <= MAX_CELL_BYTES {
+        return None;
+    }
+    // A multiple of four, so that shortened base64 can still be read.
+    text.truncate(text.floor_char_boundary(MAX_CELL_BYTES));
+    serde_json::value::to_raw_value(&text).ok()
 }
 
 #[cfg(test)]
@@ -141,14 +150,13 @@ mod tests {
         CanonicalType, ConnectorDescriptor, DiscoverSummary, SourceWarning, TestSourceAnswer,
     };
     use futures_util::future::BoxFuture;
-    use serde_json::json;
-    use tokio::sync::mpsc;
+    use serde_json::{Value, json};
     use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
 
     use super::*;
     use crate::connectors::{
-        DiscoverSink, PreviewPage, QueryChunk, QueryRequest, QuerySummary, ResultColumn, SecretMap,
+        CellValue, DiscoverSink, PreviewPage, QueryRequest, ResultColumn, ResultSink, SecretMap,
     };
 
     /// A table of `rows` rows with `width` columns that each hold `cell`.
@@ -203,7 +211,12 @@ mod tests {
                     canonical_type: CanonicalType::Text,
                 }],
                 rows: (from..to)
-                    .map(|_| vec![self.cell.clone(); self.width])
+                    .map(|_| {
+                        let row = vec![self.cell.to_wire_json(); self.width];
+                        let mut line = serde_json::to_vec(&row).unwrap();
+                        line.push(b'\n');
+                        line
+                    })
                     .collect(),
                 next_cursor: (to < self.rows).then_some(PageCursor::Offset(to)),
                 total_rows_estimate: Some(self.rows),
@@ -215,8 +228,8 @@ mod tests {
             &'a self,
             _ctx: &'a ConnectorContext<'a>,
             _req: &'a QueryRequest,
-            _tx: mpsc::Sender<QueryChunk>,
-        ) -> BoxFuture<'a, Result<QuerySummary, ConnectorError>> {
+            _sink: &'a mut dyn ResultSink,
+        ) -> BoxFuture<'a, Result<(), ConnectorError>> {
             unimplemented!()
         }
     }
@@ -226,6 +239,12 @@ mod tests {
     }
 
     async fn page_of_width(rows: u64, width: usize, cell: CellValue, offset: Option<u64>) -> Page {
+        read_table(Rows { rows, width, cell }, offset)
+            .await
+            .unwrap()
+    }
+
+    async fn read_table(table: Rows, offset: Option<u64>) -> Result<Page, ConnectorError> {
         let config = json!({});
         let secrets = SecretMap::empty();
         let source = ConnectorContext {
@@ -236,21 +255,17 @@ mod tests {
             project_dir: None,
             cancel: CancellationToken::new(),
         };
-        let table = TableRef {
+        let name = TableRef {
             database_name: String::new(),
             schema_name: String::new(),
             name: "t".to_owned(),
         };
         let cursor = offset.map(PageCursor::Offset);
-        read(
-            &Rows { rows, width, cell },
-            &source,
-            table,
-            Vec::new(),
-            cursor,
-        )
-        .await
-        .unwrap()
+        read(&table, &source, name, Vec::new(), cursor).await
+    }
+
+    fn cell(page: &Page, row: usize, column: usize) -> Value {
+        serde_json::from_str(page.rows[row][column].get()).unwrap()
     }
 
     #[tokio::test]
@@ -258,17 +273,17 @@ mod tests {
         let text = "é".repeat(MAX_CELL_BYTES);
         let page = page_of(1, CellValue::Text(text), None).await;
 
-        let value = page.rows[0][0].as_str().unwrap();
-        assert_eq!(value.len(), MAX_CELL_BYTES);
+        let value = cell(&page, 0, 0);
+        assert_eq!(value.as_str().unwrap().len(), MAX_CELL_BYTES);
         assert_eq!(page.cut.len(), 1);
 
         let json = CellValue::Json(json!({ "long": "x".repeat(MAX_CELL_BYTES) }));
         let page = page_of(1, json, None).await;
-        assert_eq!(page.rows[0][0].as_str().unwrap().len(), MAX_CELL_BYTES);
+        assert_eq!(cell(&page, 0, 0).as_str().unwrap().len(), MAX_CELL_BYTES);
         assert_eq!(page.cut.len(), 1);
 
         let short = page_of(1, CellValue::Int64(i64::MAX), None).await;
-        assert_eq!(short.rows[0][0], json!("9223372036854775807"));
+        assert_eq!(cell(&short, 0, 0), json!("9223372036854775807"));
         assert!(short.cut.is_empty());
     }
 
@@ -279,9 +294,23 @@ mod tests {
 
         let rows = page.rows.len();
         assert!(rows > 0 && rows < PAGE_ROWS as usize, "{rows}");
-        assert!(rows * 20 * MAX_CELL_BYTES <= MAX_PAGE_BYTES);
+        assert!((rows * 20 * MAX_CELL_BYTES) as u64 <= MAX_PAGE_BYTES);
         let next = decode_cursor(page.next.as_deref().unwrap()).unwrap();
         assert_eq!(next, PageCursor::Offset(rows as u64));
+    }
+
+    #[tokio::test]
+    async fn a_row_that_does_not_fit_a_page_is_too_large() {
+        let cell = CellValue::Text("y".repeat(MAX_CELL_BYTES));
+        let width = 2_000;
+        let table = Rows {
+            rows: 1,
+            width,
+            cell,
+        };
+
+        let error = read_table(table, None).await.err().unwrap();
+        assert_eq!(error.code, ConnectorErrorCode::RowTooLarge);
     }
 
     #[tokio::test]

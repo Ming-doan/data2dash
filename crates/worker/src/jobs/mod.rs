@@ -2,17 +2,18 @@ mod parquet;
 mod rows;
 mod tables;
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{fs, io, os::unix::fs::PermissionsExt, path::Path};
 
 use data2dash_protocol::{
     files::FileFormat,
-    worker::{ImportedTable, Job, JobRequest, Reply},
+    worker::{ImportedTable, Job, JobRequest, Reply, StreamEnd},
 };
 
 use crate::{
     engine,
     error::{JobError, Result},
     sandbox, sqlite,
+    stream::write_control_line,
 };
 
 /// Does one job. The process is locked already.
@@ -42,59 +43,8 @@ pub fn run(request: &JobRequest) -> Reply {
                 Reply::SqliteDiscovered,
             );
         }
-        Job::SqlitePage {
-            path,
-            expected_id,
-            table,
-            offset,
-            limit,
-            sort,
-            after,
-            by_index,
-            timeout_ms,
-            ..
-        } => {
-            let timeout = sqlite::clamped_timeout(*timeout_ms);
-            return sqlite::reply_or_error(
-                sqlite::preview_page(
-                    path,
-                    *expected_id,
-                    table,
-                    *offset,
-                    *limit,
-                    sort,
-                    after.as_deref(),
-                    *by_index,
-                    request.memory_bytes,
-                    timeout,
-                ),
-                Reply::SqliteRows,
-            );
-        }
-        Job::SqliteQuery {
-            path,
-            expected_id,
-            sql,
-            params,
-            max_rows,
-            max_bytes,
-            timeout_ms,
-            ..
-        } => {
-            let timeout = sqlite::clamped_timeout(*timeout_ms);
-            return sqlite::reply_or_error(
-                sqlite::query(
-                    path,
-                    *expected_id,
-                    sql,
-                    params,
-                    *max_rows,
-                    *max_bytes,
-                    request.memory_bytes,
-                    timeout,
-                ),
-                Reply::SqliteRows,
-            );
+        Job::Page { .. } | Job::Query { .. } | Job::SqlitePage { .. } | Job::SqliteQuery { .. } => {
+            unreachable!("use run_stream for query and preview jobs")
         }
         _ => {}
     }
@@ -102,7 +52,122 @@ pub fn run(request: &JobRequest) -> Reply {
     match dispatch(request) {
         Ok(reply) => reply,
         Err(JobError::File(error)) => Reply::File(error),
-        Err(JobError::Query(message)) => Reply::Query(message),
+        Err(JobError::Query {
+            kind: data2dash_protocol::worker::QueryErrorKind::Unsupported,
+            message,
+            ..
+        }) => Reply::Unsupported(message),
+        Err(JobError::Query { message, .. }) => Reply::Query(message),
+    }
+}
+
+/// Executes a streaming query or preview job (`Job::Page`, `Job::Query`, `Job::SqlitePage`, or
+/// `Job::SqliteQuery`), writing NDJSON lines directly to `out`.
+pub fn run_stream(request: &JobRequest, out: &mut dyn io::Write) -> io::Result<()> {
+    match &request.job {
+        Job::SqlitePage {
+            path,
+            expected_id,
+            table,
+            offset,
+            limit,
+            sort,
+            by_index,
+            after,
+            timeout_ms,
+            ..
+        } => {
+            let timeout = sqlite::clamped_timeout(*timeout_ms);
+            sqlite::stream_page(
+                path,
+                *expected_id,
+                table,
+                *offset,
+                *limit,
+                sort,
+                *by_index,
+                after.as_deref(),
+                request.memory_bytes,
+                timeout,
+                out,
+            )
+        }
+        Job::SqliteQuery {
+            path,
+            expected_id,
+            sql,
+            params,
+            timeout_ms,
+            ..
+        } => {
+            let timeout = sqlite::clamped_timeout(*timeout_ms);
+            sqlite::stream_query(
+                path,
+                *expected_id,
+                sql,
+                params,
+                request.memory_bytes,
+                timeout,
+                out,
+            )
+        }
+        Job::Page {
+            table,
+            offset,
+            limit,
+            sort,
+            short,
+        } => {
+            let inputs = sandbox::inputs(&request.job);
+            match engine::open(&request.work, request.memory_bytes, &inputs).map_err(JobError::from)
+            {
+                Ok(connection) => {
+                    rows::stream_page(&connection, table, *offset, *limit, sort, *short, out)
+                }
+                Err(JobError::File(error)) => {
+                    write_control_line(out, &StreamEnd::FileError { error })
+                }
+                Err(JobError::Query {
+                    kind,
+                    message,
+                    position,
+                }) => write_control_line(
+                    out,
+                    &StreamEnd::QueryError {
+                        kind,
+                        message,
+                        position,
+                    },
+                ),
+            }
+        }
+        Job::Query {
+            tables,
+            sql,
+            params,
+        } => {
+            let inputs = sandbox::inputs(&request.job);
+            match engine::open(&request.work, request.memory_bytes, &inputs).map_err(JobError::from)
+            {
+                Ok(connection) => rows::stream_query(&connection, tables, sql, params, out),
+                Err(JobError::File(error)) => {
+                    write_control_line(out, &StreamEnd::FileError { error })
+                }
+                Err(JobError::Query {
+                    kind,
+                    message,
+                    position,
+                }) => write_control_line(
+                    out,
+                    &StreamEnd::QueryError {
+                        kind,
+                        message,
+                        position,
+                    },
+                ),
+            }
+        }
+        _ => unreachable!("run_stream only supports streaming query and preview jobs"),
     }
 }
 
@@ -124,27 +189,9 @@ fn dispatch(request: &JobRequest) -> Result<Reply> {
             share(out, &imported)?;
             Ok(Reply::Imported(imported))
         }
-        Job::Page {
-            table,
-            offset,
-            limit,
-            sort,
-        } => rows::page(&connection, table, *offset, *limit, sort).map(Reply::Rows),
-        Job::Query {
-            tables,
-            sql,
-            params,
-            max_rows,
-            max_bytes,
-        } => {
-            let limits = rows::Limits {
-                rows: *max_rows,
-                bytes: *max_bytes,
-                cell_bytes: usize::MAX,
-            };
-            rows::query(&connection, tables, sql, params, limits).map(Reply::Rows)
-        }
-        Job::SqliteTest { .. }
+        Job::Page { .. }
+        | Job::Query { .. }
+        | Job::SqliteTest { .. }
         | Job::SqliteDiscover { .. }
         | Job::SqlitePage { .. }
         | Job::SqliteQuery { .. } => unreachable!("handled above"),

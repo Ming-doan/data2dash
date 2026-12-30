@@ -15,33 +15,31 @@ use data2dash_protocol::{
     preview::SORT_NOT_ALLOWED,
     sources::{
         CatalogHierarchy, ConnectorCategory, ConnectorDescriptor, ConnectorErrorCode,
-        DiscoverSummary, ErrorPosition, FieldGroup, FieldKind, FieldSpec, FieldValidation,
-        FileInputSpec, SourceWarning, SqlDialect, TestSourceAnswer, WarningCode, WarningSeverity,
+        DiscoverSummary, FieldGroup, FieldKind, FieldSpec, FieldValidation, FileInputSpec,
+        SourceWarning, SqlDialect, TestSourceAnswer, WarningCode, WarningSeverity,
     },
-    worker::{Cut, Job, Param, Reply, SqliteCell, SqliteError, SqliteErrorKind},
+    worker::{ColumnInfo, Job, Param, Reply, SqliteError, SqliteErrorKind},
 };
-use data2dash_sqlguard::{Dialect, ErrorCode as GuardErrorCode, GuardError};
+use data2dash_sqlguard::Dialect;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use self::import_dir::{resolve_import_path, validate_relative_path};
 use super::{
-    CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, MAX_PREVIEW_OFFSET,
-    PageCursor, PreviewPage, PreviewRequest, QueryChunk, QueryParam, QueryRequest, QuerySummary,
-    ResultColumn, SortDirection, TruncationReason,
+    CollectSink, Connector, ConnectorContext, ConnectorError, DiscoverSink, Flow,
+    MAX_PREVIEW_OFFSET, PageCursor, PreviewPage, PreviewRequest, QueryColumn, QueryParam,
+    QueryRequest, ResultColumn, ResultSink, SortDirection, map_guard_error, validate_json_row_line,
 };
 use crate::{
     files::{Files, store},
     projects::ProjectDir,
-    worker::{JobDir, WorkerError},
+    worker::{JobDir, StreamFailure, StreamHandler, WorkerError},
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCOVER_TIMEOUT: Duration = Duration::from_secs(120);
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
-const CHUNK_ROWS: usize = 500;
 
 pub struct SqliteConnector {
     files: Arc<Files>,
@@ -142,89 +140,6 @@ impl SqliteConnector {
                 ))
             }
         }
-    }
-
-    fn page<'a>(
-        &'a self,
-        ctx: &'a ConnectorContext<'a>,
-        req: &'a PreviewRequest,
-        by_index: bool,
-    ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
-        Box::pin(async move {
-            if !req.table.database_name.is_empty() || !req.table.schema_name.is_empty() {
-                return Err(ConnectorError::new(
-                    ConnectorErrorCode::TableNotFound,
-                    "requested table was not found",
-                ));
-            }
-            let (offset, after) = match &req.cursor {
-                None => (0, None),
-                Some(PageCursor::Offset(offset)) if *offset <= MAX_PREVIEW_OFFSET => {
-                    (*offset, None)
-                }
-                Some(PageCursor::Keyset(token)) => (0, Some(token.clone())),
-                Some(_) => return Err(ConnectorError::invalid_config("invalid page cursor")),
-            };
-            let page_size = req.clamped_page_size();
-
-            let (target, ensured) =
-                self.resolve_target(ctx.config, ctx.project_dir, ctx.project_id)?;
-            let project = ctx
-                .project_dir
-                .or(ensured.as_ref())
-                .ok_or_else(|| internal("project directory is unavailable"))?;
-
-            let sort = req
-                .sort
-                .iter()
-                .map(|s| (s.column.clone(), s.direction == SortDirection::Desc))
-                .collect();
-
-            let job = Job::SqlitePage {
-                path: target.path,
-                sidecars: target.sidecars,
-                expected_id: target.expected_id,
-                table: req.table.name.clone(),
-                offset,
-                limit: page_size,
-                by_index,
-                sort,
-                after,
-                timeout_ms: timeout_ms(PAGE_TIMEOUT),
-            };
-            let Reply::SqliteRows(rows) = self.run_job(ctx, project, job, PAGE_TIMEOUT).await?
-            else {
-                return Err(internal("unexpected reply from SQLite worker"));
-            };
-
-            let columns = rows
-                .columns
-                .into_iter()
-                .map(|col| ResultColumn {
-                    name: col.name,
-                    data_type: col.data_type,
-                    canonical_type: col.canonical_type,
-                })
-                .collect();
-            let decoded_rows: Vec<Vec<CellValue>> = rows
-                .rows
-                .into_iter()
-                .map(|row| row.into_iter().map(cell_from_sqlite).collect())
-                .collect();
-            let next_offset = offset + decoded_rows.len() as u64;
-            let next_cursor = match rows.marker {
-                Some(marker) => Some(PageCursor::Keyset(marker)),
-                None => (rows.has_more && next_offset <= MAX_PREVIEW_OFFSET)
-                    .then_some(PageCursor::Offset(next_offset)),
-            };
-
-            Ok(PreviewPage {
-                columns,
-                rows: decoded_rows,
-                next_cursor,
-                total_rows_estimate: rows.row_estimate,
-            })
-        })
     }
 }
 
@@ -346,37 +261,18 @@ fn map_worker_sqlite_error(err: SqliteError) -> ConnectorError {
         SqliteErrorKind::Timeout => (ConnectorErrorCode::QueryTimeout, None),
         SqliteErrorKind::OutOfMemory => (ConnectorErrorCode::Internal, None),
         SqliteErrorKind::TooLarge => (ConnectorErrorCode::CatalogTooLarge, None),
+        SqliteErrorKind::RowTooLarge => (ConnectorErrorCode::RowTooLarge, None),
+        SqliteErrorKind::ValueError => (ConnectorErrorCode::ValueError, None),
         SqliteErrorKind::PathNotAllowed => (ConnectorErrorCode::PathNotAllowed, None),
     };
     let mut out = ConnectorError::new(code, err.message);
+    if let Some(pos) = err.position {
+        out = out.with_position(pos);
+    }
     if let Some(hint_key) = hint {
         out = out.with_hint(hint_key);
     }
     out
-}
-
-fn map_guard_error(err: GuardError) -> ConnectorError {
-    let code = match err.code {
-        GuardErrorCode::EmptyQuery | GuardErrorCode::TokenizeError | GuardErrorCode::ParseError => {
-            ConnectorErrorCode::SyntaxError
-        }
-        _ => ConnectorErrorCode::ReadOnlyViolation,
-    };
-    let line = u32::try_from(err.line).unwrap_or(u32::MAX);
-    let column = u32::try_from(err.column).unwrap_or(u32::MAX);
-    ConnectorError::new(code, err.detail)
-        .with_position(ErrorPosition { line, column })
-        .with_hint(err.message_key)
-}
-
-fn cell_from_sqlite(cell: SqliteCell) -> CellValue {
-    match cell {
-        SqliteCell::Null => CellValue::Null,
-        SqliteCell::Int64(n) => CellValue::Int64(n),
-        SqliteCell::Float64(f) => CellValue::Float64(f),
-        SqliteCell::Text(s) => CellValue::Text(s),
-        SqliteCell::Bytes(b) => CellValue::Bytes(b),
-    }
 }
 
 fn param_to_worker(param: &QueryParam) -> Param {
@@ -385,7 +281,10 @@ fn param_to_worker(param: &QueryParam) -> Param {
         QueryParam::Boolean(b) => Param::Boolean(*b),
         QueryParam::Int64(n) => Param::Int64(*n),
         QueryParam::Float64(f) => Param::Float64(*f),
-        QueryParam::Text(s) => Param::Text(s.clone()),
+        QueryParam::Decimal(s) | QueryParam::Text(s) | QueryParam::Timestamp(s) => {
+            Param::Text(s.clone())
+        }
+        QueryParam::Date(d) => Param::Text(d.to_string()),
         QueryParam::Bytes(b) => Param::Bytes(b.clone()),
     }
 }
@@ -605,10 +504,9 @@ impl Connector for SqliteConnector {
         &'a self,
         ctx: &'a ConnectorContext<'a>,
         req: &'a QueryRequest,
-        tx: mpsc::Sender<QueryChunk>,
-    ) -> BoxFuture<'a, Result<QuerySummary, ConnectorError>> {
+        sink: &'a mut dyn ResultSink,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>> {
         Box::pin(async move {
-            let started = Instant::now();
             let checked =
                 data2dash_sqlguard::check(&req.sql, Dialect::Sqlite).map_err(map_guard_error)?;
 
@@ -619,22 +517,90 @@ impl Connector for SqliteConnector {
                 .or(ensured.as_ref())
                 .ok_or_else(|| internal("project directory is unavailable"))?;
 
-            let timeout = req.limits.clamped_timeout();
+            let timeout = req.clamped_timeout();
             let job = Job::SqliteQuery {
                 path: target.path,
                 sidecars: target.sidecars,
                 expected_id: target.expected_id,
                 sql: checked.sql().to_owned(),
                 params: req.params.iter().map(param_to_worker).collect(),
-                max_rows: req.limits.max_rows,
-                max_bytes: req.limits.max_bytes,
                 timeout_ms: timeout_ms(timeout),
             };
-            let Reply::SqliteRows(result) = self.run_job(ctx, project, job, timeout).await? else {
-                return Err(internal("unexpected reply from SQLite worker"));
-            };
+            let mut told = Told::default();
+            self.run_stream_job(ctx, project, job, timeout, sink, &mut told)
+                .await
+        })
+    }
+}
 
-            let columns: Vec<ResultColumn> = result
+impl SqliteConnector {
+    fn page<'a>(
+        &'a self,
+        ctx: &'a ConnectorContext<'a>,
+        req: &'a PreviewRequest,
+        by_index: bool,
+    ) -> BoxFuture<'a, Result<PreviewPage, ConnectorError>> {
+        Box::pin(async move {
+            if !req.table.database_name.is_empty() || !req.table.schema_name.is_empty() {
+                return Err(ConnectorError::new(
+                    ConnectorErrorCode::TableNotFound,
+                    "requested table was not found",
+                ));
+            }
+            let (offset, after) = match &req.cursor {
+                None => (0, None),
+                Some(PageCursor::Offset(offset)) if *offset <= MAX_PREVIEW_OFFSET => {
+                    (*offset, None)
+                }
+                Some(PageCursor::Keyset(token)) => (0, Some(token.clone())),
+                Some(_) => return Err(ConnectorError::invalid_config("invalid page cursor")),
+            };
+            let page_size = req.clamped_page_size();
+
+            let (target, ensured) =
+                self.resolve_target(ctx.config, ctx.project_dir, ctx.project_id)?;
+            let project = ctx
+                .project_dir
+                .or(ensured.as_ref())
+                .ok_or_else(|| internal("project directory is unavailable"))?;
+
+            let sort = req
+                .sort
+                .iter()
+                .map(|s| (s.column.clone(), s.direction == SortDirection::Desc))
+                .collect();
+
+            let job = Job::SqlitePage {
+                path: target.path,
+                sidecars: target.sidecars,
+                expected_id: target.expected_id,
+                table: req.table.name.clone(),
+                offset,
+                limit: page_size.saturating_add(1),
+                by_index,
+                sort,
+                after,
+                timeout_ms: timeout_ms(PAGE_TIMEOUT),
+            };
+            let mut sink = CollectSink::for_preview(page_size);
+            let mut told = Told::default();
+            let mut stopped_by_oversized_next = false;
+            match self
+                .run_stream_job(ctx, project, job, PAGE_TIMEOUT, &mut sink, &mut told)
+                .await
+            {
+                Ok(()) => {}
+                Err(err)
+                    if err.code == ConnectorErrorCode::RowTooLarge && !sink.rows.is_empty() =>
+                {
+                    stopped_by_oversized_next = true;
+                }
+                Err(err) => return Err(err),
+            }
+
+            let next_offset = offset + sink.rows.len() as u64;
+            let has_more = sink.cut().is_some() || stopped_by_oversized_next;
+            let columns = sink
                 .columns
                 .into_iter()
                 .map(|col| ResultColumn {
@@ -643,36 +609,139 @@ impl Connector for SqliteConnector {
                     canonical_type: col.canonical_type,
                 })
                 .collect();
-            let row_count = result.rows.len() as u64;
-            let mut cells: Vec<Vec<CellValue>> = result
-                .rows
-                .into_iter()
-                .map(|row| row.into_iter().map(cell_from_sqlite).collect())
-                .collect();
-
-            let summary = QuerySummary {
-                row_count,
-                bytes_sent: result.bytes,
-                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                truncated: result.cut.map(|cut| match cut {
-                    Cut::Rows => TruncationReason::RowLimit,
-                    Cut::Bytes => TruncationReason::ByteLimit,
-                }),
+            let next_cursor = match told.marker {
+                Some(marker) => has_more.then_some(PageCursor::Keyset(marker)),
+                None => (has_more && next_offset <= MAX_PREVIEW_OFFSET)
+                    .then_some(PageCursor::Offset(next_offset)),
             };
 
-            let mut first = Some(columns);
-            while first.is_some() || !cells.is_empty() {
-                let rest = cells.split_off(cells.len().min(CHUNK_ROWS));
-                let chunk = QueryChunk {
-                    columns: first.take(),
-                    rows: std::mem::replace(&mut cells, rest),
-                };
-                tx.send(chunk)
-                    .await
-                    .map_err(|_| ConnectorError::cancelled())?;
-            }
-
-            Ok(summary)
+            Ok(PreviewPage {
+                columns,
+                rows: sink.rows,
+                next_cursor,
+                total_rows_estimate: told.row_estimate,
+            })
         })
+    }
+
+    async fn run_stream_job(
+        &self,
+        ctx: &ConnectorContext<'_>,
+        project: &ProjectDir,
+        job: Job,
+        timeout: Duration,
+        sink: &mut dyn ResultSink,
+        told: &mut Told,
+    ) -> Result<(), ConnectorError> {
+        let dir = JobDir::create(project).map_err(|_| internal("cannot prepare the job"))?;
+        let mut handler = SqliteStreamHandler {
+            column_count: 0,
+            next_marker: None,
+            told,
+            sink,
+        };
+        match self
+            .files
+            .worker()
+            .run_stream(project, &dir, job, timeout, &ctx.cancel, &mut handler)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(StreamFailure::Sink(err)) => Err(err),
+            Err(StreamFailure::RowTooLarge) => Err(ConnectorError::new(
+                ConnectorErrorCode::RowTooLarge,
+                "a single row exceeds the maximum byte limit",
+            )),
+            Err(StreamFailure::SqliteError(err)) => Err(map_worker_sqlite_error(err)),
+            Err(StreamFailure::Worker(WorkerError::Cancelled)) => Err(ConnectorError::cancelled()),
+            Err(StreamFailure::Worker(WorkerError::Timeout)) => Err(ConnectorError::new(
+                ConnectorErrorCode::QueryTimeout,
+                "the SQLite operation took too long",
+            )),
+            Err(StreamFailure::Worker(WorkerError::OutOfMemory)) => {
+                Err(internal("the SQLite operation needed too much memory"))
+            }
+            Err(StreamFailure::Worker(WorkerError::Failed(reason))) => {
+                tracing::warn!(reason, "a SQLite worker query did not finish");
+                Err(ConnectorError::new(
+                    ConnectorErrorCode::CorruptedFile,
+                    "the SQLite worker stopped unexpectedly",
+                ))
+            }
+            Err(StreamFailure::QueryError { .. }) | Err(StreamFailure::FileError(_)) => Err(
+                ConnectorError::new(ConnectorErrorCode::Internal, "unexpected worker reply"),
+            ),
+        }
+    }
+}
+
+/// What the worker tells about a page besides its rows.
+#[derive(Default)]
+struct Told {
+    row_estimate: Option<u64>,
+    /// The marker of the last row that the sink took.
+    marker: Option<String>,
+}
+
+struct SqliteStreamHandler<'a> {
+    column_count: usize,
+    /// The marker of the row that comes next.
+    next_marker: Option<String>,
+    told: &'a mut Told,
+    sink: &'a mut dyn ResultSink,
+}
+
+impl StreamHandler for SqliteStreamHandler<'_> {
+    fn on_row_estimate(&mut self, estimate: Option<u64>) {
+        self.told.row_estimate = estimate;
+    }
+
+    fn on_marker(&mut self, marker: String) {
+        self.next_marker = Some(marker);
+    }
+
+    fn on_columns<'a>(
+        &'a mut self,
+        columns: Vec<ColumnInfo>,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>> {
+        Box::pin(async move {
+            let query_cols: Vec<QueryColumn> = columns
+                .into_iter()
+                .map(|col| QueryColumn {
+                    name: col.name,
+                    data_type: col.data_type,
+                    canonical_type: col.canonical_type,
+                    precision: None,
+                    scale: None,
+                })
+                .collect();
+            self.column_count = query_cols.len();
+            self.sink.columns(query_cols).await
+        })
+    }
+
+    fn row_byte_cap(&self) -> usize {
+        self.sink.row_byte_cap()
+    }
+
+    fn on_row_line<'a>(
+        &'a mut self,
+        line: &'a [u8],
+    ) -> BoxFuture<'a, Result<Flow, ConnectorError>> {
+        Box::pin(async move {
+            validate_json_row_line(line, self.column_count)
+                .map_err(|_| internal("malformed row from SQLite worker"))?;
+            let flow = self.sink.row_json(line).await?;
+            if flow == Flow::More
+                && let Some(marker) = self.next_marker.take()
+            {
+                self.told.marker = Some(marker);
+            }
+            Ok(flow)
+        })
+    }
+
+    fn on_row_exceeded_cap<'a>(&'a mut self) -> BoxFuture<'a, Result<Flow, ConnectorError>> {
+        Box::pin(async move { self.sink.row_exceeded_cap().await })
     }
 }

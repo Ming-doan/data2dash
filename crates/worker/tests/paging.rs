@@ -134,8 +134,8 @@ fn page(
     sort: (&str, bool),
     offset: u64,
     after: Option<String>,
-) -> Reply {
-    folder.run(Job::SqlitePage {
+) -> (Reply, Option<String>) {
+    folder.sqlite_page(Job::SqlitePage {
         path: path.to_owned(),
         sidecars: Vec::new(),
         expected_id: None,
@@ -184,13 +184,13 @@ fn a_cursor_that_no_page_made_is_refused() {
             let mut after = None;
             let mut rows = 0;
             loop {
-                let reply = page(&folder, &db, (column, descending), 0, after.take());
+                let (reply, next) = page(&folder, &db, (column, descending), 0, after.take());
                 let Reply::SqliteRows(found) = reply else {
                     panic!("{column}: {reply:?}");
                 };
                 rows += found.rows.len();
                 assert!(rows <= 4, "{column}: the pages do not end");
-                let Some(marker) = found.marker else { break };
+                let Some(marker) = next else { break };
                 after = Some(marker);
             }
             assert_eq!(rows, 4, "{column} descending={descending}");
@@ -225,20 +225,19 @@ fn a_cursor_that_no_page_made_is_refused() {
         ),
     ];
     for (column, index, values) in cases {
-        let Reply::SqliteRows(first) = page(&folder, &db, (column, false), 0, None) else {
-            panic!("no first page of {column}");
-        };
-        let marker: Value = serde_json::from_str(&first.marker.unwrap()).unwrap();
+        let (_, first) = page(&folder, &db, (column, false), 0, None);
+        let first = first.unwrap_or_else(|| panic!("no first page of {column}"));
+        let marker: Value = serde_json::from_str(&first).unwrap();
         for value in values {
             let mut forged = marker.clone();
             forged["values"][index] = value;
             let after = Some(forged.to_string());
             assert_refused_cursor(
-                page(&folder, &db, (column, false), 0, after),
+                page(&folder, &db, (column, false), 0, after).0,
                 &forged.to_string(),
             );
         }
     }
     // A table with a key is not paged by offset.
-    assert_refused_cursor(page(&folder, &db, ("name", false), 2, None), "offset");
+    assert_refused_cursor(page(&folder, &db, ("name", false), 2, None).0, "offset");
 }

@@ -191,10 +191,11 @@ mod tests {
         atomic::{AtomicU64, Ordering},
     };
 
-    use data2dash_protocol::worker::{SqliteCell, SqliteRows};
+    use data2dash_protocol::worker::StreamMarker;
     use rusqlite::Connection;
+    use serde_json::Value;
 
-    use super::super::query::read_page;
+    use super::super::query::stream_page_inner;
 
     /// Where a late page is read: in the middle, and where the values meet the rows without one.
     const STOPS: [usize; 4] = [9_950, 20_000, 29_950, 39_800];
@@ -202,16 +203,32 @@ mod tests {
     /// so this is far below a walk over the table of 40,000 rows.
     const STEPS_FOR_A_PAGE: u64 = 10_000;
 
-    fn page(conn: &Connection, sort: (&str, bool), limit: u32, after: Option<&str>) -> SqliteRows {
+    /// The ids of a page and, when there are more rows, the marker of its last one.
+    fn page(
+        conn: &Connection,
+        sort: (&str, bool),
+        limit: u32,
+        after: Option<&str>,
+    ) -> (Vec<i64>, Option<String>) {
         let sort = [(sort.0.to_owned(), sort.1)];
-        read_page(conn, "late", 0, limit, &sort, true, after).unwrap()
-    }
-
-    fn id(row: &[SqliteCell]) -> i64 {
-        match row[0] {
-            SqliteCell::Int64(id) => id,
-            ref other => panic!("an id, not {other:?}"),
+        let mut out = Vec::new();
+        // One row more than the page tells whether there is a next one.
+        stream_page_inner(conn, "late", 0, limit + 1, &sort, true, after, &mut out)
+            .unwrap()
+            .unwrap();
+        let (mut ids, mut markers) = (Vec::new(), Vec::new());
+        for line in out.split(|byte| *byte == b'\n') {
+            if line.starts_with(b"[") {
+                let row: Vec<Value> = serde_json::from_slice(line).unwrap();
+                ids.push(row[0].as_str().unwrap().parse().unwrap());
+            } else if let Ok(line) = serde_json::from_slice::<StreamMarker>(line) {
+                markers.push(line.marker);
+            }
         }
+        let more = ids.len() > limit as usize;
+        ids.truncate(limit as usize);
+        let next = more.then(|| markers[ids.len() - 1].clone());
+        (ids, next)
     }
 
     #[test]
@@ -252,9 +269,9 @@ mod tests {
                 let stop = STOPS.iter().find(|stop| **stop > ids.len());
                 let limit = stop.map_or(1000, |stop| 1000.min(stop - ids.len()));
                 let limit = u32::try_from(limit).unwrap();
-                let found = page(&conn, (column, descending), limit, after.as_deref());
-                ids.extend(found.rows.iter().map(|row| id(row)));
-                let Some(next) = found.marker else { break };
+                let (found, next) = page(&conn, (column, descending), limit, after.as_deref());
+                ids.extend(found);
+                let Some(next) = next else { break };
                 if STOPS.contains(&ids.len()) {
                     markers.push(next.clone());
                 }
@@ -271,10 +288,10 @@ mod tests {
                     }),
                 )
                 .unwrap();
-                let found = page(&conn, (column, descending), 100, Some(marker));
+                let (found, _) = page(&conn, (column, descending), 100, Some(marker));
                 conn.progress_handler(1, None::<fn() -> bool>).unwrap();
                 let steps = steps.load(Ordering::Relaxed);
-                assert_eq!(found.rows.len(), 100);
+                assert_eq!(found.len(), 100);
                 println!("{case} after {stop}: {steps} steps");
                 assert!(
                     steps <= STEPS_FOR_A_PAGE,

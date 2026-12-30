@@ -376,7 +376,7 @@ impl ChildHandle {
         }
     }
 
-    fn has_exited(&self) -> bool {
+    pub(crate) fn has_exited(&self) -> bool {
         let pid = self.pid.and_then(|pid| Pid::from_raw(pid.cast_signed()));
         let (Some(pid), false) = (pid, self.reaped) else {
             return true;

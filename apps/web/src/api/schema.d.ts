@@ -1207,7 +1207,7 @@ export interface components {
             supports_query: boolean;
         };
         /** @enum {string} */
-        ConnectorErrorCodeDto: "invalid_config" | "missing_secret" | "network_unreachable" | "dns_failed" | "tls_error" | "authentication_failed" | "permission_denied" | "database_not_found" | "table_not_found" | "syntax_error" | "read_only_violation" | "query_timeout" | "cancelled" | "corrupted_file" | "path_not_allowed" | "invalid_catalog" | "catalog_too_large" | "unsupported" | "internal";
+        ConnectorErrorCodeDto: "invalid_config" | "missing_secret" | "network_unreachable" | "dns_failed" | "tls_error" | "authentication_failed" | "permission_denied" | "database_not_found" | "table_not_found" | "syntax_error" | "read_only_violation" | "query_timeout" | "cancelled" | "corrupted_file" | "path_not_allowed" | "invalid_catalog" | "catalog_too_large" | "row_too_large" | "result_too_large" | "too_many_columns" | "value_error" | "unsupported" | "internal";
         ConnectorErrorDetailDto: {
             code: components["schemas"]["ConnectorErrorCodeDto"];
             hint_key: string | null;

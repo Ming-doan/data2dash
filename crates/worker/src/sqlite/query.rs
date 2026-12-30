@@ -1,13 +1,21 @@
 //! Read-only preview pagination and bounded query execution for SQLite.
 
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{collections::HashSet, io::Write, path::Path, time::Duration};
 
+use base64::{display::Base64Display, prelude::BASE64_STANDARD};
 use data2dash_protocol::{
     keyset::{OrderTerm, decode_marker, encode_marker},
     preview::SOURCE_VALUE_BYTES,
-    worker::{ColumnInfo, Cut, Param, SqliteError, SqliteErrorKind, SqliteRows},
+    worker::{
+        ColumnInfo, MAX_STREAM_LINE_BYTES, Param, SqliteError, SqliteErrorKind, StreamEnd,
+        StreamHeader, StreamMarker,
+    },
 };
-use rusqlite::{Connection, Statement, params_from_iter, types::Value};
+use rusqlite::{
+    Connection, Statement, params_from_iter,
+    types::{Value, ValueRef},
+};
+use serde::{Serialize, Serializer, ser::SerializeSeq};
 
 use super::{
     discover::{list_tables, load_row_estimates},
@@ -15,35 +23,34 @@ use super::{
     paging::{key_value, marker_holds, ranges_after, sortable_columns},
     sqlite_error,
     types::{
-        ErrorStage, canonical_type, copy_row, format_declared_type, map_sqlite_error,
-        param_to_sqlite, quote_ident, wire_header_json_bytes,
+        ErrorStage, canonical_type, format_declared_type, map_sqlite_error, map_sqlite_query_error,
+        param_to_sqlite, quote_ident,
     },
 };
-
-const PAGE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_REPLY_JSON_BYTES: usize = 30 * 1024 * 1024;
+use crate::stream::{BoundedLineWriter, RowWriteError, write_control_line};
 
 #[allow(clippy::too_many_arguments)]
-pub fn preview_page(
+pub fn stream_page(
     path: &Path,
     expected_id: Option<(u64, u64)>,
     table_name: &str,
     offset: u64,
     limit: u32,
     sort: &[(String, bool)],
-    after: Option<&str>,
     by_index: bool,
+    after: Option<&str>,
     memory_bytes: u64,
     timeout: Duration,
-) -> Result<SqliteRows, SqliteError> {
-    with_opened(
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    let outcome = with_opened(
         path,
         expected_id,
         memory_bytes,
         timeout,
         OpenMode::Discover,
         |opened| {
-            read_page(
+            stream_page_inner(
                 &opened.conn,
                 table_name,
                 offset,
@@ -51,12 +58,19 @@ pub fn preview_page(
                 sort,
                 by_index,
                 after,
+                out,
             )
         },
-    )
+    );
+    match outcome {
+        Ok(Ok(())) => write_control_line(out, &StreamEnd::Ok {}),
+        Ok(Err(io_err)) => Err(io_err),
+        Err(error) => write_control_line(out, &StreamEnd::SqliteError { error }),
+    }
 }
 
-pub(super) fn read_page(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stream_page_inner(
     conn: &Connection,
     table_name: &str,
     offset: u64,
@@ -64,7 +78,8 @@ pub(super) fn read_page(
     sort: &[(String, bool)],
     by_index: bool,
     after: Option<&str>,
-) -> Result<SqliteRows, SqliteError> {
+    out: &mut dyn Write,
+) -> Result<std::io::Result<()>, SqliteError> {
     let mut table_warnings = Vec::new();
     let tables = list_tables(conn, &mut table_warnings)?;
     let Some(entry) = tables.into_iter().find(|t| t.name == table_name) else {
@@ -100,6 +115,7 @@ pub(super) fn read_page(
         };
         sort_sql_cols.push((found.sql_name.clone(), *desc));
     }
+
     if by_index && !sort_sql_cols.is_empty() {
         let sortable = sortable_columns(conn, &entry.name, &entry.table_type, entry.without_rowid)?;
         if sort_sql_cols.len() > 1 || !sortable.contains(&sort_sql_cols[0].0) {
@@ -178,7 +194,6 @@ pub(super) fn read_page(
         }
     };
 
-    let limit_i64 = i64::from(limit).saturating_add(1);
     let offset_i64 = i64::try_from(offset).map_err(|_| {
         sqlite_error(
             SqliteErrorKind::InvalidConfig,
@@ -244,17 +259,20 @@ pub(super) fn read_page(
             canonical_type: c.canonical_type,
         })
         .collect();
-    let reply_cap = MAX_REPLY_JSON_BYTES.saturating_sub(wire_header_json_bytes(&columns));
+    if let Err(io_err) = write_control_line(
+        out,
+        &StreamHeader {
+            columns,
+            row_estimate,
+        },
+    ) {
+        return Ok(Err(io_err));
+    }
 
-    let mut rows = Vec::new();
-    let mut bytes = 0;
-    let mut has_more = false;
-    let mut last_key = Vec::new();
-    let max_rows = limit as usize;
-
+    let marker_order = keyed.then_some(order.as_slice());
+    let mut left = u64::from(limit);
     for (where_clause, key_params) in ranges {
-        let wanted = limit_i64 - i64::try_from(rows.len()).unwrap_or(limit_i64);
-        if has_more || wanted <= 0 {
+        if left == 0 {
             break;
         }
         let sql = format!(
@@ -262,94 +280,64 @@ pub(super) fn read_page(
             select_exprs.join(", "),
             quote_ident(&entry.name)
         );
-        let mut params = vec![Value::Integer(wanted), Value::Integer(offset_i64)];
+        let mut params = vec![
+            Value::Integer(i64::try_from(left).unwrap_or(i64::MAX)),
+            Value::Integer(offset_i64),
+        ];
         params.extend(key_params);
 
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|err| map_sqlite_error(&err, ErrorStage::Prepare))?;
-        let mut rows_cursor = stmt
+        let rows_cursor = stmt
             .query(params_from_iter(params))
             .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
-
-        while let Some(row) = rows_cursor
-            .next()
-            .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?
-        {
-            if rows.len() >= max_rows {
-                has_more = true;
-                break;
-            }
-            let budget = PAGE_BYTES.min(reply_cap) - bytes;
-            let Some((cells, row_bytes)) = copy_row(row, width, budget, std::convert::identity)
-                .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?
-            else {
-                if rows.is_empty() {
-                    return Err(sqlite_error(
-                        SqliteErrorKind::TooLarge,
-                        "a row is too large for a page",
-                    ));
-                }
-                has_more = true;
-                break;
-            };
-            bytes += row_bytes;
-            rows.push(cells);
-            if keyed {
-                last_key = (width..width + order.len())
-                    .map(|index| row.get_ref(index).map(key_value))
-                    .collect::<rusqlite::Result<_>>()
-                    .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
-            }
+        match stream_cursor_rows(rows_cursor, width, marker_order, out)? {
+            Ok(written) => left = left.saturating_sub(written),
+            Err(io_err) => return Ok(Err(io_err)),
         }
     }
 
-    Ok(SqliteRows {
-        columns,
-        rows,
-        bytes: bytes as u64,
-        cut: None,
-        has_more,
-        row_estimate,
-        marker: (keyed && has_more).then(|| encode_marker(&order, last_key)),
-    })
+    Ok(Ok(()))
 }
 
 fn direction(descending: bool) -> &'static str {
     if descending { "DESC" } else { "ASC" }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn query(
+pub fn stream_query(
     path: &Path,
     expected_id: Option<(u64, u64)>,
     sql: &str,
     params: &[Param],
-    max_rows: usize,
-    max_bytes: usize,
     memory_bytes: u64,
     timeout: Duration,
-) -> Result<SqliteRows, SqliteError> {
-    with_opened(
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    let outcome = with_opened(
         path,
         expected_id,
         memory_bytes,
         timeout,
         OpenMode::Query,
-        |opened| run_query(&opened.conn, sql, params, max_rows, max_bytes),
-    )
+        |opened| stream_rows_inner(&opened.conn, sql, params, out),
+    );
+    match outcome {
+        Ok(Ok(())) => write_control_line(out, &StreamEnd::Ok {}),
+        Ok(Err(io_err)) => Err(io_err),
+        Err(error) => write_control_line(out, &StreamEnd::SqliteError { error }),
+    }
 }
 
-fn run_query(
+fn stream_rows_inner(
     conn: &Connection,
     sql: &str,
     params: &[Param],
-    max_rows: usize,
-    max_bytes: usize,
-) -> Result<SqliteRows, SqliteError> {
+    out: &mut dyn Write,
+) -> Result<std::io::Result<()>, SqliteError> {
     let mut stmt = conn
         .prepare(sql)
-        .map_err(|err| map_sqlite_error(&err, ErrorStage::Prepare))?;
+        .map_err(|err| map_sqlite_query_error(&err, ErrorStage::Prepare, sql))?;
 
     if stmt.parameter_count() != params.len() {
         return Err(sqlite_error(
@@ -363,46 +351,149 @@ fn run_query(
     }
 
     let columns = columns_from_stmt(&stmt);
-    let reply_cap = MAX_REPLY_JSON_BYTES.saturating_sub(wire_header_json_bytes(&columns));
-    let byte_limit = max_bytes.min(reply_cap);
-    let sqlite_params: Vec<_> = params.iter().map(param_to_sqlite).collect();
+    let width = columns.len();
+    if let Err(io_err) = write_control_line(
+        out,
+        &StreamHeader {
+            columns,
+            row_estimate: None,
+        },
+    ) {
+        return Ok(Err(io_err));
+    }
 
-    let mut rows_cursor = stmt
+    let sqlite_params: Vec<_> = params.iter().map(param_to_sqlite).collect();
+    let rows_cursor = stmt
         .query(params_from_iter(sqlite_params))
         .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
+    Ok(stream_cursor_rows(rows_cursor, width, None, out)?.map(|_| ()))
+}
 
-    let mut rows = Vec::new();
-    let mut bytes = 0;
-    let mut cut = None;
-
+/// Writes the rows and returns how many. With `order`, the columns after the first `width` hold the
+/// key of each row, and a line with its marker goes before the row.
+fn stream_cursor_rows(
+    mut rows_cursor: rusqlite::Rows<'_>,
+    width: usize,
+    order: Option<&[OrderTerm]>,
+    out: &mut dyn Write,
+) -> Result<std::io::Result<u64>, SqliteError> {
+    let mut line_writer = BoundedLineWriter::new();
+    let mut written = 0;
     while let Some(row) = rows_cursor
         .next()
         .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?
     {
-        if rows.len() >= max_rows {
-            cut = Some(Cut::Rows);
-            break;
+        // Pre-check uncompressed text/blob sizes before serializing so wide views of shared
+        // blobs (e.g. 16 MB * 1,000 columns) stop immediately without allocating gigabytes.
+        let mut raw_est = 2usize;
+        for index in 0..width {
+            let value = row
+                .get_ref(index)
+                .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
+            let cell_est = match value {
+                ValueRef::Text(text) => text.len().saturating_add(3),
+                ValueRef::Blob(blob) => (blob.len().div_ceil(3) * 4).saturating_add(10),
+                _ => 2,
+            };
+            raw_est = raw_est.saturating_add(cell_est);
+            if raw_est >= MAX_STREAM_LINE_BYTES {
+                return Err(sqlite_error(
+                    SqliteErrorKind::RowTooLarge,
+                    "a single row exceeded the size limit",
+                ));
+            }
         }
-        let budget = byte_limit - bytes;
-        let Some((cells, row_bytes)) = copy_row(row, columns.len(), budget, std::convert::identity)
-            .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?
-        else {
-            cut = Some(Cut::Bytes);
-            break;
-        };
-        bytes += row_bytes;
-        rows.push(cells);
+
+        if let Some(order) = order {
+            let values = (width..width + order.len())
+                .map(|index| row.get_ref(index).map(key_value))
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|err| map_sqlite_error(&err, ErrorStage::Step))?;
+            let line = StreamMarker {
+                marker: encode_marker(order, values),
+            };
+            if let Err(io_err) = write_control_line(out, &line) {
+                return Ok(Err(io_err));
+            }
+        }
+
+        let serializer = SqliteRowLine { row, width };
+        match line_writer.write_row(out, &serializer) {
+            Ok(()) => {}
+            Err(RowWriteError::RowTooLarge) => {
+                return Err(sqlite_error(
+                    SqliteErrorKind::RowTooLarge,
+                    "a single row exceeded the size limit",
+                ));
+            }
+            Err(RowWriteError::Unsupported(msg)) => {
+                return Err(sqlite_error(SqliteErrorKind::ValueError, msg));
+            }
+            Err(RowWriteError::Io(io_err)) => return Ok(Err(io_err)),
+        }
+        written += 1;
     }
 
-    Ok(SqliteRows {
-        columns,
-        rows,
-        bytes: bytes as u64,
-        cut,
-        has_more: cut.is_some(),
-        row_estimate: None,
-        marker: None,
-    })
+    Ok(Ok(written))
+}
+
+struct SqliteRowLine<'a> {
+    row: &'a rusqlite::Row<'a>,
+    width: usize,
+}
+
+impl Serialize for SqliteRowLine<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        struct Base64Cell<'a>(&'a [u8]);
+        impl Serialize for Base64Cell<'_> {
+            fn serialize<S: Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                serializer.collect_str(&Base64Display::new(self.0, &BASE64_STANDARD))
+            }
+        }
+
+        struct IntStringCell(i64);
+        impl Serialize for IntStringCell {
+            fn serialize<S: Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                serializer.collect_str(&self.0)
+            }
+        }
+
+        let mut seq = serializer.serialize_seq(Some(self.width))?;
+        for index in 0..self.width {
+            let value = self
+                .row
+                .get_ref(index)
+                .map_err(|e| serde::ser::Error::custom(e.to_string()))?;
+            match value {
+                ValueRef::Null => seq.serialize_element(&Option::<()>::None)?,
+                ValueRef::Integer(n) => seq.serialize_element(&IntStringCell(n))?,
+                ValueRef::Real(f) => {
+                    if f.is_nan() {
+                        seq.serialize_element("NaN")?;
+                    } else if f == f64::INFINITY {
+                        seq.serialize_element("Infinity")?;
+                    } else if f == f64::NEG_INFINITY {
+                        seq.serialize_element("-Infinity")?;
+                    } else {
+                        let normalized = if f == 0.0 { 0.0 } else { f };
+                        seq.serialize_element(&normalized)?;
+                    }
+                }
+                ValueRef::Text(bytes) => {
+                    let text = String::from_utf8_lossy(bytes);
+                    seq.serialize_element(&*text)?;
+                }
+                ValueRef::Blob(bytes) => seq.serialize_element(&Base64Cell(bytes))?,
+            }
+        }
+        seq.end()
+    }
 }
 
 fn columns_from_stmt(stmt: &Statement<'_>) -> Vec<ColumnInfo> {

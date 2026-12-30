@@ -4,8 +4,7 @@ use std::process::Command;
 
 use data2dash_protocol::sources::{ConnectorErrorCode, DiscoveredTable};
 use data2dash_runner::connectors::{
-    CellValue, Connector, ConnectorContext, ConnectorError, DiscoverSink, PageCursor,
-    PreviewRequest,
+    Connector, ConnectorContext, ConnectorError, DiscoverSink, PageCursor, PreviewRequest,
 };
 use futures_util::future::BoxFuture;
 
@@ -122,11 +121,10 @@ pub async fn walk(
             largest.min(u32::try_from(stop - ids.len()).unwrap())
         });
         let page = connector.browse_page(context, &request).await.unwrap();
-        ids.extend(page.rows.iter().map(|row| match row[0] {
-            CellValue::Int64(id) => id,
+        ids.extend(page.all_json_rows().iter().map(|row| {
+            let id = row[0].as_str().expect("an id is a number as text");
             // The largest numbers do not fit, and only their count matters.
-            CellValue::Uint64(id) => i64::try_from(id).unwrap_or(i64::MAX),
-            ref other => panic!("an id, not {other:?}"),
+            id.parse().unwrap_or(i64::MAX)
         }));
         let Some(next) = page.next_cursor else {
             return (ids, cursors);

@@ -8,10 +8,15 @@ use std::{
     process::{Command, Stdio},
 };
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use data2dash_protocol::{
     files::{FileFormat, Preview, ReadOptions},
-    worker::{ImportedTable, Job, JobRequest, Reply, Rows, Source, TableFile},
+    worker::{
+        ImportedTable, Job, JobRequest, Reply, Rows, Source, SqliteCell, SqliteRows, StreamEnd,
+        StreamHeader, StreamMarker, TableFile,
+    },
 };
+use serde_json::Value;
 use uuid::Uuid;
 
 pub struct Folder(PathBuf);
@@ -36,6 +41,39 @@ impl Folder {
     }
 
     pub fn run(&self, job: Job) -> Reply {
+        let is_sqlite = matches!(job, Job::SqlitePage { .. } | Job::SqliteQuery { .. });
+        if job.is_streaming() {
+            return collect_stream_reply(&self.output(job), is_sqlite);
+        }
+        serde_json::from_slice(&self.output(job)).unwrap()
+    }
+
+    /// One page of SQLite as the runner reads it: the job asks for one row more than the page, and
+    /// the marker is that of the last row of the page, when there are more rows and a key.
+    pub fn sqlite_page(&self, mut job: Job) -> (Reply, Option<String>) {
+        let Job::SqlitePage { limit, .. } = &mut job else {
+            panic!("not a page of SQLite");
+        };
+        let size = *limit as usize;
+        *limit += 1;
+        let output = self.output(job);
+        let mut reply = collect_stream_reply(&output, true);
+        let mut next = None;
+        if let Reply::SqliteRows(page) = &mut reply
+            && page.rows.len() > size
+        {
+            page.rows.truncate(size);
+            page.has_more = true;
+            next = output
+                .split(|byte| *byte == b'\n')
+                .filter_map(|line| serde_json::from_slice::<StreamMarker>(line).ok())
+                .nth(size - 1)
+                .map(|line| line.marker);
+        }
+        (reply, next)
+    }
+
+    fn output(&self, job: Job) -> Vec<u8> {
         let request = JobRequest {
             work: self.0.join("work"),
             memory_bytes: 512 * 1024 * 1024,
@@ -56,7 +94,7 @@ impl Folder {
             output.status,
             String::from_utf8_lossy(&output.stderr)
         );
-        serde_json::from_slice(&output.stdout).unwrap()
+        output.stdout
     }
 
     pub fn preview(&self, source: Source) -> Preview {
@@ -81,6 +119,7 @@ impl Folder {
             offset: 0,
             limit: 100,
             sort: Vec::new(),
+            short: false,
         };
         match self.run(job) {
             Reply::Rows(rows) => rows,
@@ -127,4 +166,84 @@ pub fn texts(values: &[&str]) -> Vec<Option<String>> {
         .iter()
         .map(|value| Some((*value).to_owned()))
         .collect()
+}
+
+fn collect_stream_reply(bytes: &[u8], is_sqlite: bool) -> Reply {
+    let text = std::str::from_utf8(bytes).expect("stream output must be utf-8");
+    let mut lines = text.lines();
+    let first = lines.next().expect("missing stream start line");
+    if let Ok(end) = serde_json::from_str::<StreamEnd>(first) {
+        return match end {
+            StreamEnd::QueryError { message, .. } => Reply::Query(message),
+            StreamEnd::FileError { error } => Reply::File(error),
+            StreamEnd::SqliteError { error } => Reply::SqliteError(error),
+            StreamEnd::Ok {} => panic!("unexpected ok without columns"),
+        };
+    }
+    let header: StreamHeader = serde_json::from_str(first).expect("valid stream header");
+    let mut duck_rows = Vec::new();
+    let mut sqlite_rows = Vec::new();
+    for line in lines {
+        if line.starts_with('[') {
+            let vals: Vec<Value> = serde_json::from_str(line).unwrap();
+            if is_sqlite {
+                let row = vals
+                    .into_iter()
+                    .zip(header.columns.iter())
+                    .map(|(v, col)| match v {
+                        Value::Null => SqliteCell::Null,
+                        Value::Number(n) => n
+                            .as_i64()
+                            .map(SqliteCell::Int64)
+                            .unwrap_or_else(|| SqliteCell::Float64(n.as_f64().unwrap())),
+                        Value::String(s) => match col.canonical_type {
+                            data2dash_protocol::sources::CanonicalType::Int64 => s
+                                .parse::<i64>()
+                                .map(SqliteCell::Int64)
+                                .unwrap_or(SqliteCell::Text(s)),
+                            data2dash_protocol::sources::CanonicalType::Binary => BASE64_STANDARD
+                                .decode(&s)
+                                .map(SqliteCell::Bytes)
+                                .unwrap_or(SqliteCell::Text(s)),
+                            _ => SqliteCell::Text(s),
+                        },
+                        other => panic!("unexpected sqlite stream value: {other:?}"),
+                    })
+                    .collect();
+                sqlite_rows.push(row);
+            } else {
+                let row = vals
+                    .into_iter()
+                    .map(|v| match v {
+                        Value::Null => None,
+                        Value::String(s) => Some(s),
+                        other => Some(other.to_string()),
+                    })
+                    .collect();
+                duck_rows.push(row);
+            }
+        } else if serde_json::from_str::<StreamMarker>(line).is_err() {
+            let end: StreamEnd = serde_json::from_str(line).unwrap();
+            return match end {
+                StreamEnd::Ok {} if is_sqlite => Reply::SqliteRows(SqliteRows {
+                    columns: header.columns,
+                    rows: sqlite_rows,
+                    bytes: bytes.len() as u64,
+                    cut: None,
+                    has_more: false,
+                    row_estimate: header.row_estimate,
+                }),
+                StreamEnd::Ok {} => Reply::Rows(Rows {
+                    columns: header.columns,
+                    rows: duck_rows,
+                    bytes: bytes.len() as u64,
+                    cut: None,
+                }),
+                StreamEnd::QueryError { message, .. } => Reply::Query(message),
+                StreamEnd::FileError { error } => Reply::File(error),
+                StreamEnd::SqliteError { error } => Reply::SqliteError(error),
+            };
+        }
+    }
+    panic!("missing stream end line")
 }

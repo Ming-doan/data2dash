@@ -1,6 +1,7 @@
 //! PostgreSQL connector (`tokio-postgres` + `rustls`), supporting PostgreSQL 14 and newer.
 
 pub mod discovery;
+pub mod frames;
 mod paging;
 pub mod query;
 pub mod tls;
@@ -16,11 +17,10 @@ use data2dash_protocol::sources::{
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
 use crate::connectors::{
     Connector, ConnectorContext, ConnectorError, DiscoverSink, PreviewPage, PreviewRequest,
-    QueryChunk, QueryRequest, QuerySummary,
+    QueryRequest, ResultSink,
 };
 
 /// Minimum supported PostgreSQL major version (`server_version_num`).
@@ -518,8 +518,8 @@ impl Connector for PostgresConnector {
         &'a self,
         ctx: &'a ConnectorContext<'a>,
         req: &'a QueryRequest,
-        tx: mpsc::Sender<QueryChunk>,
-    ) -> BoxFuture<'a, Result<QuerySummary, ConnectorError>> {
-        Box::pin(async move { query::run_query(ctx, req, tx).await })
+        sink: &'a mut dyn ResultSink,
+    ) -> BoxFuture<'a, Result<(), ConnectorError>> {
+        Box::pin(async move { query::run_query(ctx, req, sink).await })
     }
 }
